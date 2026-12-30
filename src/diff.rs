@@ -7,6 +7,10 @@
 //! file contents; it is `no_std` (operates on byte slices) and makes no
 //! assumption that the input is UTF-8.
 //!
+//! [`combined`] compares one buffer with several older versions of it at once
+//! and produces the `@@@ … @@@` hunks git shows for merge commits
+//! (`git show`, `git diff --cc`).
+//!
 //! The LCS is computed with the classic O(n·m) dynamic-programming table, which
 //! is simple and exact; switching to Myers' O(nd) algorithm for very large
 //! inputs is a possible later optimization.
@@ -193,6 +197,273 @@ fn hunk_range(start: usize, count: usize) -> String {
     }
 }
 
+/// Lines that some parents of a combined diff had and the result does not,
+/// at one gap between result lines.
+struct Lost<'a> {
+    /// The text of the line, without its newline: whether a file's last line
+    /// ends in one is not shown, so it must not keep two lines apart either.
+    line: &'a [u8],
+    /// Which parents had it (one flag per parent).
+    from: Vec<bool>,
+}
+
+/// Merges the lines `parent` lost at one gap into those already recorded
+/// there for earlier parents. A line several parents lost at the same place is
+/// recorded once, flagged for each of them; aligning the two lists by LCS
+/// keeps both parents' line orders intact.
+///
+/// The lists are aligned from their ends, so that of several equally good
+/// alignments the one matching the latest lines is taken, and earlier parents'
+/// lines come before this one's where nothing matches (as git orders them).
+fn add_lost<'a>(lost: &mut Vec<Lost<'a>>, new: &[&'a [u8]], parent: usize, parents: usize) {
+    if new.is_empty() {
+        return;
+    }
+    let known: Vec<&[u8]> = lost.iter().rev().map(|l| l.line).collect();
+    let new: Vec<&[u8]> = new.iter().rev().copied().collect();
+    let mut old = core::mem::take(lost).into_iter().rev();
+    for (op, line) in line_ops(&new, &known) {
+        // `Delete` is a line only this parent lost, `Insert` one it did not.
+        let recorded = if op == Op::Delete { None } else { old.next() };
+        let mut entry = recorded.unwrap_or_else(|| Lost {
+            line,
+            from: vec![false; parents],
+        });
+        entry.from[parent] |= op != Op::Insert;
+        lost.push(entry);
+    }
+    lost.reverse();
+}
+
+/// The hunks of a combined diff: how `result` differs from each of `parents`
+/// at once, in the format git uses for merge commits (documented in
+/// git-diff(1) under "Combined diff format"). The caller writes the file
+/// header; an empty return value means there is no hunk to show.
+///
+/// Each output line starts with one column per parent: `+` when the line is in
+/// the result but not in that parent, `-` when that parent had the line and
+/// the result does not, and a space otherwise. A hunk header has one more `@`
+/// than there are parents, and a range for each parent before the result's.
+///
+/// `context` is the number of unchanged lines shown around a change. With
+/// `dense` (git's `--cc`), a hunk is dropped when the parents offer only two
+/// versions of it and the result simply takes one of them, that is, when every
+/// change in it is against the same proper subset of the parents. Without it
+/// (git's `-c`), every hunk is shown.
+///
+/// As in git, a missing newline at the end of a file is not marked.
+pub fn combined(parents: &[&[u8]], result: &[u8], context: usize, dense: bool) -> Vec<u8> {
+    let count = parents.len();
+    let lines = split_lines(result);
+    let n = lines.len();
+
+    // Position `i < n` is result line `i` together with the lines lost just
+    // before it; position `n` holds the lines lost at the end of the file.
+    let mut in_parent: Vec<Vec<bool>> = vec![vec![false; count]; n];
+    let mut lost: Vec<Vec<Lost<'_>>> = (0..=n).map(|_| Vec::new()).collect();
+    for (p, old) in parents.iter().enumerate() {
+        let old_lines = split_lines(old);
+        // Lines this parent lost since the last common line. They belong
+        // before the first line added in the same run of changes.
+        let mut run: Vec<&[u8]> = Vec::new();
+        let (mut at, mut run_at) = (0usize, 0usize);
+        for (op, line) in line_ops(&old_lines, &lines) {
+            match op {
+                Op::Equal => {
+                    add_lost(&mut lost[run_at], &run, p, count);
+                    run.clear();
+                    in_parent[at][p] = true;
+                    at += 1;
+                    run_at = at;
+                }
+                Op::Delete => run.push(line.strip_suffix(b"\n").unwrap_or(line)),
+                Op::Insert => at += 1,
+            }
+        }
+        add_lost(&mut lost[run_at], &run, p, count);
+    }
+
+    let added = |i: usize| i < n && in_parent[i].contains(&false);
+    let mut changed: Vec<bool> = (0..=n).map(|i| added(i) || !lost[i].is_empty()).collect();
+
+    if dense {
+        // Judge each group of changes (those within `context` lines of one
+        // another) as a whole, and forget the uninteresting ones.
+        for (start, end) in change_groups(&changed, context.saturating_sub(1), &added) {
+            let mut against: Option<Vec<bool>> = None;
+            let mut uniform = true;
+            for i in (start..end).filter(|&i| changed[i]) {
+                let line = added(i).then(|| in_parent[i].iter().map(|&b| !b).collect::<Vec<_>>());
+                for set in line
+                    .into_iter()
+                    .chain(lost[i].iter().map(|l| l.from.clone()))
+                {
+                    match &against {
+                        None => against = Some(set),
+                        Some(first) => uniform &= *first == set,
+                    }
+                }
+            }
+            if uniform && against.is_some_and(|set| set.contains(&false)) {
+                changed[start..end].fill(false);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    // Where the previous hunk stopped.
+    let mut done = 0;
+    for (start, end) in change_groups(&changed, 2 * context, &added) {
+        done = write_combined_hunk(
+            &mut out,
+            &CombinedLines {
+                lines: &lines,
+                in_parent: &in_parent,
+                lost: &lost,
+                changed: &changed,
+            },
+            (start, end),
+            done,
+            context,
+            count,
+        );
+    }
+    out
+}
+
+/// Groups the changed positions of a combined diff into `(start, end)` ranges:
+/// two changes separated by at most `gap` common lines share a range. Only
+/// lost lines (and not the line they precede) are changed at a position where
+/// `added` is false, so that line counts as common.
+fn change_groups(
+    changed: &[bool],
+    gap: usize,
+    added: &dyn Fn(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    // The first common line after the last change seen.
+    let mut common_from = 0;
+    for i in (0..changed.len()).filter(|&i| changed[i]) {
+        match groups.last_mut() {
+            Some(last) if i - common_from <= gap => last.1 = i + 1,
+            _ => groups.push((i, i + 1)),
+        }
+        common_from = if added(i) { i + 1 } else { i };
+    }
+    groups
+}
+
+/// The per-line state of a combined diff that a hunk is printed from.
+struct CombinedLines<'a> {
+    /// The result's lines.
+    lines: &'a [&'a [u8]],
+    /// For each result line, which parents have it.
+    in_parent: &'a [Vec<bool>],
+    /// For each position, the lines lost there.
+    lost: &'a [Vec<Lost<'a>>],
+    /// Which positions hold a change worth showing.
+    changed: &'a [bool],
+}
+
+/// The section heading after a combined hunk's header: the nearest of the
+/// lines `before` it that starts with a letter, `_` or `$`, preceded by a
+/// space.
+///
+/// Observed of git, and matched here: only lines no earlier hunk has shown
+/// qualify (the caller passes just those), only the first 40 bytes of the line are
+/// considered, and the last non-blank byte among those is dropped as well. A
+/// one-character line therefore yields no heading at all.
+fn combined_heading(before: &[&[u8]]) -> Vec<u8> {
+    let starts_section =
+        |l: &&&[u8]| matches!(l.first(), Some(c) if c.is_ascii_alphabetic() || b"_$".contains(c));
+    let Some(line) = before.iter().rev().find(starts_section) else {
+        return Vec::new();
+    };
+    // C's `isspace`, which unlike `is_ascii_whitespace` includes \v.
+    let blank = |b: &u8| b.is_ascii_whitespace() || *b == 0x0b;
+    let line = &line[..line.len().min(40)];
+    match line.iter().rposition(|b| !blank(b)) {
+        None | Some(0) => Vec::new(),
+        Some(last) => [b" ", &line[..last]].concat(),
+    }
+}
+
+/// Writes the hunk covering the changed positions `start..end` with `context`
+/// lines around them, given that the hunk before it stopped at line `done`.
+/// Returns the line this one stops at.
+fn write_combined_hunk(
+    out: &mut Vec<u8>,
+    c: &CombinedLines<'_>,
+    (start, end): (usize, usize),
+    done: usize,
+    context: usize,
+    parents: usize,
+) -> usize {
+    let n = c.lines.len();
+    let first = start.saturating_sub(context);
+    // The last change may be only lines lost before a line that is itself
+    // common; that line is then the first line of trailing context.
+    let last = end - 1;
+    let after = if last < n && c.in_parent[last].contains(&false) {
+        end
+    } else {
+        last
+    };
+    let stop = (after + context).min(n);
+
+    // Lines lost at a position that is only context here belong to a change
+    // that was judged uninteresting: they are not shown.
+    let shown = |i: usize| -> &[Lost<'_>] { if c.changed[i] { &c.lost[i] } else { &[] } };
+
+    let columns = parents + 1;
+    let mark = |out: &mut Vec<u8>| out.extend(core::iter::repeat_n(b'@', columns));
+    mark(out);
+    for p in 0..parents {
+        let begin = c.in_parent[..first].iter().filter(|l| l[p]).count()
+            + c.lost[..first]
+                .iter()
+                .flatten()
+                .filter(|l| l.from[p])
+                .count();
+        // git counts the lost lines it leaves out, too, except those past the
+        // hunk's last line.
+        let len = c.in_parent[first..stop].iter().filter(|l| l[p]).count()
+            + c.lost[first..=stop]
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| first + i < stop || c.changed[stop])
+                .flat_map(|(_, l)| l)
+                .filter(|l| l.from[p])
+                .count();
+        out.extend_from_slice(format!(" -{},{len}", begin + 1).as_bytes());
+    }
+    out.extend_from_slice(format!(" +{},{} ", first + 1, stop - first).as_bytes());
+    mark(out);
+    out.extend_from_slice(&combined_heading(&c.lines[done..first]));
+    out.push(b'\n');
+
+    let mut put = |columns: &mut dyn Iterator<Item = u8>, line: &[u8]| {
+        out.extend(columns);
+        out.extend_from_slice(line);
+        if !line.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    };
+    for i in first..=stop {
+        for l in shown(i) {
+            let mut cols = l.from.iter().map(|&had| if had { b'-' } else { b' ' });
+            put(&mut cols, l.line);
+        }
+        if i < stop {
+            let mut cols = c.in_parent[i]
+                .iter()
+                .map(|&has| if has { b' ' } else { b'+' });
+            put(&mut cols, c.lines[i]);
+        }
+    }
+    stop
+}
+
 /// The matched line-index pairs `(base_idx, other_idx)` of the LCS of `base`
 /// and `other` — the lines that are unchanged between them, in order.
 fn matches<'a>(base: &[&'a [u8]], other: &[&'a [u8]]) -> Vec<(usize, usize)> {
@@ -331,6 +602,40 @@ mod tests {
     fn no_trailing_newline_marker() {
         let d = unified(b"a\n", b"a\nb", "a", "b", 3);
         assert!(d.contains("\\ No newline at end of file"));
+    }
+
+    fn cc(parents: &[&[u8]], result: &[u8], dense: bool) -> String {
+        String::from_utf8(combined(parents, result, 3, dense)).unwrap()
+    }
+
+    #[test]
+    fn combined_shows_lines_from_neither_parent() {
+        assert_eq!(
+            cc(&[b"x\n1\ny\n", b"x\n2\ny\n"], b"x\n3\ny\n", true),
+            "@@@ -1,3 -1,3 +1,3 @@@\n  x\n- 1\n -2\n++3\n  y\n"
+        );
+        // Added relative to every parent, and deleted from every parent.
+        assert_eq!(
+            cc(&[b"", b""], b"n\n", true),
+            "@@@ -1,0 -1,0 +1,1 @@@\n++n\n"
+        );
+        assert_eq!(
+            cc(&[b"o\n", b"o\n"], b"", true),
+            "@@@ -1,1 -1,1 +1,0 @@@\n--o\n"
+        );
+    }
+
+    #[test]
+    fn combined_dense_drops_hunks_taken_from_one_side() {
+        let (a, b): (&[u8], &[u8]) = (b"1\nx\n", b"2\nx\n");
+        assert_eq!(cc(&[a, b], a, true), "");
+        assert_eq!(
+            cc(&[a, b], a, false),
+            "@@@ -1,2 -1,2 +1,2 @@@\n -2\n +1\n  x\n"
+        );
+        // Three parents, still only two versions; then three versions.
+        assert_eq!(cc(&[a, b, b], a, true), "");
+        assert!(cc(&[a, b, b"3\nx\n"], a, true).starts_with("@@@@ -1,2 -1,2 -1,2 +1,2 @@@@\n"));
     }
 
     #[test]
