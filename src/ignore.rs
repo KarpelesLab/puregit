@@ -14,8 +14,13 @@
 //!   of the file it came from; an otherwise slash-free pattern floats and matches
 //!   a basename at any depth below that directory;
 //! - `*` and `?` match within a single path component, `[...]` is a character
-//!   class (`[a-z]`, `[!x]`), and `**` spans whole components (`**/foo`,
-//!   `a/**/b`, `foo/**`).
+//!   class (`[a-z]`, `[!x]`, `[[:space:]]`), and `**` spans whole components
+//!   (`**/foo`, `a/**/b`, `foo/**`). A malformed pattern (an unterminated `[`,
+//!   an unknown `[:class:]`, a trailing `\`) matches nothing.
+//!
+//! The compiled form of one pattern, `PathPattern`, is shared with
+//! [`crate::lfs::attributes`]: `gitattributes(5)` patterns are the same
+//! language, minus negation and the ancestor-directory rule.
 //!
 //! **Per-directory files.** Patterns added with [`Ignore::add_bytes_in`] are
 //! scoped to that directory: they only apply to paths beneath it and anchor
@@ -44,12 +49,21 @@ pub struct Ignore {
 struct Pattern {
     /// `!`-prefixed: a match re-includes rather than ignores.
     negated: bool,
+    /// What it matches.
+    path: PathPattern,
+}
+
+/// One compiled path pattern, as ignore files and `.gitattributes` share it:
+/// everything but what a match *means* (and, for ignore rules, the `!`).
+#[derive(Debug, Clone)]
+pub(crate) struct PathPattern {
     /// Trailing `/`: matches directories only.
     dir_only: bool,
     /// Leading or interior `/`: anchored to `base`.
     anchored: bool,
-    /// The components of the directory whose ignore file held this pattern
-    /// (empty for the root `.gitignore`, `info/exclude` and `core.excludesFile`).
+    /// The components of the directory whose file held this pattern (empty for
+    /// the work-tree root's file and for the ones outside the work tree, such
+    /// as `info/exclude` and `core.excludesFile`).
     base: Vec<Vec<u8>>,
     /// The `/`-separated pattern tokens (a token may be `**`).
     toks: Vec<Vec<u8>>,
@@ -99,28 +113,9 @@ impl Ignore {
             negated = true;
             line = &line[1..];
         }
-        let mut dir_only = false;
-        if line.last() == Some(&b'/') {
-            dir_only = true;
-            line = &line[..line.len() - 1];
+        if let Some(path) = PathPattern::compile(base, line) {
+            self.patterns.push(Pattern { negated, path });
         }
-        let leading_slash = line.first() == Some(&b'/');
-        if leading_slash {
-            line = &line[1..];
-        }
-        let anchored = leading_slash || line.contains(&b'/');
-
-        let toks: Vec<Vec<u8>> = components(line).map(|s| s.to_vec()).collect();
-        if toks.is_empty() {
-            return;
-        }
-        self.patterns.push(Pattern {
-            negated,
-            dir_only,
-            anchored,
-            base: base.to_vec(),
-            toks,
-        });
     }
 
     /// Whether the set contains no patterns.
@@ -164,13 +159,13 @@ impl Ignore {
         self.patterns
             .iter()
             .rev()
-            .find(|p| p.matches(comps, is_dir))
+            .find(|p| p.path.matches(comps, is_dir))
             .is_some_and(|p| !p.negated)
     }
 }
 
-/// The non-empty `/`-separated components of a path or pattern.
-fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+/// The non-empty `/`-separated components of a path.
+pub(crate) fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     path.split(|&b| b == b'/').filter(|s| !s.is_empty())
 }
 
@@ -179,10 +174,80 @@ fn ends_escaped(s: &[u8]) -> bool {
     s.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
-impl Pattern {
+/// Splits a pattern into its `/`-separated tokens. A `/` inside a character
+/// class does not separate (it can never match either: a class matches one
+/// byte of one component), and `\/` is just a `/`. Empty tokens (`a//b`) are
+/// kept: no path component is empty, so such a pattern matches nothing.
+fn split_tokens(pat: &[u8]) -> Vec<Vec<u8>> {
+    let mut toks = Vec::new();
+    let mut tok = Vec::new();
+    // Cleared at the first malformed class: the pattern cannot match any more,
+    // and looking again at every later `[` would be quadratic.
+    let mut classes = true;
+    let mut i = 0;
+    while i < pat.len() {
+        let len = match pat[i] {
+            b'\\' if pat.get(i + 1) == Some(&b'/') => {
+                i += 1;
+                continue;
+            }
+            b'/' => {
+                toks.push(core::mem::take(&mut tok));
+                i += 1;
+                continue;
+            }
+            b'\\' if i + 1 < pat.len() => 2,
+            b'[' if classes => match match_class(&pat[i..], 0) {
+                Some((_, len)) => len,
+                None => {
+                    classes = false;
+                    1
+                }
+            },
+            _ => 1,
+        };
+        tok.extend_from_slice(&pat[i..i + len]);
+        i += len;
+    }
+    toks.push(tok);
+    toks
+}
+
+/// Whether a whole token is `**`; git takes a longer run of stars (`***`) for
+/// the same thing.
+fn is_double_star(tok: &[u8]) -> bool {
+    tok.len() >= 2 && tok.iter().all(|&b| b == b'*')
+}
+
+impl PathPattern {
+    /// Compiles one pattern (already stripped of comments, surrounding blanks
+    /// and any `!`) found in the file of directory `base`. `None` if nothing
+    /// is left to match (`/`).
+    pub(crate) fn compile(base: &[Vec<u8>], pattern: &[u8]) -> Option<PathPattern> {
+        let mut line = pattern;
+        let mut dir_only = false;
+        if line.last() == Some(&b'/') {
+            dir_only = true;
+            line = &line[..line.len() - 1];
+        }
+        let leading_slash = line.first() == Some(&b'/');
+        if leading_slash {
+            line = &line[1..];
+        }
+        if line.is_empty() {
+            return None;
+        }
+        Some(PathPattern {
+            dir_only,
+            anchored: leading_slash || line.contains(&b'/'),
+            base: base.to_vec(),
+            toks: split_tokens(line),
+        })
+    }
+
     /// Whether this pattern matches exactly the path `comps` (a directory when
     /// `is_dir`).
-    fn matches(&self, comps: &[&[u8]], is_dir: bool) -> bool {
+    pub(crate) fn matches(&self, comps: &[&[u8]], is_dir: bool) -> bool {
         if self.dir_only && !is_dir {
             return false;
         }
@@ -206,7 +271,7 @@ impl Pattern {
     fn match_anchored(&self, comps: &[&[u8]]) -> bool {
         // A trailing `/**` matches everything *inside* — one or more further
         // components — but not the directory itself.
-        let trailing = self.toks.len() > 1 && self.toks[self.toks.len() - 1] == b"**";
+        let trailing = self.toks.len() > 1 && is_double_star(&self.toks[self.toks.len() - 1]);
         let toks = if trailing {
             &self.toks[..self.toks.len() - 1]
         } else {
@@ -222,7 +287,7 @@ impl Pattern {
                 if !reach[i * width + j] {
                     continue;
                 }
-                if toks[i] == b"**" {
+                if is_double_star(&toks[i]) {
                     // `**` matches zero components, or keeps consuming.
                     for k in j..=c {
                         reach[(i + 1) * width + k] = true;
@@ -242,8 +307,9 @@ impl Pattern {
 
 /// Globs a single path component: `*` spans any run of bytes, `?` one byte,
 /// `[...]` one byte from a class, and `\x` a literal `x` (components never
-/// contain `/`, so nothing crosses a separator). Iterative backtracking,
-/// O(pattern × text).
+/// contain `/`, so nothing crosses a separator). A malformed class or a
+/// trailing `\` makes the pattern match nothing, as in git. Iterative
+/// backtracking, O(pattern × text).
 fn glob_seg(pat: &[u8], text: &[u8]) -> bool {
     let (mut p, mut t) = (0usize, 0usize);
     let (mut star_p, mut star_t): (Option<usize>, usize) = (None, 0);
@@ -255,16 +321,14 @@ fn glob_seg(pat: &[u8], text: &[u8]) -> bool {
                 b'[' => match match_class(&pat[p..], text[t]) {
                     Some((true, len)) => Some(p + len),
                     Some((false, _)) => Some(usize::MAX),
-                    // An unterminated `[` is a literal bracket.
-                    None => (text[t] == b'[').then_some(p + 1).or(Some(usize::MAX)),
+                    // Malformed: no text can match.
+                    None => return false,
                 },
-                b'\\' if p + 1 < pat.len() => {
-                    if pat[p + 1] == text[t] {
-                        Some(p + 2)
-                    } else {
-                        Some(usize::MAX)
-                    }
-                }
+                b'\\' => match pat.get(p + 1) {
+                    Some(&c) if c == text[t] => Some(p + 2),
+                    Some(_) => Some(usize::MAX),
+                    None => return false,
+                },
                 c => {
                     if c == text[t] {
                         Some(p + 1)
@@ -303,9 +367,12 @@ fn glob_seg(pat: &[u8], text: &[u8]) -> bool {
 }
 
 /// Matches byte `c` against the character class starting at `pat[0] == b'['`.
-/// Returns `(matched, class_len)`, or `None` if the class is unterminated.
-/// Supports negation (`[!…]` / `[^…]`), ranges (`a-z`), a leading literal `]`,
-/// and `\` escapes.
+/// Returns `(matched, class_len)`, or `None` if the class is malformed:
+/// unterminated, or naming an unknown `[:class:]` (this does not depend on
+/// `c`). Supports negation (`[!…]` / `[^…]`), ranges (`a-z`), a leading literal
+/// `]`, `\` escapes, and the POSIX classes (`[[:space:]]`, which is how
+/// `git lfs track` writes a space). The low end of a range always matches, even
+/// if the range is reversed (`[z-a]` matches `z`) — git does the same.
 fn match_class(pat: &[u8], c: u8) -> Option<(bool, usize)> {
     let mut i = 1;
     let negate = matches!(pat.get(i), Some(b'!') | Some(b'^'));
@@ -320,6 +387,17 @@ fn match_class(pat: &[u8], c: u8) -> Option<(bool, usize)> {
             return Some((matched != negate, i + 1));
         }
         first = false;
+        if lo == b'[' && pat.get(i + 1) == Some(&b':') {
+            // `[:name:]` — or, if the next `]` is not preceded by a `:`, a
+            // literal `[` followed by more of the enclosing class.
+            let start = i + 2;
+            let end = start + pat[start..].iter().position(|&b| b == b']')?;
+            if end > start && pat[end - 1] == b':' {
+                matched |= posix_class(&pat[start..end - 1], c)?;
+                i = end + 1;
+                continue;
+            }
+        }
         if lo == b'\\' {
             i += 1;
             lo = *pat.get(i)?;
@@ -332,13 +410,34 @@ fn match_class(pat: &[u8], c: u8) -> Option<(bool, usize)> {
                 hi = *pat.get(i)?;
                 i += 1;
             }
-            if lo <= c && c <= hi {
+            if lo == c || (lo <= c && c <= hi) {
                 matched = true;
             }
         } else if lo == c {
             matched = true;
         }
     }
+}
+
+/// Whether `c` is in the POSIX character class `name` (ASCII only, as in git);
+/// `None` for an unknown name. As git has it, `space` is space, tab, LF and CR
+/// only.
+fn posix_class(name: &[u8], c: u8) -> Option<bool> {
+    Some(match name {
+        b"alnum" => c.is_ascii_alphanumeric(),
+        b"alpha" => c.is_ascii_alphabetic(),
+        b"blank" => matches!(c, b' ' | b'\t'),
+        b"cntrl" => c.is_ascii_control(),
+        b"digit" => c.is_ascii_digit(),
+        b"graph" => c.is_ascii_graphic(),
+        b"lower" => c.is_ascii_lowercase(),
+        b"print" => c == b' ' || c.is_ascii_graphic(),
+        b"punct" => c.is_ascii_punctuation(),
+        b"space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r'),
+        b"upper" => c.is_ascii_uppercase(),
+        b"xdigit" => c.is_ascii_hexdigit(),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -456,5 +555,26 @@ mod tests {
         assert!(i.is_ignored(b"#hash"));
         assert!(i.is_ignored(b"!bang"));
         assert!(i.is_ignored(b"trail "));
+    }
+
+    #[test]
+    fn posix_classes_and_malformed_patterns() {
+        // Every expectation here was checked with `git check-ignore`.
+        let hit = |pat: &str, path: &str| ig(pat).is_ignored(path.as_bytes());
+        assert!(hit("a[[:space:]]b", "a b"));
+        assert!(hit("[[:alpha:][:digit:]]x", "1x"));
+        assert!(!hit("[[:alpha:][:digit:]]x", "-x"));
+        assert!(hit("[^[:upper:]]x", "ax"));
+        assert!(!hit("[^[:upper:]]x", "Ax"));
+        assert!(hit("[[:alpha]x", "[x")); // no closing `:]`: plain bytes
+        assert!(!hit("[[:foo:]]x", "fx"));
+        assert!(!hit("foo[", "foo["));
+        assert!(!hit("foo\\", "foo\\"));
+        assert!(!hit("a//b", "a/b"));
+        assert!(!hit("foo//", "foo/x"));
+        assert!(hit("a/***/b", "a/x/y/b"));
+        assert!(hit("[z-a]x", "zx"));
+        // An unterminated class is only looked for once.
+        assert!(!hit(&"[".repeat(1 << 20), "x"));
     }
 }
