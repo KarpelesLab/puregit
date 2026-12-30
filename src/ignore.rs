@@ -431,7 +431,7 @@ fn glob_seg(pat: &[u8], text: &[u8], fold: bool) -> bool {
 /// With `fold`, `c` is expected in lowercase. A range, and `[:upper:]`, then
 /// also match it if they hold its uppercase form; a single letter does not
 /// (`[A]` matches neither `A` nor `a`), as git has it.
-fn match_class(pat: &[u8], c: u8, fold: bool) -> Option<(bool, usize)> {
+pub(crate) fn match_class(pat: &[u8], c: u8, fold: bool) -> Option<(bool, usize)> {
     let upper = if fold { c.to_ascii_uppercase() } else { c };
     let mut i = 1;
     let negate = matches!(pat.get(i), Some(b'!') | Some(b'^'));

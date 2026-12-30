@@ -62,6 +62,7 @@
 //! - [`pack`]     — packfile parsing/writing and delta resolution.
 //! - [`refs`]     — reference names, the ref store, packed-refs, symrefs.
 //! - [`index`]    — the staging index (`.git/index`).
+//! - [`pathspec`] — which paths a command acts on (globs and `:(magic)`).
 //! - [`rename`]   — rename detection between deleted and added paths.
 //! - [`config`]   — the git config (`.git/config`) parser.
 //! - [`protocol`] — pkt-line framing, capabilities, and the sans-IO
@@ -100,6 +101,7 @@ pub mod object_filter;
 pub mod odb;
 pub mod oid;
 pub mod pack;
+pub mod pathspec;
 pub mod protocol;
 pub mod refs;
 pub mod remote;
