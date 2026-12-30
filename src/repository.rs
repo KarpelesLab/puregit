@@ -861,11 +861,13 @@ impl Repository {
         let is_link = entry.mode == crate::object::tree::FileMode::Symlink;
         // If the path is LFS-tracked, run the clean filter: store the real
         // content in the LFS store and commit the small pointer blob instead.
-        let blob_bytes = if !is_link && self.lfs_attributes()?.is_lfs(rel_path.as_bytes()) {
-            self.lfs_clean(&entry.content)?
-        } else {
-            entry.content
-        };
+        let path = rel_path.as_bytes();
+        let blob_bytes =
+            if !is_link && crate::lfs::attribute_files::for_paths(self, [path])?.is_lfs(path) {
+                self.lfs_clean(&entry.content)?
+            } else {
+                entry.content
+            };
         let id = self.odb.write(ObjectType::Blob, &blob_bytes)?;
 
         let entry = build_index_entry(&entry.metadata, is_link, rel_path.as_bytes(), id);
@@ -883,26 +885,31 @@ impl Repository {
         crate::lfs::LfsStore::new(StdFs::new(self.git_dir.join("lfs")))
     }
 
-    /// Loads the LFS rules from the working tree's `.gitattributes` (empty for a
-    /// bare repo or when the file is absent).
+    /// Loads the repository's attribute rules, for any path in it: the per-user
+    /// `core.attributesFile`, every `.gitattributes` in the work tree (the
+    /// index's copy where the work tree has none), and `info/attributes`. A
+    /// bare repository has only the first and the last.
+    ///
+    /// This walks the whole work tree: load once and query many paths. A
+    /// `.gitattributes` that is a symbolic link is not followed.
     pub fn lfs_attributes(&self) -> Result<crate::lfs::attributes::Attributes> {
-        use crate::lfs::attributes::Attributes;
-        let Some(work) = &self.work_tree else {
-            return Ok(Attributes::default());
-        };
-        // Read beneath the root, as a regular file only: a `.gitattributes`
-        // that is a link is not followed (git, too, refuses to read in-tree
-        // attribute files through a symlink). Anything unreadable — absent,
-        // not a regular file, not UTF-8 — counts as "no rules", as before.
-        let text = crate::worktree_fs::WorkDir::open(work)
-            .and_then(|wd| wd.read_file(b".gitattributes"))
-            .ok()
-            .flatten()
-            .and_then(|bytes| String::from_utf8(bytes).ok());
-        match text {
-            Some(text) => Ok(Attributes::parse(&text)),
-            None => Ok(Attributes::default()),
-        }
+        crate::lfs::attribute_files::for_repository(self)
+    }
+
+    /// Loads the attribute rules that govern checking out `tree` into the
+    /// directory `dest`, which must exist. As git does, they come from the
+    /// `.gitattributes` files of the tree being checked out rather than from
+    /// the work tree, which may hold another version or none yet; a file in
+    /// `dest` is used only where the tree has none. The per-user and
+    /// `info/attributes` files apply as in
+    /// [`lfs_attributes`](Self::lfs_attributes).
+    pub fn lfs_attributes_for_checkout(
+        &self,
+        tree: &ObjectId,
+        dest: &Path,
+    ) -> Result<crate::lfs::attributes::Attributes> {
+        let dest = crate::worktree_fs::WorkDir::open(dest)?;
+        crate::lfs::attribute_files::for_checkout(self, tree, &dest)
     }
 
     /// The clean filter: stores `content` in the LFS store and returns the
@@ -915,6 +922,11 @@ impl Repository {
     /// The smudge filter: if `blob` is an LFS pointer whose object is in the
     /// local LFS store, returns the real content; otherwise returns `blob`
     /// unchanged (an un-fetched pointer stays a pointer until `lfs fetch`).
+    ///
+    /// This looks at the content only. Whether the filter applies to a path at
+    /// all — a pointer committed where no `filter=lfs` rule covers it is an
+    /// ordinary file, which git leaves alone — is for the caller to ask
+    /// [`lfs_attributes_for_checkout`](Self::lfs_attributes_for_checkout).
     pub fn lfs_smudge(&self, blob: &[u8]) -> Result<alloc::vec::Vec<u8>> {
         if crate::lfs::Pointer::is_pointer(blob)
             && let Ok(pointer) = crate::lfs::Pointer::parse(blob)
@@ -987,31 +999,31 @@ impl Repository {
         Ok(count)
     }
 
-    /// Registers an LFS tracking pattern by appending it to `.gitattributes`
-    /// (the equivalent of `git lfs track <pattern>`). Idempotent.
+    /// Registers an LFS tracking pattern by appending it to the root
+    /// `.gitattributes` (the equivalent of `git lfs track <pattern>`).
+    /// Idempotent.
+    ///
+    /// The pattern is escaped as `git lfs track` does: a space is written
+    /// `[[:space:]]`, and `#` and `\` are taken literally. Globs stay active.
     pub fn lfs_track(&self, pattern: &str) -> Result<()> {
         let wd = self.work_dir("lfs track: bare repository has no work tree")?;
-        // A missing (or non-UTF-8, or non-regular) `.gitattributes` starts
-        // empty, as before; a link there is not followed.
-        let existing = wd
-            .read_file(b".gitattributes")
-            .ok()
-            .flatten()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_default();
-        let line = alloc::format!("{pattern} filter=lfs diff=lfs merge=lfs -text");
-        if existing.lines().any(|l| l.trim() == line) {
+        // Handled as bytes, so that what is there is kept whatever its
+        // encoding. A missing `.gitattributes` starts empty; so does a link,
+        // which is not followed.
+        let mut out = wd.read_file(b".gitattributes")?.unwrap_or_default();
+        let mut line = crate::lfs::attributes::escape_tracked_pattern(pattern.as_bytes());
+        line.extend_from_slice(b" filter=lfs diff=lfs merge=lfs -text");
+        if out.split(|&b| b == b'\n').any(|l| l.trim_ascii() == line) {
             return Ok(());
         }
-        let mut out = existing;
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+        if !out.is_empty() && !out.ends_with(b"\n") {
+            out.push(b'\n');
         }
-        out.push_str(&line);
-        out.push('\n');
+        out.extend_from_slice(&line);
+        out.push(b'\n');
         // Written beneath the root: whatever was at `.gitattributes` (a link
         // included) is replaced by a regular file, never written through.
-        wd.write_file(b".gitattributes", out.as_bytes(), false)?;
+        wd.write_file(b".gitattributes", &out, false)?;
         Ok(())
     }
 

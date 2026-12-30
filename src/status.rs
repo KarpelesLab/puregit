@@ -260,7 +260,7 @@ fn base_ignore(
 ) -> crate::ignore::Ignore {
     let mut ignore = crate::ignore::Ignore::new();
     let path = match excludes {
-        ExcludesFile::Default => default_excludes_file(repo, work),
+        ExcludesFile::Default => user_config_file(repo, work, "excludesfile", "ignore"),
         ExcludesFile::Path(p) => Some(p.to_path_buf()),
         ExcludesFile::None => None,
     };
@@ -275,9 +275,16 @@ fn base_ignore(
     ignore
 }
 
-/// Resolves the per-user excludes file the way git does (see
-/// [`ExcludesFile::Default`]).
-fn default_excludes_file(repo: &Repository, work: &Path) -> Option<std::path::PathBuf> {
+/// Resolves a per-user file named by the `core.<key>` setting the way git does
+/// (see [`ExcludesFile::Default`]), defaulting to `default_name` in git's
+/// directory under `$XDG_CONFIG_HOME`. Serves `core.excludesFile` (`ignore`)
+/// and `core.attributesFile` (`attributes`).
+pub(crate) fn user_config_file(
+    repo: &Repository,
+    work: &Path,
+    key: &str,
+    default_name: &str,
+) -> Option<std::path::PathBuf> {
     let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
     let xdg = env_path("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
 
@@ -286,7 +293,7 @@ fn default_excludes_file(repo: &Repository, work: &Path) -> Option<std::path::Pa
     let mut configured = repo
         .config()
         .ok()
-        .and_then(|c| c.get("core", None, "excludesfile").map(str::to_string));
+        .and_then(|c| c.get("core", None, key).map(str::to_string));
     if configured.is_none() {
         let globals = [
             xdg.as_ref().map(|x| x.join("git").join("config")),
@@ -295,7 +302,7 @@ fn default_excludes_file(repo: &Repository, work: &Path) -> Option<std::path::Pa
         for file in globals.into_iter().flatten() {
             if let Ok(text) = std::fs::read_to_string(&file)
                 && let Ok(cfg) = crate::config::Config::parse(&text)
-                && let Some(v) = cfg.get("core", None, "excludesfile")
+                && let Some(v) = cfg.get("core", None, key)
             {
                 configured = Some(v.to_string());
             }
@@ -311,7 +318,7 @@ fn default_excludes_file(repo: &Repository, work: &Path) -> Option<std::path::Pa
                 Some(work.join(v)) // absolute paths replace `work` in `join`
             }
         }
-        None => Some(xdg?.join("git").join("ignore")),
+        None => Some(xdg?.join("git").join(default_name)),
     }
 }
 

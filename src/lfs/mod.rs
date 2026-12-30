@@ -11,12 +11,15 @@
 //! - [`Pointer`] — the pointer-file format (parse / serialize / detect), core
 //!   and `no_std`.
 //! - [`LfsStore`] — the local content-addressed object store (`lfs/objects/…`).
-//! - [`attributes`] — `.gitattributes` matching to decide which paths are LFS.
+//! - [`attributes`] — `.gitattributes` matching to decide which paths are LFS
+//!   (the files themselves are located by the std-only `attribute_files`).
 //!
 //! The clean (file → pointer) and smudge (pointer → file) filters, and the
 //! batch-API transfer, are wired into `crate::repository` and the HTTP
 //! transport respectively.
 
+#[cfg(feature = "std")]
+pub(crate) mod attribute_files;
 pub mod attributes;
 pub mod batch;
 pub mod json;
