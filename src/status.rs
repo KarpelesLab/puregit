@@ -7,9 +7,10 @@
 //! - **untracked** — files in the working tree absent from the index.
 //!
 //! Paths are raw bytes relative to the working-tree root. Untracked paths are
-//! filtered through the repository's ignore rules (a root `.gitignore` plus
-//! `.git/info/exclude`; see [`crate::ignore`]). Per-directory nested
-//! `.gitignore` files and rename detection are roadmap refinements.
+//! filtered through the repository's ignore rules (`core.excludesFile`,
+//! `.git/info/exclude`, and every `.gitignore` in the work tree, nested ones
+//! included; see [`crate::ignore`] and [`load_ignore`]). Excluded directories
+//! are not descended into. Rename detection is a roadmap refinement.
 
 use alloc::vec::Vec;
 use std::path::Path;
@@ -106,8 +107,12 @@ pub fn status(repo: &Repository) -> Result<Status> {
     }
 
     // Working-tree files, relative paths.
+    // The walk reads each directory's `.gitignore` as it enters it, and skips
+    // ignored files and directories, so `worktree_files` holds only the
+    // non-ignored files.
+    let mut ignore = base_ignore(repo, &work, ExcludesFile::Default);
     let mut worktree_files = BTreeSet::new();
-    collect_files(&work, &work, &mut worktree_files)?;
+    walk_worktree(&work, &work, &mut ignore, &mut Some(&mut worktree_files))?;
     let filemode = repo
         .config()
         .ok()
@@ -142,12 +147,12 @@ pub fn status(repo: &Repository) -> Result<Status> {
         }
     }
 
-    // Untracked: working-tree files not in the index and not ignored. (Tracked
-    // paths are never untracked, so an ignore rule never hides them.)
-    let ignore = load_ignore(repo, &work);
+    // Untracked: non-ignored working-tree files not in the index. (Tracked
+    // paths are compared straight from the index above, so an ignore rule
+    // never hides a change to them.)
     let mut untracked = Vec::new();
     for path in &worktree_files {
-        if !tracked.contains(&path[..]) && !ignore.is_ignored(path) {
+        if !tracked.contains(&path[..]) {
             untracked.push(path.clone());
         }
     }
@@ -202,39 +207,153 @@ fn modes_agree(index: FileMode, worktree: FileMode, filemode: bool) -> bool {
     }
 }
 
-/// Loads the repository's ignore rules:`.git/info/exclude` first, then the
-/// work-tree root `.gitignore` (so a root rule can override an exclude). Missing
-/// files are simply skipped.
-fn load_ignore(repo: &Repository, work: &Path) -> crate::ignore::Ignore {
+/// Where to take the `core.excludesFile` (global, per-user ignore file) from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExcludesFile<'a> {
+    /// Resolve it as git does: `core.excludesFile` from the repository config,
+    /// else from the global config (`$XDG_CONFIG_HOME/git/config`, then
+    /// `~/.gitconfig`), else the default `$XDG_CONFIG_HOME/git/ignore`
+    /// (`~/.config/git/ignore`). A leading `~/` is expanded.
+    Default,
+    /// Read this file instead (missing is fine).
+    Path(&'a Path),
+    /// Read no per-user excludes file (repository rules only) — useful for
+    /// reproducible results independent of the user's environment.
+    None,
+}
+
+/// Loads the repository's complete ignore rules, lowest precedence first:
+/// `core.excludesFile` (see [`ExcludesFile::Default`]), `.git/info/exclude`,
+/// the root `.gitignore`, then every nested `.gitignore` in the work tree. Like
+/// git, the `.gitignore` of an ignored directory is never read. Missing files
+/// are skipped. A bare repository yields only the first two sources.
+///
+/// The result answers [`Ignore::is_ignored`](crate::ignore::Ignore::is_ignored)
+/// / [`is_ignored_dir`](crate::ignore::Ignore::is_ignored_dir) for any path.
+pub fn load_ignore(repo: &Repository) -> Result<crate::ignore::Ignore> {
+    load_ignore_with(repo, ExcludesFile::Default)
+}
+
+/// [`load_ignore`], choosing where the per-user excludes file comes from.
+pub fn load_ignore_with(
+    repo: &Repository,
+    excludes: ExcludesFile<'_>,
+) -> Result<crate::ignore::Ignore> {
+    let Some(work) = repo.work_tree().map(Path::to_path_buf) else {
+        return Ok(base_ignore(repo, repo.git_dir(), excludes));
+    };
+    let mut ignore = base_ignore(repo, &work, excludes);
+    walk_worktree(&work, &work, &mut ignore, &mut None)?;
+    Ok(ignore)
+}
+
+/// The non-tree ignore sources: the per-user excludes file, then
+/// `.git/info/exclude`. `work` anchors a relative `core.excludesFile`.
+fn base_ignore(
+    repo: &Repository,
+    work: &Path,
+    excludes: ExcludesFile<'_>,
+) -> crate::ignore::Ignore {
     let mut ignore = crate::ignore::Ignore::new();
-    if let Ok(bytes) = std::fs::read(repo.git_dir().join("info").join("exclude")) {
+    let path = match excludes {
+        ExcludesFile::Default => default_excludes_file(repo, work),
+        ExcludesFile::Path(p) => Some(p.to_path_buf()),
+        ExcludesFile::None => None,
+    };
+    if let Some(path) = path
+        && let Ok(bytes) = std::fs::read(path)
+    {
         ignore.add_bytes(&bytes);
     }
-    if let Ok(bytes) = std::fs::read(work.join(".gitignore")) {
+    if let Ok(bytes) = std::fs::read(repo.git_dir().join("info").join("exclude")) {
         ignore.add_bytes(&bytes);
     }
     ignore
 }
 
-/// Recursively collects working-tree file paths (relative to `root`), skipping
-/// the `.git` directory.
-fn collect_files(
+/// Resolves the per-user excludes file the way git does (see
+/// [`ExcludesFile::Default`]).
+fn default_excludes_file(repo: &Repository, work: &Path) -> Option<std::path::PathBuf> {
+    let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
+    let xdg = env_path("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
+
+    // Repository config wins over the global files; among the global files
+    // `~/.gitconfig` is read after the XDG one, so it wins over it.
+    let mut configured = repo
+        .config()
+        .ok()
+        .and_then(|c| c.get("core", None, "excludesfile").map(str::to_string));
+    if configured.is_none() {
+        let globals = [
+            xdg.as_ref().map(|x| x.join("git").join("config")),
+            home.as_ref().map(|h| h.join(".gitconfig")),
+        ];
+        for file in globals.into_iter().flatten() {
+            if let Ok(text) = std::fs::read_to_string(&file)
+                && let Ok(cfg) = crate::config::Config::parse(&text)
+                && let Some(v) = cfg.get("core", None, "excludesfile")
+            {
+                configured = Some(v.to_string());
+            }
+        }
+    }
+
+    match configured {
+        Some(v) if v.is_empty() => None,
+        Some(v) => {
+            if let Some(rest) = v.strip_prefix("~/") {
+                Some(home?.join(rest))
+            } else {
+                Some(work.join(v)) // absolute paths replace `work` in `join`
+            }
+        }
+        None => Some(xdg?.join("git").join("ignore")),
+    }
+}
+
+/// An environment variable as a path, treating unset and empty alike.
+fn env_path(name: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Walks the working tree under `dir` (relative to `root`), skipping `.git`.
+/// On entering each directory it adds that directory's `.gitignore` to
+/// `ignore` (so parents are always added before their children, as the
+/// last-match-wins order requires), then skips ignored entries — an ignored
+/// directory is not descended into. Non-ignored file paths go to `out`, when
+/// given.
+fn walk_worktree(
     root: &Path,
     dir: &Path,
-    out: &mut alloc::collections::BTreeSet<Vec<u8>>,
+    ignore: &mut crate::ignore::Ignore,
+    out: &mut Option<&mut alloc::collections::BTreeSet<Vec<u8>>>,
 ) -> Result<()> {
+    let rel_dir = dir
+        .strip_prefix(root)
+        .map(path_to_bytes)
+        .unwrap_or_default();
+    if let Ok(bytes) = std::fs::read(dir.join(".gitignore")) {
+        ignore.add_bytes_in(&rel_dir, &bytes);
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let name = entry.file_name();
-        if name == ".git" {
+        if entry.file_name() == ".git" {
             continue;
         }
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            collect_files(root, &path, out)?;
-        } else if let Ok(rel) = path.strip_prefix(root) {
-            out.insert(path_to_bytes(rel));
+        let Ok(rel) = path.strip_prefix(root).map(path_to_bytes) else {
+            continue;
+        };
+        if entry.file_type()?.is_dir() {
+            if !ignore.is_ignored_dir(&rel) {
+                walk_worktree(root, &path, ignore, out)?;
+            }
+        } else if !ignore.is_ignored(&rel)
+            && let Some(out) = out.as_deref_mut()
+        {
+            out.insert(rel);
         }
     }
     Ok(())
@@ -410,6 +529,55 @@ mod tests {
         std::os::unix::fs::symlink("elsewhere", dir.join("link")).unwrap();
         let st = status(&repo).unwrap();
         assert!(st.unstaged.contains(&(b"link".to_vec(), Change::Modified)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn nested_gitignore_and_excludes_file() {
+        let dir = std::env::temp_dir().join(alloc::format!("puregit-status-ign-{}", core::line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/gen")).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+
+        // A nested `.gitignore` anchors to its own directory and overrides root.
+        std::fs::write(dir.join(".gitignore"), b"*.log\n").unwrap();
+        std::fs::write(dir.join("sub/.gitignore"), b"/local\ngen/\n!keep.log\n").unwrap();
+        for f in [
+            "local",
+            "sub/local",
+            "sub/gen/x",
+            "sub/keep.log",
+            "sub/a.log",
+            "x.tmp",
+        ] {
+            std::fs::write(dir.join(f), b"x\n").unwrap();
+        }
+        // A per-user excludes file, named by `core.excludesFile`.
+        let excl = dir.join("my-excludes");
+        std::fs::write(&excl, b"*.tmp\nmy-excludes\n").unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set("core", None, "excludesFile", excl.to_str().unwrap());
+        repo.write_config(&cfg).unwrap();
+
+        let st = status(&repo).unwrap();
+        let has = |p: &str| st.untracked.iter().any(|u| u == p.as_bytes());
+        assert!(has("local"));
+        assert!(has("sub/keep.log"));
+        assert!(!has("sub/local"));
+        assert!(!has("sub/gen/x"));
+        assert!(!has("sub/a.log"));
+        assert!(!has("x.tmp"));
+        assert!(!has("my-excludes"));
+
+        // The same rules through the public loader, directories included.
+        let ig = repo.ignore().unwrap();
+        assert!(ig.is_ignored_dir(b"sub/gen"));
+        assert!(!ig.is_ignored_dir(b"sub"));
+        assert!(ig.is_ignored(b"x.tmp"));
+        // ...and without the per-user file.
+        let ig = load_ignore_with(&repo, ExcludesFile::None).unwrap();
+        assert!(!ig.is_ignored(b"x.tmp"));
+        assert!(ig.is_ignored(b"sub/local"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

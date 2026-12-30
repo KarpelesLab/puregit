@@ -204,6 +204,17 @@ impl Repository {
         self.work_tree.as_deref()
     }
 
+    /// Loads the repository's complete ignore rules — `core.excludesFile`,
+    /// `.git/info/exclude`, and every `.gitignore` in the work tree (nested ones
+    /// scoped to their directory). Query the result with
+    /// [`Ignore::is_ignored`](crate::ignore::Ignore::is_ignored) for files and
+    /// [`Ignore::is_ignored_dir`](crate::ignore::Ignore::is_ignored_dir) for
+    /// directories. See [`crate::status::load_ignore_with`] to choose (or skip)
+    /// the per-user excludes file.
+    pub fn ignore(&self) -> Result<crate::ignore::Ignore> {
+        crate::status::load_ignore(self)
+    }
+
     /// The repository's object hash algorithm.
     pub fn algo(&self) -> HashAlgo {
         self.algo
