@@ -1003,7 +1003,7 @@ fn parse_date(s: &str) -> Option<(i64, Vec<u8>)> {
 /// the way git does: `GIT_<role>_NAME`/`_EMAIL`/`_DATE` from the environment
 /// win, then `user.name`/`user.email` from config; the date defaults to now.
 fn ident(repo: &Repository, role: &str) -> Result<Signature, Fail> {
-    let cfg = repo.config()?;
+    let cfg = repo.effective_config()?;
     let name = std::env::var(format!("GIT_{role}_NAME"))
         .ok()
         .or_else(|| cfg.get("user", None, "name").map(String::from))
@@ -4575,7 +4575,7 @@ impl StatusView {
 /// ref need not exist. `None` without an upstream, or if the remote does not
 /// fetch it.
 fn upstream_ref(repo: &Repository, branch: &str) -> Option<String> {
-    let config = repo.config().ok()?;
+    let config = repo.effective_config().ok()?;
     let name = branch.strip_prefix("refs/heads/")?;
     let remote = config.get("branch", Some(name), "remote")?;
     let merge = config.get("branch", Some(name), "merge")?;
@@ -5011,7 +5011,7 @@ fn switch_refused(repo: &Repository, o: &Overwrites, mode: CheckoutMode) -> Fail
 fn overwrite_report(repo: &Repository, o: &Overwrites, what: &str, before: &str) -> Vec<u8> {
     // The advice can be turned off, which leaves an empty line in its place.
     let advice = std::env::var("GIT_ADVICE").map_or(true, |v| !is_false(&v))
-        && repo.config().is_ok_and(|c| {
+        && repo.effective_config().is_ok_and(|c| {
             c.get("advice", None, "commitbeforemerge")
                 .is_none_or(|v| !is_false(v))
         });

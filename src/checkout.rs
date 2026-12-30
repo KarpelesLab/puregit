@@ -759,7 +759,7 @@ fn open_work_dir(repo: &Repository) -> Result<WorkDir> {
 
 /// A boolean `core.<key>` setting of the repository.
 fn core_bool(repo: &Repository, key: &str, default: bool) -> Result<bool> {
-    Ok(match repo.config()?.get("core", None, key) {
+    Ok(match repo.effective_config()?.get("core", None, key) {
         Some(v) => !["false", "no", "off", "0", ""]
             .iter()
             .any(|f| v.eq_ignore_ascii_case(f)),

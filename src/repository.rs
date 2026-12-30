@@ -1216,7 +1216,7 @@ impl Repository {
     /// Used for reflog entries and as a default author/committer identity.
     pub fn signature_now(&self) -> crate::object::Signature {
         use std::time::{SystemTime, UNIX_EPOCH};
-        let cfg = self.config().unwrap_or_else(|_| Config::new());
+        let cfg = self.effective_config().unwrap_or_else(|_| Config::new());
         let name = cfg
             .get("user", None, "name")
             .unwrap_or("puregit")

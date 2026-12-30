@@ -554,3 +554,39 @@ fn outer_layers_take_effect() {
     let blob = ctx.git_ok(&dir, &["cat-file", "blob", ":a.bin"]);
     assert!(blob.starts_with(VERSION), "{blob}");
 }
+
+/// Commits are made as the user the *global* configuration names, not only
+/// one set in the repository.
+#[test]
+fn commit_uses_the_global_identity() {
+    let dir = std::env::temp_dir().join(format!("puregit-global-ident-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let global = dir.join("global");
+    std::fs::write(&global, "[user]\n\tname = Glo Bal\n\temail = glo@bal\n").unwrap();
+    let work = dir.join("w");
+    std::fs::create_dir_all(&work).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_puregit"))
+            .args(args)
+            .current_dir(&work)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["init"]);
+    std::fs::write(work.join("f"), "x\n").unwrap();
+    run(&["add", "f"]);
+    run(&["commit", "-q", "-m", "c"]);
+    let commit = run(&["cat-file", "-p", "HEAD"]);
+    assert!(commit.contains("author Glo Bal <glo@bal>"), "{commit}");
+    assert!(commit.contains("committer Glo Bal <glo@bal>"), "{commit}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

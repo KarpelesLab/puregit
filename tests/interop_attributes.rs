@@ -39,7 +39,7 @@ impl<'a> Bench<'a> {
         let dir = ctx.dir(name);
         ctx.git_init(&dir, &[]);
         // `git init` turns this on by itself on macOS and Windows; puregit's
-        // matching is case-sensitive.
+        // matching here is case-sensitive (`interop_lfs_case` covers the rest).
         ctx.git_ok(&dir, &["config", "core.ignorecase", "false"]);
         // Always configured, so the library (which runs in this process) does
         // not go looking in the real home directory.
