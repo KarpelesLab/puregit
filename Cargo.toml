@@ -37,7 +37,13 @@ default = ["std", "client"]
 # blocking I/O the transports drive. With `std` off the crate is `no_std` and
 # uses only `core` + `alloc` (an allocator is required — git is all
 # dynamically-sized buffers, so a pure no-alloc build is not a goal).
-std = ["purecrypto/std", "compcol/std"]
+#
+# `std` also brings in `toctou` (and through it `oscall`), our race-free
+# filesystem layer: the work-tree walk holds each directory open and looks
+# entries up beneath it with symbolic links refused, so a directory swapped for
+# a link mid-walk cannot send `status` (or the ignore loader) outside the work
+# tree.
+std = ["purecrypto/std", "compcol/std", "dep:toctou"]
 
 # Client-side porcelain/plumbing that does not require a network stack:
 # `clone`/`fetch`/`push` orchestration against a pluggable `Transport`, plus
@@ -102,6 +108,12 @@ rsurl = { version = "0.1.18", optional = true }
 # exec stream lets the SSH transport hold the connection and the channel
 # together without a self-referential borrow (see src/transport/ssh.rs).
 puressh = { version = "0.1.11", optional = true, default-features = false, features = ["client", "multichannel"] }
+
+# Race-free filesystem access (directory handles, lookups confined beneath
+# them with a symlink policy), built on our dependency-free `oscall` OS layer
+# (raw system calls on Linux, no libc). Used by the std shell's work-tree walk;
+# its `std` feature adds `std` path arguments and `std::io::Error` conversions.
+toctou = { version = "0.1", optional = true }
 
 [dev-dependencies]
 # Hex fixtures for object-id / pack tests.

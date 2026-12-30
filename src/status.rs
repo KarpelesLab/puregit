@@ -112,7 +112,7 @@ pub fn status(repo: &Repository) -> Result<Status> {
     // non-ignored files.
     let mut ignore = base_ignore(repo, &work, ExcludesFile::Default);
     let mut worktree_files = BTreeSet::new();
-    walk_worktree(&work, &work, &mut ignore, &mut Some(&mut worktree_files))?;
+    walk_worktree(&work, &mut ignore, &mut Some(&mut worktree_files))?;
     let filemode = repo
         .config()
         .ok()
@@ -243,7 +243,7 @@ pub fn load_ignore_with(
         return Ok(base_ignore(repo, repo.git_dir(), excludes));
     };
     let mut ignore = base_ignore(repo, &work, excludes);
-    walk_worktree(&work, &work, &mut ignore, &mut None)?;
+    walk_worktree(&work, &mut ignore, &mut None)?;
     Ok(ignore)
 }
 
@@ -318,63 +318,116 @@ fn env_path(name: &str) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-/// Walks the working tree under `dir` (relative to `root`), skipping `.git`.
+/// Walks the working tree rooted at `root`, skipping `.git`.
+///
 /// On entering each directory it adds that directory's `.gitignore` to
 /// `ignore` (so parents are always added before their children, as the
 /// last-match-wins order requires), then skips ignored entries — an ignored
-/// directory is not descended into. Non-ignored file paths go to `out`, when
-/// given.
+/// directory is not descended into. Non-ignored regular files and symbolic
+/// links go to `out`, when given (as git, other file types are not listed).
+///
+/// The walk is race-free ([`toctou`]): each directory is held open and every
+/// entry is looked up from that handle, beneath it, with symbolic links
+/// refused. A directory swapped for a link while the walk runs therefore
+/// fails to open (and is skipped) instead of leading the walk — or the
+/// `.gitignore` read — outside the work tree. As in git (since 2.32), a
+/// `.gitignore` that is itself a symbolic link is not followed.
 fn walk_worktree(
     root: &Path,
-    dir: &Path,
     ignore: &mut crate::ignore::Ignore,
     out: &mut Option<&mut alloc::collections::BTreeSet<Vec<u8>>>,
 ) -> Result<()> {
-    let rel_dir = dir
-        .strip_prefix(root)
-        .map(path_to_bytes)
-        .unwrap_or_default();
-    if let Ok(bytes) = std::fs::read(dir.join(".gitignore")) {
-        ignore.add_bytes_in(&rel_dir, &bytes);
+    use toctou::{Resolve, Symlinks};
+    let dir = toctou::Dir::open(root)
+        .map_err(fs_err)?
+        .with_resolve(Resolve::new().symlinks(Symlinks::Deny));
+    walk_dir(&dir, Vec::new(), ignore, out)
+}
+
+/// One directory of [`walk_worktree`]: `dir` is open on the work-tree
+/// directory `rel_dir` (repository-relative, empty for the root).
+fn walk_dir(
+    dir: &toctou::Dir,
+    rel_dir: Vec<u8>,
+    ignore: &mut crate::ignore::Ignore,
+    out: &mut Option<&mut alloc::collections::BTreeSet<Vec<u8>>>,
+) -> Result<()> {
+    use toctou::oscall::fs::FileType;
+
+    if let Ok(handle) = dir.open_file(".gitignore") {
+        ignore.add_bytes_in(&rel_dir, &read_handle(&handle)?);
     }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_name() == ".git" {
-            continue;
+    // Collect the entries first: the listing borrows from its handle, and the
+    // recursion below opens further handles.
+    let mut entries: Vec<(Vec<u8>, Option<FileType>)> = Vec::new();
+    let mut list = dir.list().map_err(fs_err)?;
+    while let Some(entry) = list.next().map_err(|e| fs_err(e.into()))? {
+        if entry.name() != b".git" {
+            entries.push((entry.name().to_vec(), entry.file_type()));
         }
-        let Ok(rel) = path.strip_prefix(root).map(path_to_bytes) else {
-            continue;
+    }
+    drop(list);
+
+    for (name, file_type) in entries {
+        let file_type = match file_type {
+            Some(t) if t != FileType::Unknown => t,
+            // The system did not say while listing: ask, without following.
+            _ => match dir.symlink_metadata(&name[..]) {
+                Ok(m) => m.file_type(),
+                Err(_) => continue, // gone since the listing
+            },
         };
-        if entry.file_type()?.is_dir() {
-            if !ignore.is_ignored_dir(&rel) {
-                walk_worktree(root, &path, ignore, out)?;
+        let mut rel = rel_dir.clone();
+        if !rel.is_empty() {
+            rel.push(b'/');
+        }
+        rel.extend_from_slice(&name);
+        match file_type {
+            FileType::Directory => {
+                if ignore.is_ignored_dir(&rel) {
+                    continue;
+                }
+                // Refuses a link (and anything no longer a directory): the
+                // entry changed since the listing, so it is skipped.
+                if let Ok(sub) = dir.open_dir(&name[..]) {
+                    walk_dir(&sub, rel, ignore, out)?;
+                }
             }
-        } else if !ignore.is_ignored(&rel)
-            && let Some(out) = out.as_deref_mut()
-        {
-            out.insert(rel);
+            FileType::File | FileType::Symlink => {
+                if !ignore.is_ignored(&rel)
+                    && let Some(out) = out.as_deref_mut()
+                {
+                    out.insert(rel);
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
+}
+
+/// Reads all of an open file.
+fn read_handle(handle: &toctou::oscall::OwnedHandle) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = toctou::oscall::io::read(handle, &mut buf).map_err(|e| fs_err(e.into()))?;
+        if n == 0 {
+            return Ok(data);
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// Maps a [`toctou`] filesystem error into the crate's I/O error.
+fn fs_err(e: toctou::Error) -> Error {
+    Error::Io(alloc::format!("{e}"))
 }
 
 /// Joins a raw byte path (relative) onto the work-tree root.
 fn join_rel(root: &Path, rel: &[u8]) -> std::path::PathBuf {
     let s = String::from_utf8_lossy(rel);
     root.join(s.as_ref())
-}
-
-#[cfg(unix)]
-fn path_to_bytes(p: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    p.as_os_str().as_bytes().to_vec()
-}
-
-#[cfg(not(unix))]
-fn path_to_bytes(p: &Path) -> Vec<u8> {
-    // On non-Unix, normalize separators to `/` to match git's path form.
-    p.to_string_lossy().replace('\\', "/").into_bytes()
 }
 
 #[cfg(test)]
