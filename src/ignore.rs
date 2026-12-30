@@ -18,6 +18,10 @@
 //!   (`**/foo`, `a/**/b`, `foo/**`). A malformed pattern (an unterminated `[`,
 //!   an unknown `[:class:]`, a trailing `\`) matches nothing.
 //!
+//! **Case.** Matching is case-sensitive unless [`Ignore::set_ignore_case`] says
+//! otherwise, which is what `core.ignoreCase` stands for. As in git only ASCII
+//! letters are folded.
+//!
 //! The compiled form of one pattern, `PathPattern`, is shared with
 //! [`crate::lfs::attributes`]: `gitattributes(5)` patterns are the same
 //! language, minus negation and the ancestor-directory rule.
@@ -43,6 +47,19 @@ use alloc::vec::Vec;
 #[derive(Debug, Clone, Default)]
 pub struct Ignore {
     patterns: Vec<Pattern>,
+    case: Case,
+}
+
+/// Which comparisons disregard the case of ASCII letters.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Case {
+    /// A pattern against a path: `core.ignoreCase`.
+    pub(crate) fold_patterns: bool,
+    /// The directory a file of patterns was found in against the leading
+    /// directories of a path. Git has no rule for this: it opens the ignore
+    /// file by way of the path asked about, so `Sub/.gitignore` applies to
+    /// `sub/f` exactly if the *file system* takes the two for the same.
+    pub(crate) fold_dirs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -74,7 +91,23 @@ impl Ignore {
     pub fn new() -> Self {
         Ignore {
             patterns: Vec::new(),
+            case: Case::default(),
         }
+    }
+
+    /// Sets whether matching disregards the case of ASCII letters
+    /// (`core.ignoreCase`), for the patterns already added and those to come.
+    /// The directory names given to [`add_bytes_in`](Self::add_bytes_in) are
+    /// then compared that way too.
+    pub fn set_ignore_case(&mut self, ignore_case: bool) {
+        self.set_case(Case {
+            fold_patterns: ignore_case,
+            fold_dirs: ignore_case,
+        });
+    }
+
+    pub(crate) fn set_case(&mut self, case: Case) {
+        self.case = case;
     }
 
     /// Appends every pattern of a root-level ignore file (the work-tree root
@@ -159,7 +192,7 @@ impl Ignore {
         self.patterns
             .iter()
             .rev()
-            .find(|p| p.path.matches(comps, is_dir))
+            .find(|p| p.path.matches(comps, is_dir, self.case))
             .is_some_and(|p| !p.negated)
     }
 }
@@ -197,7 +230,7 @@ fn split_tokens(pat: &[u8]) -> Vec<Vec<u8>> {
                 continue;
             }
             b'\\' if i + 1 < pat.len() => 2,
-            b'[' if classes => match match_class(&pat[i..], 0) {
+            b'[' if classes => match match_class(&pat[i..], 0, false) {
                 Some((_, len)) => len,
                 None => {
                     classes = false;
@@ -247,28 +280,29 @@ impl PathPattern {
 
     /// Whether this pattern matches exactly the path `comps` (a directory when
     /// `is_dir`).
-    pub(crate) fn matches(&self, comps: &[&[u8]], is_dir: bool) -> bool {
+    pub(crate) fn matches(&self, comps: &[&[u8]], is_dir: bool, case: Case) -> bool {
         if self.dir_only && !is_dir {
             return false;
         }
         // Scope to the ignore file's directory: the path must lie beneath it.
         let b = self.base.len();
-        if comps.len() <= b || self.base.iter().zip(comps).any(|(x, y)| x[..] != y[..]) {
+        let same = |x: &[u8], y: &[u8]| x == y || (case.fold_dirs && x.eq_ignore_ascii_case(y));
+        if comps.len() <= b || !self.base.iter().zip(comps).all(|(x, y)| same(x, y)) {
             return false;
         }
         let rel = &comps[b..];
         if self.anchored {
-            self.match_anchored(rel)
+            self.match_anchored(rel, case.fold_patterns)
         } else {
             // A floating pattern is one token matched against the basename.
-            glob_seg(&self.toks[0], rel[rel.len() - 1])
+            glob_seg(&self.toks[0], rel[rel.len() - 1], case.fold_patterns)
         }
     }
 
     /// Anchored match of the tokens against all of `comps`. A small
     /// reachability DP keeps `**` (zero or more components) linear in
     /// `tokens × components` instead of exponential backtracking.
-    fn match_anchored(&self, comps: &[&[u8]]) -> bool {
+    fn match_anchored(&self, comps: &[&[u8]], fold: bool) -> bool {
         // A trailing `/**` matches everything *inside* — one or more further
         // components — but not the directory itself.
         let trailing = self.toks.len() > 1 && is_double_star(&self.toks[self.toks.len() - 1]);
@@ -292,7 +326,7 @@ impl PathPattern {
                     for k in j..=c {
                         reach[(i + 1) * width + k] = true;
                     }
-                } else if j < c && glob_seg(&toks[i], comps[j]) {
+                } else if j < c && glob_seg(&toks[i], comps[j], fold) {
                     reach[(i + 1) * width + (j + 1)] = true;
                 }
             }
@@ -310,7 +344,13 @@ impl PathPattern {
 /// contain `/`, so nothing crosses a separator). A malformed class or a
 /// trailing `\` makes the pattern match nothing, as in git. Iterative
 /// backtracking, O(pattern × text).
-fn glob_seg(pat: &[u8], text: &[u8]) -> bool {
+///
+/// With `fold`, the case of ASCII letters is disregarded in git's own way: the
+/// text is lowercased, and so are the letters of the pattern — but not an
+/// escaped one (`\A` matches neither `A` nor `a`), nor those in a class (see
+/// [`match_class`]).
+fn glob_seg(pat: &[u8], text: &[u8], fold: bool) -> bool {
+    let lower = |c: u8| if fold { c.to_ascii_lowercase() } else { c };
     let (mut p, mut t) = (0usize, 0usize);
     let (mut star_p, mut star_t): (Option<usize>, usize) = (None, 0);
     while t < text.len() {
@@ -318,19 +358,19 @@ fn glob_seg(pat: &[u8], text: &[u8]) -> bool {
             match pat[p] {
                 b'*' => None,
                 b'?' => Some(p + 1),
-                b'[' => match match_class(&pat[p..], text[t]) {
+                b'[' => match match_class(&pat[p..], lower(text[t]), fold) {
                     Some((true, len)) => Some(p + len),
                     Some((false, _)) => Some(usize::MAX),
                     // Malformed: no text can match.
                     None => return false,
                 },
                 b'\\' => match pat.get(p + 1) {
-                    Some(&c) if c == text[t] => Some(p + 2),
+                    Some(&c) if c == lower(text[t]) => Some(p + 2),
                     Some(_) => Some(usize::MAX),
                     None => return false,
                 },
                 c => {
-                    if c == text[t] {
+                    if lower(c) == lower(text[t]) {
                         Some(p + 1)
                     } else {
                         Some(usize::MAX)
@@ -373,7 +413,12 @@ fn glob_seg(pat: &[u8], text: &[u8]) -> bool {
 /// `]`, `\` escapes, and the POSIX classes (`[[:space:]]`, which is how
 /// `git lfs track` writes a space). The low end of a range always matches, even
 /// if the range is reversed (`[z-a]` matches `z`) — git does the same.
-fn match_class(pat: &[u8], c: u8) -> Option<(bool, usize)> {
+///
+/// With `fold`, `c` is expected in lowercase. A range, and `[:upper:]`, then
+/// also match it if they hold its uppercase form; a single letter does not
+/// (`[A]` matches neither `A` nor `a`), as git has it.
+fn match_class(pat: &[u8], c: u8, fold: bool) -> Option<(bool, usize)> {
+    let upper = if fold { c.to_ascii_uppercase() } else { c };
     let mut i = 1;
     let negate = matches!(pat.get(i), Some(b'!') | Some(b'^'));
     if negate {
@@ -393,7 +438,8 @@ fn match_class(pat: &[u8], c: u8) -> Option<(bool, usize)> {
             let start = i + 2;
             let end = start + pat[start..].iter().position(|&b| b == b']')?;
             if end > start && pat[end - 1] == b':' {
-                matched |= posix_class(&pat[start..end - 1], c)?;
+                let name = &pat[start..end - 1];
+                matched |= posix_class(name, c)? || posix_class(name, upper)?;
                 i = end + 1;
                 continue;
             }
@@ -410,7 +456,7 @@ fn match_class(pat: &[u8], c: u8) -> Option<(bool, usize)> {
                 hi = *pat.get(i)?;
                 i += 1;
             }
-            if lo == c || (lo <= c && c <= hi) {
+            if lo == c || (lo <= c && c <= hi) || (lo <= upper && upper <= hi) {
                 matched = true;
             }
         } else if lo == c {
@@ -448,6 +494,30 @@ mod tests {
         let mut i = Ignore::new();
         i.add_bytes(rules.as_bytes());
         i
+    }
+
+    #[test]
+    fn ignore_case_folds_as_git_does() {
+        let mut i = ig("*.LOG\n/Dir/F\n[A-C]1\n[A]2\n\\A3\n[[:upper:]]4\n\u{c9}\n");
+        i.add_bytes_in(b"Sub", b"nested\n");
+        assert!(!i.is_ignored(b"a.log") && !i.is_ignored(b"sub/nested"));
+        i.set_ignore_case(true);
+        for path in [
+            "a.log",
+            "A.Log",
+            "dir/f",
+            "DIR/F",
+            "b1",
+            "B1",
+            "a4",
+            "sub/NESTED",
+            "\u{c9}",
+        ] {
+            assert!(i.is_ignored(path.as_bytes()), "{path}");
+        }
+        for path in ["d1", "a2", "A2", "a3", "A3", "14", "\u{e9}"] {
+            assert!(!i.is_ignored(path.as_bytes()), "{path}");
+        }
     }
 
     #[test]

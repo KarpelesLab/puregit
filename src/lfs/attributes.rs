@@ -24,8 +24,9 @@
 //! to name everything below it.
 //!
 //! A line git rejects (an invalid attribute name, 2048 bytes or more) is
-//! skipped whole. Matching is case-sensitive: `core.ignoreCase` is not
-//! consulted.
+//! skipped whole. Matching is case-sensitive unless
+//! [`Attributes::set_ignore_case`] says otherwise (`core.ignoreCase`); names and
+//! values of attributes always are.
 //!
 //! This module is pure (`no_std`); `Repository::lfs_attributes` finds and reads
 //! the files.
@@ -33,7 +34,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::ignore::{PathPattern, components};
+use crate::ignore::{Case, PathPattern, components};
 
 /// Lines this long or longer are ignored, as git does.
 const MAX_LINE: usize = 2048;
@@ -66,6 +67,7 @@ pub struct Attributes {
     /// Macro definitions; the last definition of a name replaces the others,
     /// wherever it stands relative to the lines using it.
     macros: BTreeMap<Vec<u8>, Assignments>,
+    case: Case,
 }
 
 /// One meaningful line of an attributes file.
@@ -82,6 +84,20 @@ impl Attributes {
         let mut attrs = Attributes::default();
         attrs.add_bytes(text.as_bytes());
         attrs
+    }
+
+    /// Sets whether patterns disregard the case of ASCII letters
+    /// (`core.ignoreCase`), for the rules already added and those to come. See
+    /// [`Ignore::set_ignore_case`](crate::ignore::Ignore::set_ignore_case).
+    pub fn set_ignore_case(&mut self, ignore_case: bool) {
+        self.set_case(Case {
+            fold_patterns: ignore_case,
+            fold_dirs: ignore_case,
+        });
+    }
+
+    pub(crate) fn set_case(&mut self, case: Case) {
+        self.case = case;
     }
 
     /// Appends the rules of a root-level attributes file: the work-tree root's
@@ -176,7 +192,7 @@ impl Attributes {
         // own attribute (a later `-m` cancels an earlier `m`).
         let mut decided: BTreeMap<&[u8], &AttributeValue> = BTreeMap::new();
         for (pattern, assignments) in self.rules.iter().rev() {
-            if !pattern.matches(&comps, false) {
+            if !pattern.matches(&comps, false, self.case) {
                 continue;
             }
             // Macros expand in place, depth first. The explicit stack is
