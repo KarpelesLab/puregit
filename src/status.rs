@@ -337,11 +337,8 @@ fn walk_worktree(
     ignore: &mut crate::ignore::Ignore,
     out: &mut Option<&mut alloc::collections::BTreeSet<Vec<u8>>>,
 ) -> Result<()> {
-    use toctou::{Resolve, Symlinks};
-    let dir = toctou::Dir::open(root)
-        .map_err(fs_err)?
-        .with_resolve(Resolve::new().symlinks(Symlinks::Deny));
-    walk_dir(&dir, Vec::new(), ignore, out)
+    let work = crate::worktree_fs::WorkDir::open(root)?;
+    walk_dir(work.root(), Vec::new(), ignore, out)
 }
 
 /// One directory of [`walk_worktree`]: `dir` is open on the work-tree
@@ -360,8 +357,11 @@ fn walk_dir(
     // Collect the entries first: the listing borrows from its handle, and the
     // recursion below opens further handles.
     let mut entries: Vec<(Vec<u8>, Option<FileType>)> = Vec::new();
-    let mut list = dir.list().map_err(fs_err)?;
-    while let Some(entry) = list.next().map_err(|e| fs_err(e.into()))? {
+    let mut list = dir.list().map_err(crate::worktree_fs::fs_err)?;
+    while let Some(entry) = list
+        .next()
+        .map_err(|e| crate::worktree_fs::fs_err(e.into()))?
+    {
         if entry.name() != b".git" {
             entries.push((entry.name().to_vec(), entry.file_type()));
         }
@@ -411,17 +411,13 @@ fn read_handle(handle: &toctou::oscall::OwnedHandle) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = toctou::oscall::io::read(handle, &mut buf).map_err(|e| fs_err(e.into()))?;
+        let n = toctou::oscall::io::read(handle, &mut buf)
+            .map_err(|e| crate::worktree_fs::fs_err(e.into()))?;
         if n == 0 {
             return Ok(data);
         }
         data.extend_from_slice(&buf[..n]);
     }
-}
-
-/// Maps a [`toctou`] filesystem error into the crate's I/O error.
-fn fs_err(e: toctou::Error) -> Error {
-    Error::Io(alloc::format!("{e}"))
 }
 
 /// Joins a raw byte path (relative) onto the work-tree root.

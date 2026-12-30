@@ -116,6 +116,8 @@ pub mod repository;
 pub mod status;
 #[cfg(feature = "std")]
 pub mod worktree;
+#[cfg(feature = "std")]
+pub mod worktree_fs;
 
 #[cfg(any(
     feature = "client",
