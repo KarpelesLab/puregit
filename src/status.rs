@@ -110,9 +110,14 @@ pub fn status(repo: &Repository) -> Result<Status> {
     // The walk reads each directory's `.gitignore` as it enters it, and skips
     // ignored files and directories, so `worktree_files` holds only the
     // non-ignored files.
+    //
+    // One race-free handle on the work tree serves both the walk and the
+    // per-entry comparison below: every path is looked up beneath it with
+    // symbolic links refused, so neither can be led outside the work tree.
+    let wd = crate::worktree_fs::WorkDir::open(&work)?;
     let mut ignore = base_ignore(repo, &work, ExcludesFile::Default);
     let mut worktree_files = BTreeSet::new();
-    walk_worktree(&work, &mut ignore, &mut Some(&mut worktree_files))?;
+    walk_worktree(&wd, &mut ignore, &mut Some(&mut worktree_files))?;
     let filemode = repo
         .config()
         .ok()
@@ -123,8 +128,8 @@ pub fn status(repo: &Repository) -> Result<Status> {
     let mut unstaged = Vec::new();
     for (path, e) in &index_map {
         // Defense in depth (D4): `Index::parse` rejects unsafe paths, but
-        // re-validate before joining so a stray unvalidated path can never
-        // redirect this read outside the work tree.
+        // re-validate so a stray unvalidated path is skipped rather than
+        // looked up (the lookup itself refuses `..` and links regardless).
         if !crate::index::is_safe_index_path(path) {
             continue;
         }
@@ -133,14 +138,13 @@ pub fn status(repo: &Repository) -> Result<Status> {
         if e.mode & 0o170000 == 0o160000 {
             continue;
         }
-        let full = join_rel(&work, path);
-        match worktree_blob(&full) {
+        match worktree_blob(&wd, path) {
             None => unstaged.push((path.clone(), Change::Deleted)),
             Some(_) if is_intent_to_add(e) => unstaged.push((path.clone(), Change::Added)),
-            Some((wt_mode, content)) => {
+            Some(entry) => {
                 let index_mode = FileMode::from_mode_bits(e.mode)?;
-                let wt_id = hash_object(repo.algo(), ObjectType::Blob, &content);
-                if wt_id != e.id || !modes_agree(index_mode, wt_mode, filemode) {
+                let wt_id = hash_object(repo.algo(), ObjectType::Blob, &entry.content);
+                if wt_id != e.id || !modes_agree(index_mode, entry.mode, filemode) {
                     unstaged.push((path.clone(), Change::Modified));
                 }
             }
@@ -172,25 +176,23 @@ fn is_intent_to_add(e: &crate::index::IndexEntry) -> bool {
     e.extended_flags & crate::index::EXT_INTENT_TO_ADD != 0
 }
 
-/// Reads a working-tree path the way git would stage it: a symlink yields its
+/// Reads a working-tree path the way git would stage it, through the
+/// race-free [`WorkDir`](crate::worktree_fs::WorkDir): a symlink yields its
 /// *target* (not the file it points at) with [`FileMode::Symlink`]; a regular
-/// file yields its content with its executable bit. `None` if the path is
-/// missing or is not a file/symlink (e.g. replaced by a directory).
-fn worktree_blob(full: &Path) -> Option<(FileMode, Vec<u8>)> {
-    let meta = std::fs::symlink_metadata(full).ok()?;
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        let target = std::fs::read_link(full).ok()?;
-        return Some((
-            FileMode::Symlink,
-            crate::worktree::link_target_bytes(&target),
-        ));
-    }
-    if !ft.is_file() {
-        return None;
-    }
-    let content = std::fs::read(full).ok()?;
-    Some((crate::worktree::file_mode_of(&meta), content))
+/// file yields its content with its executable bit.
+///
+/// `None` if the path is missing, is not a file/symlink (e.g. replaced by a
+/// directory), or lies behind a symbolic link — a tracked `sub/f` whose `sub`
+/// became a link to elsewhere is *gone* from the work tree, exactly as git
+/// (which never follows a link in a tracked path's leading directories)
+/// reports it; the file at the far end is never read. Any other failure to
+/// read it (permissions, ...) also counts as missing, as it always has here,
+/// so one unreadable file does not abort the whole status.
+fn worktree_blob(
+    wd: &crate::worktree_fs::WorkDir,
+    rel: &[u8],
+) -> Option<crate::worktree_fs::WorkEntry> {
+    wd.read(rel).ok().flatten()
 }
 
 /// Whether the index mode and the working-tree file's mode agree, as git
@@ -243,7 +245,8 @@ pub fn load_ignore_with(
         return Ok(base_ignore(repo, repo.git_dir(), excludes));
     };
     let mut ignore = base_ignore(repo, &work, excludes);
-    walk_worktree(&work, &mut ignore, &mut None)?;
+    let wd = crate::worktree_fs::WorkDir::open(&work)?;
+    walk_worktree(&wd, &mut ignore, &mut None)?;
     Ok(ignore)
 }
 
@@ -318,7 +321,7 @@ fn env_path(name: &str) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-/// Walks the working tree rooted at `root`, skipping `.git`.
+/// Walks the working tree held open by `work`, skipping `.git`.
 ///
 /// On entering each directory it adds that directory's `.gitignore` to
 /// `ignore` (so parents are always added before their children, as the
@@ -333,11 +336,10 @@ fn env_path(name: &str) -> Option<std::path::PathBuf> {
 /// `.gitignore` read — outside the work tree. As in git (since 2.32), a
 /// `.gitignore` that is itself a symbolic link is not followed.
 fn walk_worktree(
-    root: &Path,
+    work: &crate::worktree_fs::WorkDir,
     ignore: &mut crate::ignore::Ignore,
     out: &mut Option<&mut alloc::collections::BTreeSet<Vec<u8>>>,
 ) -> Result<()> {
-    let work = crate::worktree_fs::WorkDir::open(root)?;
     walk_dir(work.root(), Vec::new(), ignore, out)
 }
 
@@ -418,12 +420,6 @@ fn read_handle(handle: &toctou::oscall::OwnedHandle) -> Result<Vec<u8>> {
         }
         data.extend_from_slice(&buf[..n]);
     }
-}
-
-/// Joins a raw byte path (relative) onto the work-tree root.
-fn join_rel(root: &Path, rel: &[u8]) -> std::path::PathBuf {
-    let s = String::from_utf8_lossy(rel);
-    root.join(s.as_ref())
 }
 
 #[cfg(test)]
@@ -580,6 +576,45 @@ mod tests {
         assert!(st.unstaged.contains(&(b"link".to_vec(), Change::Modified)));
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// A tracked `sub/f` whose directory `sub` is swapped for a symbolic link
+    /// to an outside directory holding an identical `f`: git (2.55) reports
+    /// ` D sub/f` and `?? sub` — the path is gone from the work tree, and the
+    /// link is a new untracked entry. The outside file must never be read:
+    /// were it followed, its matching content would hide the deletion.
+    #[cfg(unix)]
+    #[test]
+    fn path_behind_symlinked_directory_is_deleted() {
+        let dir =
+            std::env::temp_dir().join(alloc::format!("puregit-status-sublink-{}", core::line!()));
+        let outside = std::env::temp_dir().join(alloc::format!(
+            "puregit-status-sublink-out-{}",
+            core::line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        std::fs::write(dir.join("sub/f"), b"same\n").unwrap();
+        repo.add_path("sub/f").unwrap();
+        repo.commit(b"c\n", sig(), sig()).unwrap();
+        assert!(status(&repo).unwrap().is_clean());
+
+        std::fs::remove_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(outside.join("f"), b"same\n").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("sub")).unwrap();
+
+        let st = status(&repo).unwrap();
+        assert!(st.staged.is_empty());
+        assert_eq!(
+            st.unstaged,
+            alloc::vec![(b"sub/f".to_vec(), Change::Deleted)]
+        );
+        assert_eq!(st.untracked, alloc::vec![b"sub".to_vec()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
     #[test]
     fn nested_gitignore_and_excludes_file() {
         let dir = std::env::temp_dir().join(alloc::format!("puregit-status-ign-{}", core::line!()));
