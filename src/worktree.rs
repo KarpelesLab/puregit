@@ -5,6 +5,30 @@
 //! into the working directory (the core of `git checkout` / `git clone`'s final
 //! step). Index-aware status and diff (comparing the work tree against the index
 //! and `HEAD`) are scaffolded by [`FileStatus`] and land next — see the roadmap.
+//!
+//! # Safety against hostile trees
+//!
+//! A tree being checked out usually comes from a remote, so its entry names
+//! and its shape are attacker-controlled. Two layers keep the checkout inside
+//! the destination:
+//!
+//! 1. **Name validation.** Every entry name must pass
+//!    [`is_safe_path_component`] — a single, non-empty component that is not
+//!    `.`/`..`, contains no separator, and is no spelling of `.git` — or the
+//!    checkout fails before anything is written for that entry.
+//! 2. **Race-free writes.** All writes go through a single [`WorkDir`]
+//!    opened on the destination root. Paths are handed to it as
+//!    repository-relative byte strings and resolved *beneath* the held root
+//!    handle with symbolic links refused at every component. A symlinked
+//!    directory sitting in the path of a subtree
+//!    (planted beforehand, or swapped in mid-checkout) therefore makes the
+//!    checkout fail rather than being followed — there is no check-then-use
+//!    window as there was with `symlink_metadata` + `canonicalize` guards on
+//!    joined paths (the CVE-2021-21300 class).
+//!
+//! A non-directory already at a *leaf* (a stale file, or a symlink) is removed
+//! and replaced by the new file or link — never written through — which is
+//! what git does too.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,6 +40,7 @@ use crate::object::tree::is_safe_path_component;
 use crate::object::{Object, Tree};
 use crate::oid::ObjectId;
 use crate::repository::Repository;
+use crate::worktree_fs::WorkDir;
 
 /// The status of a path relative to the index / `HEAD` (for `git status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,11 +59,19 @@ pub enum FileStatus {
 
 /// Recursively writes the contents of the tree `tree_id` into `dest`.
 ///
-/// Regular and executable files are created with their blob contents; subtrees
-/// become subdirectories; symlink entries become symlinks (a regular file with
-/// the target text on platforms without symlink support); and gitlink
-/// (submodule) entries create an empty mount-point directory (the submodule is
-/// not recursed into). Existing files at the destination are overwritten.
+/// Regular and executable files are created with their blob contents (after
+/// the LFS smudge filter); subtrees become subdirectories; symlink entries
+/// become symlinks (a regular file with the target text on platforms without
+/// symlink support); and gitlink (submodule) entries create an empty
+/// mount-point directory (the submodule is not recursed into). Existing files
+/// at the destination are overwritten.
+///
+/// `dest` is created if it does not exist yet; the `dest` path itself is
+/// trusted (as any path the caller names is). Everything *beneath* it is
+/// written through a [`WorkDir`], so no entry can be written through a
+/// symbolic link or land outside `dest` — see the [module docs](self). An
+/// unsafe entry name, or a link / file in the way of a directory, is an error;
+/// entries processed before the error remain on disk.
 pub fn checkout_tree(repo: &Repository, tree_id: &ObjectId, dest: &Path) -> Result<()> {
     let tree = match repo.read_object(tree_id)? {
         Object::Tree(t) => t,
@@ -49,84 +82,88 @@ pub fn checkout_tree(repo: &Repository, tree_id: &ObjectId, dest: &Path) -> Resu
             });
         }
     };
-    write_tree(repo, &tree, dest)
+    // The root path is trusted: create it with plain `std::fs`, then hold it
+    // open so every lookup below is confined beneath this one handle.
+    std::fs::create_dir_all(dest)?;
+    let wd = WorkDir::open(dest)?;
+    let mut prefix = Vec::new();
+    write_tree(repo, &wd, &tree, &mut prefix)
 }
 
-fn write_tree(repo: &Repository, tree: &Tree, dest: &Path) -> Result<()> {
-    std::fs::create_dir_all(dest)?;
+/// Writes `tree`'s entries beneath the repository-relative directory
+/// `prefix` (empty for the root; no trailing `/`), recursing into subtrees.
+///
+/// `prefix` is a scratch buffer shared across the recursion: each entry's
+/// path is appended for the duration of that entry and truncated back
+/// afterwards, so a deep tree costs one allocation rather than one per level.
+fn write_tree(repo: &Repository, wd: &WorkDir, tree: &Tree, prefix: &mut Vec<u8>) -> Result<()> {
     for entry in &tree.entries {
         // The name comes from a possibly hostile remote. Reject anything that
         // is not a single safe component (traversal, absolute path, `.git`)
-        // *before* it is joined onto the destination (D1).
+        // *before* it becomes part of a path (D1). `WorkDir` would refuse
+        // `..` and absolute paths on its own, but not `.git` or its aliases.
         if !is_safe_path_component(&entry.name) {
             return Err(Error::Unsupported(alloc::format!(
                 "checkout: unsafe tree entry name {:?}",
                 String::from_utf8_lossy(&entry.name)
             )));
         }
-        let name = std::str::from_utf8(&entry.name)
-            .map_err(|_| Error::Unsupported("non-utf8 path component in checkout".into()))?;
-        let path = dest.join(name);
-        // Defense in depth: refuse to write through an existing symlink at this
-        // component, which could redirect the write outside the tree
-        // (CVE-2021-21300 class, D2). `symlink_metadata` does not follow links.
-        if let Ok(md) = std::fs::symlink_metadata(&path)
-            && md.file_type().is_symlink()
-        {
-            return Err(Error::Unsupported(alloc::format!(
-                "checkout: refusing to write through existing symlink {name:?}"
-            )));
+        let base = prefix.len();
+        if base != 0 {
+            prefix.push(b'/');
         }
-        // Belt-and-braces: `dest` was just created and validated on the way
-        // down, so its canonical form is the trusted anchor. Confirm that the
-        // canonicalized parent of `path` is still exactly `dest`, catching any
-        // symlink-in-`dest` trickery the per-component check might miss.
-        if let Ok(canon_dest) = std::fs::canonicalize(dest) {
-            let parent_ok = path
-                .parent()
-                .and_then(|p| std::fs::canonicalize(p).ok())
-                .map(|c| c == canon_dest)
-                .unwrap_or(false);
-            if !parent_ok {
-                return Err(Error::Unsupported(alloc::format!(
-                    "checkout: entry {name:?} would escape the working tree"
-                )));
-            }
-        }
-        match entry.mode {
-            FileMode::Tree => {
-                let sub = match repo.read_object(&entry.id)? {
-                    Object::Tree(t) => t,
-                    _ => return Err(Error::Parse("checkout: tree entry is not a tree".into())),
-                };
-                write_tree(repo, &sub, &path)?;
-            }
-            FileMode::Regular | FileMode::Executable => {
-                let blob = read_blob(repo, &entry.id)?;
-                // Apply the LFS smudge filter: an LFS pointer whose object is in
-                // the local store is materialized to its real content.
-                let content = repo.lfs_smudge(&blob)?;
-                std::fs::write(&path, &content)?;
-                set_executable(&path, entry.mode == FileMode::Executable)?;
-            }
-            FileMode::Symlink => {
-                // A symlink blob's content is the link target. The per-component
-                // and canonicalized-parent guards above already ensured `path`
-                // itself is inside the work tree; we create the link there. (An
-                // *existing* symlink at `path` was rejected above, so this only
-                // ever creates a new one.)
-                let target = read_blob(repo, &entry.id)?;
-                write_symlink(&path, &target)?;
-            }
-            FileMode::Gitlink => {
-                // A gitlink names a commit in a submodule. A plain checkout does
-                // not recurse into the submodule; it just creates the (empty)
-                // mount-point directory, leaving population to `submodule update`.
-                std::fs::create_dir_all(&path)?;
-            }
-        }
+        prefix.extend_from_slice(&entry.name);
+        let result = write_entry(repo, wd, entry, prefix);
+        prefix.truncate(base);
+        result?;
     }
     Ok(())
+}
+
+/// Materializes one tree entry at the repository-relative path `rel`.
+///
+/// Every write goes through `wd`, which refuses to cross a symbolic link at
+/// any component of `rel`; a link (or file) already at `rel` itself is
+/// replaced, never followed, except that a subtree or gitlink needs a real
+/// directory there and fails instead.
+fn write_entry(
+    repo: &Repository,
+    wd: &WorkDir,
+    entry: &crate::object::tree::TreeEntry,
+    rel: &mut Vec<u8>,
+) -> Result<()> {
+    match entry.mode {
+        FileMode::Tree => {
+            let sub = match repo.read_object(&entry.id)? {
+                Object::Tree(t) => t,
+                _ => return Err(Error::Parse("checkout: tree entry is not a tree".into())),
+            };
+            // Create the directory first so that an empty subtree still
+            // appears, and so that a link in the way fails here, up front.
+            wd.create_dir_all(rel)?;
+            write_tree(repo, wd, &sub, rel)
+        }
+        FileMode::Regular | FileMode::Executable => {
+            let blob = read_blob(repo, &entry.id)?;
+            // Apply the LFS smudge filter: an LFS pointer whose object is in
+            // the local store is materialized to its real content.
+            let content = repo.lfs_smudge(&blob)?;
+            wd.write_file(rel, &content, entry.mode == FileMode::Executable)
+        }
+        FileMode::Symlink => {
+            // A symlink blob's content is the link target. The link is
+            // created *at* `rel` (its parents resolved without following any
+            // link); its target is never resolved by the checkout.
+            let target = read_blob(repo, &entry.id)?;
+            wd.write_symlink(rel, &target)
+        }
+        FileMode::Gitlink => {
+            // A gitlink names a commit in a submodule. A plain checkout does
+            // not recurse into the submodule; it just creates the (empty)
+            // mount-point directory, leaving population to `submodule update`.
+            wd.create_dir_all(rel)
+        }
+    }
 }
 
 fn read_blob(repo: &Repository, id: &ObjectId) -> Result<Vec<u8>> {
@@ -137,38 +174,6 @@ fn read_blob(repo: &Repository, id: &ObjectId) -> Result<Vec<u8>> {
             actual: other.object_type(),
         }),
     }
-}
-
-/// Creates a symbolic link at `path` pointing at `target` (the raw bytes of the
-/// symlink blob). On Unix this is a real symlink; elsewhere — where creating a
-/// symlink needs privileges — it falls back to a regular file holding the target
-/// text, mirroring git's `core.symlinks=false` behavior.
-#[cfg(unix)]
-fn write_symlink(path: &Path, target: &[u8]) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), path)
-        .map_err(|e| Error::Io(e.to_string()))
-}
-
-#[cfg(not(unix))]
-fn write_symlink(path: &Path, target: &[u8]) -> Result<()> {
-    std::fs::write(path, target).map_err(|e| Error::Io(e.to_string()))
-}
-
-#[cfg(unix)]
-fn set_executable(path: &Path, exec: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(path)?.permissions();
-    let mode = if exec { 0o755 } else { 0o644 };
-    perms.set_mode(mode);
-    std::fs::set_permissions(path, perms)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_executable(_path: &Path, _exec: bool) -> Result<()> {
-    // The executable bit is not represented on non-Unix filesystems.
-    Ok(())
 }
 
 /// The bytes git stores in a symlink blob: the link target, verbatim (with
@@ -344,6 +349,119 @@ mod tests {
 
         assert!(out.join("sub").is_dir());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stores a one-entry tree `{ name: id }` with `mode` and returns its id.
+    fn one_entry_tree(repo: &Repository, mode: FileMode, name: &[u8], id: ObjectId) -> ObjectId {
+        let tree = Tree {
+            entries: alloc::vec![TreeEntry {
+                mode,
+                name: name.to_vec(),
+                id,
+            }],
+        };
+        repo.write_object(ObjectType::Tree, &tree.serialize())
+            .unwrap()
+    }
+
+    #[test]
+    fn writes_nested_files_and_overwrites_existing() {
+        let (dir, repo) = temp_repo("nested");
+        let blob = repo.write_object(ObjectType::Blob, b"new\n").unwrap();
+        let script = repo.write_object(ObjectType::Blob, b"#!/bin/sh\n").unwrap();
+        let inner = Tree {
+            entries: alloc::vec![
+                TreeEntry {
+                    mode: FileMode::Regular,
+                    name: b"file".to_vec(),
+                    id: blob,
+                },
+                TreeEntry {
+                    mode: FileMode::Executable,
+                    name: b"run.sh".to_vec(),
+                    id: script,
+                },
+            ],
+        };
+        let inner_id = repo
+            .write_object(ObjectType::Tree, &inner.serialize())
+            .unwrap();
+        let tree_id = one_entry_tree(&repo, FileMode::Tree, b"sub", inner_id);
+
+        // A stale file already at the destination is replaced.
+        let out = dir.join("work");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::write(out.join("sub/file"), b"old contents").unwrap();
+        checkout_tree(&repo, &tree_id, &out).unwrap();
+
+        assert_eq!(std::fs::read(out.join("sub/file")).unwrap(), b"new\n");
+        assert_eq!(
+            std::fs::read(out.join("sub/run.sh")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                |p: &str| std::fs::metadata(out.join(p)).unwrap().permissions().mode() & 0o111;
+            assert_ne!(mode("sub/run.sh"), 0, "executable bit set");
+            assert_eq!(mode("sub/file"), 0, "regular file not executable");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refuses_to_write_through_symlinked_directory() {
+        let (dir, repo) = temp_repo("symdir");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // The tree has `sub/file`; the destination already holds
+        // `sub -> <outside>`. Following the link would plant `file` outside.
+        let blob = repo.write_object(ObjectType::Blob, b"payload").unwrap();
+        let inner_id = one_entry_tree(&repo, FileMode::Regular, b"file", blob);
+        let tree_id = one_entry_tree(&repo, FileMode::Tree, b"sub", inner_id);
+
+        let out = dir.join("work");
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&outside, out.join("sub")).unwrap();
+
+        assert!(checkout_tree(&repo, &tree_id, &out).is_err());
+        // Nothing landed outside, and the link was left alone (not followed,
+        // not silently replaced by a directory).
+        assert!(!outside.join("file").exists());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(
+            std::fs::symlink_metadata(out.join("sub"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn replaces_symlink_at_leaf_without_following() {
+        let (dir, repo) = temp_repo("symleaf");
+        let outside = dir.join("outside-target");
+        std::fs::write(&outside, b"untouched").unwrap();
+
+        // `name` in the work tree is a link to a file outside; the tree has a
+        // regular file `name`. The link is replaced, its target untouched.
+        let blob = repo.write_object(ObjectType::Blob, b"in tree").unwrap();
+        let tree_id = one_entry_tree(&repo, FileMode::Regular, b"name", blob);
+        let out = dir.join("work");
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&outside, out.join("name")).unwrap();
+
+        checkout_tree(&repo, &tree_id, &out).unwrap();
+        let md = std::fs::symlink_metadata(out.join("name")).unwrap();
+        assert!(md.file_type().is_file());
+        assert_eq!(std::fs::read(out.join("name")).unwrap(), b"in tree");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
