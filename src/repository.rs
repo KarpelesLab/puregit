@@ -768,35 +768,53 @@ impl Repository {
     /// empty), tracked symlinks are removed so they can be recreated, the
     /// tree is materialized, and the index is rebuilt to match. Like the
     /// callers, this is destructive — local modifications are overwritten.
+    ///
+    /// The removal pass goes through [`WorkDir`](crate::worktree_fs::WorkDir),
+    /// so every stale path is looked up beneath the work-tree root with
+    /// symbolic links refused at each component: an index entry `a/b` whose
+    /// `a` has meanwhile become a link to some outside directory finds
+    /// nothing to remove, instead of deleting `b` *there*. A tracked link at
+    /// the leaf is removed as the link itself, never through.
     pub(crate) fn switch_worktree(&self, tree: &ObjectId, work: &Path) -> Result<()> {
+        use toctou::oscall::fs::FileType;
         let new_paths = crate::walk::flatten_tree(&self.odb, tree)?;
+        // A work tree that does not exist yet has nothing stale in it; the
+        // checkout below creates it.
+        let wd = if work.is_dir() {
+            Some(crate::worktree_fs::WorkDir::open(work)?)
+        } else {
+            None
+        };
         for e in &self.index()?.entries {
+            let Some(wd) = &wd else { break };
             let stale = !new_paths.contains_key(&e.path);
             let link = e.mode & 0o170000 == 0o120000;
             if !(stale || link) || !crate::index::is_safe_index_path(&e.path) {
                 continue;
             }
-            let Ok(rel) = core::str::from_utf8(&e.path) else {
-                continue;
-            };
-            let full = work.join(rel);
-            let is_file = std::fs::symlink_metadata(&full)
-                .map(|m| !m.file_type().is_dir())
-                .unwrap_or(false);
+            // Anything but a directory (a file, or a link — not followed) is
+            // removed; an unreadable or absent path is skipped, as before.
+            let is_file = matches!(wd.kind(&e.path), Ok(Some(k)) if k != FileType::Directory);
             if is_file {
-                std::fs::remove_file(&full)?;
+                wd.remove_file(&e.path)?;
             }
             // Prune directories the removal emptied, up to the work tree.
-            let mut dir = full.parent();
-            while let Some(d) = dir {
-                if d == work || std::fs::remove_dir(d).is_err() {
-                    break;
-                }
-                dir = d.parent();
-            }
+            wd.remove_empty_parents(&e.path);
         }
         crate::worktree::checkout_tree(self, tree, work)?;
         self.read_tree(tree)
+    }
+
+    /// Opens the work tree for race-free access (see
+    /// [`crate::worktree_fs`]), or fails with `Error::Io(bare_msg)` for a
+    /// bare repository — each caller names its own operation in that
+    /// message, as the error text has always done.
+    fn work_dir(&self, bare_msg: &str) -> Result<crate::worktree_fs::WorkDir> {
+        let work = self
+            .work_tree
+            .as_ref()
+            .ok_or_else(|| Error::Io(bare_msg.into()))?;
+        crate::worktree_fs::WorkDir::open(work)
     }
 
     // ---- local porcelain ---------------------------------------------------
@@ -805,43 +823,51 @@ impl Repository {
     /// the object store, and inserts/updates the matching index entry (stat
     /// metadata is captured where the platform exposes it). `rel_path` is
     /// relative to the working-tree root; requires a non-bare repository.
+    ///
+    /// `rel_path` must be a plain repository path (`/`-separated, no `.`/`..`
+    /// or empty components, no `.git`) — the same rule the index itself
+    /// enforces — and is read through
+    /// [`WorkDir`](crate::worktree_fs::WorkDir): beneath the work-tree root,
+    /// with symbolic links refused at every directory component. So
+    /// `add_path("evil/x")`, where `evil` is a link to a directory outside
+    /// the work tree, finds nothing there (and stages a deletion, like any
+    /// missing file) rather than reading — and committing — the outside file.
+    /// The content, mode and stat metadata all come from that one read, so
+    /// the index entry describes exactly the bytes that were hashed.
     pub fn add_path(&self, rel_path: &str) -> Result<ObjectId> {
-        let work = self
-            .work_tree
-            .as_ref()
-            .ok_or_else(|| Error::Io("cannot add: bare repository has no work tree".into()))?;
-        let full = work.join(rel_path);
+        let wd = self.work_dir("cannot add: bare repository has no work tree")?;
+        if !crate::index::is_safe_index_path(rel_path.as_bytes()) {
+            return Err(Error::Io(alloc::format!("add: unsafe path '{rel_path}'")));
+        }
 
         // A symlink is staged as itself — a blob holding the link target, mode
-        // 120000 — never as the file it points at.
-        let is_link = std::fs::symlink_metadata(&full)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        let read = if is_link {
-            std::fs::read_link(&full).map(|t| crate::worktree::link_target_bytes(&t))
-        } else {
-            std::fs::read(&full)
-        };
-        // `git add` of a file removed from the work tree stages its deletion.
-        let content = match read {
-            Ok(c) => c,
-            Err(_) => {
+        // 120000 — never as the file it points at (`WorkDir::read` reports
+        // the link, not its target).
+        //
+        // `git add` of a file removed from the work tree stages its deletion;
+        // so does a path that is not a file or link at all (a directory, or
+        // one reached only through a link), and — as before — one that could
+        // not be read.
+        let entry = match wd.read(rel_path.as_bytes()) {
+            Ok(Some(entry)) => entry,
+            Ok(None) | Err(_) => {
                 let mut index = self.index()?;
                 index.entries.retain(|e| e.path != rel_path.as_bytes());
                 self.write_index(&index)?;
                 return Ok(ObjectId::zero(self.algo));
             }
         };
+        let is_link = entry.mode == crate::object::tree::FileMode::Symlink;
         // If the path is LFS-tracked, run the clean filter: store the real
         // content in the LFS store and commit the small pointer blob instead.
         let blob_bytes = if !is_link && self.lfs_attributes()?.is_lfs(rel_path.as_bytes()) {
-            self.lfs_clean(&content)?
+            self.lfs_clean(&entry.content)?
         } else {
-            content
+            entry.content
         };
         let id = self.odb.write(ObjectType::Blob, &blob_bytes)?;
 
-        let entry = build_index_entry(&full, rel_path.as_bytes(), id)?;
+        let entry = build_index_entry(&entry.metadata, is_link, rel_path.as_bytes(), id);
         let mut index = self.index()?;
         index.entries.retain(|e| e.path != rel_path.as_bytes());
         index.entries.push(entry);
@@ -859,12 +885,22 @@ impl Repository {
     /// Loads the LFS rules from the working tree's `.gitattributes` (empty for a
     /// bare repo or when the file is absent).
     pub fn lfs_attributes(&self) -> Result<crate::lfs::attributes::Attributes> {
+        use crate::lfs::attributes::Attributes;
         let Some(work) = &self.work_tree else {
-            return Ok(crate::lfs::attributes::Attributes::default());
+            return Ok(Attributes::default());
         };
-        match std::fs::read_to_string(work.join(".gitattributes")) {
-            Ok(text) => Ok(crate::lfs::attributes::Attributes::parse(&text)),
-            Err(_) => Ok(crate::lfs::attributes::Attributes::default()),
+        // Read beneath the root, as a regular file only: a `.gitattributes`
+        // that is a link is not followed (git, too, refuses to read in-tree
+        // attribute files through a symlink). Anything unreadable — absent,
+        // not a regular file, not UTF-8 — counts as "no rules", as before.
+        let text = crate::worktree_fs::WorkDir::open(work)
+            .and_then(|wd| wd.read_file(b".gitattributes"))
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        match text {
+            Some(text) => Ok(Attributes::parse(&text)),
+            None => Ok(Attributes::default()),
         }
     }
 
@@ -903,11 +939,8 @@ impl Repository {
         F: FnMut(&crate::lfs::Pointer) -> Result<alloc::vec::Vec<u8>>,
     {
         use crate::lfs::Pointer;
-        let work = self
-            .work_tree
-            .as_ref()
-            .ok_or_else(|| Error::Io("lfs pull: bare repository has no work tree".into()))?
-            .clone();
+        use crate::object::tree::FileMode;
+        let wd = self.work_dir("lfs pull: bare repository has no work tree")?;
         let store = self.lfs_store();
         let index = self.index()?;
         let mut count = 0;
@@ -917,19 +950,22 @@ impl Repository {
                 continue;
             }
             // Defense in depth (D4): `Index::parse` already rejects unsafe
-            // paths, but re-validate here before joining onto the work tree so
-            // this write sink is safe even if reached with an unvalidated
-            // path. Skip anything that is not a safe relative path.
+            // paths, but re-validate here before handing the path to the work
+            // tree so this write sink is safe even if reached with an
+            // unvalidated path. Skip anything that is not a safe relative path.
             if !crate::index::is_safe_index_path(&entry.path) {
                 continue;
             }
-            let Ok(rel) = core::str::from_utf8(&entry.path) else {
+            // Read through `WorkDir`: beneath the root, no link crossed. A
+            // missing or unreadable file is skipped, as is a symbolic link —
+            // its target is never read, nor written through below.
+            let Ok(Some(file)) = wd.read(&entry.path) else {
                 continue;
             };
-            let full = work.join(rel);
-            let Ok(bytes) = std::fs::read(&full) else {
+            if file.mode == FileMode::Symlink {
                 continue;
-            };
+            }
+            let bytes = file.content;
             if !Pointer::is_pointer(&bytes) {
                 continue;
             }
@@ -942,7 +978,9 @@ impl Repository {
                 store.write_verified(&pointer, &content)?;
             }
             let content = store.read(&pointer.oid)?;
-            std::fs::write(&full, &content)?;
+            // Replace the pointer file with the content, keeping its
+            // executable bit (an in-place rewrite used to preserve the mode).
+            wd.write_file(&entry.path, &content, file.mode == FileMode::Executable)?;
             count += 1;
         }
         Ok(count)
@@ -951,12 +989,15 @@ impl Repository {
     /// Registers an LFS tracking pattern by appending it to `.gitattributes`
     /// (the equivalent of `git lfs track <pattern>`). Idempotent.
     pub fn lfs_track(&self, pattern: &str) -> Result<()> {
-        let work = self
-            .work_tree
-            .as_ref()
-            .ok_or_else(|| Error::Io("lfs track: bare repository has no work tree".into()))?;
-        let path = work.join(".gitattributes");
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let wd = self.work_dir("lfs track: bare repository has no work tree")?;
+        // A missing (or non-UTF-8, or non-regular) `.gitattributes` starts
+        // empty, as before; a link there is not followed.
+        let existing = wd
+            .read_file(b".gitattributes")
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
         let line = alloc::format!("{pattern} filter=lfs diff=lfs merge=lfs -text");
         if existing.lines().any(|l| l.trim() == line) {
             return Ok(());
@@ -967,7 +1008,9 @@ impl Repository {
         }
         out.push_str(&line);
         out.push('\n');
-        std::fs::write(&path, out)?;
+        // Written beneath the root: whatever was at `.gitattributes` (a link
+        // included) is replaced by a regular file, never written through.
+        wd.write_file(b".gitattributes", out.as_bytes(), false)?;
         Ok(())
     }
 
@@ -983,8 +1026,14 @@ impl Repository {
             )));
         }
         self.write_index(&index)?;
-        if let Some(work) = &self.work_tree {
-            let _ = std::fs::remove_file(work.join(rel_path));
+        // Best-effort, as before: the file may be gone already. Removal goes
+        // through `WorkDir`, so a path under a directory that is (now) a link
+        // removes nothing outside the work tree; a link at the leaf is
+        // removed itself.
+        if let Some(work) = &self.work_tree
+            && let Ok(wd) = crate::worktree_fs::WorkDir::open(work)
+        {
+            let _ = wd.remove_file(rel_path.as_bytes());
         }
         Ok(())
     }
@@ -997,10 +1046,7 @@ impl Repository {
     /// Both paths are relative to the work-tree root and `dst` is validated
     /// against path traversal.
     pub fn mv(&self, src: &str, dst: &str) -> Result<()> {
-        let work = self
-            .work_tree
-            .as_ref()
-            .ok_or_else(|| Error::Io("cannot mv: bare repository has no work tree".into()))?;
+        let wd = self.work_dir("cannot mv: bare repository has no work tree")?;
 
         let mut index = self.index()?;
         if !index
@@ -1027,11 +1073,15 @@ impl Repository {
             )));
         }
 
-        let dst_full = work.join(dst);
-        if let Some(parent) = dst_full.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
-        }
-        std::fs::rename(work.join(src), &dst_full).map_err(|e| Error::Io(e.to_string()))?;
+        // `WorkDir::rename` creates `dst`'s missing parents and moves the
+        // entry with neither path crossing a link, so neither end of the move
+        // can be redirected outside the work tree. Every failure is reported
+        // as `Error::Io`, as before.
+        wd.rename(src.as_bytes(), dst.as_bytes())
+            .map_err(|e| match e {
+                Error::Io(m) => Error::Io(m),
+                other => Error::Io(other.to_string()),
+            })?;
 
         for e in &mut index.entries {
             if e.stage == 0 && e.path == src.as_bytes() {
@@ -1190,16 +1240,23 @@ impl Repository {
 
 /// Builds an index entry for a freshly-staged file, capturing stat metadata
 /// where the platform exposes it (full on Unix; size/mode only elsewhere).
-fn build_index_entry(full: &Path, rel: &[u8], id: ObjectId) -> Result<crate::index::IndexEntry> {
-    // `symlink_metadata`: a symlink's own stat (and mode 120000), as git
-    // records it — not its target's.
-    let meta = std::fs::symlink_metadata(full)?;
+///
+/// `meta` is the [`WorkEntry::metadata`](crate::worktree_fs::WorkEntry) of
+/// the very read whose content was hashed — for a symlink (`is_link`) the
+/// link's own stat, as git records it, not its target's — so no second,
+/// racy, by-path `stat` can describe a different file than the blob.
+fn build_index_entry(
+    meta: &std::fs::Metadata,
+    is_link: bool,
+    rel: &[u8],
+    id: ObjectId,
+) -> crate::index::IndexEntry {
     let size = meta.len().min(u32::MAX as u64) as u32;
-    let (ctime, mtime, dev, ino, mut mode, uid, gid) = stat_fields(&meta);
-    if meta.file_type().is_symlink() {
+    let (ctime, mtime, dev, ino, mut mode, uid, gid) = stat_fields(meta);
+    if is_link {
         mode = 0o120000;
     }
-    Ok(crate::index::IndexEntry {
+    crate::index::IndexEntry {
         ctime,
         mtime,
         dev,
@@ -1213,7 +1270,7 @@ fn build_index_entry(full: &Path, rel: &[u8], id: ObjectId) -> Result<crate::ind
         assume_valid: false,
         extended_flags: 0,
         path: rel.to_vec(),
-    })
+    }
 }
 
 #[cfg(unix)]
@@ -1833,5 +1890,101 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A work tree with a directory `evil` that is a symbolic link to an
+    /// outside directory holding a file `x` — the shape of the
+    /// "write/read/delete through a symlinked directory" attacks. Returns
+    /// `(work tree, outside dir)`.
+    #[cfg(unix)]
+    fn with_evil_link(name: &str) -> (PathBuf, PathBuf) {
+        let dir = scratch(name);
+        let outside = scratch(&alloc::format!("{name}-outside"));
+        std::fs::write(outside.join("x"), b"outside secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("evil")).unwrap();
+        (dir, outside)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_path_never_reads_through_a_symlinked_directory() {
+        let (dir, outside) = with_evil_link("addlink");
+        let repo = Repository::init(&dir).unwrap();
+
+        // `evil/x` is only reachable through the link: nothing is read, and
+        // the add degrades to staging a (no-op) deletion.
+        let id = repo.add_path("evil/x").unwrap();
+        assert!(id.is_zero());
+        assert!(repo.index().unwrap().entries.is_empty());
+        let secret = repo.objects().contains(&crate::hash::hash_object(
+            HashAlgo::Sha1,
+            ObjectType::Blob,
+            b"outside secret\n",
+        ));
+        assert!(!secret, "the outside file's content must not be stored");
+
+        // The link itself stages as a link (mode 120000, target as content).
+        let id = repo.add_path("evil").unwrap();
+        let index = repo.index().unwrap();
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.entries[0].mode, 0o120000);
+        match repo.read_object(&id).unwrap() {
+            Object::Blob(b) => assert_eq!(b, outside.as_os_str().as_encoded_bytes()),
+            other => panic!("expected a blob, got {:?}", other.object_type()),
+        }
+
+        // Unsafe paths are refused outright.
+        assert!(repo.add_path("../x").is_err());
+        assert!(repo.add_path(".git/config").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_and_reset_never_delete_through_a_symlinked_directory() {
+        let dir = scratch("rmlink");
+        let outside = scratch("rmlink-outside");
+        std::fs::write(outside.join("x"), b"outside\n").unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), b"keep\n").unwrap();
+        repo.add_path("keep.txt").unwrap();
+        let c0 = repo.commit(b"c0\n", sig(), sig()).unwrap();
+        std::fs::create_dir_all(dir.join("evil")).unwrap();
+        std::fs::write(dir.join("evil/x"), b"inside\n").unwrap();
+        repo.add_path("evil/x").unwrap();
+        repo.commit(b"c1\n", sig(), sig()).unwrap();
+
+        // Swap the tracked directory for a link to the outside directory.
+        std::fs::remove_dir_all(dir.join("evil")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("evil")).unwrap();
+
+        // `git rm evil/x` unstages it but deletes nothing outside.
+        repo.remove_path("evil/x").unwrap();
+        assert!(outside.join("x").exists());
+        repo.add_path("keep.txt").unwrap(); // index is just keep.txt again
+
+        // Re-stage `evil/x` (by index edit: the work-tree read would refuse
+        // the link), then `reset --hard` to c0, where it is stale.
+        let mut index = repo.index().unwrap();
+        let mut entry = index.entries[0].clone();
+        entry.path = b"evil/x".to_vec();
+        index.entries.push(entry);
+        repo.write_index(&index).unwrap();
+        repo.reset(ResetMode::Hard, &c0).unwrap();
+        assert!(
+            outside.join("x").exists(),
+            "reset must not delete through the link"
+        );
+        assert_eq!(std::fs::read(dir.join("keep.txt")).unwrap(), b"keep\n");
+
+        // `git mv` into the linked directory fails, landing nothing outside.
+        assert!(repo.mv("keep.txt", "evil/keep.txt").is_err());
+        assert!(!outside.join("keep.txt").exists());
+        assert!(dir.join("keep.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }
