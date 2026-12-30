@@ -16,6 +16,8 @@ use puregit::object::{Commit, FileMode, Object, ObjectType, Signature, Tag, Tree
 use puregit::odb::ObjectDatabase;
 use puregit::oid::{HashAlgo, ObjectId};
 use puregit::refs::Reference;
+use puregit::worktree_fs::{WorkDir, WorkEntry};
+use toctou::oscall::fs::FileType;
 
 // ---------------------------------------------------------------------------
 // Errors and exit codes
@@ -1780,6 +1782,30 @@ fn norm_pathspec(p: &str) -> String {
     }
 }
 
+/// Opens the work tree `work` for race-free access
+/// ([`puregit::worktree_fs::WorkDir`]): every repository path is then looked
+/// up beneath this handle with symbolic links refused at each component, so
+/// no command here can be led outside the work tree by a directory that is
+/// (or is swapped for) a link.
+fn open_work_dir(work: &Path) -> Result<WorkDir, Fail> {
+    Ok(WorkDir::open(work)?)
+}
+
+/// What the work tree holds at the normalized pathspec `spec` (see
+/// [`norm_pathspec`]), looked up through `wd` without following links — as
+/// git's own `lstat` does. The empty spec is the work-tree root, a directory.
+///
+/// `None` when nothing is there, when a leading directory is a symbolic link
+/// (git calls such a path "beyond a symbolic link": it is not in the work
+/// tree), or when the spec is not a plain relative path (`..`, `a//b`, ...),
+/// which can name nothing beneath the root.
+fn spec_kind(wd: &WorkDir, spec: &str) -> Option<FileType> {
+    if spec.is_empty() {
+        return Some(FileType::Directory);
+    }
+    wd.kind(spec.as_bytes()).ok().flatten()
+}
+
 /// Whether `path` is `spec` itself or lies under the directory `spec`.
 fn under(path: &[u8], spec: &str) -> bool {
     spec.is_empty()
@@ -1790,7 +1816,8 @@ fn under(path: &[u8], spec: &str) -> bool {
 /// `check-ignore <path>...` — prints each path that the repository's ignore
 /// rules (`core.excludesFile`, `info/exclude`, and every `.gitignore`) exclude,
 /// and exits 1 when none is. A path that is a directory on disk (or is written
-/// with a trailing `/`) is checked as a directory.
+/// with a trailing `/`) is checked as a directory; like git, a symbolic link
+/// to a directory is a link, not a directory, and is never followed.
 fn cmd_check_ignore(args: &[String]) -> CmdResult {
     const SYN: &str = "check-ignore [<options>] <pathname>...";
     let mut paths = Vec::new();
@@ -1805,12 +1832,12 @@ fn cmd_check_ignore(args: &[String]) -> CmdResult {
         return Err(Fail::Fatal("no path specified".into()));
     }
     let repo = open_here()?;
-    let work = work_tree(&repo, "check-ignore")?;
+    let wd = open_work_dir(&work_tree(&repo, "check-ignore")?)?;
     let ignore = repo.ignore()?;
     let mut any = false;
     for p in &paths {
         let spec = norm_pathspec(p);
-        let is_dir = p.ends_with('/') || work.join(&spec).is_dir();
+        let is_dir = p.ends_with('/') || spec_kind(&wd, &spec) == Some(FileType::Directory);
         if ignore.is_path_ignored(spec.as_bytes(), is_dir) {
             println!("{p}");
             any = true;
@@ -1843,7 +1870,7 @@ fn cmd_add(args: &[String]) -> CmdResult {
         specs.push(String::new());
     }
     let repo = open_here()?;
-    let work = work_tree(&repo, "add")?;
+    let wd = open_work_dir(&work_tree(&repo, "add")?)?;
     let st = puregit::status::status(&repo)?;
     let index = repo.index()?;
     // Candidate paths: changed tracked files plus untracked, unignored files.
@@ -1853,11 +1880,15 @@ fn cmd_add(args: &[String]) -> CmdResult {
     let mut todo: BTreeSet<Vec<u8>> = BTreeSet::new();
     for spec in &specs {
         let matched_index = index.entries.iter().any(|e| under(&e.path, spec));
-        let on_disk = spec.is_empty() || work.join(spec).exists();
+        // Looked up without following links (as git's `lstat`): a spec
+        // naming a file or link is staged as itself; one behind a symlinked
+        // directory names nothing in the work tree.
+        let kind = spec_kind(&wd, spec);
+        let on_disk = kind.is_some();
         if !matched_index && !on_disk {
             return Err(format!("pathspec '{spec}' did not match any files").into());
         }
-        if !spec.is_empty() && work.join(spec).is_file() {
+        if !spec.is_empty() && matches!(kind, Some(FileType::File | FileType::Symlink)) {
             todo.insert(spec.as_bytes().to_vec());
             continue;
         }
@@ -1906,11 +1937,17 @@ fn cmd_rm(args: &[String]) -> CmdResult {
         }
     }
     repo.write_index(&index)?;
-    if !cached && let Some(work) = repo.work_tree() {
+    // Delete the work-tree files (best effort, as before: the index is
+    // already written), pruning directories left empty. Through the
+    // race-free `WorkDir`, a path behind a symlinked directory is simply not
+    // there — the file the link leads to is never deleted.
+    if !cached
+        && let Some(work) = repo.work_tree()
+        && let Ok(wd) = open_work_dir(work)
+    {
         for s in &specs {
-            let full = work.join(s);
-            let _ = std::fs::remove_file(&full);
-            remove_empty_parents(work, &full);
+            let _ = wd.remove_file(s.as_bytes());
+            wd.remove_empty_parents(s.as_bytes());
         }
     }
     emit(out.as_bytes());
@@ -1918,7 +1955,7 @@ fn cmd_rm(args: &[String]) -> CmdResult {
 }
 
 /// Whether an index path is a safe, relative, `/`-separated path (no empty,
-/// `.`, `..` or `.git` components) that may be joined onto the work tree.
+/// `.`, `..` or `.git` components) that may be acted on in the work tree.
 fn safe_rel_path(p: &[u8]) -> bool {
     !p.is_empty()
         && p.split(|&b| b == b'/').all(|c| {
@@ -1929,17 +1966,6 @@ fn safe_rel_path(p: &[u8]) -> bool {
                 && !c.contains(&b'\\')
                 && !(cfg!(windows) && c.contains(&b':'))
         })
-}
-
-/// Removes now-empty directories between `path` and the work-tree root.
-fn remove_empty_parents(root: &Path, path: &Path) {
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir == root || !dir.starts_with(root) || std::fs::remove_dir(dir).is_err() {
-            break;
-        }
-        cur = dir.parent();
-    }
 }
 
 fn cmd_mv(args: &[String]) -> CmdResult {
@@ -1957,10 +1983,13 @@ fn cmd_mv(args: &[String]) -> CmdResult {
     }
     let (src, dst) = (&positional[0], &positional[1]);
     let repo = open_here()?;
-    let work = work_tree(&repo, "mv")?;
+    // Existence checks look paths up without following links (as git's
+    // `lstat`): `mv f link-to-dir` finds the link in the way rather than
+    // moving `f` through it into the directory it points at.
+    let wd = open_work_dir(&work_tree(&repo, "mv")?)?;
     let index = repo.index()?;
     if !index.entries.iter().any(|e| e.path == src.as_bytes()) {
-        let why = if work.join(src).exists() {
+        let why = if spec_kind(&wd, src).is_some() {
             "not under version control"
         } else {
             "bad source"
@@ -1968,17 +1997,17 @@ fn cmd_mv(args: &[String]) -> CmdResult {
         return Err(format!("{why}, source={src}, destination={dst}").into());
     }
     // `mv file dir/` moves into an existing directory.
-    let dst = if work.join(dst).is_dir() {
+    let dst = if spec_kind(&wd, dst) == Some(FileType::Directory) {
         let name = src.rsplit('/').next().unwrap_or(src);
         format!("{}/{name}", dst.trim_end_matches('/'))
     } else {
         dst.clone()
     };
-    if work.join(&dst).exists() {
+    if spec_kind(&wd, &dst).is_some() {
         return Err(format!("destination exists, source={src}, destination={dst}").into());
     }
     repo.mv(src, &dst)?;
-    remove_empty_parents(&work, &work.join(src));
+    wd.remove_empty_parents(src.as_bytes());
     Ok(())
 }
 
@@ -3079,15 +3108,18 @@ fn cmd_diff(args: &[String]) -> CmdResult {
             changes.push((p, o.map(side_of), n.map(side_of), None));
         }
     } else if revs.is_empty() {
-        let work = work_tree(&repo, "diff")?;
+        let wd = open_work_dir(&work_tree(&repo, "diff")?)?;
         let mut index = repo.index()?;
         index.entries.sort_by(|a, b| a.path.cmp(&b.path));
         for e in index.entries.iter().filter(|e| e.stage == 0) {
-            let path = String::from_utf8_lossy(&e.path).into_owned();
             let old: Side = (e.mode, e.id);
-            match std::fs::read(work.join(&path)) {
-                Err(_) => changes.push((e.path.clone(), Some(old), None, None)),
-                Ok(content) => {
+            // Read the way git stages it, race-free: a symbolic link yields
+            // its target text (never the file it points at), and a path that
+            // is missing, unreadable, not a file, or behind a symlinked
+            // directory counts as deleted.
+            match wd.read(&e.path).ok().flatten() {
+                None => changes.push((e.path.clone(), Some(old), None, None)),
+                Some(WorkEntry { content, .. }) => {
                     let id = puregit::hash::hash_object(repo.algo(), ObjectType::Blob, &content);
                     if id != e.id {
                         changes.push((
@@ -3448,12 +3480,16 @@ fn switch_head(
     let commit = read_commit(repo, commit_id)?;
     let new_map = puregit::walk::flatten_tree(repo.objects(), &commit.tree)?;
     let index = repo.index()?;
+    // Delete tracked files the target lacks, through the race-free
+    // `WorkDir`: a path behind a symlinked directory is not in the work tree,
+    // so nothing outside it is ever deleted.
+    let wd = open_work_dir(&work)?;
     for e in &index.entries {
-        if !new_map.contains_key(&e.path) && safe_rel_path(&e.path) {
-            let full = work.join(String::from_utf8_lossy(&e.path).as_ref());
-            if std::fs::remove_file(&full).is_ok() {
-                remove_empty_parents(&work, &full);
-            }
+        if !new_map.contains_key(&e.path)
+            && safe_rel_path(&e.path)
+            && wd.remove_file(&e.path).unwrap_or(false)
+        {
+            wd.remove_empty_parents(&e.path);
         }
     }
     puregit::worktree::checkout_tree(repo, &commit.tree, &work)?;
