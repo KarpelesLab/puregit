@@ -253,8 +253,8 @@ fn extension_blocks(mut data: &[u8]) -> Vec<([u8; 4], &[u8])> {
 /// [`crate::object::tree::is_safe_path_component`] — which already rejects empty
 /// components (so leading/trailing/doubled `/`), `.`/`..`, embedded NUL, and
 /// `.git` in every form. That subsumes the "absolute path" and "leading `/`"
-/// cases: a leading `/` produces an empty first component, and any absolute or
-/// drive-relative form contains a rejected component. Reused for D4.
+/// cases: a leading `/` produces an empty first component, and on Windows any
+/// absolute or drive-relative form contains a rejected component. Reused for D4.
 pub(crate) fn is_safe_index_path(path: &[u8]) -> bool {
     if path.is_empty() {
         return false;
@@ -567,6 +567,14 @@ mod tests {
         assert!(!is_safe_index_path(b"../x"));
         assert!(!is_safe_index_path(b".git/config"));
         assert!(!is_safe_index_path(b"a//b")); // empty component
+        // Every component is checked, not only the first or the last.
+        assert!(!is_safe_index_path(b"dir/.GiT/x"));
+        assert!(!is_safe_index_path(b"dir/git~1/x"));
+        assert!(!is_safe_index_path(b"a\\.git/x"));
+        assert!(!is_safe_index_path(b"x/..\\.git/y"));
+        assert!(!is_safe_index_path(b"dir/.g\xe2\x80\x8cit/x"));
+        assert!(!is_safe_index_path(b"dir/.git::$INDEX_ALLOCATION/x"));
+        assert_eq!(is_safe_index_path(b"dir/a\\b/c:d"), cfg!(unix));
     }
 
     fn sample() -> Index {

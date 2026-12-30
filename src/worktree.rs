@@ -491,12 +491,12 @@ mod tests {
         assert!(!is_safe_path_component(b"."));
         assert!(!is_safe_path_component(b".."));
         assert!(!is_safe_path_component(b"a/b"));
-        assert!(!is_safe_path_component(b"a\\b"));
+        assert_eq!(is_safe_path_component(b"a\\b"), cfg!(unix));
         assert!(!is_safe_path_component(b".git"));
         assert!(!is_safe_path_component(b".GIT"));
         assert!(!is_safe_path_component(b".git."));
         assert!(!is_safe_path_component(b".git "));
         assert!(!is_safe_path_component(b"git~1"));
-        assert!(!is_safe_path_component(b"C:"));
+        assert_eq!(is_safe_path_component(b"C:"), cfg!(unix));
     }
 }

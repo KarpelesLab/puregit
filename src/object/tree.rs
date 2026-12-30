@@ -183,50 +183,94 @@ impl Tree {
 /// input — a malicious tree, index, or ref can carry names crafted to escape
 /// the directory or clobber the git metadata directory.
 ///
-/// A name is rejected when it is empty, `.` or `..`, contains a path separator
-/// (`/` or `\`), a NUL byte, or a `:` (an absolute or drive-relative path
-/// always contains one of these), or names the `.git` directory in any of the
-/// forms git itself special-cases:
+/// A name is rejected when it is empty, `.` or `..`, contains a `/` or a NUL
+/// byte, or could reach the `.git` directory on some filesystem. As with git's
+/// default `core.protectNTFS`, that last part does not depend on the system
+/// this runs on, since a work tree may live on a foreign filesystem:
 ///
-/// - a plain `.git` (case-insensitively, since checkouts target
-///   case-insensitive filesystems too),
-/// - `.git` with trailing dots or spaces (`.git.`, `.git `), which some
-///   filesystems silently strip so the result still lands on `.git`, and
-/// - the DOS 8.3 short name `GIT~1` that resolves to `.git` on Windows.
+/// - a plain `.git`, in any case (`.GIT`);
+/// - the forms NTFS and FAT take for `.git`: with trailing dots or spaces
+///   (`.git. .`), its short name `GIT~1` (again with trailing dots or spaces),
+///   and either of these followed by `:` and the name of an alternate data
+///   stream (`.git::$INDEX_ALLOCATION`);
+/// - any of the above as a part of a name containing `\`, which separates
+///   directories on Windows (`a\.git\config`);
+/// - the forms HFS+ takes for `.git`: with invisible code points it ignores in
+///   between (`.g<U+200C>it`). git looks for these only on macOS by default;
+///   here they are refused everywhere, nobody having an honest use for one.
+///
+/// Apart from that, `\` and `:` are ordinary filename characters on Unix, so
+/// `a\b` and `a:b` are accepted there, as they are by git. Everywhere else a
+/// name containing either is rejected: `\` separates directories on Windows,
+/// and `:` introduces a drive or an alternate data stream.
 ///
 /// This is the shared guard behind checkout (D1/D2), the [`Tree::parse`]
 /// invariant, and index-path validation (D4, see [`crate::index`]).
 pub fn is_safe_path_component(name: &[u8]) -> bool {
+    is_safe_component_on(name, cfg!(unix))
+}
+
+/// [`is_safe_path_component`] for a system where `\` and `:` are (`unix`) or
+/// are not ordinary filename characters.
+fn is_safe_component_on(name: &[u8], unix: bool) -> bool {
     if name.is_empty() || name == b"." || name == b".." {
         return false;
     }
-    // No embedded separators, NUL, or NT drive / alternate-data-stream markers.
-    if name
-        .iter()
-        .any(|&b| b == b'/' || b == b'\\' || b == 0 || b == b':')
-    {
+    if name.iter().any(|&b| b == b'/' || b == 0) {
         return false;
     }
-    !is_dot_git_component(name)
-}
-
-/// Whether `name` resolves to the `.git` metadata directory under the naming
-/// quirks git guards against (trailing dot/space stripping, the `GIT~1` 8.3
-/// short name), compared case-insensitively for ASCII.
-fn is_dot_git_component(name: &[u8]) -> bool {
-    // Strip the trailing dots and spaces that Windows filesystems drop, so
-    // `.git.`, `.git `, `.git. .` all normalize to `.git`.
-    let mut end = name.len();
-    while end > 0 && (name[end - 1] == b'.' || name[end - 1] == b' ') {
-        end -= 1;
+    if !unix && name.iter().any(|&b| b == b'\\' || b == b':') {
+        return false;
     }
-    let trimmed = &name[..end];
-    ascii_eq_ignore_case(trimmed, b".git") || ascii_eq_ignore_case(name, b"git~1")
+    !is_ntfs_dot_git(name) && !is_hfs_dot_git(name)
 }
 
-/// ASCII-case-insensitive byte-slice equality.
-fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+/// Whether NTFS or FAT could take `name`, or a part of it after a `\`, for the
+/// `.git` directory: `.git` or its short name `git~1` in any case, trailing
+/// dots and spaces being dropped, and anything after a `:` naming a stream of
+/// that directory.
+///
+/// A name with a single leading backslash (`\.git`) passes, as it does in git:
+/// it is only a name where a backslash is an ordinary character, and refused
+/// along with every other backslash where it is not.
+fn is_ntfs_dot_git(name: &[u8]) -> bool {
+    let mut parts = name.split(|&b| b == b'\\').enumerate();
+    parts.any(|(i, part)| {
+        if i == 1 && name[0] == b'\\' {
+            return false;
+        }
+        let rest = [&b".git"[..], b"git~1"].into_iter().find_map(|git| {
+            let (head, rest) = part.split_at_checked(git.len())?;
+            head.eq_ignore_ascii_case(git).then_some(rest)
+        });
+        rest.is_some_and(|rest| {
+            let end = rest.iter().find(|&&b| b != b'.' && b != b' ');
+            matches!(end, None | Some(b':'))
+        })
+    })
+}
+
+/// Whether HFS+ could take `name` for `.git`: it ignores some invisible code
+/// points when comparing names (joiners, direction marks and overrides, the
+/// byte order mark). Like git, this reads a name up to the first byte that is
+/// not valid UTF-8, where such a filesystem cannot store the rest.
+fn is_hfs_dot_git(name: &[u8]) -> bool {
+    let text = match core::str::from_utf8(name) {
+        Ok(text) => text,
+        Err(e) => core::str::from_utf8(&name[..e.valid_up_to()]).unwrap_or_default(),
+    };
+    text.chars()
+        // Not characters either, which `from_utf8` does not mind.
+        .take_while(|c| !matches!(c, '\u{fffe}' | '\u{ffff}'))
+        .filter(|c| {
+            !matches!(c,
+                '\u{200c}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{206a}'..='\u{206f}'
+                | '\u{feff}')
+        })
+        .map(|c| c.to_ascii_lowercase())
+        .eq(".git".chars())
 }
 
 /// Compares two entries' names using git's tree-sort rule: a subtree sorts as
@@ -306,5 +350,123 @@ mod tests {
             names,
             alloc::vec![&b"foo"[..], &b"foo.txt"[..], &b"foo"[..]]
         );
+    }
+
+    /// Names that could reach `.git` on some filesystem: refused everywhere.
+    #[test]
+    fn dot_git_look_alikes_are_refused_on_every_system() {
+        let names: &[&[u8]] = &[
+            // Plain, in any case.
+            b".git",
+            b".GIT",
+            b".GiT",
+            // Trailing dots and spaces, which NTFS drops.
+            b".git.",
+            b".git ",
+            b".git. .",
+            b".git...  ..",
+            // The short name.
+            b"git~1",
+            b"GIT~1",
+            b"git~1.",
+            b"git~1 ",
+            b"git~1 .",
+            // Alternate data streams.
+            b".git:",
+            b".git:x",
+            b".git::$INDEX_ALLOCATION",
+            b".GIT::$index_allocation",
+            b".git :x",
+            b".git.:x",
+            b"git~1:x",
+            b"git~1::$INDEX_ALLOCATION",
+            // Behind or before a backslash.
+            b".git\\",
+            b".git\\config",
+            b".git \\config",
+            b"git~1\\config",
+            b"a\\.git",
+            b"a\\.git\\config",
+            b"a\\.git ",
+            b"a\\.GIT:x",
+            b"a\\git~1",
+            b"a\\git~1\\x",
+            b"a\\\\.git",
+            b"\\\\.git",
+            b"\\a\\.git",
+            b"..\\.git\\config",
+            b".\\.git",
+            // Code points HFS+ ignores.
+            b".g\xe2\x80\x8cit",
+            b".G\xe2\x80\x8dIT",
+            b"\xe2\x80\x8e.git",
+            b".git\xe2\x80\x8f",
+            b".g\xe2\x80\xaait",
+            b".g\xe2\x80\xaeit",
+            b".g\xe2\x81\xaait",
+            b".g\xe2\x81\xafit",
+            b"\xef\xbb\xbf.g\xe2\x80\x8ci\xe2\x80\x8ct",
+            b".git\xff",
+            b".git\xe2\x80\x8c\xffx",
+        ];
+        for name in names {
+            for unix in [true, false] {
+                let shown = alloc::string::String::from_utf8_lossy(name);
+                assert!(!is_safe_component_on(name, unix), "{shown:?}, unix: {unix}");
+            }
+        }
+        for name in [&b""[..], b".", b"..", b"a/b", b"/", b"a\0b"] {
+            assert!(!is_safe_component_on(name, true), "{name:?}");
+            assert!(!is_safe_component_on(name, false), "{name:?}");
+        }
+    }
+
+    /// `\` and `:` are ordinary characters on Unix only.
+    #[test]
+    fn backslash_and_colon_are_unix_names() {
+        for name in [
+            &b"a\\b"[..],
+            b"a:b",
+            b"C:",
+            b"C:x",
+            b":",
+            b"\\",
+            b"..\\a",
+            b"a\\..\\b",
+            b"\\.git",
+            b"a:.git",
+            b"x\\ .git",
+        ] {
+            let shown = alloc::string::String::from_utf8_lossy(name);
+            assert!(is_safe_component_on(name, true), "{shown:?}");
+            assert!(!is_safe_component_on(name, false), "{shown:?}");
+        }
+        assert_eq!(is_safe_path_component(b"a\\b"), cfg!(unix));
+    }
+
+    /// Names that merely resemble `.git` are fine.
+    #[test]
+    fn other_dotted_names_are_accepted() {
+        for name in [
+            &b".gitx"[..],
+            b".gitignore",
+            b".gi",
+            b"git",
+            b"git~2",
+            b"git~11",
+            b".git~1",
+            b".git..x",
+            b".git x",
+            b"...",
+            b"a ",
+            b".g\xe2\x80\x8bit",
+            b".g\xe2\x80\x90it",
+            b".g\xffit",
+            b"\xff",
+        ] {
+            let shown = alloc::string::String::from_utf8_lossy(name);
+            assert!(is_safe_component_on(name, true), "{shown:?}");
+            assert!(is_safe_component_on(name, false), "{shown:?}");
+        }
     }
 }
