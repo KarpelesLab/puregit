@@ -266,7 +266,10 @@ pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusR
     let unstaged = with_renames(c.unstaged, options.renames.as_ref(), |side, f| match side {
         Side::Deleted => repo.objects().read_typed(&f.id, ObjectType::Blob),
         // Gone since it was compared: nothing to be similar to.
-        Side::Added => Ok(wd.read(f.path)?.map(|e| e.content).unwrap_or_default()),
+        Side::Added => match wd.read(f.path)? {
+            Some(entry) => c.cleaner.cleaned(f.path, entry),
+            None => Ok(Vec::new()),
+        },
     })?;
     Ok(StatusReport {
         staged,
@@ -400,9 +403,11 @@ fn list_untracked(
 }
 
 /// The raw three-way comparison both [`status`] and [`status_with`] report.
-struct Comparison {
+struct Comparison<'r> {
     /// The work tree, held open.
     work: crate::worktree_fs::WorkDir,
+    /// Turns what is in the work tree into what staging it would record.
+    cleaner: crate::checkout::WorkCompare<'r>,
     /// Index versus `HEAD`, sorted by path.
     staged: Vec<RawChange>,
     /// Work tree versus index, sorted by path.
@@ -417,7 +422,7 @@ struct Comparison {
 
 /// Compares `HEAD`, the index and the work tree of `repo`; `walk` says whether
 /// to look for files that are not in the index.
-fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
+fn compare(repo: &Repository, walk: bool) -> Result<Comparison<'_>> {
     let work = repo
         .work_tree()
         .ok_or_else(|| Error::Io("status: bare repository has no work tree".into()))?
@@ -556,8 +561,15 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
             continue;
         };
         if is_intent_to_add(e) {
-            let id = hash_object(repo.algo(), ObjectType::Blob, &entry.content);
-            change(ChangeKind::Added, None, Some((entry.mode, id)));
+            // By the content staging it would store, or a moved Git LFS file
+            // would never pair up with the pointer it was committed as.
+            let mode = entry.mode;
+            let id = hash_object(
+                repo.algo(),
+                ObjectType::Blob,
+                &compare.cleaned(path, entry)?,
+            );
+            change(ChangeKind::Added, None, Some((mode, id)));
         } else if !compare.matches(path, &entry, index_mode, &e.id)? {
             // Without symbolic links, a link is checked out as a plain file:
             // that is not a change of type.
@@ -575,6 +587,7 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
     staged.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Comparison {
         work: wd,
+        cleaner: compare,
         staged,
         unstaged,
         unmerged,
