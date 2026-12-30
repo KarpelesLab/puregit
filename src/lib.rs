@@ -62,6 +62,7 @@
 //! - [`pack`]     — packfile parsing/writing and delta resolution.
 //! - [`refs`]     — reference names, the ref store, packed-refs, symrefs.
 //! - [`index`]    — the staging index (`.git/index`).
+//! - [`rename`]   — rename detection between deleted and added paths.
 //! - [`config`]   — the git config (`.git/config`) parser.
 //! - [`protocol`] — pkt-line framing, capabilities, and the sans-IO
 //!   fetch/push negotiation state machines.
@@ -102,6 +103,7 @@ pub mod pack;
 pub mod protocol;
 pub mod refs;
 pub mod remote;
+pub mod rename;
 pub mod tree_builder;
 pub mod vfs;
 pub mod walk;
