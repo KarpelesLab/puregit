@@ -3,13 +3,15 @@
 //! [`Attributes`] only knows bytes; this std-only module decides which files
 //! feed it, in `gitattributes(5)`'s order of precedence, lowest first:
 //!
-//! 1. the per-user file: `core.attributesFile`, by default
+//! 1. the system-wide file, `/etc/gitattributes` (git fixes its location when
+//!    it is built; see [`crate::config`]'s `layered` for Windows), unless
+//!    `$GIT_ATTR_NOSYSTEM` is true;
+//! 2. the per-user file: `core.attributesFile`, by default
 //!    `$XDG_CONFIG_HOME/git/attributes`;
-//! 2. the `.gitattributes` of each directory, from the root down;
-//! 3. `$GIT_DIR/info/attributes`.
+//! 3. the `.gitattributes` of each directory, from the root down;
+//! 4. `$GIT_DIR/info/attributes`.
 //!
-//! (Git also reads a system-wide file whose location is fixed when git is
-//! built; there is no equivalent here.)
+//! `core.ignoreCase` decides whether their patterns disregard case.
 //!
 //! A `.gitattributes` can come from two places. Normally the work tree's file
 //! is used, and the index's copy only if the work tree has none. A checkout
@@ -24,6 +26,7 @@ use alloc::vec::Vec;
 use toctou::oscall::fs::FileType;
 
 use super::attributes::Attributes;
+use crate::config::layered::{self, Places};
 use crate::error::{Error, Result};
 use crate::object::Object;
 use crate::object::tree::FileMode;
@@ -74,7 +77,7 @@ pub(crate) fn for_paths<'a>(
             add_from_index(repo, &mut files, |dir| missing.contains(dir))?;
         }
     }
-    Ok(assemble(repo, files))
+    assemble(repo, &Places::current(), files)
 }
 
 /// The rules for any path of the repository, from the work tree with the index
@@ -89,7 +92,7 @@ pub(crate) fn for_repository(repo: &Repository) -> Result<Attributes> {
         let found: BTreeSet<Vec<u8>> = files.keys().cloned().collect();
         add_from_index(repo, &mut files, |dir| !found.contains(dir))?;
     }
-    Ok(assemble(repo, files))
+    assemble(repo, &Places::current(), files)
 }
 
 /// The rules that decide how the files of `tree` are written when it is checked
@@ -125,16 +128,22 @@ pub(crate) fn for_checkout(
             files.insert(dir, data);
         }
     }
-    Ok(assemble(repo, files))
+    assemble(repo, &Places::current(), files)
 }
 
 /// Puts the sources together in order of precedence.
-fn assemble(repo: &Repository, files: Files) -> Attributes {
+pub(crate) fn assemble(repo: &Repository, places: &Places, files: Files) -> Result<Attributes> {
+    let config = places.config(repo)?;
     let mut attrs = Attributes::default();
+    attrs.set_case(layered::case(repo, &config));
+    if let Some(path) = places.system_attributes()
+        && let Ok(data) = std::fs::read(path)
+    {
+        attrs.add_bytes(&data);
+    }
     // A relative `core.attributesFile` is taken from the work-tree root.
     let anchor = repo.work_tree().unwrap_or(repo.git_dir());
-    if let Some(path) =
-        crate::status::user_config_file(repo, anchor, "attributesfile", "attributes")
+    if let Some(path) = places.user_file(&config, anchor, "attributesfile", "attributes")
         && let Ok(data) = std::fs::read(path)
     {
         attrs.add_bytes(&data);
@@ -145,7 +154,7 @@ fn assemble(repo: &Repository, files: Files) -> Attributes {
     if let Ok(data) = std::fs::read(repo.git_dir().join("info").join("attributes")) {
         attrs.add_bytes(&data);
     }
-    attrs
+    Ok(attrs)
 }
 
 /// Reads `dir`'s `.gitattributes` in the work tree. `None` means missing (a

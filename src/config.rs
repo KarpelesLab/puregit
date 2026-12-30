@@ -19,12 +19,18 @@
 //! escape, comment and line-continuation rules on read, and are quoted and
 //! escaped on write exactly as far as git needs to read them back unchanged
 //! (`git config` / libgit2 agree on every value either side writes).
+//!
+//! A [`Config`] is usually one file. `Repository::effective_config` (feature
+//! `std`) chains the system's, the user's and the repository's into one.
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
+
+#[cfg(feature = "std")]
+pub(crate) mod layered;
 
 /// A fully-qualified config key: `section`, optional `subsection`, and `name`.
 /// Canonicalized for lookups (section/name lowercased; subsection verbatim).

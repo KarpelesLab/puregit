@@ -1146,6 +1146,11 @@ fn init_bare(dir: &Path, algo: HashAlgo) -> CmdResult {
         cfg.set("extensions", None, "objectformat", "sha256");
     }
     std::fs::write(dir.join("config"), cfg.serialize())?;
+    // A file system that disregards case finds it under this name too.
+    if dir.join("CoNfIg").exists() {
+        cfg.set("core", None, "ignorecase", "true");
+        std::fs::write(dir.join("config"), cfg.serialize())?;
+    }
     std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n")?;
     Ok(())
 }
@@ -3961,41 +3966,19 @@ struct StatusView {
     commit: bool,
 }
 
-/// The configuration `status` reads: the user's files (`$GIT_CONFIG_GLOBAL`,
-/// or else the XDG file and `~/.gitconfig`), then the repository's, which wins.
-/// A file that is missing or does not parse is skipped.
-struct StatusConfig(Vec<puregit::config::Config>);
+/// The configuration `status` reads: the system's, the user's and the
+/// repository's, which wins.
+struct StatusConfig(puregit::config::Config);
 
 impl StatusConfig {
     fn load(repo: &Repository) -> StatusConfig {
-        let env = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-        let files = match std::env::var_os("GIT_CONFIG_GLOBAL") {
-            Some(file) => vec![Some(PathBuf::from(file))],
-            None => {
-                let home = env("HOME")
-                    .or_else(|| env("USERPROFILE"))
-                    .map(PathBuf::from);
-                let xdg = env("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| home.as_ref().map(|h| h.join(".config")));
-                vec![
-                    xdg.map(|x| x.join("git").join("config")),
-                    home.map(|h| h.join(".gitconfig")),
-                ]
-            }
-        };
-        let mut configs: Vec<_> = files
-            .into_iter()
-            .flatten()
-            .filter_map(|f| std::fs::read_to_string(f).ok())
-            .filter_map(|text| puregit::config::Config::parse(&text).ok())
-            .collect();
-        configs.extend(repo.config().ok());
-        StatusConfig(configs)
+        // What makes this fail makes the comparison itself fail, with a
+        // message: there is no need to report it here.
+        StatusConfig(repo.effective_config().unwrap_or_default())
     }
 
     fn get(&self, section: &str, sub: Option<&str>, name: &str) -> Option<&str> {
-        self.0.iter().rev().find_map(|c| c.get(section, sub, name))
+        self.0.get(section, sub, name)
     }
 
     /// A boolean setting; like git, a value that is not one is an error.
@@ -5600,6 +5583,7 @@ fn split_key(key: &str) -> Result<(String, Option<String>, String), Fail> {
 fn cmd_config(args: &[String]) -> CmdResult {
     const SYN: &str = "config [<options>] <name> [<value>]";
     let mut action = "auto";
+    let mut local = false;
     let mut positional = Vec::new();
     for a in args {
         match a.as_str() {
@@ -5607,7 +5591,7 @@ fn cmd_config(args: &[String]) -> CmdResult {
             "--get-all" => action = "get-all",
             "--unset" => action = "unset",
             "--add" => action = "add",
-            "--local" => {}
+            "--local" => local = true,
             s if s.starts_with('-') => return Err(unknown_option("config", s, SYN)),
             s => positional.push(s.to_string()),
         }
@@ -5623,6 +5607,11 @@ fn cmd_config(args: &[String]) -> CmdResult {
     };
     match action {
         "get" | "get-all" => {
+            // Reading takes the user's and the system's files into account;
+            // writing is always about the repository's.
+            if !local {
+                cfg = repo.effective_config()?;
+            }
             let values = cfg.get_all(&section, sub.as_deref(), &name);
             if values.is_empty() {
                 return Err(Fail::Code(1, String::new()));
@@ -5967,7 +5956,7 @@ fn cmd_lfs_pull(repo: &Repository) -> CmdResult {
     use puregit::lfs::transfer::LfsClient;
 
     let url = repo
-        .config()?
+        .effective_config()?
         .get("remote", Some("origin"), "url")
         .map(String::from)
         .ok_or("lfs pull: no remote.origin.url configured")?;

@@ -28,6 +28,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use std::path::Path;
 
+use crate::config::layered::{self, Places};
 use crate::error::{Error, Result};
 use crate::hash::hash_object;
 use crate::object::tree::FileMode;
@@ -513,7 +514,7 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
     let wd = crate::worktree_fs::WorkDir::open(&work)?;
     let mut found = Found::default();
     if walk {
-        let mut ignore = base_ignore(repo, &work, ExcludesFile::Default);
+        let mut ignore = base_ignore(repo, &work, ExcludesFile::Default)?;
         walk_worktree(&wd, &mut ignore, &mut Some(&mut found))?;
     }
     // Unstaged: index vs working tree. (Tracked paths are compared straight
@@ -616,10 +617,10 @@ fn worktree_blob(
 /// Where to take the `core.excludesFile` (global, per-user ignore file) from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExcludesFile<'a> {
-    /// Resolve it as git does: `core.excludesFile` from the repository config,
-    /// else from the global config (`$XDG_CONFIG_HOME/git/config`, then
-    /// `~/.gitconfig`), else the default `$XDG_CONFIG_HOME/git/ignore`
-    /// (`~/.config/git/ignore`). A leading `~/` is expanded.
+    /// Resolve it as git does: `core.excludesFile` from the configuration (see
+    /// [`Repository::effective_config`]), else the default
+    /// `$XDG_CONFIG_HOME/git/ignore` (`~/.config/git/ignore`). A leading `~/`
+    /// is expanded.
     Default,
     /// Read this file instead (missing is fine).
     Path(&'a Path),
@@ -632,7 +633,8 @@ pub enum ExcludesFile<'a> {
 /// `core.excludesFile` (see [`ExcludesFile::Default`]), `.git/info/exclude`,
 /// the root `.gitignore`, then every nested `.gitignore` in the work tree. Like
 /// git, the `.gitignore` of an ignored directory is never read. Missing files
-/// are skipped. A bare repository yields only the first two sources.
+/// are skipped. A bare repository yields only the first two sources. Matching
+/// disregards case if `core.ignoreCase` is set.
 ///
 /// The result answers [`Ignore::is_ignored`](crate::ignore::Ignore::is_ignored)
 /// / [`is_ignored_dir`](crate::ignore::Ignore::is_ignored_dir) for any path.
@@ -646,9 +648,9 @@ pub fn load_ignore_with(
     excludes: ExcludesFile<'_>,
 ) -> Result<crate::ignore::Ignore> {
     let Some(work) = repo.work_tree().map(Path::to_path_buf) else {
-        return Ok(base_ignore(repo, repo.git_dir(), excludes));
+        return base_ignore(repo, repo.git_dir(), excludes);
     };
-    let mut ignore = base_ignore(repo, &work, excludes);
+    let mut ignore = base_ignore(repo, &work, excludes)?;
     let wd = crate::worktree_fs::WorkDir::open(&work)?;
     walk_worktree(&wd, &mut ignore, &mut None)?;
     Ok(ignore)
@@ -660,10 +662,13 @@ fn base_ignore(
     repo: &Repository,
     work: &Path,
     excludes: ExcludesFile<'_>,
-) -> crate::ignore::Ignore {
+) -> Result<crate::ignore::Ignore> {
+    let places = Places::current();
+    let config = places.config(repo)?;
     let mut ignore = crate::ignore::Ignore::new();
+    ignore.set_case(layered::case(repo, &config));
     let path = match excludes {
-        ExcludesFile::Default => user_config_file(repo, work, "excludesfile", "ignore"),
+        ExcludesFile::Default => places.user_file(&config, work, "excludesfile", "ignore"),
         ExcludesFile::Path(p) => Some(p.to_path_buf()),
         ExcludesFile::None => None,
     };
@@ -675,61 +680,7 @@ fn base_ignore(
     if let Ok(bytes) = std::fs::read(repo.git_dir().join("info").join("exclude")) {
         ignore.add_bytes(&bytes);
     }
-    ignore
-}
-
-/// Resolves a per-user file named by the `core.<key>` setting the way git does
-/// (see [`ExcludesFile::Default`]), defaulting to `default_name` in git's
-/// directory under `$XDG_CONFIG_HOME`. Serves `core.excludesFile` (`ignore`)
-/// and `core.attributesFile` (`attributes`).
-pub(crate) fn user_config_file(
-    repo: &Repository,
-    work: &Path,
-    key: &str,
-    default_name: &str,
-) -> Option<std::path::PathBuf> {
-    let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
-    let xdg = env_path("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
-
-    // Repository config wins over the global files; among the global files
-    // `~/.gitconfig` is read after the XDG one, so it wins over it.
-    let mut configured = repo
-        .config()
-        .ok()
-        .and_then(|c| c.get("core", None, key).map(str::to_string));
-    if configured.is_none() {
-        let globals = [
-            xdg.as_ref().map(|x| x.join("git").join("config")),
-            home.as_ref().map(|h| h.join(".gitconfig")),
-        ];
-        for file in globals.into_iter().flatten() {
-            if let Ok(text) = std::fs::read_to_string(&file)
-                && let Ok(cfg) = crate::config::Config::parse(&text)
-                && let Some(v) = cfg.get("core", None, key)
-            {
-                configured = Some(v.to_string());
-            }
-        }
-    }
-
-    match configured {
-        Some(v) if v.is_empty() => None,
-        Some(v) => {
-            if let Some(rest) = v.strip_prefix("~/") {
-                Some(home?.join(rest))
-            } else {
-                Some(work.join(v)) // absolute paths replace `work` in `join`
-            }
-        }
-        None => Some(xdg?.join("git").join(default_name)),
-    }
-}
-
-/// An environment variable as a path, treating unset and empty alike.
-fn env_path(name: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
+    Ok(ignore)
 }
 
 /// Walks the working tree held open by `work`, skipping `.git`.

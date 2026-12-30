@@ -96,6 +96,12 @@ impl Repository {
             config.set("extensions", None, "objectformat", "sha256");
         }
         fs.write("config", config.serialize().as_bytes())?;
+        // Also like `git init`: does the file system find that file under
+        // another spelling? Usual on macOS and Windows.
+        if crate::config::layered::folds_case(&git_dir) {
+            config.set("core", None, "ignorecase", "true");
+            fs.write("config", config.serialize().as_bytes())?;
+        }
         fs.write("HEAD", b"ref: refs/heads/main\n")?;
 
         Self::assemble(git_dir, Some(work_tree), algo)
@@ -253,7 +259,9 @@ impl Repository {
         self.refs.lookup("HEAD")
     }
 
-    /// Loads the repository configuration (`.git/config`).
+    /// Loads the repository configuration (`.git/config`), and that alone: it
+    /// can be changed and written back. For the value of a setting, the user's
+    /// configuration counts too: see [`effective_config`](Self::effective_config).
     pub fn config(&self) -> Result<Config> {
         let fs = StdFs::new(&self.git_dir);
         match fs.read("config") {
@@ -263,6 +271,20 @@ impl Repository {
             ),
             Err(_) => Ok(Config::new()),
         }
+    }
+
+    /// Loads the configuration that applies to this repository: the system's,
+    /// the user's and the repository's files chained in this order, so that
+    /// [`Config::get`] returns the setting that wins. Never pass the result to
+    /// [`write_config`](Self::write_config).
+    ///
+    /// `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL` are
+    /// honoured, as are `include.path` and `includeIf` with `gitdir:`,
+    /// `gitdir/i:` or `onbranch:`. Settings from git's `-c` option or from
+    /// `GIT_CONFIG_COUNT` are not. A user or system file that does not parse is
+    /// skipped; files including each other in circles are an error.
+    pub fn effective_config(&self) -> Result<Config> {
+        crate::config::layered::Places::current().config(self)
     }
 
     /// Writes the repository configuration back to `.git/config`.

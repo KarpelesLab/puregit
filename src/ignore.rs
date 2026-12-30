@@ -252,6 +252,20 @@ fn is_double_star(tok: &[u8]) -> bool {
     tok.len() >= 2 && tok.iter().all(|&b| b == b'*')
 }
 
+/// Matches a whole path against a glob, always anchored: `*` stays within a
+/// component and `**` spans them. This is the matching of config conditions
+/// (`includeIf`), where the pattern's leading `/` means nothing.
+#[cfg(feature = "std")]
+pub(crate) fn glob_path(pattern: &[u8], path: &[u8], fold: bool) -> bool {
+    let pattern = PathPattern {
+        dir_only: false,
+        anchored: true,
+        base: Vec::new(),
+        toks: split_tokens(pattern.strip_prefix(b"/").unwrap_or(pattern)),
+    };
+    pattern.match_anchored(&components(path).collect::<Vec<_>>(), fold)
+}
+
 impl PathPattern {
     /// Compiles one pattern (already stripped of comments, surrounding blanks
     /// and any `!`) found in the file of directory `base`. `None` if nothing
