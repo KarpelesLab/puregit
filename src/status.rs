@@ -10,7 +10,8 @@
 //! filtered through the repository's ignore rules (`core.excludesFile`,
 //! `.git/info/exclude`, and every `.gitignore` in the work tree, nested ones
 //! included; see [`crate::ignore`] and [`load_ignore`]). Excluded directories
-//! are not descended into.
+//! are not descended into. A file under Git LFS counts as modified when the
+//! pointer for its content is not the one in the index.
 //!
 //! Two functions report that comparison:
 //!
@@ -264,7 +265,10 @@ pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusR
     let unstaged = with_renames(c.unstaged, options.renames.as_ref(), |side, f| match side {
         Side::Deleted => repo.objects().read_typed(&f.id, ObjectType::Blob),
         // Gone since it was compared: nothing to be similar to.
-        Side::Added => Ok(wd.read(f.path)?.map(|e| e.content).unwrap_or_default()),
+        Side::Added => Ok(wd
+            .read(f.path)?
+            .map(|e| cleaned_content(&c.attributes, f.path, e))
+            .unwrap_or_default()),
     })?;
     Ok(StatusReport {
         staged,
@@ -410,6 +414,8 @@ struct Comparison {
     tracked: BTreeSet<Vec<u8>>,
     /// What the work-tree walk found (nothing if it was not asked for).
     found: Found,
+    /// The attributes of the paths in the index, for [`cleaned_content`].
+    attributes: crate::lfs::attributes::Attributes,
 }
 
 /// Compares `HEAD`, the index and the work tree of `repo`; `walk` says whether
@@ -522,6 +528,8 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
 
     // Unstaged: index vs working tree. (Tracked paths are compared straight
     // from the index, so an ignore rule never hides a change to them.)
+    let attributes =
+        crate::lfs::attribute_files::for_paths(repo, index_map.keys().map(|p| &p[..]))?;
     let mut unstaged = Vec::new();
     for (path, e) in &index_map {
         // Defense in depth (D4): `Index::parse` rejects unsafe paths, but
@@ -557,12 +565,14 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
             change(ChangeKind::Deleted, Some(old), None);
             continue;
         };
-        let wt_id = hash_object(repo.algo(), ObjectType::Blob, &entry.content);
-        let new = Some((entry.mode, wt_id));
+        let wt_mode = entry.mode;
+        let content = cleaned_content(&attributes, path, entry);
+        let wt_id = hash_object(repo.algo(), ObjectType::Blob, &content);
+        let new = Some((wt_mode, wt_id));
         if is_intent_to_add(e) {
             change(ChangeKind::Added, None, new);
-        } else if !modes_agree(index_mode, entry.mode, filemode) {
-            let kind = if same_type(index_mode, entry.mode) {
+        } else if !modes_agree(index_mode, wt_mode, filemode) {
+            let kind = if same_type(index_mode, wt_mode) {
                 ChangeKind::Modified
             } else {
                 ChangeKind::TypeChanged
@@ -581,7 +591,35 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
         unmerged,
         tracked,
         found,
+        attributes,
     })
+}
+
+/// The blob content that staging the work-tree `entry` at `path` would record,
+/// which is what the index has to be compared with: for a regular file under
+/// `filter=lfs` in `attributes`, the pointer that stands in for it; for
+/// anything else, the content itself.
+///
+/// Unlike [`Repository::lfs_clean`] this stores nothing: looking at a file must
+/// not copy it into the LFS store. As with `git lfs clean`, a file that is a
+/// pointer already (its object was never fetched) and an empty file stand for
+/// themselves.
+pub(crate) fn cleaned_content(
+    attributes: &crate::lfs::attributes::Attributes,
+    path: &[u8],
+    entry: crate::worktree_fs::WorkEntry,
+) -> Vec<u8> {
+    use crate::lfs::Pointer;
+
+    let content = entry.content;
+    if entry.mode == FileMode::Symlink
+        || content.is_empty()
+        || !attributes.is_lfs(path)
+        || (Pointer::is_pointer(&content) && Pointer::parse(&content).is_ok())
+    {
+        return content;
+    }
+    Pointer::for_content(&content).serialize()
 }
 
 /// Whether two modes are the same type of entry; the executable bit is not a
@@ -1011,6 +1049,42 @@ mod tests {
             alloc::vec![(b"later.txt".to_vec(), Change::Added)]
         );
         assert!(st.untracked.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The index of an LFS file holds a pointer, the work tree its content:
+    /// they are compared after the clean filter, and without storing anything.
+    #[test]
+    fn lfs_files_are_compared_cleaned() {
+        let dir = std::env::temp_dir().join(alloc::format!("puregit-status-lfs-{}", core::line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        std::fs::write(dir.join(".gitattributes"), b"*.bin filter=lfs\n").unwrap();
+        std::fs::write(dir.join("big.bin"), b"content\n").unwrap();
+        std::fs::write(dir.join("small.txt"), b"text\n").unwrap();
+        for f in [".gitattributes", "big.bin", "small.txt"] {
+            repo.add_path(f).unwrap();
+        }
+        repo.commit(b"c\n", sig(), sig()).unwrap();
+        let pointer = crate::lfs::Pointer::for_content(b"content\n");
+        let blob = hash_object(repo.algo(), ObjectType::Blob, &pointer.serialize());
+        assert_eq!(repo.index().unwrap().get(b"big.bin").unwrap().id, blob);
+
+        // Expanded and unmodified: clean.
+        assert!(status(&repo).unwrap().is_clean());
+        // Edited: modified, and the new content is not stored.
+        std::fs::write(dir.join("big.bin"), b"edited\n").unwrap();
+        assert_eq!(
+            status(&repo).unwrap().unstaged,
+            alloc::vec![(b"big.bin".to_vec(), Change::Modified)]
+        );
+        let edited = crate::lfs::Pointer::for_content(b"edited\n");
+        assert!(!repo.lfs_store().contains(&edited.oid));
+        // The unexpanded pointer (object not fetched): clean as well.
+        std::fs::write(dir.join("big.bin"), pointer.serialize()).unwrap();
+        assert!(status(&repo).unwrap().is_clean());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
