@@ -600,7 +600,6 @@ fn status_porcelain_unicode_untracked() {
 }
 
 #[test]
-#[ignore = "puregit's long-form `status` output is not git's"]
 fn status_long_format() {
     let ctx = ctx!("status-long");
     let (g, p) = ctx.pair("stl");

@@ -237,7 +237,6 @@ fn rm_and_mv() {
 }
 
 #[test]
-#[ignore = "puregit status has no rename detection (git reports `R  old -> new`)"]
 fn status_after_mv_shows_rename() {
     let ctx = ctx!("status-rename");
     let (g, p) = ctx.pair("sr");
