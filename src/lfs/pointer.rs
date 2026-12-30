@@ -12,6 +12,15 @@
 //! alphabetically (`oid`, then `size` for v1). The object id is the lowercase
 //! hex SHA-256 of the *file content* (not a git object hash). This module
 //! parses, serializes, and cheaply detects that format.
+//!
+//! **What counts as a pointer** matters beyond parsing: the clean filter leaves
+//! a file that already is one alone (see [`Pointer::for_clean`]), and takes
+//! anything else for content to be stored. [`Pointer::parse`] therefore accepts
+//! exactly what `git lfs` does, which is a little more than the canonical form
+//! above: blank lines, CRLF line ends and surrounding whitespace, the two
+//! version URLs used before v1, and `ext-<digit>-<name>` lines (left by pointer
+//! extensions) before `size`. Keys that are unknown, repeated or out of order
+//! make it an ordinary file.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -22,9 +31,15 @@ use crate::error::{Error, Result};
 /// The v1 pointer version URL (the first line's value).
 pub const VERSION_URL: &str = "https://git-lfs.github.com/spec/v1";
 
-/// The largest blob size we will consider as a possible pointer. Git LFS uses
-/// the same 1 KiB bound: real content is never this small *and* shaped like a
-/// pointer, so this keeps detection cheap and safe.
+/// Pre-release version URLs that `git lfs` still takes for v1.
+const VERSION_ALIASES: [&str; 2] = [
+    "http://git-media.io/v/2",
+    "https://hawser.github.com/spec/v1",
+];
+
+/// The size at which a blob is no longer considered as a possible pointer: a
+/// pointer is *less than* 1024 bytes long, as the Git LFS specification has it.
+/// This keeps detection cheap.
 pub const MAX_POINTER_LEN: usize = 1024;
 
 /// A parsed LFS pointer: the content's SHA-256 (lowercase hex) and byte size.
@@ -83,64 +98,121 @@ impl Pointer {
         .into_bytes()
     }
 
-    /// Cheaply tests whether `blob` *looks like* a pointer (small, and starts
-    /// with the version line). Use [`Pointer::parse`] to fully validate.
-    pub fn is_pointer(blob: &[u8]) -> bool {
-        blob.len() <= MAX_POINTER_LEN
-            && blob.starts_with(b"version https://git-lfs.github.com/spec/v1")
+    /// What the clean filter makes of a file's `content`: the pointer that
+    /// stands in for it, or `None` if the content is to be recorded as it is.
+    ///
+    /// That is the case for an empty file, and for one that already is a
+    /// pointer — a tracked file whose object was never downloaded. Making a
+    /// pointer to *that* would record the pointer's text as the file's content
+    /// and lose the reference to the real one.
+    pub fn for_clean(content: &[u8]) -> Option<Pointer> {
+        if content.is_empty() || Pointer::parse(content).is_ok() {
+            return None;
+        }
+        Some(Pointer::for_content(content))
     }
 
-    /// Parses a pointer blob, validating the version line, the `sha256:` oid
-    /// (64 lowercase hex chars), and the numeric size.
+    /// Cheaply tests whether `blob` *looks like* a pointer (small, and starts
+    /// with a known version line). Use [`Pointer::parse`] to fully validate.
+    pub fn is_pointer(blob: &[u8]) -> bool {
+        blob.len() < MAX_POINTER_LEN
+            && blob
+                .trim_ascii_start()
+                .strip_prefix(b"version ")
+                .is_some_and(|rest| {
+                    core::iter::once(VERSION_URL)
+                        .chain(VERSION_ALIASES)
+                        .any(|url| rest.starts_with(url.as_bytes()))
+                })
+    }
+
+    /// Parses a pointer blob, validating the order of the lines, the version,
+    /// the `sha256:` oid (64 lowercase hex chars), and the numeric size. See
+    /// the module docs for how far it may stray from the canonical form.
     pub fn parse(blob: &[u8]) -> Result<Pointer> {
-        if blob.len() > MAX_POINTER_LEN {
+        Self::parse_with_extensions(blob).map(|(pointer, _)| pointer)
+    }
+
+    /// [`parse`](Self::parse), also telling whether the pointer went through
+    /// *extensions*: further filters, configured by the user, whose output is
+    /// what the oid names. Only undoing them gives the file's content back.
+    pub(crate) fn parse_with_extensions(blob: &[u8]) -> Result<(Pointer, bool)> {
+        if blob.len() >= MAX_POINTER_LEN {
             return Err(Error::Parse("lfs pointer: too large".into()));
         }
         let text =
             core::str::from_utf8(blob).map_err(|_| Error::Parse("lfs pointer: non-utf8".into()))?;
 
-        let mut version = None;
-        let mut oid = None;
-        let mut size = None;
-        for line in text.lines() {
-            if line.is_empty() {
-                continue;
-            }
+        // The keys still expected, in order.
+        let mut expected = ["version", "oid", "size"].into_iter().peekable();
+        let mut oid = "";
+        let mut size = "";
+        // The priorities (the digit) of the extensions seen; each is unique.
+        let mut extensions = Vec::new();
+        for line in text.trim().lines().filter(|l| !l.is_empty()) {
             let (key, value) = line
                 .split_once(' ')
                 .ok_or_else(|| Error::Parse("lfs pointer: malformed line".into()))?;
-            match key {
-                "version" => version = Some(value),
-                "oid" => oid = Some(value),
-                "size" => size = Some(value),
-                // Unknown extension keys are allowed by the spec; ignore them.
-                _ => {}
+            if expected.peek() == Some(&key) {
+                expected.next();
+                match key {
+                    "version" if value != VERSION_URL && !VERSION_ALIASES.contains(&value) => {
+                        return Err(Error::Parse("lfs pointer: wrong version".into()));
+                    }
+                    "oid" => oid = parse_oid(value)?,
+                    "size" => size = value,
+                    _ => {}
+                }
+                continue;
             }
+            // Only extensions may come in between, and nothing after `size`.
+            let priority = extension_priority(key)
+                .filter(|p| expected.peek().is_some() && !extensions.contains(p))
+                .ok_or_else(|| Error::Parse("lfs pointer: unexpected line".into()))?;
+            parse_oid(value)?;
+            extensions.push(priority);
         }
-
-        if version != Some(VERSION_URL) {
-            return Err(Error::Parse("lfs pointer: wrong or missing version".into()));
+        if let Some(key) = expected.next() {
+            return Err(Error::Parse(alloc::format!("lfs pointer: missing {key}")));
         }
-        let oid = oid.ok_or_else(|| Error::Parse("lfs pointer: missing oid".into()))?;
-        let oid = oid
-            .strip_prefix("sha256:")
-            .ok_or_else(|| Error::Parse("lfs pointer: oid is not sha256".into()))?;
-        if oid.len() != 64
-            || !oid
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Err(Error::Parse("lfs pointer: invalid sha256 oid".into()));
-        }
-        let size: u64 = size
-            .ok_or_else(|| Error::Parse("lfs pointer: missing size".into()))?
+        // A signed 64-bit number to `git lfs`, though never negative.
+        let size: i64 = size
             .parse()
             .map_err(|_| Error::Parse("lfs pointer: invalid size".into()))?;
+        let size =
+            u64::try_from(size).map_err(|_| Error::Parse("lfs pointer: negative size".into()))?;
 
-        Ok(Pointer {
+        let pointer = Pointer {
             oid: oid.into(),
             size,
+        };
+        Ok((pointer, !extensions.is_empty()))
+    }
+}
+
+/// The hex digits of a `sha256:<64 lowercase hex digits>` value.
+fn parse_oid(value: &str) -> Result<&str> {
+    value
+        .strip_prefix("sha256:")
+        .filter(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
         })
+        .ok_or_else(|| Error::Parse("lfs pointer: invalid sha256 oid".into()))
+}
+
+/// The priority digit of an extension key, `ext-<digit>-<name>`. As in `git
+/// lfs`, only the first character of the name is checked.
+fn extension_priority(key: &str) -> Option<u8> {
+    match key.strip_prefix("ext-")?.as_bytes() {
+        [digit @ b'0'..=b'9', b'-', first, ..]
+            if first.is_ascii_alphanumeric() || *first == b'_' =>
+        {
+            Some(*digit)
+        }
+        _ => None,
     }
 }
 
@@ -220,5 +292,46 @@ mod tests {
             Pointer::parse(b"version https://git-lfs.github.com/spec/v1\noid sha256:ABC\nsize 1\n")
                 .is_err()
         );
+    }
+    /// The accepted and rejected forms `git lfs clean` was observed to tell
+    /// apart (`tests/interop_lfs_case.rs` compares with the real one).
+    #[test]
+    fn only_what_git_lfs_takes_for_a_pointer_passes_the_clean_filter() {
+        const O: &str = "4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393";
+        let v = alloc::format!("version {VERSION_URL}\n");
+        let good = alloc::format!("{v}oid sha256:{O}\nsize 12345\n");
+        let padded = |n: usize| alloc::format!("{good}{}", "\n".repeat(n - good.len()));
+        for text in [
+            good.clone(),
+            good.replace('\n', "\r\n"),
+            alloc::format!("\n  {}\n", good.replace('\n', "\n\n")),
+            good.replace(VERSION_URL, VERSION_ALIASES[0]),
+            alloc::format!("{v}ext-1-b sha256:{O}\next-0-a sha256:{O}\noid sha256:{O}\nsize 1"),
+            padded(MAX_POINTER_LEN - 1),
+            String::new(),
+        ] {
+            assert_eq!(Pointer::for_clean(text.as_bytes()), None, "{text:?}");
+        }
+        for text in [
+            alloc::format!("{v}size 1\noid sha256:{O}\n"),
+            alloc::format!("{good}foo bar\n"),
+            alloc::format!("{good}{v}"),
+            alloc::format!("{v}ext-0-b sha256:{O}\next-0-a sha256:{O}\noid sha256:{O}\nsize 1"),
+            alloc::format!("{v}ext-10-a sha256:{O}\noid sha256:{O}\nsize 1"),
+            alloc::format!("{v}oid sha256:{O}\nsize -1\n"),
+            alloc::format!("{v}oid sha256:{O}\nsize 9223372036854775808\n"),
+            alloc::format!("{v}oid sha256:{O}\n"),
+            padded(MAX_POINTER_LEN),
+        ] {
+            let pointer = Pointer::for_clean(text.as_bytes());
+            assert_eq!(
+                pointer,
+                Some(Pointer::for_content(text.as_bytes())),
+                "{text:?}"
+            );
+        }
+        let ext = alloc::format!("{v}ext-0-a sha256:{O}\noid sha256:{O}\nsize 1");
+        assert!(Pointer::parse_with_extensions(ext.as_bytes()).unwrap().1);
+        assert!(!Pointer::parse_with_extensions(good.as_bytes()).unwrap().1);
     }
 }

@@ -878,20 +878,26 @@ impl<'r> WorkCompare<'r> {
         if file.mode == FileMode::Symlink || !self.attrs()?.is_lfs(path) {
             return Ok(false);
         }
-        Ok(is(&Pointer::for_content(&file.content).serialize()))
+        // An empty file is staged as it is, but is also what a pointer to
+        // empty content is checked out as: not a change either.
+        if file.content.is_empty() {
+            return Ok(is(&Pointer::for_content(b"").serialize()));
+        }
+        Ok(Pointer::for_clean(&file.content).is_some_and(|p| is(&p.serialize())))
     }
 
     /// The content staging `file` would store: the LFS pointer for a file the
     /// attributes route through Git LFS, else the file as it is. A file that
     /// still holds a pointer (its object was never fetched) stays that pointer.
-    fn cleaned(&self, path: &[u8], file: WorkEntry) -> Result<Vec<u8>> {
-        if file.mode == FileMode::Symlink
-            || !self.attrs()?.is_lfs(path)
-            || Pointer::parse(&file.content).is_ok()
-        {
+    /// `path` must be in the index.
+    pub(crate) fn cleaned(&self, path: &[u8], file: WorkEntry) -> Result<Vec<u8>> {
+        if file.mode == FileMode::Symlink || !self.attrs()?.is_lfs(path) {
             return Ok(file.content);
         }
-        Ok(Pointer::for_content(&file.content).serialize())
+        Ok(match Pointer::for_clean(&file.content) {
+            Some(pointer) => pointer.serialize(),
+            None => file.content,
+        })
     }
 
     /// Whether a file's mode is the recorded one, as far as the platform and

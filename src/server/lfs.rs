@@ -387,6 +387,7 @@ mod tests {
         std::fs::create_dir_all(&cli_dir).unwrap();
         let repo = Repository::init(&cli_dir).unwrap();
         std::fs::write(cli_dir.join("asset.bin"), pointer.serialize()).unwrap();
+        std::fs::write(cli_dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
         // Stage the pointer file so it is in the index (bypassing the clean
         // filter, which is not configured here).
         {
@@ -394,7 +395,7 @@ mod tests {
                 .write_object(crate::object::ObjectType::Blob, &pointer.serialize())
                 .unwrap();
             let mut idx = repo.index().unwrap();
-            idx.entries.push(crate::index::IndexEntry {
+            let mut entry = crate::index::IndexEntry {
                 ctime: (0, 0),
                 mtime: (0, 0),
                 dev: 0,
@@ -408,7 +409,12 @@ mod tests {
                 assume_valid: false,
                 extended_flags: 0,
                 path: b"asset.bin".to_vec(),
-            });
+            };
+            idx.entries.push(entry.clone());
+            // A pointer no `filter=lfs` rule covers is an ordinary file.
+            entry.path = b"doc.txt".to_vec();
+            idx.entries.push(entry);
+            std::fs::write(cli_dir.join("doc.txt"), pointer.serialize()).unwrap();
             repo.write_index(&idx).unwrap();
         }
 
@@ -443,6 +449,15 @@ mod tests {
         // The pointer file is now the real content, and the client store has it.
         assert_eq!(std::fs::read(cli_dir.join("asset.bin")).unwrap(), real);
         assert!(repo.lfs_store().contains(&pointer.oid));
+        assert_eq!(
+            std::fs::read(cli_dir.join("doc.txt")).unwrap(),
+            pointer.serialize()
+        );
+        // The index describes the file as it is now, still as that pointer.
+        let index = repo.index().unwrap();
+        let entry = index.get(b"asset.bin").unwrap();
+        assert_eq!(entry.size as usize, real.len());
+        assert!(crate::status::status(&repo).unwrap().unstaged.is_empty());
 
         let _ = std::fs::remove_dir_all(&srv_dir);
         let _ = std::fs::remove_dir_all(&cli_dir);

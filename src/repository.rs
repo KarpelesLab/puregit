@@ -815,7 +815,8 @@ impl Repository {
         };
         let is_link = entry.mode == crate::object::tree::FileMode::Symlink;
         // If the path is LFS-tracked, run the clean filter: store the real
-        // content in the LFS store and commit the small pointer blob instead.
+        // content in the LFS store and commit the small pointer blob instead
+        // (unless the file still is that pointer).
         let path = rel_path.as_bytes();
         let blob_bytes =
             if !is_link && crate::lfs::attribute_files::for_paths(self, [path])?.is_lfs(path) {
@@ -869,7 +870,14 @@ impl Repository {
 
     /// The clean filter: stores `content` in the LFS store and returns the
     /// pointer blob bytes that stand in for it in git.
+    ///
+    /// Content that already is a pointer (see
+    /// [`Pointer::for_clean`](crate::lfs::Pointer::for_clean)) is returned
+    /// unchanged and not stored, and so is empty content, as by `git lfs clean`.
     pub fn lfs_clean(&self, content: &[u8]) -> Result<alloc::vec::Vec<u8>> {
+        if crate::lfs::Pointer::for_clean(content).is_none() {
+            return Ok(content.to_vec());
+        }
         let pointer = self.lfs_store().write(content)?;
         Ok(pointer.serialize())
     }
@@ -877,32 +885,82 @@ impl Repository {
     /// The smudge filter: if `blob` is an LFS pointer whose object is in the
     /// local LFS store, returns the real content; otherwise returns `blob`
     /// unchanged (an un-fetched pointer stays a pointer until `lfs fetch`).
+    /// So does a pointer made by way of an LFS *extension*: the object is then
+    /// not the file's content but what the extension turned it into.
     ///
     /// This looks at the content only. Whether the filter applies to a path at
     /// all — a pointer committed where no `filter=lfs` rule covers it is an
     /// ordinary file, which git leaves alone — is for the caller to ask
     /// [`lfs_attributes_for_checkout`](Self::lfs_attributes_for_checkout).
     pub fn lfs_smudge(&self, blob: &[u8]) -> Result<alloc::vec::Vec<u8>> {
-        if crate::lfs::Pointer::is_pointer(blob)
-            && let Ok(pointer) = crate::lfs::Pointer::parse(blob)
-        {
+        if let Ok((pointer, false)) = crate::lfs::Pointer::parse_with_extensions(blob) {
+            if pointer.size == 0 {
+                return Ok(alloc::vec::Vec::new());
+            }
             let store = self.lfs_store();
             if store.contains(&pointer.oid) {
-                return store.read(&pointer.oid);
+                let content = store.read(&pointer.oid)?;
+                // Cleaning it must give the pointer back.
+                if content.len() as u64 == pointer.size {
+                    return Ok(content);
+                }
             }
         }
         Ok(blob.to_vec())
     }
 
-    /// Materializes every LFS-pointer file in the working tree to its real
+    /// Materializes the LFS-pointer files in the working tree to their real
     /// content (the `git lfs pull` / smudge-after-clone step).
     ///
-    /// For each index entry whose working-tree file is an LFS pointer: if the
-    /// object is missing from the local store it is obtained via `fetch` and
-    /// stored (hash-verified), then the working-tree file is rewritten with the
-    /// content. `fetch` is the transfer callback — the HTTP `LfsClient`, or any
-    /// closure. Returns the number of files smudged.
-    pub fn lfs_smudge_worktree<F>(&self, mut fetch: F) -> Result<usize>
+    /// This is done for each index entry that a `filter=lfs` attribute covers
+    /// (see [`lfs_attributes`](Self::lfs_attributes)) and whose working-tree
+    /// file still is the pointer recorded in the index: if the object is
+    /// missing from the local store it is obtained via `fetch` and stored
+    /// (hash-verified), then the file is rewritten with the content, keeping
+    /// its executable bit. A pointer to something else is a local change, and
+    /// one made by way of an LFS extension cannot be expanded here; both are
+    /// left alone.
+    ///
+    /// The index's stat data is brought up to date for the files rewritten, so
+    /// that git does not take them for modified. `fetch` is the transfer
+    /// callback — the HTTP `LfsClient`, or any closure. If it fails, that ends
+    /// the operation, with the files done so far in place. Returns the number
+    /// of files smudged.
+    pub fn lfs_smudge_worktree<F>(&self, fetch: F) -> Result<usize>
+    where
+        F: FnMut(&crate::lfs::Pointer) -> Result<alloc::vec::Vec<u8>>,
+    {
+        let mut smudged = alloc::vec::Vec::new();
+        let result = self.lfs_smudge_files(fetch, &mut smudged);
+        if !smudged.is_empty() {
+            // Downloading takes its time: start from the index as it is now,
+            // and touch only what still is the entry that was looked at.
+            let mut index = self.index()?;
+            smudged.sort_by(|a, b| a.path.cmp(&b.path));
+            for e in index.entries.iter_mut().filter(|e| e.stage == 0) {
+                let at = smudged.binary_search_by(|s| s.path.cmp(&e.path));
+                if let Ok(at) = at
+                    && smudged[at].id == e.id
+                {
+                    let s = &smudged[at];
+                    (e.ctime, e.mtime) = (s.ctime, s.mtime);
+                    (e.dev, e.ino, e.uid, e.gid) = (s.dev, s.ino, s.uid, s.gid);
+                    e.size = s.size;
+                }
+            }
+            self.write_index(&index)?;
+        }
+        result
+    }
+
+    /// The files of [`lfs_smudge_worktree`](Self::lfs_smudge_worktree). Puts a
+    /// fresh index entry in `smudged` for each one rewritten
+    /// that is unmodified now.
+    fn lfs_smudge_files<F>(
+        &self,
+        mut fetch: F,
+        smudged: &mut alloc::vec::Vec<crate::index::IndexEntry>,
+    ) -> Result<usize>
     where
         F: FnMut(&crate::lfs::Pointer) -> Result<alloc::vec::Vec<u8>>,
     {
@@ -911,10 +969,12 @@ impl Repository {
         let wd = self.work_dir("lfs pull: bare repository has no work tree")?;
         let store = self.lfs_store();
         let index = self.index()?;
+        let paths = index.entries.iter().map(|e| &e.path[..]);
+        let attrs = crate::lfs::attribute_files::for_paths(self, paths)?;
         let mut count = 0;
 
         for entry in &index.entries {
-            if entry.stage != 0 {
+            if entry.stage != 0 || !attrs.is_lfs(&entry.path) {
                 continue;
             }
             // Defense in depth (D4): `Index::parse` already rejects unsafe
@@ -933,23 +993,46 @@ impl Repository {
             if file.mode == FileMode::Symlink {
                 continue;
             }
-            let bytes = file.content;
-            if !Pointer::is_pointer(&bytes) {
-                continue;
-            }
-            let Ok(pointer) = Pointer::parse(&bytes) else {
+            let Ok((pointer, false)) = Pointer::parse_with_extensions(&file.content) else {
                 continue;
             };
-
-            if !store.contains(&pointer.oid) {
-                let content = fetch(&pointer)?;
-                store.write_verified(&pointer, &content)?;
+            let recorded = match self.read_object(&entry.id) {
+                Ok(Object::Blob(blob)) => Pointer::parse(&blob),
+                _ => continue,
+            };
+            if !recorded.is_ok_and(|r| r.oid == pointer.oid) {
+                continue;
             }
-            let content = store.read(&pointer.oid)?;
+
+            let content = if pointer.size == 0 {
+                alloc::vec::Vec::new()
+            } else {
+                if !store.contains(&pointer.oid) {
+                    let content = fetch(&pointer)?;
+                    store.write_verified(&pointer, &content)?;
+                }
+                store.read(&pointer.oid)?
+            };
             // Replace the pointer file with the content, keeping its
             // executable bit (an in-place rewrite used to preserve the mode).
             wd.write_file(&entry.path, &content, file.mode == FileMode::Executable)?;
             count += 1;
+
+            // Vouch for the file only if staging it would record the very blob
+            // in the index (a pointer in another form would be a change), and
+            // only for what was just written.
+            let cleaned = Pointer::for_content(&content).serialize();
+            if crate::hash::hash_object(self.algo, ObjectType::Blob, &cleaned) == entry.id
+                && let Ok(Some(now)) = wd.read(&entry.path)
+                && now.content == content
+            {
+                smudged.push(build_index_entry(
+                    &now.metadata,
+                    false,
+                    &entry.path,
+                    entry.id,
+                ));
+            }
         }
         Ok(count)
     }
