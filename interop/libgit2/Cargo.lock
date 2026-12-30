@@ -136,6 +136,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "oscall"
+version = "0.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0db11d46cc8ed08d7f766c4b1f47e705be3be033caa56621d3e7d1ba7b38ed7"
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -152,10 +158,11 @@ dependencies = [
 
 [[package]]
 name = "puregit"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "compcol",
  "purecrypto",
+ "toctou",
 ]
 
 [[package]]
@@ -211,6 +218,15 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "toctou"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a602e0fd4b241a0afd6c7f51b706ce99b70f0e444bac2f1585116358fec3a58f"
+dependencies = [
+ "oscall",
 ]
 
 [[package]]

@@ -69,6 +69,15 @@ jobs:
 
       # Builds the vendored libgit2 (cc) and runs every test; ffi_parity
       # builds the ffi-probe member on demand into target/ffi-probe.
+      # The harness depends on puregit by path, so its Cargo.lock records
+      # puregit's own version and dependencies, which change with every
+      # release-plz bump and with every new puregit dependency. Refresh just
+      # that entry (third-party pins stay as committed, new transitive deps
+      # resolve minimally), then hold everything else to the lock.
+      - name: Sync puregit in the lock file
+        working-directory: interop/libgit2
+        run: cargo update -p puregit
+
       - name: Interop tests
         working-directory: interop/libgit2
         run: cargo test --locked
