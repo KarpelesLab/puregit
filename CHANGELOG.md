@@ -6,6 +6,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.3](https://github.com/KarpelesLab/puregit/compare/v0.0.2...v0.0.3) - 2026-12-30
+
+### Added
+
+- *(cli)* add check-ignore
+- *(ignore)* directory matching, nested .gitignore, core.excludesFile
+
+### Fixed
+
+- *(status)* race-free work-tree walk via toctou
+- *(http)* accept a bannered v2 advertisement (GitHub, GitLab)
+
+### Other
+
+- *(interop)* keep the harness lock in step with puregit
+
 ## [0.0.2](https://github.com/KarpelesLab/puregit/compare/v0.0.1...v0.0.2) - 2026-10-18
 
 ### Fixed
