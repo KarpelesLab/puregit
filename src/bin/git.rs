@@ -122,6 +122,7 @@ fn main() -> ExitCode {
         "reflog" => cmd_reflog(rest),
         "show" => cmd_show(rest),
         "status" => cmd_status(rest),
+        "check-ignore" => cmd_check_ignore(rest),
         "branch" => cmd_branch(rest),
         "checkout" => cmd_checkout(rest),
         "switch" => cmd_switch(rest),
@@ -201,6 +202,7 @@ commands:
     reflog [<ref>]              show the update log of a ref (default HEAD)
     show [<object>]             show a commit (with patch), tag, tree, or blob
     status [--porcelain]        show working-tree status
+    check-ignore <path>...      print the paths the ignore rules exclude
     branch [-d] [<name> [<start>]]  list, create, or delete branches
     checkout [-b <new>] <branch>|<commit>
                                 switch branches or detach HEAD
@@ -363,6 +365,7 @@ const SUBCOMMANDS: &[&str] = &[
     "reflog",
     "show",
     "status",
+    "check-ignore",
     "branch",
     "checkout",
     "switch",
@@ -1782,6 +1785,42 @@ fn under(path: &[u8], spec: &str) -> bool {
     spec.is_empty()
         || path == spec.as_bytes()
         || (path.starts_with(spec.as_bytes()) && path.get(spec.len()) == Some(&b'/'))
+}
+
+/// `check-ignore <path>...` — prints each path that the repository's ignore
+/// rules (`core.excludesFile`, `info/exclude`, and every `.gitignore`) exclude,
+/// and exits 1 when none is. A path that is a directory on disk (or is written
+/// with a trailing `/`) is checked as a directory.
+fn cmd_check_ignore(args: &[String]) -> CmdResult {
+    const SYN: &str = "check-ignore [<options>] <pathname>...";
+    let mut paths = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--" => {}
+            s if s.starts_with('-') => return Err(unknown_option("check-ignore", s, SYN)),
+            s => paths.push(s.to_string()),
+        }
+    }
+    if paths.is_empty() {
+        return Err(Fail::Fatal("no path specified".into()));
+    }
+    let repo = open_here()?;
+    let work = work_tree(&repo, "check-ignore")?;
+    let ignore = repo.ignore()?;
+    let mut any = false;
+    for p in &paths {
+        let spec = norm_pathspec(p);
+        let is_dir = p.ends_with('/') || work.join(&spec).is_dir();
+        if ignore.is_path_ignored(spec.as_bytes(), is_dir) {
+            println!("{p}");
+            any = true;
+        }
+    }
+    if any {
+        Ok(())
+    } else {
+        Err(Fail::Code(1, String::new()))
+    }
 }
 
 fn cmd_add(args: &[String]) -> CmdResult {
