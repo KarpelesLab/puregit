@@ -11,10 +11,11 @@
 //! - [`RefAdvertisement`] — parsing the v0/v1 reference advertisement.
 //! - [`FetchRequest`] — building the `want`/`have`/`done` upload-pack request.
 //!
-//! On the roadmap: the protocol-v2 command framing (`command=fetch`,
-//! `command=ls-refs`), the full multi-round `have` negotiation state machine
-//! with the various `ACK`/`NAK` ack-modes, and the receive-pack (push) command
-//! list with report-status parsing.
+//! - the multi-round `have` negotiation (`multi_ack` / `multi_ack_detailed`
+//!   `ACK`/`NAK` modes), the receive-pack (push) command list and
+//!   [`ReportStatus`] parsing;
+//! - [`v2`] — protocol v2 command framing (`command=ls-refs`,
+//!   `command=fetch`, including `filter`, `ref-in-want` and `packfile-uris`).
 
 pub mod capabilities;
 pub mod pktline;
@@ -158,8 +159,8 @@ impl RefAdvertisement {
 /// carrying the negotiated capabilities), the `have` lines we already possess,
 /// and the terminating `done`.
 ///
-/// This is the v0/v1 request shape; protocol v2's `command=fetch` framing is a
-/// separate builder on the roadmap.
+/// This is the v0/v1 request shape; protocol v2's `command=fetch` framing is
+/// built by [`v2`].
 #[derive(Debug, Clone, Default)]
 pub struct FetchRequest {
     /// Object ids we want the server to send.

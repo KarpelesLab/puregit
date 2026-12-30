@@ -6,10 +6,11 @@
 //! objects we lack, ingest the returned pack, and report what was advertised so
 //! the caller can update refs.
 //!
-//! Today this implements the single-round fetch (send all wants and our current
-//! haves, then `done`) that a clone and a simple fetch use. Multi-round `have`
-//! negotiation, refspec mapping, pruning, and tag-following are roadmap
-//! refinements; [`clone`] composes `init` + `fetch` + ref setup + checkout.
+//! [`fetch`] is the single-round fetch (send all wants and our current haves,
+//! then `done`) that a clone uses; [`fetch_negotiated`] runs the multi-round
+//! `have` negotiation; [`fetch_update`] maps refs to `refs/remotes/<remote>/*`
+//! and `refs/tags/*` (with optional pruning); [`clone`] composes `init` +
+//! `fetch` + ref setup + checkout.
 
 use alloc::vec::Vec;
 use std::path::Path;

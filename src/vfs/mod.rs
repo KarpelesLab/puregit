@@ -8,9 +8,9 @@
 //!
 //! Paths are passed as `&str` using forward slashes. Git's own metadata paths
 //! (`objects/…`, `refs/…`, `HEAD`, `config`, …) are ASCII, so this is lossless
-//! for the repository internals. Working-tree paths with non-UTF-8 components
-//! are a known limitation tracked in the roadmap (the index stores raw bytes;
-//! the worktree writer will grow a bytes-path entry point).
+//! for the repository internals. The working tree does not go through this
+//! trait: it is accessed with raw byte paths (as the index stores them) via
+//! `crate::worktree_fs::WorkDir`, so non-UTF-8 file names are handled there.
 //!
 //! The standard-library backend `StdFs` is available with the `std` feature.
 

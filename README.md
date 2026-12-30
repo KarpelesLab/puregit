@@ -77,14 +77,17 @@ matches git's HEAD, history, and checkout exactly).
   pointers it writes are byte-compatible with `git lfs`.
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
-  `show`, `status`, `diff`, `diff-tree`, `merge-base`, `branch`, `tag`, `checkout`/`switch`,
+  `show`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge-base`, `branch`, `tag`, `checkout`/`switch`,
   `reset`, `config`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
   (`tests/interop_cli*.rs`).
 
-The long tail — SSH key/agent auth, multi-round negotiation + sideband,
-protocol v2, more porcelain (`status`/`branch`/`checkout`/`diff`/`merge`), and
-maintenance (`repack`/`gc`) — is the focus of the [roadmap](ROADMAP.md).
+### Not supported
+
+- **GSSAPI/Kerberos SSH auth** — there is no pure-Rust GSSAPI implementation
+  (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
+- **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
+  creates signatures with a key the caller supplies, and keeps no keyring.
 
 ## Usage
 

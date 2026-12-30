@@ -6,10 +6,10 @@
 //! callers start from: [`Repository::init`] creates a new repository and
 //! [`Repository::open`] discovers an existing one.
 //!
-//! Today this provides repository creation/discovery, object read/write, ref
-//! resolution (including `HEAD`), and config/index access. Higher-level
-//! porcelain (commit, checkout, status, fetch/push) builds on these and lands
-//! incrementally — see the roadmap.
+//! It provides repository creation/discovery, object read/write, ref
+//! resolution (including `HEAD`), config/index access, and the local porcelain
+//! built on them (add/rm/mv, commit, branch, checkout, reset, LFS, maintenance).
+//! Status lives in `crate::status`, fetch/clone/push in `crate::client`.
 
 use alloc::string::{String, ToString};
 use std::path::{Path, PathBuf};
@@ -603,8 +603,9 @@ impl Repository {
     /// working tree, and rebuilds the index to match. Requires a non-bare repo.
     ///
     /// This is a simple, destructive checkout (it overwrites working-tree files
-    /// from the target tree); a dirty-tree safety check and partial updates are
-    /// roadmap refinements.
+    /// from the target tree). Unlike `git checkout`, it does not refuse to run
+    /// when local changes would be overwritten: check `crate::status` first if
+    /// that matters.
     pub fn checkout(&self, name: &str) -> Result<()> {
         let full = alloc::format!("refs/heads/{name}");
         let commit_id = self.refs.resolve(&full)?;

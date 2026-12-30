@@ -1,10 +1,10 @@
 //! The working tree — materializing trees to disk and reporting status.
 //!
 //! This is the std-only layer that bridges the object store and the user's
-//! files. Today it implements [`checkout_tree`], which writes a tree's blobs
-//! into the working directory (the core of `git checkout` / `git clone`'s final
-//! step). Index-aware status and diff (comparing the work tree against the index
-//! and `HEAD`) are scaffolded by [`FileStatus`] and land next — see the roadmap.
+//! files: [`checkout_tree`] writes a tree's blobs into the working directory
+//! (the core of `git checkout` / `git clone`'s final step). Index-aware status
+//! (work tree vs index vs `HEAD`) lives in `crate::status`; [`FileStatus`] is
+//! the per-path vocabulary for it.
 //!
 //! # Safety against hostile trees
 //!

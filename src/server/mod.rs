@@ -8,8 +8,9 @@
 //! Like the client, the protocol logic is transport-agnostic and sans-IO: a
 //! handler consumes the request pkt-lines and emits response pkt-lines, and the
 //! same handler is reused whether it is driven over HTTP (a CGI-style endpoint)
-//! or over an SSH `exec` channel. The advertisement builder is implemented;
-//! pack generation and ref-update application are built out on the roadmap.
+//! or over an SSH `exec` channel: the ref advertisement, `upload-pack` (pack
+//! generation, including protocol v2) and `receive-pack` (ref-update
+//! application) are all implemented here.
 
 pub mod daemon;
 pub mod http;

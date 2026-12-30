@@ -10,7 +10,8 @@
 //! filtered through the repository's ignore rules (`core.excludesFile`,
 //! `.git/info/exclude`, and every `.gitignore` in the work tree, nested ones
 //! included; see [`crate::ignore`] and [`load_ignore`]). Excluded directories
-//! are not descended into. Rename detection is a roadmap refinement.
+//! are not descended into. Renames are not detected: a moved file shows as a
+//! deletion plus an addition, like `git status --no-renames`.
 
 use alloc::vec::Vec;
 use std::path::Path;
