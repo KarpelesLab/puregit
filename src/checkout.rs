@@ -1,0 +1,1012 @@
+//! Moving the work tree and index from one commit's tree to another without
+//! losing local work.
+//!
+//! This is the one place that implements git's *two-way switch* (the "Two Tree
+//! Merge" of `git-read-tree(1)`), and everything that replaces the work tree
+//! goes through it: `checkout`, `switch`, fast-forward and clean merges, and
+//! `reset --hard`.
+//!
+//! # The rules
+//!
+//! Every path is looked at in four places: the tree being left (`HEAD`), the
+//! target tree, the index, and the work tree.
+//!
+//! - A path that is **the same in both trees** is left alone entirely: neither
+//!   its index entry nor its file is touched, so staged and unstaged changes —
+//!   deletions included — are carried over to the new branch.
+//! - A path that **differs** is updated only if nothing of the user's is lost:
+//!   its index entry must match the old tree and its file must match the index
+//!   entry (a file that is simply missing loses nothing). An index entry that
+//!   already matches the *target* is kept as it is, file and all.
+//! - An **untracked** file or directory where something must be written blocks
+//!   the switch, unless the ignore rules exclude it: like git, ignored files are
+//!   considered expendable.
+//!
+//! In three corners git itself silently discards work, and this module refuses
+//! instead: a *staged new* file inside a directory the target replaces by a
+//! file, an untracked *symbolic link* standing where a tracked directory was,
+//! and a submodule with content whose path the target turns into a file.
+//!
+//! # Verify first, then touch
+//!
+//! [`Repository::plan_switch`] does all the checking and collects **every**
+//! offending path; it changes nothing. Only the [`SwitchPlan`] it returns can
+//! modify the work tree and index, with [`SwitchPlan::apply`]. Callers move refs
+//! and write reflogs around `apply`, so that a refusal always leaves the
+//! repository exactly as it was.
+//!
+//! All work-tree access is through [`WorkDir`], beneath the root and with
+//! symbolic links refused.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use toctou::oscall::fs::FileType;
+
+use crate::error::{Error, ObjectKindHint, Overwrites, Result};
+use crate::ignore::Ignore;
+use crate::index::{EXT_INTENT_TO_ADD, EXT_SKIP_WORKTREE, Index, IndexEntry, is_safe_index_path};
+use crate::object::tree::FileMode;
+use crate::object::{Object, ObjectType};
+use crate::odb::ObjectDatabase;
+use crate::oid::ObjectId;
+use crate::repository::{Repository, mode_bits};
+use crate::worktree_fs::{WorkDir, WorkEntry};
+
+/// What to do about local work that is in the way of a switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum CheckoutMode {
+    /// Carry local changes over where possible and refuse, with
+    /// [`Error::WouldOverwrite`], where not (`git checkout <branch>`).
+    #[default]
+    Safe,
+    /// Throw away changes to *tracked* files, staged or not, but still refuse to
+    /// overwrite untracked files (`git switch --discard-changes`).
+    DiscardChanges,
+    /// Overwrite whatever is in the way, untracked files included
+    /// (`git checkout --force`, `git reset --hard`).
+    Force,
+}
+
+/// How a tracked path differs from `HEAD`: see [`Repository::local_changes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LocalChange {
+    /// Tracked now, but not in `HEAD`.
+    Added,
+    /// Content or executable bit differ.
+    Modified,
+    /// In `HEAD`, but gone from the index or the work tree.
+    Deleted,
+    /// A file became a symbolic link, or the reverse.
+    TypeChanged,
+}
+
+/// A tree flattened to path → (mode, id).
+type FlatTree = BTreeMap<Vec<u8>, (FileMode, ObjectId)>;
+
+/// A verified switch, ready to be carried out: see
+/// [`Repository::plan_switch`].
+///
+/// It describes the repository as it was when verified; apply it right away.
+#[derive(Debug)]
+#[must_use = "a plan does nothing until it is applied"]
+pub struct SwitchPlan {
+    /// Tracked paths to remove; the flag marks a gitlink (a directory, removed
+    /// only when empty).
+    remove: Vec<(Vec<u8>, bool)>,
+    /// Paths to (re)write from the target tree.
+    write: Vec<(Vec<u8>, FileMode, ObjectId)>,
+    /// The index afterwards.
+    index: Index,
+}
+
+impl SwitchPlan {
+    /// Updates the work tree, then the index. No ref is touched.
+    pub fn apply(self, repo: &Repository) -> Result<()> {
+        let wd = open_work_dir(repo)?;
+        // Removals come first: they make room for files that take a removed
+        // directory's place (and the reverse), and on a case-insensitive file
+        // system a rename `F` → `f` must not delete the file just written.
+        for (path, gitlink) in &self.remove {
+            let gone = if *gitlink {
+                wd.remove_empty_dir(path)?
+            } else {
+                match wd.kind(path)? {
+                    None => true,
+                    // Not the file git tracked: leave it be.
+                    Some(FileType::Directory) => false,
+                    Some(_) => wd.remove_file(path)?,
+                }
+            };
+            if gone {
+                wd.remove_empty_parents(path);
+            }
+        }
+        for (path, mode, id) in &self.write {
+            // Whatever still occupies the path was cleared for removal when
+            // the plan was made: a stale file where a directory must go, ...
+            if let Some((parent, _)) = blocking_parent(&wd, path)? {
+                wd.remove_file(parent)?;
+            }
+            match (wd.kind(path)?, mode) {
+                (Some(FileType::Directory), FileMode::Gitlink) => continue,
+                (Some(FileType::Directory), _) => wd.remove_dir_all(path)?,
+                (Some(_), FileMode::Gitlink) => {
+                    wd.remove_file(path)?;
+                }
+                _ => {}
+            }
+            crate::worktree::write_path(repo, &wd, *mode, id, path)?;
+        }
+        repo.write_index(&self.index)
+    }
+}
+
+impl Repository {
+    /// Verifies that the work tree and index can be moved from commit `from`
+    /// (`None`: an unborn branch, the empty tree) to commit `to`, and returns
+    /// the plan that does it. Nothing is modified, whatever the outcome.
+    ///
+    /// Fails with [`Error::WouldOverwrite`], listing every path in the way, if
+    /// `mode` does not permit losing what the switch would destroy. See the
+    /// [module docs](self) for the rules.
+    pub fn plan_switch(
+        &self,
+        from: Option<&ObjectId>,
+        to: &ObjectId,
+        mode: CheckoutMode,
+    ) -> Result<SwitchPlan> {
+        let from = match from {
+            Some(id) => Some(self.commit_tree(id)?),
+            None => None,
+        };
+        let to = self.commit_tree(to)?;
+        // With no index file at all (`clone --no-checkout`) nothing was ever
+        // checked out, as opposed to everything having been removed.
+        let initial = !self.git_dir().join("index").exists();
+        self.plan_trees(from.as_ref(), &to, mode, initial)
+    }
+
+    /// [`plan_switch`](Self::plan_switch) between two *trees*. When `initial`,
+    /// paths missing from the index are to be written rather than taken for
+    /// staged deletions.
+    pub(crate) fn plan_trees(
+        &self,
+        from: Option<&ObjectId>,
+        to: &ObjectId,
+        mode: CheckoutMode,
+        initial: bool,
+    ) -> Result<SwitchPlan> {
+        let target = crate::walk::flatten_tree(self.objects(), to)?;
+        // These names become paths on disk and in the index; a tree from a
+        // hostile remote is turned away before anything is touched.
+        if let Some(bad) = target.keys().find(|p| !is_safe_index_path(p)) {
+            return Err(Error::Unsupported(alloc::format!(
+                "checkout: unsafe tree entry name {:?}",
+                String::from_utf8_lossy(bad)
+            )));
+        }
+        let old = match from {
+            Some(id) => crate::walk::flatten_tree(self.objects(), id)?,
+            None => FlatTree::new(),
+        };
+        let index = self.index()?;
+        let mut planner = Planner::new(self, old, target, &index)?;
+        if mode == CheckoutMode::Safe {
+            planner.two_way(&index, initial)?;
+        } else {
+            planner.one_way(&index, mode)?;
+        }
+        planner.finish(index)
+    }
+
+    /// The tracked paths whose index entry or work-tree file differs from
+    /// `HEAD`, sorted by path: what `git checkout` lists (`M\tfile`) as carried
+    /// over. An intent-to-add entry counts as added.
+    pub fn local_changes(&self) -> Result<Vec<(Vec<u8>, LocalChange)>> {
+        let head = match self.head_id() {
+            Ok(id) => crate::walk::flatten_tree(self.objects(), &self.commit_tree(&id)?)?,
+            Err(Error::NotFound(_)) => FlatTree::new(),
+            Err(e) => return Err(e),
+        };
+        let index = self.index()?;
+        let wd = open_work_dir(self)?;
+        let filemode = core_bool(self, "filemode", cfg!(unix))?;
+        let mut out = Vec::new();
+        let tracked: BTreeSet<&[u8]> = index.entries.iter().map(|e| &e.path[..]).collect();
+        for path in head.keys().filter(|p| !tracked.contains(&p[..])) {
+            out.push((path.clone(), LocalChange::Deleted));
+        }
+        for e in index.entries.iter().filter(|e| e.stage == 0) {
+            let staged = (FileMode::from_mode_bits(e.mode)?, e.id);
+            let base = head.get(&e.path);
+            // The user asked for the work tree not to be consulted for these
+            // two; a gitlink's content is its own repository's business.
+            let unchecked = e.assume_valid
+                || e.extended_flags & EXT_SKIP_WORKTREE != 0
+                || staged.0 == FileMode::Gitlink;
+            let (mode, clean) = if unchecked {
+                (staged.0, true)
+            } else {
+                match wd.read(&e.path)? {
+                    Some(file) => {
+                        let clean = !is_intent_to_add(e)
+                            && file_matches(self, &file, staged.0, &e.id, filemode)?;
+                        // Where the file system cannot express the mode, the
+                        // recorded one stands.
+                        let mode = if modes_agree(staged.0, file.mode, filemode) {
+                            staged.0
+                        } else {
+                            file.mode
+                        };
+                        (mode, clean)
+                    }
+                    None if base.is_some() => {
+                        out.push((e.path.clone(), LocalChange::Deleted));
+                        continue;
+                    }
+                    None => continue,
+                }
+            };
+            let change = match base {
+                None => LocalChange::Added,
+                Some(b) if clean && *b == staged => continue,
+                Some((m, _)) if kind_of(*m) != kind_of(mode) => LocalChange::TypeChanged,
+                Some(_) => LocalChange::Modified,
+            };
+            out.push((e.path.clone(), change));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// The tree id of a commit.
+    pub(crate) fn commit_tree(&self, commit_id: &ObjectId) -> Result<ObjectId> {
+        match self.read_object(commit_id)? {
+            Object::Commit(c) => Ok(c.tree),
+            other => Err(Error::UnexpectedType {
+                expected: ObjectType::Commit,
+                actual: other.object_type(),
+            }),
+        }
+    }
+}
+
+/// Fails if the index has unmerged entries: nothing can be switched or merged
+/// until those are resolved.
+pub(crate) fn refuse_unmerged(index: &Index) -> Result<()> {
+    let unmerged: BTreeSet<&Vec<u8>> = index
+        .entries
+        .iter()
+        .filter(|e| e.stage != 0)
+        .map(|e| &e.path)
+        .collect();
+    if unmerged.is_empty() {
+        return Ok(());
+    }
+    Err(Error::WouldOverwrite(alloc::boxed::Box::new(Overwrites {
+        unmerged: unmerged.into_iter().cloned().collect(),
+        ..Overwrites::default()
+    })))
+}
+
+/// Fails unless the index is exactly `tree`: a true (non-fast-forward) merge
+/// records the index as the merge result, so anything staged beforehand would
+/// be swallowed by the merge commit.
+pub(crate) fn refuse_staged(repo: &Repository, index: &Index, tree: &ObjectId) -> Result<()> {
+    let mut head = crate::walk::flatten_tree(repo.objects(), tree)?;
+    let mut staged = BTreeSet::new();
+    for e in &index.entries {
+        if head.remove(&e.path) != entry_value(e)? {
+            staged.insert(e.path.clone());
+        }
+    }
+    staged.extend(head.into_keys());
+    if staged.is_empty() {
+        return Ok(());
+    }
+    Err(Error::WouldOverwrite(alloc::boxed::Box::new(Overwrites {
+        staged: staged.into_iter().collect(),
+        ..Overwrites::default()
+    })))
+}
+
+/// The state of one verification: what was found in the way, and what is to be
+/// done if nothing was.
+struct Planner<'a> {
+    repo: &'a Repository,
+    wd: WorkDir,
+    old: FlatTree,
+    target: FlatTree,
+    /// Every path in the index, at any stage.
+    tracked: BTreeSet<Vec<u8>>,
+    /// On a case-insensitive file system (`core.ignorecase`), the case-folded
+    /// paths about to be removed: looking up a new `f` finds the old, tracked
+    /// `F`, which is not an untracked file in the way.
+    aliases: Option<BTreeSet<Vec<u8>>>,
+    filemode: bool,
+    /// The ignore rules, loaded only once something untracked turns up.
+    ignore: Option<Ignore>,
+
+    local: BTreeSet<Vec<u8>>,
+    directories: BTreeSet<Vec<u8>>,
+    overwritten: BTreeSet<Vec<u8>>,
+    removed: BTreeSet<Vec<u8>>,
+
+    remove: Vec<(Vec<u8>, bool)>,
+    write: Vec<(Vec<u8>, FileMode, ObjectId)>,
+    entries: Vec<IndexEntry>,
+}
+
+impl<'a> Planner<'a> {
+    fn new(repo: &'a Repository, old: FlatTree, target: FlatTree, index: &Index) -> Result<Self> {
+        let tracked: BTreeSet<Vec<u8>> = index.entries.iter().map(|e| e.path.clone()).collect();
+        let aliases = core_bool(repo, "ignorecase", false)?.then(|| {
+            tracked
+                .iter()
+                .filter(|p| !target.contains_key(&p[..]))
+                .map(|p| p.to_ascii_lowercase())
+                .collect()
+        });
+        Ok(Planner {
+            repo,
+            wd: open_work_dir(repo)?,
+            old,
+            target,
+            tracked,
+            aliases,
+            filemode: core_bool(repo, "filemode", cfg!(unix))?,
+            ignore: None,
+            local: BTreeSet::new(),
+            directories: BTreeSet::new(),
+            overwritten: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            remove: Vec::new(),
+            write: Vec::new(),
+            entries: Vec::new(),
+        })
+    }
+
+    /// [`CheckoutMode::Safe`]: git's two-way switch.
+    fn two_way(&mut self, index: &Index, initial: bool) -> Result<()> {
+        refuse_unmerged(index)?;
+        let entries: BTreeMap<&[u8], &IndexEntry> =
+            index.entries.iter().map(|e| (&e.path[..], e)).collect();
+        let mut paths: BTreeSet<Vec<u8>> = self.tracked.clone();
+        paths.extend(self.old.keys().cloned());
+        paths.extend(self.target.keys().cloned());
+
+        for path in &paths {
+            let old = self.old.get(path).copied();
+            let new = self.target.get(path).copied();
+            let Some(&entry) = entries.get(&path[..]) else {
+                match (old, new) {
+                    // Deleted from the index: the same in both trees, so the
+                    // deletion is carried over.
+                    (o, n) if o == n && !initial => {}
+                    (Some(_), Some(_)) if !initial => {
+                        self.local.insert(path.clone());
+                    }
+                    (_, Some((mode, id))) => {
+                        self.check_untracked(path, mode)?;
+                        self.write(path, mode, id);
+                    }
+                    (_, None) => self.check_left_behind(path)?,
+                }
+                continue;
+            };
+            let staged = entry_value(entry)?;
+            if old == new || (new.is_some() && staged == new) {
+                self.check_kept(path);
+                self.entries.push(entry.clone());
+            } else if old.is_none() || staged != old {
+                self.local.insert(path.clone());
+            } else if self.check_unmodified(entry, new.is_none())? {
+                match new {
+                    Some((mode, id)) => {
+                        // A submodule about to become a file: its directory
+                        // is only expendable if there is nothing in it.
+                        if is_gitlink(entry) && mode != FileMode::Gitlink {
+                            self.check_untracked(path, mode)?;
+                        }
+                        self.write(path, mode, id);
+                    }
+                    None => self.remove.push((path.clone(), is_gitlink(entry))),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`CheckoutMode::Force`] and [`CheckoutMode::DiscardChanges`]: make the
+    /// index and the tracked files equal to the target whatever they are now.
+    /// Files that are already right are not rewritten.
+    fn one_way(&mut self, index: &Index, mode: CheckoutMode) -> Result<()> {
+        let protect = mode == CheckoutMode::DiscardChanges;
+        let mut entries: BTreeMap<&[u8], &IndexEntry> = BTreeMap::new();
+        for e in &index.entries {
+            let first = entries.insert(&e.path, e).is_none();
+            if first && !self.target.contains_key(&e.path) {
+                if protect && !is_gitlink(e) && self.has_untracked(&e.path)? {
+                    self.directories.insert(e.path.clone());
+                }
+                self.remove.push((e.path.clone(), is_gitlink(e)));
+            }
+        }
+        for (path, (mode, id)) in self.target.clone() {
+            let same = match entries.get(&path[..]) {
+                Some(e) if e.stage == 0 && entry_value(e)? == Some((mode, id)) => Some(*e),
+                _ => None,
+            };
+            // Outside a sparse checkout: deliberately not in the work tree.
+            if let Some(e) = same
+                && e.extended_flags & EXT_SKIP_WORKTREE != 0
+            {
+                self.entries.push(e.clone());
+                continue;
+            }
+            if protect {
+                self.check_untracked(&path, mode)?;
+            }
+            let current = match self.wd.kind(&path)? {
+                Some(FileType::Directory) => mode == FileMode::Gitlink,
+                Some(_) if mode != FileMode::Gitlink => match self.wd.read(&path)? {
+                    Some(file) => file_matches(self.repo, &file, mode, &id, self.filemode)?,
+                    None => false,
+                },
+                _ => false,
+            };
+            match same {
+                Some(e) if current => self.entries.push(e.clone()),
+                _ if current => self.entries.push(fresh_entry(&path, mode, id)),
+                _ => self.write(&path, mode, id),
+            }
+        }
+        Ok(())
+    }
+
+    /// Turns the findings into a refusal, or the plan. The objects to be
+    /// written are checked to exist, so that a damaged or partial repository
+    /// does not leave the switch half done.
+    fn finish(self, mut index: Index) -> Result<SwitchPlan> {
+        let list = |set: BTreeSet<Vec<u8>>| set.into_iter().collect::<Vec<_>>();
+        let refusal = Overwrites {
+            unmerged: Vec::new(),
+            staged: Vec::new(),
+            local_changes: list(self.local),
+            directories: list(self.directories),
+            untracked_overwritten: list(self.overwritten),
+            untracked_removed: list(self.removed),
+        };
+        if refusal.paths().next().is_some() {
+            return Err(Error::WouldOverwrite(alloc::boxed::Box::new(refusal)));
+        }
+        for (path, mode, id) in &self.write {
+            if ancestors(path).any(|dir| self.target.contains_key(dir)) {
+                return Err(Error::Unsupported(alloc::format!(
+                    "checkout: {:?} is below a path that is not a directory in the same tree",
+                    String::from_utf8_lossy(path)
+                )));
+            }
+            if *mode != FileMode::Gitlink && !self.repo.objects().contains(id) {
+                return Err(Error::NotFound(ObjectKindHint::Object(id.to_hex())));
+            }
+        }
+        index.entries = self.entries;
+        Ok(SwitchPlan {
+            remove: self.remove,
+            write: self.write,
+            index,
+        })
+    }
+
+    fn write(&mut self, path: &[u8], mode: FileMode, id: ObjectId) {
+        self.write.push((path.to_vec(), mode, id));
+        self.entries.push(fresh_entry(path, mode, id));
+    }
+
+    /// A kept index entry must not collide with the target: a staged file where
+    /// the target has a directory, or one inside what the target has as a file.
+    fn check_kept(&mut self, path: &[u8]) {
+        if ancestors(path).any(|dir| self.target.contains_key(dir)) {
+            self.local.insert(path.to_vec());
+        }
+        let mut below = path.to_vec();
+        below.push(b'/');
+        if let Some((next, _)) = self.target.range(below.clone()..).next()
+            && next.starts_with(&below)
+        {
+            // Git words this one as an untracked file in the way.
+            self.overwritten.insert(path.to_vec());
+        }
+    }
+
+    /// Checks that the file of `entry`, which matches the old tree, can be
+    /// replaced (or, if `deleting`, removed): it must be what the index says, or
+    /// missing. Records the problem and returns `false` if not.
+    fn check_unmodified(&mut self, entry: &IndexEntry, deleting: bool) -> Result<bool> {
+        let path = &entry.path;
+        if !is_safe_index_path(path) {
+            return Err(Error::Unsupported(alloc::format!(
+                "checkout: unsafe index path {:?}",
+                String::from_utf8_lossy(path)
+            )));
+        }
+        let ok = match blocking_parent(&self.wd, path)? {
+            // The parent directory became a link: the file is gone, and for a
+            // deletion that is all there is to it. Writing the file would
+            // destroy the link, though.
+            Some((_, FileType::Symlink)) => deleting,
+            Some(_) => false,
+            None => match self.wd.kind(path)? {
+                None => true,
+                // A submodule: only the recorded commit changes. A deleted one
+                // is removed if empty, and otherwise stays behind.
+                Some(k) if is_gitlink(entry) => deleting || k == FileType::Directory,
+                Some(FileType::Directory) => {
+                    if deleting && self.has_untracked(path)? {
+                        self.directories.insert(path.clone());
+                        return Ok(false);
+                    }
+                    false
+                }
+                Some(_) => match self.wd.read(path)? {
+                    Some(file) => {
+                        let mode = FileMode::from_mode_bits(entry.mode)?;
+                        file_matches(self.repo, &file, mode, &entry.id, self.filemode)?
+                    }
+                    None => false,
+                },
+            },
+        };
+        if !ok {
+            self.local.insert(path.clone());
+        }
+        Ok(ok)
+    }
+
+    /// Checks that nothing untracked is lost by writing `path` with `mode`:
+    /// neither at the path itself, nor below it, nor in place of one of its
+    /// parent directories.
+    fn check_untracked(&mut self, path: &[u8], mode: FileMode) -> Result<()> {
+        if let Some((parent, _)) = blocking_parent(&self.wd, path)? {
+            // A tracked file in the parent's place is judged on its own, and
+            // so is one whose deletion is staged.
+            let judged = self.tracked.contains(parent)
+                || (self.old.contains_key(parent) && !self.target.contains_key(parent));
+            if !judged && !self.is_ignored(parent, false)? {
+                self.overwritten.insert(parent.to_vec());
+            }
+            return Ok(());
+        }
+        match self.wd.kind(path)? {
+            None => {}
+            Some(FileType::Directory) => {
+                if mode != FileMode::Gitlink && self.has_untracked(path)? {
+                    self.directories.insert(path.to_vec());
+                }
+            }
+            Some(_) => {
+                let known = self.tracked.contains(path)
+                    || self
+                        .aliases
+                        .as_ref()
+                        .is_some_and(|a| a.contains(&path.to_ascii_lowercase()));
+                if !known && !self.is_ignored(path, false)? {
+                    self.overwritten.insert(path.to_vec());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `path` was dropped from the index, and the target does not have it
+    /// either, yet a file may still be there (`git rm --cached`). Nothing
+    /// would be written, but git refuses: on the target branch the file would
+    /// no longer be recognizable as the user's leftover.
+    fn check_left_behind(&mut self, path: &[u8]) -> Result<()> {
+        // Inside a directory the target turns into a file, it is reported (if
+        // at all) as part of that directory.
+        if !is_safe_index_path(path) || ancestors(path).any(|dir| self.target.contains_key(dir)) {
+            return Ok(());
+        }
+        match self.wd.kind(path)? {
+            None => {}
+            Some(FileType::Directory) => {
+                if self.has_untracked(path)? {
+                    self.directories.insert(path.to_vec());
+                }
+            }
+            Some(_) => {
+                if !self.is_ignored(path, false)? {
+                    self.removed.insert(path.to_vec());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `path` is a directory holding anything untracked and not
+    /// ignored. A repository nested in it counts, even one without files.
+    fn has_untracked(&mut self, path: &[u8]) -> Result<bool> {
+        if self.wd.kind(path)? != Some(FileType::Directory) {
+            return Ok(false);
+        }
+        for (name, kind) in self.wd.list_dir(path)? {
+            let mut rel = path.to_vec();
+            rel.push(b'/');
+            rel.extend_from_slice(&name);
+            let found = if name == b".git" {
+                true
+            } else if kind == FileType::Directory {
+                !self.is_ignored(&rel, true)? && self.has_untracked(&rel)?
+            } else {
+                !self.tracked.contains(&rel) && !self.is_ignored(&rel, false)?
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_ignored(&mut self, path: &[u8], is_dir: bool) -> Result<bool> {
+        if self.ignore.is_none() {
+            self.ignore = Some(self.repo.ignore()?);
+        }
+        Ok(self
+            .ignore
+            .as_ref()
+            .is_some_and(|i| i.is_path_ignored(path, is_dir)))
+    }
+}
+
+/// Opens the repository's work tree, creating its root if it is missing.
+fn open_work_dir(repo: &Repository) -> Result<WorkDir> {
+    let work = repo
+        .work_tree()
+        .ok_or_else(|| Error::Io("checkout: bare repository has no work tree".into()))?;
+    if !work.is_dir() {
+        std::fs::create_dir_all(work)?;
+    }
+    WorkDir::open(work)
+}
+
+/// A boolean `core.<key>` setting of the repository.
+fn core_bool(repo: &Repository, key: &str, default: bool) -> Result<bool> {
+    Ok(match repo.config()?.get("core", None, key) {
+        Some(v) => !["false", "no", "off", "0", ""]
+            .iter()
+            .any(|f| v.eq_ignore_ascii_case(f)),
+        None => default,
+    })
+}
+
+/// The directories leading to `path`, outermost first.
+fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'/')
+        .map(|(at, _)| &path[..at])
+}
+
+/// The first of `path`'s parents that exists but is not a directory.
+fn blocking_parent<'p>(wd: &WorkDir, path: &'p [u8]) -> Result<Option<(&'p [u8], FileType)>> {
+    for dir in ancestors(path) {
+        match wd.kind(dir)? {
+            Some(FileType::Directory) => {}
+            Some(kind) => return Ok(Some((dir, kind))),
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a work-tree file is what checking out blob `id` with `mode` gives.
+/// Normally its content hashes to `id`; a Git LFS object checked out in place
+/// of its pointer matches the pointer.
+fn file_matches(
+    repo: &Repository,
+    file: &WorkEntry,
+    mode: FileMode,
+    id: &ObjectId,
+    filemode: bool,
+) -> Result<bool> {
+    if !modes_agree(mode, file.mode, filemode) {
+        return Ok(false);
+    }
+    if crate::hash::hash_object(repo.algo(), ObjectType::Blob, &file.content) == *id {
+        return Ok(true);
+    }
+    if file.mode == FileMode::Symlink {
+        return Ok(false);
+    }
+    // A blob that cannot be read cannot vouch for the file.
+    let Ok(Object::Blob(blob)) = repo.read_object(id) else {
+        return Ok(false);
+    };
+    Ok(crate::lfs::Pointer::is_pointer(&blob)
+        && repo.lfs_smudge(&blob).is_ok_and(|c| c == file.content))
+}
+
+/// Whether a file's mode is the recorded one, as far as the platform and
+/// `core.filemode` let it tell.
+fn modes_agree(recorded: FileMode, file: FileMode, filemode: bool) -> bool {
+    match (recorded, file) {
+        (FileMode::Symlink, FileMode::Symlink) => true,
+        // Without symbolic links, a link is checked out as a plain file.
+        (FileMode::Symlink, _) => !cfg!(unix),
+        (_, FileMode::Symlink) => false,
+        (a, b) => !filemode || a == b,
+    }
+}
+
+/// A mode with the executable bit ignored, to tell a type change from a
+/// modification.
+fn kind_of(mode: FileMode) -> FileMode {
+    match mode {
+        FileMode::Executable => FileMode::Regular,
+        other => other,
+    }
+}
+
+fn is_gitlink(e: &IndexEntry) -> bool {
+    e.mode & 0o170000 == 0o160000
+}
+
+fn is_intent_to_add(e: &IndexEntry) -> bool {
+    e.extended_flags & EXT_INTENT_TO_ADD != 0
+}
+
+/// What an index entry records, comparable to a tree's entry. An intent-to-add
+/// entry records nothing yet, so it equals no tree entry.
+fn entry_value(e: &IndexEntry) -> Result<Option<(FileMode, ObjectId)>> {
+    if is_intent_to_add(e) {
+        // `None` would compare equal to "not in the tree"; no blob has mode
+        // `Tree`, so this compares equal to nothing.
+        return Ok(Some((FileMode::Tree, e.id)));
+    }
+    Ok(Some((FileMode::from_mode_bits(e.mode)?, e.id)))
+}
+
+/// An index entry for a path just taken from a tree. Its stat fields are zero,
+/// which makes git (and `status`) compare the content.
+pub(crate) fn fresh_entry(path: &[u8], mode: FileMode, id: ObjectId) -> IndexEntry {
+    IndexEntry {
+        ctime: (0, 0),
+        mtime: (0, 0),
+        dev: 0,
+        ino: 0,
+        mode: mode_bits(mode),
+        uid: 0,
+        gid: 0,
+        size: 0,
+        id,
+        stage: 0,
+        assume_valid: false,
+        extended_flags: 0,
+        path: path.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::Signature;
+    use crate::repository::ResetMode;
+
+    fn sig() -> Signature {
+        Signature {
+            name: b"T".to_vec(),
+            email: b"t@e".to_vec(),
+            time: 0,
+            tz: b"+0000".to_vec(),
+        }
+    }
+
+    /// A repository where `main` (checked out) and `other` differ: `f` is
+    /// modified, `new` added, and the directory `d` becomes a file. Both have
+    /// `keep`.
+    fn setup(tag: &str) -> (std::path::PathBuf, Repository, ObjectId, ObjectId) {
+        let dir = std::env::temp_dir().join(alloc::format!(
+            "puregit-switch-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        for (path, content) in [("f", "1\n"), ("keep", "k\n"), ("d/x", "x\n")] {
+            std::fs::write(dir.join(path), content).unwrap();
+            repo.add_path(path).unwrap();
+        }
+        let main = repo.commit(b"main\n", sig(), sig()).unwrap();
+        repo.create_branch("other", Some(main)).unwrap();
+        repo.checkout("other").unwrap();
+        std::fs::remove_dir_all(dir.join("d")).unwrap();
+        repo.add_path("d/x").unwrap();
+        for (path, content) in [("f", "2\n"), ("new", "n\n"), ("d", "file\n")] {
+            std::fs::write(dir.join(path), content).unwrap();
+            repo.add_path(path).unwrap();
+        }
+        let other = repo.commit(b"other\n", sig(), sig()).unwrap();
+        let start = match repo.refs().resolve("refs/heads/main") {
+            Ok(_) => "main",
+            Err(_) => "master",
+        };
+        repo.checkout(start).unwrap();
+        assert!(crate::status::status(&repo).unwrap().is_clean());
+        (dir, repo, main, other)
+    }
+
+    fn overwrites(e: Error) -> Overwrites {
+        match e {
+            Error::WouldOverwrite(o) => *o,
+            other => panic!("expected a refusal, got {other}"),
+        }
+    }
+
+    /// Everything a refusal must leave alone.
+    fn snapshot(repo: &Repository) -> (Vec<u8>, Vec<u8>, ObjectId, Vec<u8>) {
+        let git = |f: &str| std::fs::read(repo.git_dir().join(f)).unwrap_or_default();
+        (
+            git("index"),
+            git("HEAD"),
+            repo.head_id().unwrap(),
+            git("logs/HEAD"),
+        )
+    }
+
+    #[test]
+    fn refusal_lists_every_path_and_changes_nothing() {
+        let (dir, repo, _, other) = setup("refuse");
+        std::fs::write(dir.join("f"), b"local\n").unwrap();
+        std::fs::write(dir.join("new"), b"untracked\n").unwrap();
+        std::fs::write(dir.join("d/u"), b"untracked\n").unwrap();
+        let before = snapshot(&repo);
+
+        let err = repo.checkout("other").unwrap_err();
+        assert!(err.to_string().contains("f, d, new"), "{err}");
+        let o = overwrites(err);
+        assert_eq!(o.local_changes, [b"f".to_vec()]);
+        assert_eq!(o.untracked_overwritten, [b"new".to_vec()]);
+        assert_eq!(o.directories, [b"d".to_vec()]);
+        assert_eq!(o.paths().count(), 3);
+
+        // A fast-forward is held to the same rules, before the branch moves.
+        let merged = repo.merge(&other, sig(), sig(), b"m\n").unwrap_err();
+        assert_eq!(overwrites(merged), o);
+
+        assert_eq!(snapshot(&repo), before);
+        assert_eq!(std::fs::read(dir.join("f")).unwrap(), b"local\n");
+        assert_eq!(std::fs::read(dir.join("new")).unwrap(), b"untracked\n");
+        assert!(dir.join("d/x").exists());
+
+        // Discarding changes still protects the untracked files; forcing does
+        // not, and copes with the directory in the way.
+        let err = repo.checkout_with("other", CheckoutMode::DiscardChanges);
+        let o = overwrites(err.unwrap_err());
+        assert!(o.local_changes.is_empty());
+        assert_eq!(o.paths().count(), 2);
+        assert_eq!(snapshot(&repo), before);
+        repo.checkout_with("other", CheckoutMode::Force).unwrap();
+        assert_eq!(std::fs::read(dir.join("d")).unwrap(), b"file\n");
+        assert!(crate::status::status(&repo).unwrap().is_clean());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_and_staged_changes_are_carried_over() {
+        let (dir, repo, _, other) = setup("carry");
+        std::fs::write(dir.join("keep"), b"staged\n").unwrap();
+        repo.add_path("keep").unwrap();
+        let entry = repo.index().unwrap().get(b"keep").unwrap().clone();
+        std::fs::write(dir.join("keep"), b"unstaged\n").unwrap();
+        repo.checkout("other").unwrap();
+        assert_eq!(repo.head_id().unwrap(), other);
+        assert_eq!(std::fs::read(dir.join("keep")).unwrap(), b"unstaged\n");
+        assert_eq!(*repo.index().unwrap().get(b"keep").unwrap(), entry);
+        assert_eq!(std::fs::read(dir.join("f")).unwrap(), b"2\n");
+        assert_eq!(
+            repo.local_changes().unwrap(),
+            [(b"keep".to_vec(), LocalChange::Modified)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn true_merge_refuses_staged_and_modified_files() {
+        use crate::merge::MergeOutcome;
+        let (dir, repo, _, other) = setup("merge");
+        std::fs::write(dir.join("mine"), b"m\n").unwrap();
+        repo.add_path("mine").unwrap();
+        repo.commit(b"mine\n", sig(), sig()).unwrap();
+
+        std::fs::write(dir.join("keep"), b"staged\n").unwrap();
+        repo.add_path("keep").unwrap();
+        let before = snapshot(&repo);
+        let err = repo.merge(&other, sig(), sig(), b"m\n").unwrap_err();
+        assert_eq!(overwrites(err).staged, [b"keep".to_vec()]);
+        assert_eq!(snapshot(&repo), before);
+
+        repo.reset(ResetMode::Mixed, &repo.head_id().unwrap())
+            .unwrap();
+        std::fs::write(dir.join("f"), b"local\n").unwrap();
+        let before = snapshot(&repo);
+        let err = repo.merge(&other, sig(), sig(), b"m\n").unwrap_err();
+        assert_eq!(overwrites(err).local_changes, [b"f".to_vec()]);
+        assert_eq!(snapshot(&repo), before);
+
+        let force = CheckoutMode::Force;
+        let done = repo.merge_with(&other, sig(), sig(), b"m\n", force);
+        assert!(matches!(done.unwrap(), MergeOutcome::Merged(_)));
+        assert!(crate::status::status(&repo).unwrap().is_clean());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_reset_crosses_file_and_directory_changes() {
+        let (dir, repo, main, other) = setup("reset");
+        std::fs::write(dir.join("d/untracked"), b"u\n").unwrap();
+        std::fs::create_dir_all(dir.join("new/sub")).unwrap();
+        repo.reset(ResetMode::Hard, &other).unwrap();
+        assert_eq!(std::fs::read(dir.join("d")).unwrap(), b"file\n");
+        assert_eq!(std::fs::read(dir.join("new")).unwrap(), b"n\n");
+        assert!(crate::status::status(&repo).unwrap().is_clean());
+        repo.reset(ResetMode::Hard, &main).unwrap();
+        assert_eq!(std::fs::read(dir.join("d/x")).unwrap(), b"x\n");
+        assert!(crate::status::status(&repo).unwrap().is_clean());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_lfs_object_in_place_of_its_pointer_is_unmodified() {
+        let (dir, repo, main, _) = setup("lfs");
+        repo.lfs_track("*.bin").unwrap();
+        std::fs::write(dir.join("a.bin"), b"large content\n").unwrap();
+        repo.add_path("a.bin").unwrap();
+        repo.commit(b"lfs\n", sig(), sig()).unwrap();
+        repo.create_branch("old", Some(main)).unwrap();
+        std::fs::remove_file(dir.join(".gitattributes")).unwrap();
+        repo.checkout("old").unwrap();
+        assert!(!dir.join("a.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_case_only_rename_is_not_an_untracked_file() {
+        // With `core.ignorecase`, looking up `F` may find the tracked `f`.
+        let (dir, repo, _, _) = setup("case");
+        let mut config = repo.config().unwrap();
+        config.set("core", None, "ignorecase", "true");
+        repo.write_config(&config).unwrap();
+        repo.create_branch("renamed", None).unwrap();
+        repo.checkout("renamed").unwrap();
+        repo.mv("keep", "Keep").unwrap();
+        repo.commit(b"rename\n", sig(), sig()).unwrap();
+        repo.checkout("other").unwrap();
+        repo.checkout("renamed").unwrap();
+        assert_eq!(std::fs::read(dir.join("Keep")).unwrap(), b"k\n");
+        assert!(repo.local_changes().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_object_stops_the_switch_before_it_starts() {
+        let (dir, repo, _, _) = setup("missing");
+        let id = crate::hash::hash_object(repo.algo(), ObjectType::Blob, b"n\n");
+        let hex = id.to_hex();
+        let object = repo.git_dir().join("objects").join(&hex[..2]);
+        std::fs::remove_file(object.join(&hex[2..])).unwrap();
+        let before = snapshot(&repo);
+        assert!(matches!(
+            repo.checkout("other").unwrap_err(),
+            Error::NotFound(_)
+        ));
+        assert_eq!(snapshot(&repo), before);
+        assert_eq!(std::fs::read(dir.join("f")).unwrap(), b"1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

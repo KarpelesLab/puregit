@@ -302,21 +302,9 @@ impl Repository {
         let flat = crate::walk::flatten_tree(&self.odb, tree_id)?;
         let mut index = Index::new(self.algo);
         for (path, (mode, id)) in flat {
-            index.entries.push(crate::index::IndexEntry {
-                ctime: (0, 0),
-                mtime: (0, 0),
-                dev: 0,
-                ino: 0,
-                mode: mode_bits(mode),
-                uid: 0,
-                gid: 0,
-                size: 0,
-                id,
-                stage: 0,
-                assume_valid: false,
-                extended_flags: 0,
-                path,
-            });
+            index
+                .entries
+                .push(crate::checkout::fresh_entry(&path, mode, id));
         }
         Ok(index)
     }
@@ -599,35 +587,36 @@ impl Repository {
         Ok(())
     }
 
-    /// Checks out a branch: points `HEAD` at it, materializes its tree into the
-    /// working tree, and rebuilds the index to match. Requires a non-bare repo.
+    /// Checks out a branch: points `HEAD` at it and updates the working tree and
+    /// index to match, keeping local changes. Requires a non-bare repo.
     ///
-    /// This is a simple, destructive checkout (it overwrites working-tree files
-    /// from the target tree). Unlike `git checkout`, it does not refuse to run
-    /// when local changes would be overwritten: check `crate::status` first if
-    /// that matters.
+    /// Like `git checkout`, this carries staged and unstaged changes over when
+    /// the branches agree on the files concerned, and otherwise refuses with
+    /// [`Error::WouldOverwrite`] — which lists every path in the way — having
+    /// changed nothing. Use [`checkout_with`](Self::checkout_with) to overwrite
+    /// local work deliberately.
     pub fn checkout(&self, name: &str) -> Result<()> {
+        self.checkout_with(name, crate::checkout::CheckoutMode::Safe)
+    }
+
+    /// [`checkout`](Self::checkout), choosing what happens to local work that is
+    /// in the way: with [`CheckoutMode::Force`] everything is overwritten.
+    ///
+    /// [`CheckoutMode::Force`]: crate::checkout::CheckoutMode::Force
+    pub fn checkout_with(&self, name: &str, mode: crate::checkout::CheckoutMode) -> Result<()> {
         let full = alloc::format!("refs/heads/{name}");
         let commit_id = self.refs.resolve(&full)?;
-        let commit = match self.read_object(&commit_id)? {
-            Object::Commit(c) => c,
-            _ => return Err(Error::Parse("checkout: ref is not a commit".into())),
-        };
-
-        let work = self
-            .work_tree
-            .as_ref()
-            .ok_or_else(|| Error::Io("checkout: bare repository has no work tree".into()))?
-            .clone();
 
         // Capture where HEAD was, for the reflog "moving from X to Y" entry.
-        let old_commit = self.head_id().unwrap_or_else(|_| ObjectId::zero(self.algo));
+        let old = self.head_id().ok();
+        let old_commit = old.unwrap_or_else(|| ObjectId::zero(self.algo));
         let from = match self.head() {
             Ok(Reference::Symbolic(b)) => b.strip_prefix("refs/heads/").unwrap_or(&b).to_string(),
             _ => old_commit.to_hex(),
         };
 
-        self.switch_worktree(&commit.tree, &work)?;
+        self.plan_switch(old.as_ref(), &commit_id, mode)?
+            .apply(self)?;
         self.refs.update("HEAD", &Reference::Symbolic(full))?;
         self.write_reflog(
             "HEAD",
@@ -725,8 +714,9 @@ impl Repository {
     ///   `HEAD`).
     /// - [`ResetMode::Mixed`] (git's default) also resets the index to
     ///   `target`'s tree, so nothing is staged; the worktree is untouched.
-    /// - [`ResetMode::Hard`] additionally materializes `target`'s tree into the
-    ///   working tree, discarding local modifications. Requires a non-bare repo.
+    /// - [`ResetMode::Hard`] additionally makes the working tree match
+    ///   `target`, discarding local modifications and anything untracked in the
+    ///   way of a tracked file. Requires a non-bare repo.
     pub fn reset(&self, mode: ResetMode, target: &ObjectId) -> Result<()> {
         let commit = match self.read_object(target)? {
             Object::Commit(c) => c,
@@ -736,6 +726,19 @@ impl Repository {
                     actual: other.object_type(),
                 });
             }
+        };
+
+        // Everything that can be checked is, before the branch moves.
+        let plan = if mode == ResetMode::Hard {
+            if self.work_tree.is_none() {
+                return Err(Error::Io(
+                    "reset --hard: bare repository has no work tree".into(),
+                ));
+            }
+            let force = crate::checkout::CheckoutMode::Force;
+            Some(self.plan_trees(None, &commit.tree, force, false)?)
+        } else {
+            None
         };
 
         let old = self.head_id().unwrap_or_else(|_| ObjectId::zero(self.algo));
@@ -751,59 +754,11 @@ impl Repository {
         if mode == ResetMode::Soft {
             return Ok(());
         }
-        if mode == ResetMode::Hard {
-            let work = self
-                .work_tree
-                .as_ref()
-                .ok_or_else(|| Error::Io("reset --hard: bare repository has no work tree".into()))?
-                .clone();
-            return self.switch_worktree(&commit.tree, &work);
+        if let Some(plan) = plan {
+            return plan.apply(self);
         }
         // Mixed resets the index (only) to the target tree.
         self.read_tree(&commit.tree)
-    }
-
-    /// Replaces the working tree and index with `tree` (the shared core of
-    /// checkout, `reset --hard`, and merge): files tracked by the current
-    /// index that `tree` does not have are deleted (with directories left
-    /// empty), tracked symlinks are removed so they can be recreated, the
-    /// tree is materialized, and the index is rebuilt to match. Like the
-    /// callers, this is destructive — local modifications are overwritten.
-    ///
-    /// The removal pass goes through [`WorkDir`](crate::worktree_fs::WorkDir),
-    /// so every stale path is looked up beneath the work-tree root with
-    /// symbolic links refused at each component: an index entry `a/b` whose
-    /// `a` has meanwhile become a link to some outside directory finds
-    /// nothing to remove, instead of deleting `b` *there*. A tracked link at
-    /// the leaf is removed as the link itself, never through.
-    pub(crate) fn switch_worktree(&self, tree: &ObjectId, work: &Path) -> Result<()> {
-        use toctou::oscall::fs::FileType;
-        let new_paths = crate::walk::flatten_tree(&self.odb, tree)?;
-        // A work tree that does not exist yet has nothing stale in it; the
-        // checkout below creates it.
-        let wd = if work.is_dir() {
-            Some(crate::worktree_fs::WorkDir::open(work)?)
-        } else {
-            None
-        };
-        for e in &self.index()?.entries {
-            let Some(wd) = &wd else { break };
-            let stale = !new_paths.contains_key(&e.path);
-            let link = e.mode & 0o170000 == 0o120000;
-            if !(stale || link) || !crate::index::is_safe_index_path(&e.path) {
-                continue;
-            }
-            // Anything but a directory (a file, or a link — not followed) is
-            // removed; an unreadable or absent path is skipped, as before.
-            let is_file = matches!(wd.kind(&e.path), Ok(Some(k)) if k != FileType::Directory);
-            if is_file {
-                wd.remove_file(&e.path)?;
-            }
-            // Prune directories the removal emptied, up to the work tree.
-            wd.remove_empty_parents(&e.path);
-        }
-        crate::worktree::checkout_tree(self, tree, work)?;
-        self.read_tree(tree)
     }
 
     /// Opens the work tree for race-free access (see
@@ -1320,7 +1275,7 @@ fn commit_summary(message: &[u8]) -> &[u8] {
 }
 
 /// The raw stat/index mode bits for a tree [`FileMode`].
-fn mode_bits(mode: crate::object::tree::FileMode) -> u32 {
+pub(crate) fn mode_bits(mode: crate::object::tree::FileMode) -> u32 {
     use crate::object::tree::FileMode;
     match mode {
         FileMode::Tree => 0o040000,

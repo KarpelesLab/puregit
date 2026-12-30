@@ -113,48 +113,58 @@ fn write_tree(repo: &Repository, wd: &WorkDir, tree: &Tree, prefix: &mut Vec<u8>
             prefix.push(b'/');
         }
         prefix.extend_from_slice(&entry.name);
-        let result = write_entry(repo, wd, entry, prefix);
+        let result = if entry.mode == FileMode::Tree {
+            write_subtree(repo, wd, &entry.id, prefix)
+        } else {
+            write_path(repo, wd, entry.mode, &entry.id, prefix)
+        };
         prefix.truncate(base);
         result?;
     }
     Ok(())
 }
 
-/// Materializes one tree entry at the repository-relative path `rel`.
+/// Materializes the subtree `id` at the repository-relative directory `rel`.
+fn write_subtree(repo: &Repository, wd: &WorkDir, id: &ObjectId, rel: &mut Vec<u8>) -> Result<()> {
+    let sub = match repo.read_object(id)? {
+        Object::Tree(t) => t,
+        _ => return Err(Error::Parse("checkout: tree entry is not a tree".into())),
+    };
+    // Create the directory first so that an empty subtree still appears, and
+    // so that a link in the way fails here, up front.
+    wd.create_dir_all(rel)?;
+    write_tree(repo, wd, &sub, rel)
+}
+
+/// Materializes one non-tree entry at the repository-relative path `rel`.
 ///
 /// Every write goes through `wd`, which refuses to cross a symbolic link at
 /// any component of `rel`; a link (or file) already at `rel` itself is
-/// replaced, never followed, except that a subtree or gitlink needs a real
-/// directory there and fails instead.
-fn write_entry(
+/// replaced, never followed, except that a gitlink needs a real directory
+/// there and fails instead.
+pub(crate) fn write_path(
     repo: &Repository,
     wd: &WorkDir,
-    entry: &crate::object::tree::TreeEntry,
-    rel: &mut Vec<u8>,
+    mode: FileMode,
+    id: &ObjectId,
+    rel: &[u8],
 ) -> Result<()> {
-    match entry.mode {
-        FileMode::Tree => {
-            let sub = match repo.read_object(&entry.id)? {
-                Object::Tree(t) => t,
-                _ => return Err(Error::Parse("checkout: tree entry is not a tree".into())),
-            };
-            // Create the directory first so that an empty subtree still
-            // appears, and so that a link in the way fails here, up front.
-            wd.create_dir_all(rel)?;
-            write_tree(repo, wd, &sub, rel)
-        }
+    match mode {
+        FileMode::Tree => Err(Error::Parse(
+            "checkout: a tree where a file was expected".into(),
+        )),
         FileMode::Regular | FileMode::Executable => {
-            let blob = read_blob(repo, &entry.id)?;
+            let blob = read_blob(repo, id)?;
             // Apply the LFS smudge filter: an LFS pointer whose object is in
             // the local store is materialized to its real content.
             let content = repo.lfs_smudge(&blob)?;
-            wd.write_file(rel, &content, entry.mode == FileMode::Executable)
+            wd.write_file(rel, &content, mode == FileMode::Executable)
         }
         FileMode::Symlink => {
             // A symlink blob's content is the link target. The link is
             // created *at* `rel` (its parents resolved without following any
             // link); its target is never resolved by the checkout.
-            let target = read_blob(repo, &entry.id)?;
+            let target = read_blob(repo, id)?;
             wd.write_symlink(rel, &target)
         }
         FileMode::Gitlink => {

@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use puregit::Repository;
+use puregit::checkout::{CheckoutMode, LocalChange, SwitchPlan};
+use puregit::error::Overwrites;
 use puregit::object::{Commit, FileMode, Object, ObjectType, Signature, Tag, Tree};
 use puregit::odb::ObjectDatabase;
 use puregit::oid::{HashAlgo, ObjectId};
@@ -206,9 +208,10 @@ commands:
     status [--porcelain]        show working-tree status
     check-ignore <path>...      print the paths the ignore rules exclude
     branch [-d] [<name> [<start>]]  list, create, or delete branches
-    checkout [-b <new>] <branch>|<commit>
+    checkout [-f] [-b <new>] <branch>|<commit>
                                 switch branches or detach HEAD
-    switch [-c <new>] <branch>  switch branches
+    switch [-f] [-c <new>] <branch>
+                                switch branches
     reset [--soft|--mixed|--hard] [<commit>]
                                 move HEAD (and index/work tree) to a commit
     config <key> [<value>]      get or set a repository config value
@@ -1954,20 +1957,6 @@ fn cmd_rm(args: &[String]) -> CmdResult {
     Ok(())
 }
 
-/// Whether an index path is a safe, relative, `/`-separated path (no empty,
-/// `.`, `..` or `.git` components) that may be acted on in the work tree.
-fn safe_rel_path(p: &[u8]) -> bool {
-    !p.is_empty()
-        && p.split(|&b| b == b'/').all(|c| {
-            !c.is_empty()
-                && c != b"."
-                && c != b".."
-                && !c.eq_ignore_ascii_case(b".git")
-                && !c.contains(&b'\\')
-                && !(cfg!(windows) && c.contains(&b':'))
-        })
-}
-
 fn cmd_mv(args: &[String]) -> CmdResult {
     const SYN: &str = "mv [<options>] <source>... <destination>";
     let positional: Vec<String> = args
@@ -3467,49 +3456,196 @@ fn cmd_branch(args: &[String]) -> CmdResult {
     Ok(())
 }
 
-/// Moves `HEAD` to `target` (a branch ref or a detached commit) and makes the
-/// index and work tree match the target commit. Tracked files absent from the
-/// target are removed.
+/// Moves `HEAD` to `new_head` (a branch ref or a detached commit) and makes the
+/// index and work tree match the commit, carrying local changes over — or
+/// refuses, having changed nothing. With `create`, that branch is created on
+/// the way; it is not left behind if the switch fails.
 fn switch_head(
     repo: &Repository,
     new_head: Reference,
     commit_id: &ObjectId,
     to_label: &str,
+    create: Option<&str>,
+    opts: SwitchOpts,
 ) -> CmdResult {
-    let work = work_tree(repo, "checkout")?;
-    let commit = read_commit(repo, commit_id)?;
-    let new_map = puregit::walk::flatten_tree(repo.objects(), &commit.tree)?;
-    let index = repo.index()?;
-    // Delete tracked files the target lacks, through the race-free
-    // `WorkDir`: a path behind a symlinked directory is not in the work tree,
-    // so nothing outside it is ever deleted.
-    let wd = open_work_dir(&work)?;
-    for e in &index.entries {
-        if !new_map.contains_key(&e.path)
-            && safe_rel_path(&e.path)
-            && wd.remove_file(&e.path).unwrap_or(false)
-        {
-            wd.remove_empty_parents(&e.path);
-        }
-    }
-    puregit::worktree::checkout_tree(repo, &commit.tree, &work)?;
-    repo.read_tree(&commit.tree)?;
-
-    let old = repo
-        .head_id()
-        .unwrap_or_else(|_| ObjectId::zero(repo.algo()));
+    let old = repo.head_id().ok();
     let from = match head_branch(repo) {
         Some(b) => shorten_ref(&b),
-        None => old.to_hex(),
+        None => old.map(|id| id.to_hex()).unwrap_or_default(),
     };
-    repo.refs().update("HEAD", &new_head)?;
+    let plan = plan_switch(repo, commit_id, opts.mode)?;
+    if let Some(name) = create {
+        repo.create_branch(name, Some(*commit_id))?;
+    }
+    let done = plan
+        .apply(repo)
+        .and_then(|()| repo.refs().update("HEAD", &new_head));
+    if let Err(e) = done {
+        if let Some(name) = create {
+            let _ = repo.refs().delete(&format!("refs/heads/{name}"));
+        }
+        return Err(e.into());
+    }
     append_head_log(
         repo,
-        &old,
+        &old.unwrap_or_else(|| ObjectId::zero(repo.algo())),
         commit_id,
         &format!("checkout: moving from {from} to {to_label}"),
     )?;
+    show_carried(repo, opts)
+}
+
+/// The options shared by every way of switching branches.
+#[derive(Clone, Copy)]
+struct SwitchOpts {
+    quiet: bool,
+    mode: CheckoutMode,
+}
+
+/// Verifies a switch from `HEAD` to `commit_id`, reporting a refusal as git does.
+fn plan_switch(
+    repo: &Repository,
+    commit_id: &ObjectId,
+    mode: CheckoutMode,
+) -> Result<SwitchPlan, Fail> {
+    work_tree(repo, "checkout")?;
+    repo.plan_switch(repo.head_id().ok().as_ref(), commit_id, mode)
+        .map_err(|e| match e {
+            puregit::Error::WouldOverwrite(o) => switch_refused(repo, &o, mode),
+            e => e.into(),
+        })
+}
+
+/// `checkout` / `checkout HEAD`: `HEAD` stays, but the switch rules still
+/// apply (`-f` restores the files), and local changes are listed.
+fn checkout_in_place(repo: &Repository, opts: SwitchOpts) -> CmdResult {
+    let id = repo
+        .head_id()
+        .map_err(|_| Fail::Fatal("You are on a branch yet to be born".into()))?;
+    plan_switch(repo, &id, opts.mode)?.apply(repo)?;
+    show_carried(repo, opts)
+}
+
+/// Lists the local changes a switch kept (`M\tfile`), on stdout.
+fn show_carried(repo: &Repository, opts: SwitchOpts) -> CmdResult {
+    if opts.quiet || opts.mode != CheckoutMode::Safe {
+        return Ok(());
+    }
+    let mut out = String::new();
+    for (path, change) in repo.local_changes()? {
+        let letter = match change {
+            LocalChange::Added => 'A',
+            LocalChange::Deleted => 'D',
+            LocalChange::TypeChanged => 'T',
+            _ => 'M',
+        };
+        out.push_str(&format!("{letter}\t{}\n", quote_path(&path)));
+    }
+    emit(out.as_bytes());
     Ok(())
+}
+
+/// Reports a refused checkout or switch in git's words.
+fn switch_refused(repo: &Repository, o: &Overwrites, mode: CheckoutMode) -> Fail {
+    if !o.unmerged.is_empty() {
+        let mut out = Vec::new();
+        for p in &o.unmerged {
+            out.extend_from_slice(p);
+            out.extend_from_slice(b": needs merge\n");
+        }
+        emit(&out);
+        return Fail::Code(
+            1,
+            "error: you need to resolve your current index first".into(),
+        );
+    }
+    if mode != CheckoutMode::Safe {
+        // Discarding changes, git stops at the first untracked path.
+        let file = o.untracked_overwritten.first();
+        let dir = o.directories.first();
+        let mut msg = b"error: ".to_vec();
+        match (file, dir) {
+            (Some(f), d) if d.is_none_or(|d| f < d) => {
+                msg.extend_from_slice(b"Untracked working tree file '");
+                msg.extend_from_slice(f);
+                msg.extend_from_slice(b"' would be overwritten by merge.\n");
+            }
+            (_, d) => {
+                msg.extend_from_slice(b"Updating '");
+                msg.extend_from_slice(d.map_or(&b""[..], |d| d));
+                msg.extend_from_slice(b"' would lose untracked files in it\n");
+            }
+        }
+        emit_err(&msg);
+        return Fail::Code(128, String::new());
+    }
+    emit_err(&overwrite_report(repo, o, "checkout", "switch branches"));
+    Fail::Code(1, String::new())
+}
+
+/// The message git prints when `what` ("checkout" or "merge") would overwrite
+/// local work: one paragraph per kind of problem, each with its advice. Paths
+/// are printed raw, as git does here.
+fn overwrite_report(repo: &Repository, o: &Overwrites, what: &str, before: &str) -> Vec<u8> {
+    // The advice can be turned off, which leaves an empty line in its place.
+    let advice = std::env::var("GIT_ADVICE").map_or(true, |v| !is_false(&v))
+        && repo.config().is_ok_and(|c| {
+            c.get("advice", None, "commitbeforemerge")
+                .is_none_or(|v| !is_false(v))
+        });
+    let commit = format!("Please commit your changes or stash them before you {before}.");
+    let remove = format!("Please move or remove them before you {before}.");
+    let untracked = "The following untracked working tree files would be";
+    let groups = [
+        (
+            &o.local_changes,
+            format!("Your local changes to the following files would be overwritten by {what}:"),
+            &commit[..],
+        ),
+        (
+            &o.directories,
+            "Updating the following directories would lose untracked files in them:".into(),
+            "",
+        ),
+        (
+            &o.untracked_overwritten,
+            format!("{untracked} overwritten by {what}:"),
+            &remove,
+        ),
+        (
+            &o.untracked_removed,
+            format!("{untracked} removed by {what}:"),
+            &remove,
+        ),
+    ];
+    let mut msg = Vec::new();
+    for (paths, headline, hint) in groups {
+        if paths.is_empty() {
+            continue;
+        }
+        msg.extend_from_slice(format!("error: {headline}\n").as_bytes());
+        for p in paths {
+            msg.push(b'\t');
+            msg.extend_from_slice(p);
+            msg.push(b'\n');
+        }
+        msg.extend_from_slice(if advice { hint.as_bytes() } else { b"" });
+        msg.push(b'\n');
+    }
+    msg.extend_from_slice(b"Aborting\n");
+    msg
+}
+
+/// Whether a config or environment value is one of git's spellings of false.
+fn is_false(v: &str) -> bool {
+    ["false", "no", "off", "0", ""]
+        .iter()
+        .any(|f| v.eq_ignore_ascii_case(f))
+}
+
+/// Writes raw bytes (paths need not be UTF-8) to stderr.
+fn emit_err(bytes: &[u8]) {
+    let _ = std::io::stderr().lock().write_all(bytes);
 }
 
 /// Appends an entry to `logs/HEAD` (git's reflog for `HEAD`).
@@ -3543,14 +3679,15 @@ fn one_line(repo: &Repository, id: &ObjectId) -> String {
 }
 
 /// Switches to an existing branch, printing git's messages to stderr.
-fn switch_branch(repo: &Repository, name: &str, quiet: bool) -> CmdResult {
+fn switch_branch(repo: &Repository, name: &str, opts: SwitchOpts) -> CmdResult {
     let full = format!("refs/heads/{name}");
     let id = repo.refs().resolve(&full)?;
     let was_detached = head_branch(repo).is_none();
     let current = head_branch(repo);
     let prev = repo.head_id().ok();
-    switch_head(repo, Reference::Symbolic(full.clone()), &id, name)?;
-    if !quiet {
+    let head = Reference::Symbolic(full.clone());
+    switch_head(repo, head, &id, name, None, opts)?;
+    if !opts.quiet {
         if current.as_deref() == Some(full.as_str()) {
             eprintln!("Already on '{name}'");
         } else {
@@ -3564,12 +3701,12 @@ fn switch_branch(repo: &Repository, name: &str, quiet: bool) -> CmdResult {
 }
 
 /// Detaches `HEAD` at `spec`, printing git's messages to stderr.
-fn switch_detached(repo: &Repository, spec: &str, quiet: bool) -> CmdResult {
+fn switch_detached(repo: &Repository, spec: &str, opts: SwitchOpts) -> CmdResult {
     let id = resolve_commit(repo, spec)?;
     let was_detached = head_branch(repo).is_none();
     let prev = repo.head_id().ok();
-    switch_head(repo, Reference::Direct(id), &id, spec)?;
-    if !quiet {
+    switch_head(repo, Reference::Direct(id), &id, spec, None, opts)?;
+    if !opts.quiet {
         if was_detached
             && let Some(p) = prev
             && p != id
@@ -3581,26 +3718,44 @@ fn switch_detached(repo: &Repository, spec: &str, quiet: bool) -> CmdResult {
     Ok(())
 }
 
-/// Creates branch `name` at `start` (default `HEAD`) and switches to it.
-fn switch_new(repo: &Repository, name: &str, start: Option<&str>, quiet: bool) -> CmdResult {
-    if !puregit::refs::is_valid_ref_name(&format!("refs/heads/{name}")) {
+/// Creates branch `name` at `start` (default `HEAD`) and switches to it. Without
+/// a start point the work tree and index are not looked at, let alone changed
+/// (so it works with unresolved conflicts), unless `checkout -f` asks for it.
+fn switch_new(repo: &Repository, name: &str, start: Option<&str>, opts: SwitchOpts) -> CmdResult {
+    let full = format!("refs/heads/{name}");
+    if !puregit::refs::is_valid_ref_name(&full) {
         return Err(format!("'{name}' is not a valid branch name").into());
     }
-    if repo.refs().lookup(&format!("refs/heads/{name}")).is_ok() {
+    if repo.refs().lookup(&full).is_ok() {
         return Err(format!("a branch named '{name}' already exists").into());
     }
     let id = match start {
         Some(s) => resolve_commit(repo, s)?,
-        None => repo.head_id()?,
+        None => match repo.head_id() {
+            Ok(id) => id,
+            Err(_) if head_branch(repo).is_some() => {
+                // An unborn branch: there is no commit to create the new one
+                // at, so it becomes the unborn branch instead.
+                repo.refs().update("HEAD", &Reference::Symbolic(full))?;
+                if !opts.quiet {
+                    eprintln!("Switched to a new branch '{name}'");
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        },
     };
-    repo.create_branch(name, Some(id))?;
-    switch_head(
-        repo,
-        Reference::Symbolic(format!("refs/heads/{name}")),
-        &id,
-        name,
-    )?;
-    if !quiet {
+    let head = Reference::Symbolic(full);
+    if start.is_some() || opts.mode != CheckoutMode::Safe {
+        switch_head(repo, head, &id, name, Some(name), opts)?;
+    } else {
+        let from = head_branch(repo).map_or_else(|| id.to_hex(), |b| shorten_ref(&b));
+        repo.create_branch(name, Some(id))?;
+        repo.refs().update("HEAD", &head)?;
+        let msg = format!("checkout: moving from {from} to {name}");
+        append_head_log(repo, &id, &id, &msg)?;
+    }
+    if !opts.quiet {
         eprintln!("Switched to a new branch '{name}'");
     }
     Ok(())
@@ -3611,12 +3766,14 @@ fn cmd_checkout(args: &[String]) -> CmdResult {
         "checkout [<options>] <branch>\n   or: git checkout [<options>] [<branch>] -- <file>...";
     let mut quiet = false;
     let mut detach = false;
+    let mut mode = CheckoutMode::Safe;
     let mut new_branch: Option<String> = None;
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-q" | "--quiet" => quiet = true,
+            "-f" | "--force" => mode = CheckoutMode::Force,
             "--detach" => detach = true,
             "-b" => {
                 i += 1;
@@ -3628,21 +3785,24 @@ fn cmd_checkout(args: &[String]) -> CmdResult {
         i += 1;
     }
     let repo = open_here()?;
+    let opts = SwitchOpts { quiet, mode };
     if let Some(nb) = new_branch {
-        return switch_new(&repo, &nb, positional.first().map(String::as_str), quiet);
+        return switch_new(&repo, &nb, positional.first().map(String::as_str), opts);
     }
     let target = positional.first().cloned();
     if detach {
-        return switch_detached(&repo, target.as_deref().unwrap_or("HEAD"), quiet);
+        return switch_detached(&repo, target.as_deref().unwrap_or("HEAD"), opts);
     }
-    let Some(target) = target else {
-        return Ok(());
+    let target = match target {
+        Some(t) if t != "HEAD" => t,
+        // Neither moves HEAD, nor detaches it.
+        _ => return checkout_in_place(&repo, opts),
     };
     if repo.refs().lookup(&format!("refs/heads/{target}")).is_ok() {
-        return switch_branch(&repo, &target, quiet);
+        return switch_branch(&repo, &target, opts);
     }
     if resolve(&repo, &target).is_ok_and(|id| peel_to(&repo, id, ObjectType::Commit).is_ok()) {
-        return switch_detached(&repo, &target, quiet);
+        return switch_detached(&repo, &target, opts);
     }
     Err(Fail::Code(
         1,
@@ -3654,12 +3814,20 @@ fn cmd_switch(args: &[String]) -> CmdResult {
     const SYN: &str = "switch [<options>] [<branch>]";
     let mut quiet = false;
     let mut detach = false;
+    let mut mode = CheckoutMode::Safe;
     let mut create: Option<String> = None;
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-q" | "--quiet" => quiet = true,
+            "-f" | "--force" => mode = CheckoutMode::Force,
+            // Unlike --force, this still protects untracked files.
+            "--discard-changes" => {
+                if mode == CheckoutMode::Safe {
+                    mode = CheckoutMode::DiscardChanges;
+                }
+            }
             "-d" | "--detach" => detach = true,
             "-c" | "--create" => {
                 i += 1;
@@ -3671,18 +3839,28 @@ fn cmd_switch(args: &[String]) -> CmdResult {
         i += 1;
     }
     let repo = open_here()?;
+    let opts = SwitchOpts { quiet, mode };
     if let Some(nb) = create {
-        return switch_new(&repo, &nb, positional.first().map(String::as_str), quiet);
+        let opts = match positional.is_empty() {
+            // With no start point there is nothing to switch, so git keeps the
+            // changes even when told to discard them.
+            true => SwitchOpts {
+                mode: CheckoutMode::Safe,
+                ..opts
+            },
+            false => opts,
+        };
+        return switch_new(&repo, &nb, positional.first().map(String::as_str), opts);
     }
     let target = positional
         .first()
         .cloned()
         .ok_or_else(|| Fail::Fatal("missing branch or commit argument".into()))?;
     if detach {
-        return switch_detached(&repo, &target, quiet);
+        return switch_detached(&repo, &target, opts);
     }
     if repo.refs().lookup(&format!("refs/heads/{target}")).is_ok() {
-        return switch_branch(&repo, &target, quiet);
+        return switch_branch(&repo, &target, opts);
     }
     if resolve(&repo, &target).is_ok() {
         return Err(format!("a branch is expected, got '{target}'").into());
@@ -4144,12 +4322,17 @@ fn cmd_merge(args: &[String]) -> CmdResult {
     let their = resolve_commit(&repo, branch)?;
 
     let msg = format!("Merge branch '{branch}'\n");
-    match repo.merge(
+    let outcome = repo.merge(
         &their,
         ident(&repo, "AUTHOR")?,
         ident(&repo, "COMMITTER")?,
         msg.as_bytes(),
-    )? {
+    );
+    let outcome = match outcome {
+        Err(puregit::Error::WouldOverwrite(o)) => return Err(merge_refused(&repo, &their, &o)),
+        other => other?,
+    };
+    match outcome {
         MergeOutcome::AlreadyUpToDate => println!("Already up to date."),
         MergeOutcome::FastForward(id) => println!("Fast-forward to {}", abbrev(&repo, &id)),
         MergeOutcome::Merged(id) => println!(
@@ -4170,6 +4353,62 @@ fn cmd_merge(args: &[String]) -> CmdResult {
         }
     }
     Ok(())
+}
+
+/// Reports a refused merge in git's words. A fast-forward fails like a checkout
+/// (exit 1); a true merge fails as a failed merge strategy (exit 2).
+fn merge_refused(repo: &Repository, their: &ObjectId, o: &Overwrites) -> Fail {
+    const FAILED: &str = "Merge with strategy ort failed.";
+    if !o.unmerged.is_empty() {
+        return Fail::Code(
+            128,
+            "error: Merging is not possible because you have unmerged files.\n\
+             hint: Fix them up in the work tree, and then use 'git add/rm <file>'\n\
+             hint: as appropriate to mark resolution and make a commit.\n\
+             fatal: Exiting because of an unresolved conflict."
+                .into(),
+        );
+    }
+    if !o.staged.is_empty() {
+        // Before a true merge git saves the state as a stash, which it cannot
+        // do with an intent-to-add entry.
+        let pending = repo.index().ok().and_then(|i| {
+            i.entries
+                .into_iter()
+                .find(|e| e.extended_flags & puregit::index::EXT_INTENT_TO_ADD != 0)
+        });
+        let mut msg = b"error: ".to_vec();
+        if let Some(e) = pending {
+            msg.extend_from_slice(b"Entry '");
+            msg.extend_from_slice(&e.path);
+            msg.extend_from_slice(
+                b"' not uptodate. Cannot merge.\nCannot save the current worktree state\n",
+            );
+            emit_err(&msg);
+            return Fail::Fatal("stash failed".into());
+        }
+        msg.extend_from_slice(
+            b"Your local changes to the following files would be overwritten by merge:\n ",
+        );
+        for p in &o.staged {
+            msg.push(b' ');
+            msg.extend_from_slice(p);
+        }
+        msg.push(b'\n');
+        emit_err(&msg);
+        return Fail::Code(2, FAILED.into());
+    }
+    let report = overwrite_report(repo, o, "merge", "merge");
+    let ours = repo.head_id().ok();
+    let forward =
+        ours.filter(|id| puregit::walk::is_ancestor(repo.objects(), id, their).unwrap_or(false));
+    if let Some(ours) = forward {
+        println!("Updating {}..{}", abbrev(repo, &ours), abbrev(repo, their));
+        emit_err(&report);
+        return Fail::Code(1, String::new());
+    }
+    emit_err(&report);
+    Fail::Code(2, FAILED.into())
 }
 
 fn cmd_merge_base(args: &[String]) -> CmdResult {

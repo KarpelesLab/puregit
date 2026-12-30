@@ -69,6 +69,8 @@
 //! Shell (feature `std`):
 //! - [`vfs`]        — the filesystem abstraction and its std backend.
 //! - `repository` — `Repository`, the on-disk repo tying it all together.
+//! - `checkout`   — switching the work tree and index between commits without
+//!   losing local changes.
 //! - `worktree`   — working-tree checkout, status, and diff.
 //! - `transport`  — the HTTP and SSH smart-transport frontends (features
 //!   `http` / `ssh`).
@@ -106,6 +108,8 @@ pub mod walk;
 
 // ---- std shell -------------------------------------------------------------
 
+#[cfg(feature = "std")]
+pub mod checkout;
 #[cfg(feature = "std")]
 pub mod fsck;
 #[cfg(feature = "std")]

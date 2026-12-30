@@ -5,7 +5,9 @@
 //! only owned `alloc` data) and implements [`core::fmt::Display`]; the
 //! `std::error::Error` impl is gated on the `std` feature.
 
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// A specialized [`Result`](core::result::Result) for puregit operations.
 pub type Result<T> = core::result::Result<T, Error>;
@@ -63,10 +65,57 @@ pub enum Error {
     /// `std::io::Error` kind is preserved on `std` via [`Error::from`].
     Io(String),
 
+    /// A checkout or merge was refused, before changing anything, because it
+    /// would have destroyed uncommitted work. The details list every path
+    /// concerned; the forcing variants (`Repository::checkout_with`,
+    /// `Repository::merge_with`) go ahead regardless.
+    WouldOverwrite(Box<Overwrites>),
+
     /// The caller asked for something this build does not support — a feature
     /// compiled out, an unimplemented protocol version, or a SHA-256 repository
     /// where only SHA-1 is wired up.
     Unsupported(String),
+}
+
+/// Why an [`Error::WouldOverwrite`] operation was refused: the offending paths
+/// (raw bytes, relative to the work-tree root, sorted), grouped the way git
+/// reports them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Overwrites {
+    /// Paths with unresolved merge conflicts in the index. When there are any,
+    /// nothing else was checked.
+    pub unmerged: Vec<Vec<u8>>,
+    /// Paths staged differently from `HEAD`, which a true merge would have
+    /// swept into the merge commit. When there are any, nothing else was
+    /// checked.
+    pub staged: Vec<Vec<u8>>,
+    /// Tracked files with staged or unstaged changes that would be overwritten.
+    pub local_changes: Vec<Vec<u8>>,
+    /// Directories that would be replaced, with untracked files in them.
+    pub directories: Vec<Vec<u8>>,
+    /// Untracked files that would be overwritten.
+    pub untracked_overwritten: Vec<Vec<u8>>,
+    /// Files dropped from the index but still in the work tree, which the
+    /// target does not have.
+    pub untracked_removed: Vec<Vec<u8>>,
+}
+
+impl Overwrites {
+    /// Every offending path, group after group.
+    pub fn paths(&self) -> impl Iterator<Item = &[u8]> {
+        [
+            &self.unmerged,
+            &self.staged,
+            &self.local_changes,
+            &self.directories,
+            &self.untracked_overwritten,
+            &self.untracked_removed,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|p| &p[..])
+    }
 }
 
 /// A hint about what kind of object id failed a [`Error::NotFound`] lookup,
@@ -95,6 +144,18 @@ impl core::fmt::Display for Error {
             Error::Protocol(m) => write!(f, "protocol error: {m}"),
             Error::Config(m) => write!(f, "config error: {m}"),
             Error::Io(m) => write!(f, "io error: {m}"),
+            Error::WouldOverwrite(o) => {
+                f.write_str(if o.unmerged.is_empty() {
+                    "uncommitted work would be overwritten: "
+                } else {
+                    "the index has unresolved conflicts: "
+                })?;
+                for (i, path) in o.paths().enumerate() {
+                    let sep = if i == 0 { "" } else { ", " };
+                    write!(f, "{sep}{}", String::from_utf8_lossy(path))?;
+                }
+                Ok(())
+            }
             Error::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }

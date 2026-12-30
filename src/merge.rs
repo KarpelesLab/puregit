@@ -11,6 +11,7 @@
 
 use alloc::vec::Vec;
 
+use crate::checkout::{self, CheckoutMode};
 use crate::diff;
 use crate::error::{Error, Result};
 use crate::object::tree::FileMode;
@@ -146,6 +147,13 @@ impl Repository {
     /// writes a two-parent merge commit and advances the branch (and updates the
     /// work tree). On conflicts, no commit is made and the conflicted paths are
     /// returned for the caller to resolve.
+    ///
+    /// Uncommitted work is never lost: like `git merge`, this fails with
+    /// [`Error::WouldOverwrite`], before moving any ref or touching any file, if
+    /// the index has unresolved conflicts, if the merge changes a file that has
+    /// local changes or is untracked, or — unless fast-forwarding — if anything
+    /// is staged. Other local changes are kept. Use
+    /// [`merge_with`](Self::merge_with) to overwrite them deliberately.
     pub fn merge(
         &self,
         theirs: &ObjectId,
@@ -153,6 +161,32 @@ impl Repository {
         committer: Signature,
         message: &[u8],
     ) -> Result<MergeOutcome> {
+        self.merge_with(theirs, author, committer, message, CheckoutMode::Safe)
+    }
+
+    /// [`merge`](Self::merge), choosing what happens to local work that is in
+    /// the way: any other mode than [`CheckoutMode::Safe`] resets the index and
+    /// tracked files to the merge result, whatever was staged or modified.
+    pub fn merge_with(
+        &self,
+        theirs: &ObjectId,
+        author: Signature,
+        committer: Signature,
+        message: &[u8],
+        mode: CheckoutMode,
+    ) -> Result<MergeOutcome> {
+        // A bare repository has no local work, and no index to speak of.
+        let has_work = self.work_tree().is_some();
+        let guarded = has_work && mode == CheckoutMode::Safe;
+        if guarded {
+            checkout::refuse_unmerged(&self.index()?)?;
+        }
+        let plan = |ours: &ObjectId, tree: &ObjectId| {
+            has_work
+                .then(|| self.plan_trees(Some(ours), tree, mode, false))
+                .transpose()
+        };
+
         let ours = self.head_id()?;
         if ours == *theirs {
             return Ok(MergeOutcome::AlreadyUpToDate);
@@ -163,8 +197,11 @@ impl Repository {
         }
         // If ours is an ancestor of theirs, fast-forward.
         if walk::is_ancestor(self.objects(), &ours, theirs)? {
+            let plan = plan(&self.commit_tree(&ours)?, &self.commit_tree(theirs)?)?;
+            if let Some(plan) = plan {
+                plan.apply(self)?;
+            }
             self.update_current_branch(theirs)?;
-            self.checkout_commit_worktree(theirs)?;
             return Ok(MergeOutcome::FastForward(*theirs));
         }
 
@@ -175,8 +212,15 @@ impl Repository {
         };
         let ours_tree = self.commit_tree(&ours)?;
         let theirs_tree = self.commit_tree(theirs)?;
+        if guarded {
+            checkout::refuse_staged(self, &self.index()?, &ours_tree)?;
+        }
 
         let result = merge_trees(self.objects(), base_tree.as_ref(), &ours_tree, &theirs_tree)?;
+
+        // Checked before conflicts are reported, as git does: resolving them
+        // would have to write to these same files.
+        let plan = plan(&ours_tree, &result.tree)?;
 
         if !result.conflicts.is_empty() {
             return Ok(MergeOutcome::Conflicts(result.conflicts));
@@ -193,34 +237,11 @@ impl Repository {
         let id = self
             .objects()
             .write(ObjectType::Commit, &commit.serialize())?;
+        if let Some(plan) = plan {
+            plan.apply(self)?;
+        }
         self.update_current_branch(&id)?;
-        self.checkout_commit_worktree(&id)?;
         Ok(MergeOutcome::Merged(id))
-    }
-
-    /// The tree id of a commit.
-    fn commit_tree(&self, commit_id: &ObjectId) -> Result<ObjectId> {
-        match self.read_object(commit_id)? {
-            Object::Commit(c) => Ok(c.tree),
-            other => Err(Error::UnexpectedType {
-                expected: ObjectType::Commit,
-                actual: other.object_type(),
-            }),
-        }
-    }
-
-    /// Materializes a commit's tree into the working tree and the index (only
-    /// used after a clean merge/fast-forward).
-    fn checkout_commit_worktree(&self, commit_id: &ObjectId) -> Result<()> {
-        if let Some(work) = self.work_tree() {
-            let work = work.to_path_buf();
-            if let Object::Commit(c) = self.read_object(commit_id)? {
-                // Work tree *and* index: leaving the index at the old tree
-                // would show the merge as staged reverts.
-                self.switch_worktree(&c.tree, &work)?;
-            }
-        }
-        Ok(())
     }
 }
 

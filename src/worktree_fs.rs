@@ -271,6 +271,42 @@ impl WorkDir {
         }
     }
 
+    /// Removes the directory `rel` if it is empty. Returns whether it is gone:
+    /// `false` if it has content, or is not a directory.
+    pub fn remove_empty_dir(&self, rel: &[u8]) -> Result<bool> {
+        let rel = check_rel(rel)?;
+        match self.kind(rel)? {
+            None => Ok(true),
+            Some(FileType::Directory) => Ok(self.root.remove_dir(rel).is_ok()),
+            Some(_) => Ok(false),
+        }
+    }
+
+    /// Lists the directory `rel` (name and kind of each entry, unordered). A
+    /// missing directory, or one behind a link, lists as empty.
+    pub fn list_dir(&self, rel: &[u8]) -> Result<Vec<(Vec<u8>, FileType)>> {
+        let rel = check_rel(rel)?;
+        match self.root.open_dir(rel) {
+            Ok(dir) => list_open_dir(&dir),
+            Err(e) if absent(&e) => Ok(Vec::new()),
+            Err(e) => Err(fs_err(e)),
+        }
+    }
+
+    /// Removes the directory `rel` with everything in it. Each directory is
+    /// held open while it is emptied, and links are removed, never followed, so
+    /// a directory swapped for a link meanwhile cannot redirect the removal
+    /// outside the work tree. A missing directory is not an error.
+    pub fn remove_dir_all(&self, rel: &[u8]) -> Result<()> {
+        let rel = check_rel(rel)?;
+        match self.root.open_dir(rel) {
+            Ok(dir) => empty_open_dir(&dir)?,
+            Err(e) if absent(&e) => return Ok(()),
+            Err(e) => return Err(fs_err(e)),
+        }
+        self.root.remove_dir(rel).map_err(fs_err)
+    }
+
     /// Renames `from` to `to` within the work tree, creating `to`'s missing
     /// parent directories. Neither path may cross a link.
     pub fn rename(&self, from: &[u8], to: &[u8]) -> Result<()> {
@@ -296,6 +332,46 @@ impl WorkDir {
             .map_err(|_| Error::Unsupported("work tree: non-utf8 path".into()))?;
         Ok(self.root_path.join(rel))
     }
+}
+
+/// The entries of an open directory. They are collected first because the
+/// listing borrows its handle.
+fn list_open_dir(dir: &Dir) -> Result<Vec<(Vec<u8>, FileType)>> {
+    let mut entries = Vec::new();
+    let mut list = dir.list().map_err(fs_err)?;
+    while let Some(entry) = list.next().map_err(|e| fs_err(e.into()))? {
+        entries.push((entry.name().to_vec(), entry.file_type()));
+    }
+    drop(list);
+    let mut out = Vec::with_capacity(entries.len());
+    for (name, kind) in entries {
+        let kind = match kind {
+            Some(k) if k != FileType::Unknown => k,
+            // The system did not say while listing: ask, without following.
+            _ => match dir.symlink_metadata(&name[..]) {
+                Ok(m) => m.file_type(),
+                Err(e) if absent(&e) => continue, // gone since the listing
+                Err(e) => return Err(fs_err(e)),
+            },
+        };
+        out.push((name, kind));
+    }
+    Ok(out)
+}
+
+/// Removes everything in an open directory.
+fn empty_open_dir(dir: &Dir) -> Result<()> {
+    for (name, kind) in list_open_dir(dir)? {
+        if kind == FileType::Directory {
+            let sub = dir.open_dir(&name[..]).map_err(fs_err)?;
+            empty_open_dir(&sub)?;
+            drop(sub);
+            dir.remove_dir(&name[..]).map_err(fs_err)?;
+        } else {
+            dir.remove_file(&name[..]).map_err(fs_err)?;
+        }
+    }
+    Ok(())
 }
 
 /// Validates a repository-relative path: non-empty, `/`-separated, with no
