@@ -307,6 +307,22 @@ impl WorkDir {
         self.root.remove_dir(rel).map_err(fs_err)
     }
 
+    /// Like [`WorkDir::remove_empty_parents`], but never removes the directory
+    /// `keep` or one containing it (`keep` may end in `/`): git leaves the
+    /// directory a command was run from in place, even when it empties it.
+    pub fn remove_empty_parents_except(&self, rel: &[u8], keep: &[u8]) {
+        let mut cur = rel;
+        while let Some(at) = cur.iter().rposition(|&b| b == b'/') {
+            cur = &cur[..at];
+            let kept = keep
+                .strip_prefix(cur)
+                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/');
+            if cur.is_empty() || kept || self.root.remove_dir(cur).is_err() {
+                break;
+            }
+        }
+    }
+
     /// Renames `from` to `to` within the work tree, creating `to`'s missing
     /// parent directories. Neither path may cross a link.
     pub fn rename(&self, from: &[u8], to: &[u8]) -> Result<()> {

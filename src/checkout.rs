@@ -277,6 +277,73 @@ impl Repository {
         Ok(out)
     }
 
+    /// The tracked files whose work-tree state differs from the index, by path:
+    /// what `git diff` compares the index (or a commit) with. `None` means the
+    /// file is gone; otherwise the value is what staging the file now would
+    /// record. Only paths accepted by `select` are looked at.
+    ///
+    /// Files are read the way git stages them, and race-free: a symbolic link
+    /// is its target text, content goes through the Git LFS clean filter (a
+    /// correctly expanded LFS file is therefore unchanged, and a modified one
+    /// yields its new pointer), and a path that is not a file, or lies behind
+    /// a symlinked directory, is gone. Nothing is written, not even to the LFS
+    /// store. Modes count as far as `core.filemode` and the platform allow.
+    ///
+    /// - An intent-to-add entry (`git add -N`) is always reported, since the
+    ///   index holds no content for it.
+    /// - A path with conflicts is compared with our side (stage 2) or, without
+    ///   one, with its first stage.
+    /// - An entry marked assume-unchanged, or left out by a sparse checkout, is
+    ///   taken as unchanged; a submodule only counts when its directory is
+    ///   missing.
+    pub fn work_tree_changes(
+        &self,
+        select: impl Fn(&[u8]) -> bool,
+    ) -> Result<BTreeMap<Vec<u8>, Option<WorkFile>>> {
+        let index = self.index()?;
+        let mut entries: BTreeMap<&[u8], &IndexEntry> = BTreeMap::new();
+        for e in index.entries.iter().filter(|e| select(&e.path)) {
+            let kept = entries.entry(&e.path).or_insert(e);
+            if e.stage == 2 {
+                *kept = e;
+            }
+        }
+        let wd = open_work_dir(self)?;
+        let compare = WorkCompare::new(self)?;
+        let mut out = BTreeMap::new();
+        for (path, e) in entries {
+            if e.assume_valid {
+                continue;
+            }
+            if is_gitlink(e) {
+                if wd.kind(path)? != Some(FileType::Directory) {
+                    out.insert(path.to_vec(), None);
+                }
+                continue;
+            }
+            // An unreadable file counts as missing, as in `status`.
+            let Some(file) = wd.read(path).ok().flatten() else {
+                if e.extended_flags & EXT_SKIP_WORKTREE == 0 {
+                    out.insert(path.to_vec(), None);
+                }
+                continue;
+            };
+            let recorded = FileMode::from_mode_bits(e.mode)?;
+            if !is_intent_to_add(e) && compare.matches(path, &file, recorded, &e.id)? {
+                continue;
+            }
+            let mode = if compare.modes_agree(recorded, file.mode) {
+                recorded
+            } else {
+                file.mode
+            };
+            let content = compare.cleaned(path, file)?;
+            let id = crate::hash::hash_object(self.algo(), ObjectType::Blob, &content);
+            out.insert(path.to_vec(), Some(WorkFile { mode, id, content }));
+        }
+        Ok(out)
+    }
+
     /// The tree id of a commit.
     pub(crate) fn commit_tree(&self, commit_id: &ObjectId) -> Result<ObjectId> {
         match self.read_object(commit_id)? {
@@ -755,6 +822,20 @@ fn is_checked_out(
     })
 }
 
+/// A tracked file as staging it now would record it (see
+/// [`Repository::work_tree_changes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkFile {
+    /// The mode it would be recorded with.
+    pub mode: FileMode,
+    /// The id of `content` as a blob.
+    pub id: ObjectId,
+    /// The content of that blob: the file's own, a link's target, or an LFS
+    /// pointer.
+    pub content: Vec<u8>,
+}
+
 /// Compares work-tree files with what the index records for them, as git does:
 /// by the content that staging the file would store, i.e. after the Git LFS
 /// clean filter. The settings are read once and the attribute rules only when a
@@ -798,6 +879,19 @@ impl<'r> WorkCompare<'r> {
             return Ok(false);
         }
         Ok(is(&Pointer::for_content(&file.content).serialize()))
+    }
+
+    /// The content staging `file` would store: the LFS pointer for a file the
+    /// attributes route through Git LFS, else the file as it is. A file that
+    /// still holds a pointer (its object was never fetched) stays that pointer.
+    fn cleaned(&self, path: &[u8], file: WorkEntry) -> Result<Vec<u8>> {
+        if file.mode == FileMode::Symlink
+            || !self.attrs()?.is_lfs(path)
+            || Pointer::parse(&file.content).is_ok()
+        {
+            return Ok(file.content);
+        }
+        Ok(Pointer::for_content(&file.content).serialize())
     }
 
     /// Whether a file's mode is the recorded one, as far as the platform and
