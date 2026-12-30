@@ -18,7 +18,7 @@ use puregit::object::{Commit, FileMode, Object, ObjectType, Signature, Tag, Tree
 use puregit::odb::ObjectDatabase;
 use puregit::oid::{HashAlgo, ObjectId};
 use puregit::refs::Reference;
-use puregit::worktree_fs::{WorkDir, WorkEntry};
+use puregit::worktree_fs::WorkDir;
 use toctou::oscall::fs::FileType;
 
 // ---------------------------------------------------------------------------
@@ -193,7 +193,8 @@ commands:
     cat-file --batch[-check]    print type/size[/contents] for names on stdin
     rev-parse <rev>...          resolve revisions to object ids
     add <pathspec>...           stage working-tree files (or deletions)
-    rm [--cached] <file>...     remove files from the index and work tree
+    rm [--cached] [-r] [-f] <file>...
+                                remove files from the index and work tree
     mv <source> <dest>          move/rename a tracked file
     write-tree                  write the index out as a tree, print its id
     read-tree <tree-ish>        load a tree into the index (replacing it)
@@ -201,10 +202,10 @@ commands:
     commit-tree <tree> [-p <parent>]... [-m <msg>]
                                 create a commit object, print its id
     commit -m <msg>             commit the staged index
-    log [<rev>] [-n <n>] [--oneline] [--format=<fmt>]
+    log [<rev>] [-n <n>] [--oneline] [--format=<fmt>] [-p|--cc|-c]
                                 show commit history
     reflog [<ref>]              show the update log of a ref (default HEAD)
-    show [<object>]             show a commit (with patch), tag, tree, or blob
+    show [--cc|-c] [<object>]   show a commit (with patch), tag, tree, or blob
     status [--porcelain]        show working-tree status
     check-ignore <path>...      print the paths the ignore rules exclude
     branch [-d] [<name> [<start>]]  list, create, or delete branches
@@ -215,7 +216,8 @@ commands:
     reset [--soft|--mixed|--hard] [<commit>]
                                 move HEAD (and index/work tree) to a commit
     config <key> [<value>]      get or set a repository config value
-    ls-files [-s]               list the files in the index
+    ls-files [-s] [--full-name] [<path>...]
+                                list the files in the index
     gc                          pack loose objects and prune them
     fsck                        verify object connectivity and integrity
     prune                       delete unreachable loose objects
@@ -229,11 +231,11 @@ commands:
     lfs pull                    download LFS objects for the current checkout
     tag [-a] [-m <msg>] [-d] <name> [<commit>]
                                 create, delete, or list tags
-    ls-tree [-r] [-t] [-d] [--name-only] <tree-ish>
+    ls-tree [-r] [-t] [-d] [--name-only] <tree-ish> [<path>...]
                                 list the entries of a tree
     diff-tree [-r] [--name-only|--name-status] <a> <b>
                                 compare two trees
-    diff [--cached] [<commit> [<commit>]]
+    diff [--cached] [<commit> [<commit>]] [--] [<path>...]
                                 unified diff of the work tree, index, or commits
     unpack-objects [<pack>]     explode a packfile (default: stdin) into objects
     verify-pack <pack>          check a packfile against its .idx
@@ -1631,11 +1633,30 @@ fn cmd_rev_parse(args: &[String]) -> CmdResult {
             }
             "--is-inside-work-tree" => {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
-                out.push_str(if r.work_tree().is_some() {
+                out.push_str(if Cwd::of(r)?.inside {
                     "true\n"
                 } else {
                     "false\n"
                 });
+            }
+            "--show-prefix" => {
+                let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
+                let cwd = Cwd::of(r)?;
+                out.push_str(&format!("{}\n", String::from_utf8_lossy(&cwd.prefix)));
+            }
+            "--show-cdup" => {
+                let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
+                let cwd = Cwd::of(r)?;
+                // Outside the work tree there is no way up to it: git prints
+                // nothing at all, not even an empty line.
+                if cwd.inside {
+                    let up = cwd.prefix.iter().filter(|&&b| b == b'/').count();
+                    out.push_str(&format!("{}\n", "../".repeat(up)));
+                }
+            }
+            "--show-toplevel" => {
+                let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
+                out.push_str(&format!("{}\n", Cwd::in_work_tree(r)?.root_name()));
             }
             "--is-bare-repository" => {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
@@ -1760,15 +1781,205 @@ fn shorten_ref(full: &str) -> String {
 // Index manipulation: add / rm / mv / ls-files / write-tree / read-tree
 // ---------------------------------------------------------------------------
 
-/// Normalises a user-supplied pathspec (relative to the work tree root) into
-/// git's `/`-separated form, without a trailing slash; `.` becomes empty.
-fn norm_pathspec(p: &str) -> String {
-    let p = p.replace('\\', "/");
-    let p = p.trim_start_matches("./").trim_end_matches('/');
-    if p == "." {
-        String::new()
-    } else {
-        p.to_string()
+/// Where the current directory lies in a repository, which is what every path
+/// on the command line is relative to.
+///
+/// The CLI's paths come from the user relative to the *current directory*
+/// (or absolute), while the index, trees and [`WorkDir`] all name paths
+/// relative to the work-tree root. [`Cwd::spec`] turns the former into the
+/// latter, and [`Cwd::relative`] turns a repository path back into the
+/// form to print for the user.
+struct Cwd {
+    /// The work-tree root (the git directory of a bare repository).
+    root: PathBuf,
+    /// The current directory relative to `root`: `/`-separated with a
+    /// trailing `/`, or empty at the root itself.
+    prefix: Vec<u8>,
+    /// Whether the current directory is in the work tree at all, rather than
+    /// in a bare repository or inside `.git`.
+    inside: bool,
+}
+
+/// The bytes of a path, `/`-separated, as repository paths are written. On
+/// Unix this is the path verbatim (a backslash is an ordinary filename
+/// character there); on Windows `\` is a separator and becomes `/`.
+fn path_bytes(p: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        p.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        p.to_string_lossy().replace('\\', "/").into_bytes()
+    }
+}
+
+impl Cwd {
+    /// Locates the current directory in `repo`.
+    ///
+    /// The system reports the current directory by its real path, so one
+    /// entered through a symbolic link resolves to where it really is, as in
+    /// git.
+    fn of(repo: &Repository) -> Result<Cwd, Fail> {
+        let outside = |root: &Path| Cwd {
+            root: root.to_path_buf(),
+            prefix: Vec::new(),
+            inside: false,
+        };
+        let Some(work) = repo.work_tree() else {
+            return Ok(outside(repo.git_dir()));
+        };
+        let cwd = std::env::current_dir()?;
+        if cwd.starts_with(repo.git_dir()) {
+            return Ok(outside(work));
+        }
+        // `Repository::open` searched upward from the current directory, so
+        // the root is normally a literal prefix of it.
+        let rel = match cwd.strip_prefix(work) {
+            Ok(rel) => path_bytes(rel),
+            Err(_) => match (cwd.canonicalize(), work.canonicalize()) {
+                (Ok(c), Ok(w)) => match c.strip_prefix(&w) {
+                    Ok(rel) => path_bytes(rel),
+                    Err(_) => return Ok(outside(work)),
+                },
+                _ => return Ok(outside(work)),
+            },
+        };
+        let mut prefix = rel;
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        Ok(Cwd {
+            root: work.to_path_buf(),
+            prefix,
+            inside: true,
+        })
+    }
+
+    /// [`Cwd::of`] for a command that needs a work tree: a fatal error in a
+    /// bare repository or inside `.git`.
+    fn in_work_tree(repo: &Repository) -> Result<Cwd, Fail> {
+        let cwd = Cwd::of(repo)?;
+        if !cwd.inside {
+            return Err("this operation must be run in a work tree".into());
+        }
+        Ok(cwd)
+    }
+
+    /// The root as git prints it (with `/` separators on Windows too).
+    fn root_name(&self) -> String {
+        String::from_utf8_lossy(&path_bytes(&self.root)).into_owned()
+    }
+
+    /// Resolves a pathspec given on the command line to a repository path.
+    ///
+    /// The result has no `.`, `..` or empty components; a trailing `/` is
+    /// kept (and added for `dir/.`), since it says the path must be a
+    /// directory (see [`under`]). Empty means the work-tree root. An empty
+    /// argument, or a path outside the work tree, is git's fatal error.
+    fn spec(&self, arg: &str) -> Result<Vec<u8>, Fail> {
+        if arg.is_empty() {
+            return Err(
+                "empty string is not a valid pathspec. please use . instead if you meant \
+                 to match all paths"
+                    .into(),
+            );
+        }
+        self.locate(arg)
+            .ok_or_else(|| format!("{arg}: {}", self.outside(arg)).into())
+    }
+
+    /// git's complaint about a path that is not in the work tree.
+    fn outside(&self, arg: &str) -> String {
+        format!("'{arg}' is outside repository at '{}'", self.root_name())
+    }
+
+    /// The lookup behind [`Cwd::spec`]: `None` if `arg` is outside the work
+    /// tree. `..` is resolved textually, as git does, so a path never depends
+    /// on what a symbolic link along it points at.
+    fn locate(&self, arg: &str) -> Option<Vec<u8>> {
+        let arg = if cfg!(windows) {
+            arg.replace('\\', "/")
+        } else {
+            arg.to_string()
+        };
+        let (base, rest) = if arg.starts_with('/') || Path::new(&arg).is_absolute() {
+            (Vec::new(), self.strip_root(Path::new(&arg))?)
+        } else {
+            (self.prefix.clone(), arg.clone().into_bytes())
+        };
+        let mut comps: Vec<&[u8]> = base
+            .split(|&b| b == b'/')
+            .filter(|c| !c.is_empty())
+            .collect();
+        for c in rest.split(|&b| b == b'/') {
+            match c {
+                b"" | b"." => {}
+                b".." => {
+                    comps.pop()?;
+                }
+                c => comps.push(c),
+            }
+        }
+        let mut path = comps.join(&b'/');
+        let last = arg.rsplit('/').next().unwrap_or("");
+        if !path.is_empty() && matches!(last, "" | "." | "..") {
+            path.push(b'/');
+        }
+        Some(path)
+    }
+
+    /// The part of an absolute path below the work-tree root, or `None` if it
+    /// is not in the work tree.
+    ///
+    /// The root may be spelled through symbolic links (`/tmp` on macOS, a
+    /// linked home directory), so when it is not a literal prefix, the
+    /// shortest leading part of the path that *is* the root directory counts.
+    fn strip_root(&self, arg: &Path) -> Option<Vec<u8>> {
+        use std::path::Component;
+        let mut path = PathBuf::new();
+        for c in arg.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    path.pop();
+                }
+                c => path.push(c),
+            }
+        }
+        if let Ok(rest) = path.strip_prefix(&self.root) {
+            return Some(path_bytes(rest));
+        }
+        let root = self.root.canonicalize().ok()?;
+        let leading: Vec<&Path> = path.ancestors().collect();
+        leading
+            .into_iter()
+            .rev()
+            .find(|a| a.canonicalize().is_ok_and(|a| a == root))
+            .and_then(|a| path.strip_prefix(a).ok())
+            .map(path_bytes)
+    }
+
+    /// A repository path as seen from the current directory (`../a`, `b`);
+    /// the current directory itself is `./`, and one above it ends in `/`.
+    fn relative(&self, path: &[u8]) -> Vec<u8> {
+        let mut here = self
+            .prefix
+            .split(|&b| b == b'/')
+            .filter(|c| !c.is_empty())
+            .peekable();
+        let mut there = path.split(|&b| b == b'/').peekable();
+        while here.peek().is_some() && here.peek() == there.peek() {
+            here.next();
+            there.next();
+        }
+        let mut out = b"../".repeat(here.count());
+        out.extend_from_slice(&there.collect::<Vec<_>>().join(&b'/'));
+        if out.is_empty() {
+            out.extend_from_slice(b"./");
+        }
+        out
     }
 }
 
@@ -1781,31 +1992,55 @@ fn open_work_dir(work: &Path) -> Result<WorkDir, Fail> {
     Ok(WorkDir::open(work)?)
 }
 
-/// What the work tree holds at the normalized pathspec `spec` (see
-/// [`norm_pathspec`]), looked up through `wd` without following links — as
+/// What the work tree holds at the repository path `spec` (see
+/// [`Cwd::spec`]), looked up through `wd` without following links — as
 /// git's own `lstat` does. The empty spec is the work-tree root, a directory.
 ///
 /// `None` when nothing is there, when a leading directory is a symbolic link
 /// (git calls such a path "beyond a symbolic link": it is not in the work
-/// tree), or when the spec is not a plain relative path (`..`, `a//b`, ...),
-/// which can name nothing beneath the root.
-fn spec_kind(wd: &WorkDir, spec: &str) -> Option<FileType> {
+/// tree), or when a spec ending in `/` names something other than a directory.
+fn spec_kind(wd: &WorkDir, spec: impl AsRef<[u8]>) -> Option<FileType> {
+    let spec = spec.as_ref();
     if spec.is_empty() {
         return Some(FileType::Directory);
     }
-    wd.kind(spec.as_bytes()).ok().flatten()
+    let name = spec.strip_suffix(b"/").unwrap_or(spec);
+    let kind = wd.kind(name).ok().flatten()?;
+    (name.len() == spec.len() || kind == FileType::Directory).then_some(kind)
 }
 
-/// Whether `path` is `spec` itself or lies under the directory `spec`.
-fn under(path: &[u8], spec: &str) -> bool {
-    spec.is_empty()
-        || path == spec.as_bytes()
-        || (path.starts_with(spec.as_bytes()) && path.get(spec.len()) == Some(&b'/'))
+/// Whether `path` is `spec` itself or lies under the directory `spec`. A spec
+/// ending in `/` names a directory, so it does not match a file of that name.
+fn under(path: &[u8], spec: impl AsRef<[u8]>) -> bool {
+    let spec = spec.as_ref();
+    if spec.is_empty() || spec.ends_with(b"/") {
+        return path.starts_with(spec);
+    }
+    path.strip_prefix(spec)
+        .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+}
+
+/// Whether `path` is selected by `specs`; no specs at all select everything.
+fn selected(path: &[u8], specs: &[Vec<u8>]) -> bool {
+    specs.is_empty() || specs.iter().any(|s| under(path, s))
+}
+
+/// Refuses a spec that reaches through a symbolic link: what lies behind the
+/// link is not in the work tree under that name (git's fatal error).
+fn check_beyond_symlink(wd: &WorkDir, arg: &str, spec: &[u8]) -> CmdResult {
+    let name = spec.strip_suffix(b"/").unwrap_or(spec);
+    for (i, _) in name.iter().enumerate().filter(|(_, b)| **b == b'/') {
+        if spec_kind(wd, &name[..i]) == Some(FileType::Symlink) {
+            return Err(format!("pathspec '{arg}' is beyond a symbolic link").into());
+        }
+    }
+    Ok(())
 }
 
 /// `check-ignore <path>...` — prints each path that the repository's ignore
 /// rules (`core.excludesFile`, `info/exclude`, and every `.gitignore`) exclude,
-/// and exits 1 when none is. A path that is a directory on disk (or is written
+/// and exits 1 when none is. Paths are relative to the current directory and
+/// are printed as given (quoted like any other path). A path that is a directory on disk (or is written
 /// with a trailing `/`) is checked as a directory; like git, a symbolic link
 /// to a directory is a link, not a directory, and is never followed.
 fn cmd_check_ignore(args: &[String]) -> CmdResult {
@@ -1822,14 +2057,21 @@ fn cmd_check_ignore(args: &[String]) -> CmdResult {
         return Err(Fail::Fatal("no path specified".into()));
     }
     let repo = open_here()?;
-    let wd = open_work_dir(&work_tree(&repo, "check-ignore")?)?;
+    let cwd = Cwd::in_work_tree(&repo)?;
+    let wd = open_work_dir(&cwd.root)?;
+    // Every path is checked before anything is printed, as in git.
+    let mut specs = Vec::new();
+    for p in &paths {
+        let spec = cwd.spec(p)?;
+        check_beyond_symlink(&wd, p, &spec)?;
+        specs.push((p, spec));
+    }
     let ignore = repo.ignore()?;
     let mut any = false;
-    for p in &paths {
-        let spec = norm_pathspec(p);
-        let is_dir = p.ends_with('/') || spec_kind(&wd, &spec) == Some(FileType::Directory);
-        if ignore.is_path_ignored(spec.as_bytes(), is_dir) {
-            println!("{p}");
+    for (p, spec) in &specs {
+        let is_dir = spec.ends_with(b"/") || spec_kind(&wd, spec) == Some(FileType::Directory);
+        if ignore.is_path_ignored(spec, is_dir) {
+            println!("{}", quote_path(p.as_bytes()));
             any = true;
         }
     }
@@ -1840,27 +2082,37 @@ fn cmd_check_ignore(args: &[String]) -> CmdResult {
     }
 }
 
+/// `add [-A] <pathspec>...` — stages files, or their deletion. Pathspecs are
+/// relative to the current directory; `-A` alone stages the whole work tree,
+/// wherever it is run from.
 fn cmd_add(args: &[String]) -> CmdResult {
     const SYN: &str = "add [<options>] [--] <pathspec>...";
     let mut all = false;
-    let mut specs = Vec::new();
+    let mut only_paths = false;
+    let mut paths = Vec::new();
     for a in args {
         match a.as_str() {
+            s if only_paths => paths.push(s),
             "-A" | "--all" => all = true,
-            "--" => {}
+            "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("add", s, SYN)),
-            s => specs.push(norm_pathspec(s)),
+            s => paths.push(s),
         }
     }
-    if specs.is_empty() && !all {
+    let repo = open_here()?;
+    let cwd = Cwd::in_work_tree(&repo)?;
+    if paths.is_empty() && !all {
         println!("Nothing specified, nothing added.");
         return Ok(());
     }
-    if all && specs.is_empty() {
-        specs.push(String::new());
+    let mut specs = Vec::new();
+    for p in &paths {
+        specs.push((*p, cwd.spec(p)?));
     }
-    let repo = open_here()?;
-    let wd = open_work_dir(&work_tree(&repo, "add")?)?;
+    if specs.is_empty() {
+        specs.push((".", Vec::new()));
+    }
+    let wd = open_work_dir(&cwd.root)?;
     let st = puregit::status::status(&repo)?;
     let index = repo.index()?;
     // Candidate paths: changed tracked files plus untracked, unignored files.
@@ -1868,18 +2120,18 @@ fn cmd_add(args: &[String]) -> CmdResult {
     changed.extend(st.untracked.iter().cloned());
 
     let mut todo: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for spec in &specs {
+    for (arg, spec) in &specs {
+        check_beyond_symlink(&wd, arg, spec)?;
         let matched_index = index.entries.iter().any(|e| under(&e.path, spec));
         // Looked up without following links (as git's `lstat`): a spec
-        // naming a file or link is staged as itself; one behind a symlinked
-        // directory names nothing in the work tree.
+        // naming a file or link is staged as itself.
         let kind = spec_kind(&wd, spec);
         let on_disk = kind.is_some();
         if !matched_index && !on_disk {
-            return Err(format!("pathspec '{spec}' did not match any files").into());
+            return Err(format!("pathspec '{arg}' did not match any files").into());
         }
-        if !spec.is_empty() && matches!(kind, Some(FileType::File | FileType::Symlink)) {
-            todo.insert(spec.as_bytes().to_vec());
+        if matches!(kind, Some(FileType::File | FileType::Symlink)) {
+            todo.insert(spec.clone());
             continue;
         }
         for p in &changed {
@@ -1889,133 +2141,275 @@ fn cmd_add(args: &[String]) -> CmdResult {
         }
     }
     for p in todo {
-        let p = String::from_utf8_lossy(&p).into_owned();
+        let p = String::from_utf8(p).map_err(|e| {
+            let shown = quote_path(e.as_bytes());
+            Fail::Fatal(format!("cannot add {shown}: the path is not UTF-8"))
+        })?;
         repo.add_path(&p)?;
     }
     Ok(())
 }
 
+/// `rm [--cached] [-r] <file>...` — removes files from the index and (without
+/// `--cached`) the work tree. Paths are relative to the current directory; the
+/// `rm '<path>'` lines name them from the work-tree root, as git prints them.
+/// Nothing is removed if that would lose changes, unless forced with `-f`.
 fn cmd_rm(args: &[String]) -> CmdResult {
     const SYN: &str = "rm [<options>] [--] <file>...";
     let mut cached = false;
     let mut quiet = false;
-    let mut specs = Vec::new();
+    let mut recursive = false;
+    let mut force = false;
+    let mut only_paths = false;
+    let mut paths = Vec::new();
     for a in args {
         match a.as_str() {
+            s if only_paths => paths.push(s),
             "--cached" => cached = true,
             "-q" | "--quiet" => quiet = true,
-            "-f" | "--force" | "--" => {}
+            "-r" => recursive = true,
+            "-f" | "--force" => force = true,
+            "-rf" | "-fr" => (recursive, force) = (true, true),
+            "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("rm", s, SYN)),
-            s => specs.push(norm_pathspec(s)),
+            s => paths.push(s),
         }
     }
-    if specs.is_empty() {
+    if paths.is_empty() {
         return Err(usage("rm", SYN));
     }
     let repo = open_here()?;
+    let cwd = Cwd::in_work_tree(&repo)?;
+    let mut specs = Vec::new();
+    for p in &paths {
+        specs.push((*p, cwd.spec(p)?));
+    }
     let mut index = repo.index()?;
-    for s in &specs {
-        if !index.entries.iter().any(|e| e.path == s.as_bytes()) {
-            return Err(format!("pathspec '{s}' did not match any files").into());
+    // A set, since a conflicted path has several index entries.
+    let mut doomed: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for (arg, spec) in &specs {
+        let mut matched = false;
+        let mut in_dir = false;
+        for e in index.entries.iter().filter(|e| under(&e.path, spec)) {
+            matched = true;
+            in_dir |= e.path != *spec;
+            doomed.insert(e.path.clone());
+        }
+        if !matched {
+            return Err(format!("pathspec '{arg}' did not match any files").into());
+        }
+        if in_dir && !recursive {
+            return Err(format!("not removing '{arg}' recursively without -r").into());
         }
     }
-    let mut out = String::new();
-    for s in &specs {
-        index.entries.retain(|e| e.path != s.as_bytes());
-        if !quiet {
-            out.push_str(&format!("rm '{s}'\n"));
-        }
+    if !force {
+        refuse_lossy_rm(&repo, &index, &doomed, cached)?;
     }
+    index.entries.retain(|e| !doomed.contains(&e.path));
     repo.write_index(&index)?;
-    // Delete the work-tree files (best effort, as before: the index is
-    // already written), pruning directories left empty. Through the
-    // race-free `WorkDir`, a path behind a symlinked directory is simply not
-    // there — the file the link leads to is never deleted.
-    if !cached
-        && let Some(work) = repo.work_tree()
-        && let Ok(wd) = open_work_dir(work)
-    {
-        for s in &specs {
-            let _ = wd.remove_file(s.as_bytes());
-            wd.remove_empty_parents(s.as_bytes());
+    let mut out = Vec::new();
+    if !quiet {
+        for p in &doomed {
+            out.extend_from_slice(b"rm '");
+            out.extend_from_slice(p);
+            out.extend_from_slice(b"'\n");
         }
     }
-    emit(out.as_bytes());
+    // Delete the work-tree files (best effort, as before: the index is
+    // already written), pruning directories left empty, but never the current
+    // directory. Through the race-free `WorkDir`, a path behind a symlinked
+    // directory is simply not there — the file the link leads to is never
+    // deleted.
+    if !cached && let Ok(wd) = open_work_dir(&cwd.root) {
+        for p in &doomed {
+            let _ = wd.remove_file(p);
+            wd.remove_empty_parents_except(p, &cwd.prefix);
+        }
+    }
+    emit(&out);
     Ok(())
 }
 
+/// Fails (exit 1, listing the files) if `rm` of `doomed` would lose content
+/// that exists nowhere else, by the rules of git-rm(1): the file, the index and
+/// `HEAD` must agree, or with `--cached`, which keeps the file, the index must
+/// agree with one of the other two. Missing files and conflicted paths are free
+/// to go.
+fn refuse_lossy_rm(
+    repo: &Repository,
+    index: &puregit::index::Index,
+    doomed: &BTreeSet<Vec<u8>>,
+    cached: bool,
+) -> CmdResult {
+    let head = match repo.head_id() {
+        Ok(h) => puregit::walk::flatten_tree(repo.objects(), &read_commit(repo, &h)?.tree)?,
+        Err(_) => BTreeMap::new(),
+    };
+    let edited = repo.work_tree_changes(|p| doomed.contains(p))?;
+    let (mut lost, mut staged, mut local) = (Vec::new(), Vec::new(), Vec::new());
+    for e in &index.entries {
+        if e.stage != 0 || !doomed.contains(&e.path) || matches!(edited.get(&e.path), Some(None)) {
+            continue;
+        }
+        let in_head = head.get(&e.path).copied().map(side_of) == Some((e.mode, e.id));
+        match (!in_head, edited.contains_key(&e.path)) {
+            (true, true) => lost.push(&e.path),
+            (true, false) if !cached => staged.push(&e.path),
+            (false, true) if !cached => local.push(&e.path),
+            _ => {}
+        }
+    }
+    let mut msg = String::new();
+    for (paths, what, hint) in [
+        (
+            lost,
+            "staged content different from both the\nfile and the HEAD",
+            "use -f to force removal",
+        ),
+        (
+            staged,
+            "changes staged in the index",
+            "use --cached to keep the file, or -f to force removal",
+        ),
+        (
+            local,
+            "local modifications",
+            "use --cached to keep the file, or -f to force removal",
+        ),
+    ] {
+        if paths.is_empty() {
+            continue;
+        }
+        let subject = if paths.len() == 1 {
+            "file has"
+        } else {
+            "files have"
+        };
+        msg.push_str(&format!("error: the following {subject} {what}:\n"));
+        for p in paths {
+            msg.push_str(&format!("    {}\n", String::from_utf8_lossy(p)));
+        }
+        msg.push_str(&format!("({hint})\n"));
+    }
+    if msg.is_empty() {
+        return Ok(());
+    }
+    Err(Fail::Code(1, msg.trim_end().to_string()))
+}
+
+/// `mv <source> <destination>` — renames a tracked file, in the index and the
+/// work tree. Both are relative to the current directory; messages name them
+/// from the work-tree root, as git's do.
 fn cmd_mv(args: &[String]) -> CmdResult {
     const SYN: &str = "mv [<options>] <source>... <destination>";
-    let positional: Vec<String> = args
-        .iter()
-        .filter(|a| !a.starts_with('-'))
-        .map(|s| norm_pathspec(s))
-        .collect();
-    if let Some(bad) = args.iter().find(|a| a.starts_with('-') && *a != "--") {
-        return Err(unknown_option("mv", bad, SYN));
+    let mut only_paths = false;
+    let mut paths = Vec::new();
+    for a in args {
+        match a.as_str() {
+            s if only_paths => paths.push(s),
+            "--" => only_paths = true,
+            s if s.starts_with('-') => return Err(unknown_option("mv", s, SYN)),
+            s => paths.push(s),
+        }
     }
-    if positional.len() != 2 {
+    let [src, dst] = paths[..] else {
         return Err(usage("mv", SYN));
-    }
-    let (src, dst) = (&positional[0], &positional[1]);
+    };
     let repo = open_here()?;
+    let cwd = Cwd::in_work_tree(&repo)?;
+    let locate = |arg: &str| -> Result<String, Fail> {
+        let path = cwd.locate(arg).ok_or_else(|| cwd.outside(arg))?;
+        String::from_utf8(path).map_err(|_| Fail::Fatal(format!("'{arg}': not a UTF-8 path")))
+    };
+    let src = locate(src)?;
+    let src = src.strip_suffix('/').unwrap_or(&src);
+    let dst = locate(dst)?;
     // Existence checks look paths up without following links (as git's
     // `lstat`): `mv f link-to-dir` finds the link in the way rather than
     // moving `f` through it into the directory it points at.
-    let wd = open_work_dir(&work_tree(&repo, "mv")?)?;
+    let wd = open_work_dir(&cwd.root)?;
     let index = repo.index()?;
-    if !index.entries.iter().any(|e| e.path == src.as_bytes()) {
-        let why = if spec_kind(&wd, src).is_some() {
-            "not under version control"
-        } else {
-            "bad source"
-        };
-        return Err(format!("{why}, source={src}, destination={dst}").into());
-    }
-    // `mv file dir/` moves into an existing directory.
-    let dst = if spec_kind(&wd, dst) == Some(FileType::Directory) {
-        let name = src.rsplit('/').next().unwrap_or(src);
-        format!("{}/{name}", dst.trim_end_matches('/'))
-    } else {
-        dst.clone()
+    // `mv file dir` moves into an existing directory.
+    let name = src.rsplit('/').next().unwrap_or(src);
+    let into = match spec_kind(&wd, &dst) {
+        Some(FileType::Directory) if dst.is_empty() => name.to_string(),
+        Some(FileType::Directory) => format!("{}/{name}", dst.trim_end_matches('/')),
+        _ => dst.clone(),
     };
-    if spec_kind(&wd, &dst).is_some() {
-        return Err(format!("destination exists, source={src}, destination={dst}").into());
+    let fail =
+        |why: &str| -> CmdResult { Err(format!("{why}, source={src}, destination={into}").into()) };
+    if spec_kind(&wd, src).is_none() {
+        return fail("bad source");
     }
-    repo.mv(src, &dst)?;
-    wd.remove_empty_parents(src.as_bytes());
+    if into == src {
+        return fail("can not move directory into itself");
+    }
+    if !index.entries.iter().any(|e| e.path == src.as_bytes()) {
+        return fail("not under version control");
+    }
+    if into.ends_with('/') {
+        return fail("destination directory does not exist");
+    }
+    if spec_kind(&wd, &into).is_some() {
+        return fail("destination exists");
+    }
+    // The source's directory stays, even when this empties it (as in git).
+    repo.mv(src, &into)?;
     Ok(())
 }
 
+/// `ls-files [-s] [-z] [--full-name] [<path>...]` — lists the index entries
+/// under the current directory (or the given paths), named relative to the
+/// current directory, or to the work-tree root with `--full-name`.
 fn cmd_ls_files(args: &[String]) -> CmdResult {
     const SYN: &str = "ls-files [<options>] [<file>...]";
     let mut stage = false;
     let mut nul = false;
+    let mut full_name = false;
+    let mut only_paths = false;
+    let mut paths = Vec::new();
     for a in args {
         match a.as_str() {
+            s if only_paths => paths.push(s),
             "-s" | "--stage" => stage = true,
             "-z" => nul = true,
             "-c" | "--cached" => {}
-            s => return Err(unknown_option("ls-files", s, SYN)),
+            "--full-name" => full_name = true,
+            "--" => only_paths = true,
+            s if s.starts_with('-') => return Err(unknown_option("ls-files", s, SYN)),
+            s => paths.push(s),
         }
     }
     let repo = open_here()?;
+    let cwd = Cwd::of(&repo)?;
+    let mut specs = Vec::new();
+    for p in &paths {
+        specs.push(cwd.spec(p)?);
+    }
+    if specs.is_empty() {
+        specs.push(cwd.prefix.clone());
+    }
     let mut index = repo.index()?;
     index
         .entries
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
     let mut out = Vec::new();
-    for e in &index.entries {
-        let name = if nul {
-            String::from_utf8_lossy(&e.path).into_owned()
-        } else {
-            quote_path(&e.path)
-        };
+    for e in index.entries.iter().filter(|e| selected(&e.path, &specs)) {
         if stage {
             out.extend_from_slice(format!("{:06o} {} {}\t", e.mode, e.id, e.stage).as_bytes());
         }
-        out.extend_from_slice(name.as_bytes());
-        out.push(if nul { 0 } else { b'\n' });
+        let name = if full_name {
+            e.path.clone()
+        } else {
+            cwd.relative(&e.path)
+        };
+        if nul {
+            out.extend_from_slice(&name);
+            out.push(0);
+        } else {
+            out.extend_from_slice(quote_path(&name).as_bytes());
+            out.push(b'\n');
+        }
     }
     emit(&out);
     Ok(())
@@ -2614,8 +3008,11 @@ fn parse_pretty(v: &str, is_format_flag: bool) -> Result<Pretty, Fail> {
     }
 }
 
+/// `log [<options>] [<rev>...]`. `-p` adds each commit's patch; a merge has
+/// none unless `--cc` or `-c` asks for its combined diff, as in git.
 fn cmd_log(args: &[String]) -> CmdResult {
     let mut pretty = Pretty::Medium;
+    let mut patch: Option<MergeDiff> = None;
     let mut max: Option<usize> = None;
     let mut revs = Vec::new();
     let mut i = 0;
@@ -2623,6 +3020,10 @@ fn cmd_log(args: &[String]) -> CmdResult {
         let a = args[i].as_str();
         match a {
             "--oneline" => pretty = Pretty::Oneline,
+            "-p" | "-u" | "--patch" => patch = patch.or(Some(MergeDiff::Omit)),
+            "--cc" => patch = Some(MergeDiff::Dense),
+            "-c" => patch = Some(MergeDiff::Full),
+            "-s" | "--no-patch" => patch = None,
             "-n" | "--max-count" => {
                 i += 1;
                 let v = args.get(i).ok_or("switch `n' requires a value")?;
@@ -2692,11 +3093,24 @@ fn cmd_log(args: &[String]) -> CmdResult {
             _ => {}
         }
         out.push_str(&body);
+        // An empty format prints nothing at all for the commit itself.
+        let silent = matches!(&pretty, Pretty::Format { template, .. } if template.is_empty());
         if let Pretty::Format {
             terminator: true, ..
         } = pretty
+            && !silent
         {
             out.push('\n');
+        }
+        if let Some(merges) = patch {
+            let text = commit_patch(&repo, c, merges)?;
+            // A combined diff is set off from the header even when empty.
+            let combined = c.parents.len() > 1 && merges != MergeDiff::Omit;
+            let one_line = matches!(pretty, Pretty::Oneline | Pretty::FullOneline);
+            if !silent && (combined || (!text.is_empty() && !one_line)) {
+                out.push('\n');
+            }
+            out.push_str(&text);
         }
     }
     emit(out.as_bytes());
@@ -2704,16 +3118,24 @@ fn cmd_log(args: &[String]) -> CmdResult {
 }
 
 /// `show [<object>...]` (default `HEAD`) — display objects. A commit prints its
-/// header and message followed by a patch against its parent; a tag prints its
+/// header and message followed by a patch against its parent (for a merge, the
+/// dense combined diff, or with `-c` the full one); a tag prints its
 /// header and then the object it points at; a tree lists its entry names; a
 /// blob prints its raw contents.
 fn cmd_show(args: &[String]) -> CmdResult {
     let mut specs: Vec<String> = Vec::new();
+    let mut patch = Some(MergeDiff::Dense);
     for a in args {
-        if a.starts_with('-') {
-            return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
+        match a.as_str() {
+            "-p" | "-u" | "--patch" => patch = patch.or(Some(MergeDiff::Dense)),
+            "--cc" => patch = Some(MergeDiff::Dense),
+            "-c" => patch = Some(MergeDiff::Full),
+            "-s" | "--no-patch" => patch = None,
+            s if s.starts_with('-') => {
+                return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
+            }
+            _ => specs.push(a.clone()),
         }
-        specs.push(a.clone());
     }
     if specs.is_empty() {
         specs.push("HEAD".into());
@@ -2725,23 +3147,33 @@ fn cmd_show(args: &[String]) -> CmdResult {
         if n > 0 {
             out.push('\n');
         }
-        show_object(&repo, spec, &id, &mut out)?;
+        show_object(&repo, spec, &id, patch, &mut out)?;
     }
     emit(out.as_bytes());
     Ok(())
 }
 
 /// Renders one object for `show`, recursing through a tag to its target.
-fn show_object(repo: &Repository, spec: &str, id: &ObjectId, out: &mut String) -> CmdResult {
+/// `patch` says how to diff a merge commit, or not to print patches at all.
+fn show_object(
+    repo: &Repository,
+    spec: &str,
+    id: &ObjectId,
+    patch: Option<MergeDiff>,
+    out: &mut String,
+) -> CmdResult {
     match repo.read_object(id)? {
         Object::Commit(c) => {
             let decor = Decorations {
                 by_id: BTreeMap::new(),
             };
             out.push_str(&render_commit(repo, id, &c, &Pretty::Medium, &decor));
-            let patch = commit_patch(repo, &c)?;
-            // git separates a merge's header from its (here empty) combined
-            // diff with a blank line even when there is nothing to show.
+            let Some(merges) = patch else {
+                return Ok(());
+            };
+            let patch = commit_patch(repo, &c, merges)?;
+            // git separates a merge's header from its combined diff with a
+            // blank line even when there is nothing to show.
             if !patch.is_empty() || c.parents.len() > 1 {
                 out.push('\n');
                 out.push_str(&patch);
@@ -2761,7 +3193,7 @@ fn show_object(repo: &Repository, spec: &str, id: &ObjectId, out: &mut String) -
             out.push('\n');
             out.push_str(&String::from_utf8_lossy(&t.message));
             out.push('\n');
-            show_object(repo, spec, &t.object, out)
+            show_object(repo, spec, &t.object, patch, out)
         }
         Object::Tree(t) => {
             out.push_str(&format!("tree {spec}\n\n"));
@@ -2781,34 +3213,48 @@ fn show_object(repo: &Repository, spec: &str, id: &ObjectId, out: &mut String) -
     }
 }
 
-/// The patch `show` prints for a commit: against its parent (or the empty tree
-/// for a root). For a merge, only paths differing from every parent are
-/// candidates (git's dense combined diff); a clean merge prints nothing.
-fn commit_patch(repo: &Repository, c: &Commit) -> Result<String, Fail> {
-    let new_map = puregit::walk::flatten_tree(repo.objects(), &c.tree)?;
-    if c.parents.len() > 1 {
-        for (path, entry) in &new_map {
-            let mut differs_from_all = true;
-            for p in &c.parents {
-                let pt = read_commit(repo, p)?.tree;
-                let pm = puregit::walk::flatten_tree(repo.objects(), &pt)?;
-                if pm.get(path) == Some(entry) {
-                    differs_from_all = false;
-                }
-            }
-            if differs_from_all {
-                return Err("combined diffs of merge commits are not supported".into());
-            }
-        }
+/// How to show the changes of a merge commit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeDiff {
+    /// Not at all (`log -p`).
+    Omit,
+    /// git's dense combined diff (`--cc`, and `show`).
+    Dense,
+    /// The combined diff with every hunk (`-c`).
+    Full,
+}
+
+/// A tree flattened to path → entry (see [`puregit::walk::flatten_tree`]).
+type FlatTree = BTreeMap<Vec<u8>, (FileMode, ObjectId)>;
+
+/// The patch `show` and `log -p` print for a commit: against its parent (or
+/// the empty tree for a root), or for a merge the combined diff against all of
+/// its parents.
+fn commit_patch(repo: &Repository, c: &Commit, merges: MergeDiff) -> Result<String, Fail> {
+    if c.parents.len() > 1 && merges == MergeDiff::Omit {
         return Ok(String::new());
     }
-    let old_map = match c.parents.first() {
-        Some(p) => puregit::walk::flatten_tree(repo.objects(), &read_commit(repo, p)?.tree)?,
-        None => BTreeMap::new(),
-    };
-    let entries = map_diff(&old_map, &new_map);
+    let new_map = puregit::walk::flatten_tree(repo.objects(), &c.tree)?;
+    let mut old_maps = Vec::new();
+    for p in &c.parents {
+        let tree = read_commit(repo, p)?.tree;
+        old_maps.push(puregit::walk::flatten_tree(repo.objects(), &tree)?);
+    }
     let mut out = String::new();
-    for (path, o, n) in entries {
+    if old_maps.len() > 1 {
+        for (path, olds, new) in combined_changes(&old_maps, &new_map) {
+            out.push_str(&combined_patch(
+                repo,
+                &path,
+                &olds,
+                &Merged::Tree(new),
+                merges == MergeDiff::Dense,
+            )?);
+        }
+        return Ok(out);
+    }
+    let old_map = old_maps.pop().unwrap_or_default();
+    for (path, o, n) in map_diff(&old_map, &new_map) {
         out.push_str(&file_patch(
             repo,
             &path,
@@ -2827,9 +3273,37 @@ fn commit_patch(repo: &Repository, c: &Commit) -> Result<String, Fail> {
 /// One side of a file diff: its mode and blob id.
 type Side = (u32, ObjectId);
 
-/// A changed path for `diff`: (path, old side, new side, new work-tree
-/// content when the new side is not in the object store).
-type Change = (Vec<u8>, Option<Side>, Option<Side>, Option<Vec<u8>>);
+/// A changed path for `diff`.
+struct Change {
+    path: Vec<u8>,
+    old: Option<Side>,
+    new: Option<Side>,
+    /// The new side's content when it is in the work tree rather than in the
+    /// object store.
+    content: Option<Vec<u8>>,
+    /// Not a change but the record that the path has unresolved conflicts
+    /// (both sides are then empty).
+    unmerged: bool,
+}
+
+impl Change {
+    fn new(path: &[u8], old: Option<Side>, new: Option<Side>) -> Change {
+        Change {
+            path: path.to_vec(),
+            old,
+            new,
+            content: None,
+            unmerged: false,
+        }
+    }
+
+    fn unmerged(path: &[u8]) -> Change {
+        Change {
+            unmerged: true,
+            ..Change::new(path, None, None)
+        }
+    }
+}
 
 fn side_of(e: (FileMode, ObjectId)) -> Side {
     (mode_num(e.0), e.1)
@@ -2838,8 +3312,8 @@ fn side_of(e: (FileMode, ObjectId)) -> Side {
 /// The changed paths between two flattened trees, with each side's entry.
 #[allow(clippy::type_complexity)]
 fn map_diff(
-    old: &BTreeMap<Vec<u8>, (FileMode, ObjectId)>,
-    new: &BTreeMap<Vec<u8>, (FileMode, ObjectId)>,
+    old: &FlatTree,
+    new: &FlatTree,
 ) -> Vec<(
     Vec<u8>,
     Option<(FileMode, ObjectId)>,
@@ -2854,6 +3328,42 @@ fn map_diff(
         }
     }
     out
+}
+
+/// The paths a combined diff covers: those whose entry in `new` differs from
+/// the one in every tree of `olds` (being absent counts as an entry). Yields
+/// each path with its side in every old tree and in the new one.
+#[allow(clippy::type_complexity)]
+fn combined_changes(
+    olds: &[FlatTree],
+    new: &FlatTree,
+) -> Vec<(Vec<u8>, Vec<Option<Side>>, Option<Side>)> {
+    let paths: BTreeSet<&Vec<u8>> = olds
+        .iter()
+        .flat_map(|m| m.keys())
+        .chain(new.keys())
+        .collect();
+    let mut out = Vec::new();
+    for p in paths {
+        let side = |m: &FlatTree| m.get(p).copied().map(side_of);
+        let n = side(new);
+        let sides: Vec<Option<Side>> = olds.iter().map(side).collect();
+        if !sides.contains(&n) {
+            out.push((p.clone(), sides, n));
+        }
+    }
+    out
+}
+
+/// The text a diff compares for one side of a file: a blob's content, nothing
+/// for an absent side, and git's one-line description for a submodule (whose
+/// commit is not in this repository).
+fn side_content(repo: &Repository, side: Option<Side>) -> Result<Vec<u8>, Fail> {
+    match side {
+        None => Ok(Vec::new()),
+        Some((0o160000, id)) => Ok(format!("Subproject commit {id}\n").into_bytes()),
+        Some((_, id)) => Ok(read_raw(repo, &id)?.1),
+    }
 }
 
 /// Whether a buffer looks binary (a NUL in the first 8000 bytes, as git checks).
@@ -2924,8 +3434,94 @@ fn hunks(old: &[u8], new: &[u8]) -> String {
     out
 }
 
+/// The result side of a combined diff.
+enum Merged {
+    /// An entry of a tree, or `None` if the merge deleted the path.
+    Tree(Option<Side>),
+    /// The work tree's file (mode and content), or `None` if it is missing.
+    /// This is how `diff` shows a path with unresolved conflicts.
+    Work(Option<(u32, Vec<u8>)>),
+}
+
+/// The combined diff of one path against several older sides, as git prints it
+/// for a merge. `dense` selects `--cc` over `-c` (see
+/// [`puregit::diff::combined`]). Empty when a dense diff has nothing to show.
+fn combined_patch(
+    repo: &Repository,
+    path: &[u8],
+    olds: &[Option<Side>],
+    merged: &Merged,
+    dense: bool,
+) -> Result<String, Fail> {
+    let (new_mode, new_id, new_bytes, in_work) = match merged {
+        Merged::Tree(side) => (
+            side.map(|s| s.0),
+            side.map(|s| s.1),
+            side_content(repo, *side)?,
+            false,
+        ),
+        Merged::Work(Some((mode, content))) => (Some(*mode), None, content.clone(), true),
+        Merged::Work(None) => (None, None, Vec::new(), true),
+    };
+    let old_bytes = olds
+        .iter()
+        .map(|o| side_content(repo, *o))
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let binary = is_binary(&new_bytes) || old_bytes.iter().any(|b| is_binary(b));
+    let hunks = if binary || (in_work && new_mode.is_none()) {
+        Vec::new()
+    } else {
+        let olds: Vec<&[u8]> = old_bytes.iter().map(|b| &b[..]).collect();
+        puregit::diff::combined(&olds, &new_bytes, 3, dense)
+    };
+    let mode_differs = olds.iter().any(|o| o.map(|o| o.0) != new_mode);
+    if !in_work && !binary && !mode_differs && hunks.is_empty() {
+        return Ok(String::new());
+    }
+
+    let short = |id: Option<ObjectId>| id.map_or("0".repeat(7), |id| abbrev(repo, &id));
+    let list = |f: &dyn Fn(&Option<Side>) -> String| -> String {
+        olds.iter().map(f).collect::<Vec<_>>().join(",")
+    };
+    let mut s = format!(
+        "diff --{} {}\nindex {}..{}\n",
+        if dense { "cc" } else { "combined" },
+        quote_path(path),
+        list(&|o| short(o.map(|o| o.1))),
+        short(new_id)
+    );
+    let added = olds.iter().all(Option::is_none);
+    let modes = list(&|o| format!("{:06o}", o.map_or(0, |o| o.0)));
+    match new_mode {
+        Some(m) if added => s.push_str(&format!("new file mode {m:06o}\n")),
+        Some(m) if mode_differs => s.push_str(&format!("mode {modes}..{m:06o}\n")),
+        Some(_) => {}
+        None => s.push_str(&format!("deleted file mode {modes}\n")),
+    }
+    if binary {
+        s.push_str("Binary files differ\n");
+        return Ok(s);
+    }
+    let label = |present: bool, prefix: &str| {
+        if present {
+            quote_prefixed(prefix, path)
+        } else {
+            "/dev/null".into()
+        }
+    };
+    s.push_str(&format!(
+        "--- {}\n+++ {}\n",
+        label(!added, "a/"),
+        label(new_mode.is_some(), "b/")
+    ));
+    s.push_str(&String::from_utf8_lossy(&hunks));
+    Ok(s)
+}
+
 /// A git-style patch for one path. `new_bytes` overrides reading the new side
-/// from the object store (used for work-tree content).
+/// from the object store (used for work-tree content). A path that changed
+/// type (a file became a symbolic link, ...) is shown as git does: deleted as
+/// the one, then created as the other.
 fn file_patch(
     repo: &Repository,
     path: &[u8],
@@ -2933,16 +3529,15 @@ fn file_patch(
     new: Option<Side>,
     new_bytes: Option<&[u8]>,
 ) -> Result<String, Fail> {
-    let read = |s: Option<Side>| -> Result<Vec<u8>, Fail> {
-        match s {
-            Some((_, id)) => Ok(read_raw(repo, &id)?.1),
-            None => Ok(Vec::new()),
-        }
-    };
-    let ob = read(old)?;
+    if type_changed(old.map(|o| o.0), new.map(|n| n.0)) {
+        let mut s = file_patch(repo, path, old, None, None)?;
+        s.push_str(&file_patch(repo, path, None, new, new_bytes)?);
+        return Ok(s);
+    }
+    let ob = side_content(repo, old)?;
     let nb = match new_bytes {
         Some(b) => b.to_vec(),
-        None => read(new)?,
+        None => side_content(repo, new)?,
     };
     let a = quote_prefixed("a/", path);
     let b = quote_prefixed("b/", path);
@@ -3013,21 +3608,101 @@ enum DiffOut {
     NameStatus,
 }
 
-fn status_letter(o: bool, n: bool) -> char {
-    match (o, n) {
-        (false, true) => 'A',
-        (true, false) => 'D',
+/// Whether both sides exist but are different kinds of entry (regular file,
+/// symbolic link, submodule); the executable bit does not matter.
+fn type_changed(old: Option<u32>, new: Option<u32>) -> bool {
+    const KIND: u32 = 0o170000;
+    matches!((old, new), (Some(o), Some(n)) if o & KIND != n & KIND)
+}
+
+/// The `--name-status` letter for a change between two modes.
+fn status_letter(old: Option<u32>, new: Option<u32>) -> char {
+    match (old, new) {
+        (None, Some(_)) => 'A',
+        (Some(_), None) => 'D',
+        _ if type_changed(old, new) => 'T',
         _ => 'M',
     }
 }
 
+/// Splits the arguments of `diff` into revisions and paths. After `--`
+/// everything is a path. Without it, the leading arguments that resolve are
+/// revisions, and from the first that does not on they must all be existing
+/// files (git's rules and messages, so a mistyped name is never quietly taken
+/// for a path).
+fn split_revs_and_paths(
+    repo: &Repository,
+    cwd: &Cwd,
+    before: &[String],
+    after: Option<&[String]>,
+) -> Result<(Vec<String>, Vec<Vec<u8>>), Fail> {
+    let mut paths = Vec::new();
+    if let Some(after) = after {
+        for p in after {
+            paths.push(cwd.spec(p)?);
+        }
+        return Ok((before.to_vec(), paths));
+    }
+    let wd = cwd.inside.then(|| open_work_dir(&cwd.root)).transpose()?;
+    let exists = |arg: &str| match (&wd, cwd.locate(arg)) {
+        (Some(wd), Some(spec)) => spec_kind(wd, &spec).is_some(),
+        (None, Some(_)) => false,
+        // Outside the work tree; only the choice of message depends on it.
+        (_, None) => Path::new(arg).symlink_metadata().is_ok(),
+    };
+    let mut revs = Vec::new();
+    for arg in before {
+        if arg.is_empty() {
+            cwd.spec(arg)?;
+        }
+        if paths.is_empty() {
+            match resolve(repo, arg) {
+                Ok(_) if exists(arg) => {
+                    return Err(format!(
+                        "ambiguous argument '{arg}': both revision and filename\n\
+                         Use '--' to separate paths from revisions, like this:\n\
+                         'git <command> [<revision>...] -- [<file>...]'"
+                    )
+                    .into());
+                }
+                Ok(_) => {
+                    revs.push(arg.clone());
+                    continue;
+                }
+                Err(e) if !exists(arg) => return Err(e.rev_message(arg).into()),
+                Err(_) => {}
+            }
+        } else if !exists(arg) {
+            return Err(format!(
+                "{arg}: no such path in the working tree.\n\
+                 Use 'git <command> -- <path>...' to specify paths that do not exist locally."
+            )
+            .into());
+        }
+        paths.push(cwd.spec(arg)?);
+    }
+    Ok((revs, paths))
+}
+
+/// `diff [<options>] [<commit>...] [--] [<path>...]`:
+///
+/// - no commit: the work tree against the index (conflicted paths as a
+///   combined diff against both sides);
+/// - one commit: the work tree against it, whether or not changes are staged;
+/// - `--cached [<commit>]`: the index against it (default `HEAD`);
+/// - two commits: the second against the first;
+/// - more: the first as a merge of the others (a combined diff).
+///
+/// Paths are relative to the current directory and limit the output, which
+/// always covers the whole tree otherwise and names files from its root.
 fn cmd_diff(args: &[String]) -> CmdResult {
     let mut quiet = false;
     let mut exit_code = false;
     let mut cached = false;
     let mut mode = DiffOut::Patch;
-    let mut revs = Vec::new();
-    for a in args {
+    let mut before = Vec::new();
+    let dashes = args.iter().position(|a| a == "--");
+    for a in &args[..dashes.unwrap_or(args.len())] {
         match a.as_str() {
             "--quiet" => quiet = true,
             "--exit-code" => exit_code = true,
@@ -3035,94 +3710,165 @@ fn cmd_diff(args: &[String]) -> CmdResult {
             "--name-only" => mode = DiffOut::NameOnly,
             "--name-status" => mode = DiffOut::NameStatus,
             "-p" | "--patch" => mode = DiffOut::Patch,
-            "--" => {}
             s if s.starts_with('-') => {
                 return Err(Fail::Usage(format!("error: invalid option: {s}")));
             }
-            s => revs.push(s.to_string()),
+            s => before.push(s.to_string()),
         }
     }
     let exit_code = exit_code || quiet;
     let repo = open_here()?;
+    let cwd = Cwd::of(&repo)?;
+    let (revs, specs) =
+        split_revs_and_paths(&repo, &cwd, &before, dashes.map(|at| &args[at + 1..]))?;
 
-    // (path, old side, new side, new content override)
     let mut changes: Vec<Change> = Vec::new();
-    let tree_map = |id: &ObjectId| puregit::walk::flatten_tree(repo.objects(), id);
-    if cached || revs.len() == 2 {
-        let (old_map, new_map) = if revs.len() == 2 {
-            (
-                tree_map(&resolve_tree(&repo, &revs[0])?)?,
-                tree_map(&resolve_tree(&repo, &revs[1])?)?,
-            )
-        } else {
-            let base = match revs.first() {
-                Some(r) => tree_map(&resolve_tree(&repo, r)?)?,
-                None => match repo.head_id() {
-                    Ok(h) => tree_map(&read_commit(&repo, &h)?.tree)?,
-                    Err(_) => BTreeMap::new(),
-                },
-            };
-            let index = repo.index()?;
-            let idx: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = index
-                .entries
-                .iter()
-                .filter(|e| e.stage == 0)
-                .map(|e| {
-                    (
-                        e.path.clone(),
-                        (
-                            FileMode::from_mode_bits(e.mode).unwrap_or(FileMode::Regular),
-                            e.id,
-                        ),
-                    )
-                })
-                .collect();
-            (base, idx)
-        };
-        for (p, o, n) in map_diff(&old_map, &new_map) {
-            changes.push((p, o.map(side_of), n.map(side_of), None));
+    // Combined diffs, which git prints ahead of the ordinary ones, by path.
+    let mut combined: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+    let tree_map = |id: &ObjectId| -> Result<FlatTree, Fail> {
+        let mut map = puregit::walk::flatten_tree(repo.objects(), id)?;
+        map.retain(|p, _| selected(p, &specs));
+        Ok(map)
+    };
+    if revs.len() > 2 {
+        let mut maps = Vec::new();
+        for r in &revs {
+            maps.push(tree_map(&resolve_tree(&repo, r)?)?);
         }
-    } else if revs.is_empty() {
-        let wd = open_work_dir(&work_tree(&repo, "diff")?)?;
-        let mut index = repo.index()?;
-        index.entries.sort_by(|a, b| a.path.cmp(&b.path));
-        for e in index.entries.iter().filter(|e| e.stage == 0) {
-            let old: Side = (e.mode, e.id);
-            // Read the way git stages it, race-free: a symbolic link yields
-            // its target text (never the file it points at), and a path that
-            // is missing, unreadable, not a file, or behind a symlinked
-            // directory counts as deleted.
-            match wd.read(&e.path).ok().flatten() {
-                None => changes.push((e.path.clone(), Some(old), None, None)),
-                Some(WorkEntry { content, .. }) => {
-                    let id = puregit::hash::hash_object(repo.algo(), ObjectType::Blob, &content);
-                    if id != e.id {
-                        changes.push((
-                            e.path.clone(),
-                            Some(old),
-                            Some((e.mode, id)),
-                            Some(content),
-                        ));
-                    }
+        let new_map = maps.remove(0);
+        let mut out = String::new();
+        let found = combined_changes(&maps, &new_map);
+        for (path, olds, new) in &found {
+            let modes = |s: &Option<Side>| s.map(|s| s.0);
+            match mode {
+                DiffOut::NameOnly => out.push_str(&format!("{}\n", quote_path(path))),
+                DiffOut::NameStatus => {
+                    out.extend(olds.iter().map(|o| status_letter(modes(o), modes(new))));
+                    out.push_str(&format!("\t{}\n", quote_path(path)));
+                }
+                DiffOut::Patch => {
+                    let new = Merged::Tree(*new);
+                    out.push_str(&combined_patch(&repo, path, olds, &new, true)?);
                 }
             }
         }
+        if !quiet {
+            emit(out.as_bytes());
+        }
+        if exit_code && !found.is_empty() {
+            return Err(Fail::Code(1, String::new()));
+        }
+        return Ok(());
+    } else if revs.len() == 2 {
+        let old_map = tree_map(&resolve_tree(&repo, &revs[0])?)?;
+        let new_map = tree_map(&resolve_tree(&repo, &revs[1])?)?;
+        for (p, o, n) in map_diff(&old_map, &new_map) {
+            changes.push(Change::new(&p, o.map(side_of), n.map(side_of)));
+        }
     } else {
-        return Err("diff against the work tree for a commit is not supported".into());
+        // Against the index or the work tree. `base` is the tree to compare
+        // with, or `None` to compare the work tree with the index itself.
+        let base = match (revs.first(), cached) {
+            (Some(r), _) => Some(tree_map(&resolve_tree(&repo, r)?)?),
+            (None, true) => Some(match repo.head_id() {
+                Ok(h) => tree_map(&read_commit(&repo, &h)?.tree)?,
+                Err(_) => BTreeMap::new(),
+            }),
+            (None, false) => None,
+        };
+        if !cached {
+            Cwd::in_work_tree(&repo)?;
+        }
+        let index = repo.index()?;
+        let mut entries: BTreeMap<&[u8], Vec<&puregit::index::IndexEntry>> = BTreeMap::new();
+        for e in index.entries.iter().filter(|e| selected(&e.path, &specs)) {
+            entries.entry(&e.path).or_default().push(e);
+        }
+        // What the work tree has in place of the index entries; only files that
+        // differ from their entry are in here, as staging them would record
+        // them (so an LFS file is compared, and shown, as its pointer).
+        let mut edited = if cached {
+            BTreeMap::new()
+        } else {
+            repo.work_tree_changes(|path| selected(path, &specs))?
+        };
+        let in_base = base.iter().flat_map(|b| b.keys().map(|p| &p[..]));
+        let paths: BTreeSet<&[u8]> = entries.keys().copied().chain(in_base).collect();
+        for path in paths {
+            let staged = entries.get(path).map_or(&[][..], |v| &v[..]);
+            let stage = |n: u8| staged.iter().copied().find(|e| e.stage == n);
+            let conflicted = staged.iter().any(|e| e.stage != 0);
+            // An intent-to-add entry is a placeholder for a file that is only
+            // in the work tree: the index has no content for it.
+            let in_index = |e: &puregit::index::IndexEntry| -> Option<Side> {
+                let placeholder = e.extended_flags & puregit::index::EXT_INTENT_TO_ADD != 0;
+                (!placeholder).then_some((e.mode, e.id))
+            };
+            if conflicted && (cached || base.is_none()) {
+                changes.push(Change::unmerged(path));
+                if cached {
+                    continue;
+                }
+            }
+            // The entry whose work-tree file is compared; of a conflicted
+            // path's, preferably our side.
+            let entry = stage(0).or(stage(2));
+            let (new, content) = match edited.remove(path) {
+                Some(None) => (None, None),
+                Some(Some(f)) => (Some((mode_num(f.mode), f.id)), Some(f.content)),
+                None => (entry.or(staged.first().copied()).and_then(in_index), None),
+            };
+            if base.is_none()
+                && let (Some(ours), Some(theirs)) = (stage(2), stage(3))
+            {
+                let bytes = match &content {
+                    Some(c) => c.clone(),
+                    None => side_content(&repo, new)?,
+                };
+                let work = Merged::Work(new.map(|n| (n.0, bytes)));
+                let sides = [ours, theirs].map(|e| Some((e.mode, e.id)));
+                let text = combined_patch(&repo, path, &sides, &work, true)?;
+                combined.insert(path.to_vec(), text);
+            }
+            let old = match (&base, entry) {
+                (Some(b), _) => b.get(path).copied().map(side_of),
+                (None, Some(e)) => in_index(e),
+                // Our side deleted it: there is nothing to compare with.
+                (None, None) => continue,
+            };
+            if old != new {
+                changes.push(Change {
+                    content,
+                    ..Change::new(path, old, new)
+                });
+            }
+        }
     }
 
     if !quiet {
         let mut out = String::new();
-        for (path, o, n, content) in &changes {
+        if mode == DiffOut::Patch {
+            out.extend(combined.values().map(String::as_str));
+        }
+        for c in &changes {
+            let name = quote_path(&c.path);
             match mode {
-                DiffOut::NameOnly => out.push_str(&format!("{}\n", quote_path(path))),
-                DiffOut::NameStatus => out.push_str(&format!(
-                    "{}\t{}\n",
-                    status_letter(o.is_some(), n.is_some()),
-                    quote_path(path)
-                )),
+                DiffOut::NameOnly => out.push_str(&format!("{name}\n")),
+                DiffOut::NameStatus => {
+                    let letter = if c.unmerged {
+                        'U'
+                    } else {
+                        status_letter(c.old.map(|o| o.0), c.new.map(|n| n.0))
+                    };
+                    out.push_str(&format!("{letter}\t{name}\n"));
+                }
+                DiffOut::Patch if combined.contains_key(&c.path) => {}
+                DiffOut::Patch if c.unmerged => {
+                    out.push_str(&format!("* Unmerged path {name}\n"));
+                }
                 DiffOut::Patch => {
-                    out.push_str(&file_patch(&repo, path, *o, *n, content.as_deref())?)
+                    let content = c.content.as_deref();
+                    out.push_str(&file_patch(&repo, &c.path, c.old, c.new, content)?);
                 }
             }
         }
@@ -3175,7 +3921,8 @@ fn cmd_diff_tree(args: &[String]) -> CmdResult {
     let zero = ObjectId::zero(repo.algo());
     let mut out = String::new();
     for (path, o, n) in map_diff(&old_map, &new_map) {
-        let letter = status_letter(o.is_some(), n.is_some());
+        let modes = |e: Option<(FileMode, ObjectId)>| e.map(|e| mode_num(e.0));
+        let letter = status_letter(modes(o), modes(n));
         let name = quote_path(&path);
         match mode {
             DiffOut::NameOnly => out.push_str(&format!("{name}\n")),
@@ -4698,46 +5445,62 @@ fn cmd_tag(args: &[String]) -> CmdResult {
     Ok(())
 }
 
+/// `ls-tree [<options>] <tree-ish> [<path>...]` — lists a tree. Like git, it
+/// is relative to the current directory: with no paths it lists the entries of
+/// that directory in the tree, and paths are resolved against it. A path
+/// naming a directory selects its entry, one ending in `/` what is in it.
+/// `--full-name` prints names from the root; `--full-tree` also ignores the
+/// current directory for choosing entries.
 fn cmd_ls_tree(args: &[String]) -> CmdResult {
     const SYN: &str = "ls-tree [<options>] <tree-ish> [<path>...]";
-    let mut recursive = false;
-    let mut show_trees = false;
-    let mut only_trees = false;
-    let mut name_only = false;
-    let mut nul = false;
+    let mut opts = LsTreeOpts {
+        recursive: false,
+        show_trees: false,
+        only_trees: false,
+        name_only: false,
+        nul: false,
+        full_name: false,
+        specs: Vec::new(),
+    };
+    let mut full_tree = false;
+    let mut only_paths = false;
     let mut positional = Vec::new();
     for a in args {
         match a.as_str() {
-            "-r" => recursive = true,
-            "-t" => show_trees = true,
-            "-d" => only_trees = true,
-            "-z" => nul = true,
-            "--name-only" | "--name-status" => name_only = true,
+            s if only_paths => positional.push(s),
+            "-r" => opts.recursive = true,
+            "-t" => opts.show_trees = true,
+            "-d" => opts.only_trees = true,
+            "-z" => opts.nul = true,
+            "--name-only" | "--name-status" => opts.name_only = true,
+            "--full-name" => opts.full_name = true,
+            "--full-tree" => full_tree = true,
+            "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("ls-tree", s, SYN)),
-            s => positional.push(s.to_string()),
+            s => positional.push(s),
         }
     }
-    let [rev] = positional.as_slice() else {
+    let Some((rev, paths)) = positional.split_first() else {
         return Err(usage("ls-tree", SYN));
     };
     let repo = open_here()?;
     let id = resolve_object(&repo, rev)?;
+    let mut cwd = Cwd::of(&repo)?;
+    if full_tree {
+        cwd.prefix.clear();
+    }
+    for p in paths {
+        opts.specs.push(cwd.spec(p)?);
+    }
+    if opts.specs.is_empty() {
+        opts.specs.push(cwd.prefix.clone());
+    }
+    // `-d -r` lists every tree it passes through, as `-t` does.
+    opts.show_trees |= opts.only_trees && opts.recursive;
     let tree = peel_to(&repo, id, ObjectType::Tree)
         .map_err(|_| Fail::Fatal("not a tree object".into()))?;
     let mut out = Vec::new();
-    ls_tree_into(
-        &repo,
-        &tree,
-        b"",
-        &LsTreeOpts {
-            recursive,
-            show_trees,
-            only_trees,
-            name_only,
-            nul,
-        },
-        &mut out,
-    )?;
+    ls_tree_into(&repo, &tree, b"", &cwd, &opts, &mut out)?;
     emit(&out);
     Ok(())
 }
@@ -4748,12 +5511,17 @@ struct LsTreeOpts {
     only_trees: bool,
     name_only: bool,
     nul: bool,
+    /// Print names from the root rather than from the current directory.
+    full_name: bool,
+    /// The repository paths to list (an empty one selects everything).
+    specs: Vec<Vec<u8>>,
 }
 
 fn ls_tree_into(
     repo: &Repository,
     tree: &ObjectId,
     prefix: &[u8],
+    cwd: &Cwd,
     o: &LsTreeOpts,
     out: &mut Vec<u8>,
 ) -> CmdResult {
@@ -4765,30 +5533,39 @@ fn ls_tree_into(
         let mut path = prefix.to_vec();
         path.extend_from_slice(&e.name);
         let is_tree = e.mode == FileMode::Tree;
-        let descend = is_tree && o.recursive && !o.only_trees;
-        let show = if o.only_trees {
-            is_tree
+        let matched = selected(&path, &o.specs);
+        let mut sub = path.clone();
+        sub.push(b'/');
+        // A spec for something inside this tree leads into it even without
+        // `-r` (`dir/` is such a spec, `dir` is not).
+        let leads_in = is_tree && o.specs.iter().any(|s| s.starts_with(&sub));
+        let descend = leads_in || (is_tree && matched && o.recursive);
+        let show = if descend {
+            o.show_trees
         } else {
-            !descend || o.show_trees
+            matched && (is_tree || !o.only_trees)
         };
         if show {
-            let name = if o.nul {
-                String::from_utf8_lossy(&path).into_owned()
-            } else {
-                quote_path(&path)
-            };
             if !o.name_only {
                 out.extend_from_slice(
                     format!("{:06o} {} {}\t", mode_num(e.mode), mode_kind(e.mode), e.id).as_bytes(),
                 );
             }
-            out.extend_from_slice(name.as_bytes());
-            out.push(if o.nul { 0 } else { b'\n' });
+            let name = if o.full_name {
+                path
+            } else {
+                cwd.relative(&path)
+            };
+            if o.nul {
+                out.extend_from_slice(&name);
+                out.push(0);
+            } else {
+                out.extend_from_slice(quote_path(&name).as_bytes());
+                out.push(b'\n');
+            }
         }
         if descend {
-            let mut sub = path.clone();
-            sub.push(b'/');
-            ls_tree_into(repo, &e.id, &sub, o, out)?;
+            ls_tree_into(repo, &e.id, &sub, cwd, o, out)?;
         }
     }
     Ok(())

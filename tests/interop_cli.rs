@@ -710,7 +710,6 @@ fn subdirectory_discovery() {
 }
 
 #[test]
-#[ignore = "pathspecs relative to a subdirectory (ls-files/status prefix) are not implemented"]
 fn subdirectory_relative_paths() {
     let ctx = ctx!("subdir-rel");
     let (g, p) = ctx.pair("subr");
