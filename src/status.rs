@@ -10,9 +10,20 @@
 //! filtered through the repository's ignore rules (`core.excludesFile`,
 //! `.git/info/exclude`, and every `.gitignore` in the work tree, nested ones
 //! included; see [`crate::ignore`] and [`load_ignore`]). Excluded directories
-//! are not descended into. Renames are not detected: a moved file shows as a
-//! deletion plus an addition, like `git status --no-renames`.
+//! are not descended into.
+//!
+//! Two functions report that comparison:
+//!
+//! - [`status`] returns the plain [`Status`] lists. A moved file is a deletion
+//!   plus an addition there, like `git status --no-renames`: that is what code
+//!   acting on the paths one by one needs, and what the function has always
+//!   returned.
+//! - [`status_with`] returns a [`StatusReport`], everything `git status` prints:
+//!   renames paired up (see [`crate::rename`]), type changes, unmerged paths,
+//!   and untracked directories collapsed to one entry. [`StatusOptions`]
+//!   selects what is looked for.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use std::path::Path;
 
@@ -20,7 +31,9 @@ use crate::error::{Error, Result};
 use crate::hash::hash_object;
 use crate::object::tree::FileMode;
 use crate::object::{Object, ObjectType};
+use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
+use crate::rename::{Candidate, RenameOptions, Side, Similarity};
 use crate::repository::Repository;
 
 /// How a path changed between two of the three states.
@@ -53,9 +66,355 @@ impl Status {
 }
 
 /// Computes the working-tree status of `repo` (requires a non-bare repository).
+///
+/// Renames are not looked for, unmerged paths are not listed, and every
+/// untracked file is named individually. See [`status_with`] for all that.
 pub fn status(repo: &Repository) -> Result<Status> {
-    use alloc::collections::{BTreeMap, BTreeSet};
+    let c = compare(repo, true)?;
+    // The plain lists predate type changes and submodule checks; keep to what
+    // they have always held. A staged deletion with an intent-to-add entry
+    // put back in its place is not in them either.
+    let plain = |raw: RawChange| {
+        let change = match raw.kind {
+            ChangeKind::Added => Change::Added,
+            ChangeKind::Deleted => Change::Deleted,
+            ChangeKind::Modified | ChangeKind::TypeChanged | ChangeKind::Renamed => {
+                Change::Modified
+            }
+        };
+        (raw.path, change)
+    };
+    let staged = c
+        .staged
+        .into_iter()
+        .filter(|r| r.kind != ChangeKind::Deleted || !c.tracked.contains(&r.path))
+        .map(plain)
+        .collect();
+    let unstaged = c
+        .unstaged
+        .into_iter()
+        .filter(|r| !matches!(r.old, Some((FileMode::Gitlink, _))))
+        .map(plain)
+        .collect();
+    let untracked = c
+        .found
+        .files
+        .into_iter()
+        .filter(|p| !c.tracked.contains(p))
+        .collect();
+    Ok(Status {
+        staged,
+        unstaged,
+        untracked,
+    })
+}
 
+/// How a path changed, in a [`StatusReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ChangeKind {
+    /// Only on the newer side.
+    Added,
+    /// On both sides, with different content or executable bit.
+    Modified,
+    /// Only on the older side.
+    Deleted,
+    /// On both sides, but as a different type of entry (a file replaced by a
+    /// symbolic link, for instance).
+    TypeChanged,
+    /// Present on the older side under [`FileChange::old_path`].
+    Renamed,
+}
+
+/// One changed path of a [`StatusReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FileChange {
+    /// The path; for a rename, the new one.
+    pub path: Vec<u8>,
+    /// How it changed.
+    pub kind: ChangeKind,
+    /// The path before a rename, `None` for any other change.
+    pub old_path: Option<Vec<u8>>,
+    /// How alike the content is across a rename, `None` for any other change.
+    pub similarity: Option<Similarity>,
+}
+
+/// Which sides of a merge changed an unmerged path, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnmergedKind {
+    /// Deleted by both sides (`DD`).
+    BothDeleted,
+    /// Added by our side only (`AU`).
+    AddedByUs,
+    /// Deleted by their side, changed by ours (`UD`).
+    DeletedByThem,
+    /// Added by their side only (`UA`).
+    AddedByThem,
+    /// Deleted by our side, changed by theirs (`DU`).
+    DeletedByUs,
+    /// Added by both sides with different content (`AA`).
+    BothAdded,
+    /// Changed by both sides (`UU`).
+    BothModified,
+}
+
+/// A path with an unresolved merge conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnmergedPath {
+    /// The path.
+    pub path: Vec<u8>,
+    /// What the two sides did to it.
+    pub kind: UnmergedKind,
+}
+
+/// How [`status_with`] lists untracked files (git's `--untracked-files`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UntrackedFiles {
+    /// Do not look for them. The work tree is not walked, only the tracked
+    /// files are examined.
+    No,
+    /// A directory without tracked files is one entry, ending in `/`.
+    #[default]
+    Normal,
+    /// Every file is listed.
+    All,
+}
+
+/// What [`status_with`] looks for. `Default` is what plain `git status` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StatusOptions {
+    /// How to detect renames; `None` turns detection off, so a moved file is a
+    /// deletion plus an addition.
+    pub renames: Option<RenameOptions>,
+    /// How to list untracked files.
+    pub untracked: UntrackedFiles,
+}
+
+impl Default for StatusOptions {
+    fn default() -> Self {
+        StatusOptions {
+            renames: Some(RenameOptions::default()),
+            untracked: UntrackedFiles::default(),
+        }
+    }
+}
+
+impl StatusOptions {
+    /// The settings of a plain `git status`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`renames`](Self::renames).
+    pub fn with_renames(mut self, renames: Option<RenameOptions>) -> Self {
+        self.renames = renames;
+        self
+    }
+
+    /// Sets [`untracked`](Self::untracked).
+    pub fn with_untracked(mut self, untracked: UntrackedFiles) -> Self {
+        self.untracked = untracked;
+        self
+    }
+}
+
+/// The result of [`status_with`]. Every list is sorted by path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StatusReport {
+    /// Index versus `HEAD`: what the next commit would record.
+    pub staged: Vec<FileChange>,
+    /// Working tree versus index. An intent-to-add file is `Added` here, and
+    /// can be the new path of a rename.
+    pub unstaged: Vec<FileChange>,
+    /// Paths with merge conflicts. They are in neither list above.
+    pub unmerged: Vec<UnmergedPath>,
+    /// Paths not in the index and not ignored. One ending in `/` is a
+    /// directory: collapsed under [`UntrackedFiles::Normal`], or (in every
+    /// mode) a repository of its own, whose files are its own business.
+    pub untracked: Vec<Vec<u8>>,
+}
+
+impl StatusReport {
+    /// Whether there is nothing to report: no change, conflict or untracked
+    /// file.
+    pub fn is_clean(&self) -> bool {
+        self.staged.is_empty()
+            && self.unstaged.is_empty()
+            && self.unmerged.is_empty()
+            && self.untracked.is_empty()
+    }
+}
+
+/// Computes everything `git status` reports about `repo` (requires a non-bare
+/// repository).
+///
+/// This reads no `status.*` or `diff.*` configuration: `options` alone decides.
+/// Of a submodule only its replacement or removal is noticed, not commits or
+/// changes made inside it.
+pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusReport> {
+    let c = compare(repo, options.untracked != UntrackedFiles::No)?;
+    let wd = &c.work;
+    let staged = with_renames(c.staged, options.renames.as_ref(), |_, f| {
+        repo.objects().read_typed(&f.id, ObjectType::Blob)
+    })?;
+    let unstaged = with_renames(c.unstaged, options.renames.as_ref(), |side, f| match side {
+        Side::Deleted => repo.objects().read_typed(&f.id, ObjectType::Blob),
+        // Gone since it was compared: nothing to be similar to.
+        Side::Added => Ok(wd.read(f.path)?.map(|e| e.content).unwrap_or_default()),
+    })?;
+    Ok(StatusReport {
+        staged,
+        unstaged,
+        unmerged: c.unmerged,
+        untracked: list_untracked(&c.found, &c.tracked, options.untracked),
+    })
+}
+
+/// A changed path as [`compare`] finds it, before renames are considered
+/// (`kind` is never `Renamed`).
+struct RawChange {
+    path: Vec<u8>,
+    kind: ChangeKind,
+    /// Mode and content id on the older side, unless added.
+    old: Option<(FileMode, ObjectId)>,
+    /// Mode and content id on the newer side, unless deleted.
+    new: Option<(FileMode, ObjectId)>,
+}
+
+/// Turns raw changes into reported ones, replacing each deletion and addition
+/// that [`crate::rename::detect`] pairs up by a rename at the new path.
+fn with_renames<F>(
+    raw: Vec<RawChange>,
+    options: Option<&RenameOptions>,
+    read: F,
+) -> Result<Vec<FileChange>>
+where
+    F: FnMut(Side, &Candidate<'_>) -> Result<Vec<u8>>,
+{
+    // New path -> (old path, similarity), and the old paths taken.
+    let mut renamed: BTreeMap<Vec<u8>, (Vec<u8>, Similarity)> = BTreeMap::new();
+    let mut taken: BTreeSet<Vec<u8>> = BTreeSet::new();
+    if let Some(options) = options {
+        fn candidates(
+            raw: &[RawChange],
+            kind: ChangeKind,
+            side: impl Fn(&RawChange) -> Option<(FileMode, ObjectId)>,
+        ) -> Vec<Candidate<'_>> {
+            raw.iter()
+                .filter(|r| r.kind == kind)
+                .filter_map(|r| side(r).map(|(mode, id)| Candidate::new(&r.path, mode, id)))
+                .collect()
+        }
+        let deleted = candidates(&raw, ChangeKind::Deleted, |r| r.old);
+        let added = candidates(&raw, ChangeKind::Added, |r| r.new);
+        for pair in crate::rename::detect(&deleted, &added, options, read)?.pairs {
+            let old = deleted[pair.deleted].path.to_vec();
+            taken.insert(old.clone());
+            renamed.insert(added[pair.added].path.to_vec(), (old, pair.similarity));
+        }
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for r in raw {
+        if r.kind == ChangeKind::Deleted && taken.contains(&r.path) {
+            continue;
+        }
+        let (kind, old_path, similarity) = match r.kind {
+            ChangeKind::Added => match renamed.remove(&r.path) {
+                Some((old, similarity)) => (ChangeKind::Renamed, Some(old), Some(similarity)),
+                None => (r.kind, None, None),
+            },
+            kind => (kind, None, None),
+        };
+        out.push(FileChange {
+            path: r.path,
+            kind,
+            old_path,
+            similarity,
+        });
+    }
+    Ok(out)
+}
+
+/// The untracked entries among what the walk `found`, in path order.
+fn list_untracked(
+    found: &Found,
+    tracked: &BTreeSet<Vec<u8>>,
+    mode: UntrackedFiles,
+) -> Vec<Vec<u8>> {
+    /// The directories leading to `path`, outermost first, without the `/`.
+    fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+        path.iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'/')
+            .map(|(i, _)| &path[..i])
+    }
+    let tracked_dirs: BTreeSet<&[u8]> = tracked.iter().flat_map(|p| parents(p)).collect();
+    let as_dir = |dir: &[u8]| [dir, b"/"].concat();
+
+    let mut out = BTreeSet::new();
+    let untracked_repositories = found
+        .repositories
+        .iter()
+        .filter(|d| !tracked_dirs.contains(&d[..]));
+    for path in found.files.iter().chain(untracked_repositories) {
+        if tracked.contains(path) {
+            continue;
+        }
+        // A path inside another repository stands for that repository, unless
+        // this one tracks files in there. A submodule is tracked itself.
+        let repository = parents(path)
+            .chain(core::iter::once(&path[..]))
+            .find(|d| found.repositories.contains(*d) && !tracked_dirs.contains(d));
+        if repository.is_some_and(|d| tracked.contains(d)) {
+            continue;
+        }
+        if mode == UntrackedFiles::Normal {
+            // Collapse to the outermost directory holding no tracked file.
+            // One that took the place of a tracked file goes unmentioned: that
+            // file is already reported as deleted.
+            let outer = repository
+                .into_iter()
+                .chain(parents(path))
+                .filter(|d| !tracked_dirs.contains(d))
+                .min_by_key(|d| d.len());
+            if let Some(dir) = outer {
+                if !tracked.contains(dir) {
+                    out.insert(as_dir(dir));
+                }
+                continue;
+            }
+        }
+        out.insert(match repository {
+            Some(dir) => as_dir(dir),
+            None => path.clone(),
+        });
+    }
+    out.into_iter().collect()
+}
+
+/// The raw three-way comparison both [`status`] and [`status_with`] report.
+struct Comparison {
+    /// The work tree, held open.
+    work: crate::worktree_fs::WorkDir,
+    /// Index versus `HEAD`, sorted by path.
+    staged: Vec<RawChange>,
+    /// Work tree versus index, sorted by path.
+    unstaged: Vec<RawChange>,
+    /// Paths with conflict stages in the index, sorted.
+    unmerged: Vec<UnmergedPath>,
+    /// Every path in the index, whatever its stage.
+    tracked: BTreeSet<Vec<u8>>,
+    /// What the work-tree walk found (nothing if it was not asked for).
+    found: Found,
+}
+
+/// Compares `HEAD`, the index and the work tree of `repo`; `walk` says whether
+/// to look for files that are not in the index.
+fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
     let work = repo
         .work_tree()
         .ok_or_else(|| Error::Io("status: bare repository has no work tree".into()))?
@@ -81,51 +440,88 @@ pub fn status(repo: &Repository) -> Result<Status> {
         .filter(|e| e.stage == 0)
         .map(|e| (e.path.clone(), e))
         .collect();
-    let tracked: BTreeSet<&[u8]> = index.entries.iter().map(|e| &e.path[..]).collect();
+    let tracked: BTreeSet<Vec<u8>> = index.entries.iter().map(|e| e.path.clone()).collect();
+
+    // Unmerged paths: which of the stages 1 (base), 2 (ours) and 3 (theirs)
+    // are present, as a bit set.
+    let mut stages: BTreeMap<&[u8], u8> = BTreeMap::new();
+    for e in index.entries.iter().filter(|e| e.stage != 0) {
+        *stages.entry(&e.path).or_default() |= 1 << (e.stage - 1);
+    }
+    let unmerged = stages
+        .into_iter()
+        .map(|(path, stages)| UnmergedPath {
+            path: path.to_vec(),
+            kind: match stages {
+                0b001 => UnmergedKind::BothDeleted,
+                0b010 => UnmergedKind::AddedByUs,
+                0b011 => UnmergedKind::DeletedByThem,
+                0b100 => UnmergedKind::AddedByThem,
+                0b101 => UnmergedKind::DeletedByUs,
+                0b110 => UnmergedKind::BothAdded,
+                _ => UnmergedKind::BothModified,
+            },
+        })
+        .collect();
 
     // Staged: index vs HEAD — the content *or* the mode (e.g. a staged
     // `chmod +x`) differing counts. An intent-to-add entry (`git add -N`) is
     // a placeholder, not staged content: git reports it as added in the work
-    // tree instead.
+    // tree instead, and a `HEAD` file of that name as deleted from the index.
     let mut staged = Vec::new();
     for (path, e) in &index_map {
         if is_intent_to_add(e) {
             continue;
         }
-        let mode = FileMode::from_mode_bits(e.mode)?;
-        match head_map.get(path) {
-            None => staged.push((path.clone(), Change::Added)),
-            Some(&(h_mode, h_id)) if h_id != e.id || h_mode != mode => {
-                staged.push((path.clone(), Change::Modified))
-            }
-            Some(_) => {}
+        let new = (FileMode::from_mode_bits(e.mode)?, e.id);
+        let old = head_map.get(path).copied();
+        if old == Some(new) {
+            continue;
         }
+        staged.push(RawChange {
+            path: path.clone(),
+            kind: match old {
+                None => ChangeKind::Added,
+                Some((mode, _)) if !same_type(mode, new.0) => ChangeKind::TypeChanged,
+                Some(_) => ChangeKind::Modified,
+            },
+            old,
+            new: Some(new),
+        });
     }
-    for path in head_map.keys() {
-        if !tracked.contains(&path[..]) {
-            staged.push((path.clone(), Change::Deleted));
+    for (path, old) in &head_map {
+        if !tracked.contains(path) || index_map.get(path).is_some_and(|e| is_intent_to_add(e)) {
+            staged.push(RawChange {
+                path: path.clone(),
+                kind: ChangeKind::Deleted,
+                old: Some(*old),
+                new: None,
+            });
         }
     }
 
     // Working-tree files, relative paths.
     // The walk reads each directory's `.gitignore` as it enters it, and skips
-    // ignored files and directories, so `worktree_files` holds only the
-    // non-ignored files.
+    // ignored files and directories, so `found` holds only the non-ignored
+    // files.
     //
     // One race-free handle on the work tree serves both the walk and the
     // per-entry comparison below: every path is looked up beneath it with
     // symbolic links refused, so neither can be led outside the work tree.
     let wd = crate::worktree_fs::WorkDir::open(&work)?;
-    let mut ignore = base_ignore(repo, &work, ExcludesFile::Default);
-    let mut worktree_files = BTreeSet::new();
-    walk_worktree(&wd, &mut ignore, &mut Some(&mut worktree_files))?;
+    let mut found = Found::default();
+    if walk {
+        let mut ignore = base_ignore(repo, &work, ExcludesFile::Default);
+        walk_worktree(&wd, &mut ignore, &mut Some(&mut found))?;
+    }
     let filemode = repo
         .config()
         .ok()
         .and_then(|c| c.get("core", None, "filemode").map(|v| v != "false"))
         .unwrap_or(cfg!(unix));
 
-    // Unstaged: index vs working tree.
+    // Unstaged: index vs working tree. (Tracked paths are compared straight
+    // from the index, so an ignore rule never hides a change to them.)
     let mut unstaged = Vec::new();
     for (path, e) in &index_map {
         // Defense in depth (D4): `Index::parse` rejects unsafe paths, but
@@ -134,42 +530,65 @@ pub fn status(repo: &Repository) -> Result<Status> {
         if !crate::index::is_safe_index_path(path) {
             continue;
         }
-        // A gitlink (submodule) is a directory with its own repository;
-        // its state is not part of this tree's status.
-        if e.mode & 0o170000 == 0o160000 {
+        let index_mode = FileMode::from_mode_bits(e.mode)?;
+        let old = (index_mode, e.id);
+        let mut change = |kind, old, new| {
+            unstaged.push(RawChange {
+                path: path.clone(),
+                kind,
+                old,
+                new,
+            });
+        };
+        // A gitlink (submodule) is a directory with its own repository, whose
+        // state is not looked into; here it is either in place or not.
+        if index_mode == FileMode::Gitlink {
+            use toctou::oscall::fs::FileType;
+            match wd.kind(path).ok().flatten() {
+                Some(FileType::Directory) => {}
+                Some(FileType::File | FileType::Symlink) => {
+                    change(ChangeKind::TypeChanged, Some(old), None);
+                }
+                _ => change(ChangeKind::Deleted, Some(old), None),
+            }
             continue;
         }
-        match worktree_blob(&wd, path) {
-            None => unstaged.push((path.clone(), Change::Deleted)),
-            Some(_) if is_intent_to_add(e) => unstaged.push((path.clone(), Change::Added)),
-            Some(entry) => {
-                let index_mode = FileMode::from_mode_bits(e.mode)?;
-                let wt_id = hash_object(repo.algo(), ObjectType::Blob, &entry.content);
-                if wt_id != e.id || !modes_agree(index_mode, entry.mode, filemode) {
-                    unstaged.push((path.clone(), Change::Modified));
-                }
-            }
+        let Some(entry) = worktree_blob(&wd, path) else {
+            change(ChangeKind::Deleted, Some(old), None);
+            continue;
+        };
+        let wt_id = hash_object(repo.algo(), ObjectType::Blob, &entry.content);
+        let new = Some((entry.mode, wt_id));
+        if is_intent_to_add(e) {
+            change(ChangeKind::Added, None, new);
+        } else if !modes_agree(index_mode, entry.mode, filemode) {
+            let kind = if same_type(index_mode, entry.mode) {
+                ChangeKind::Modified
+            } else {
+                ChangeKind::TypeChanged
+            };
+            change(kind, Some(old), new);
+        } else if wt_id != e.id {
+            change(ChangeKind::Modified, Some(old), new);
         }
     }
 
-    // Untracked: non-ignored working-tree files not in the index. (Tracked
-    // paths are compared straight from the index above, so an ignore rule
-    // never hides a change to them.)
-    let mut untracked = Vec::new();
-    for path in &worktree_files {
-        if !tracked.contains(&path[..]) {
-            untracked.push(path.clone());
-        }
-    }
-
-    staged.sort();
-    unstaged.sort();
-    untracked.sort();
-    Ok(Status {
+    staged.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Comparison {
+        work: wd,
         staged,
         unstaged,
-        untracked,
+        unmerged,
+        tracked,
+        found,
     })
+}
+
+/// Whether two modes are the same type of entry; the executable bit is not a
+/// type.
+fn same_type(a: FileMode, b: FileMode) -> bool {
+    use FileMode::*;
+    a == b || matches!((a, b), (Regular, Executable) | (Executable, Regular))
 }
 
 /// Whether an index entry is an intent-to-add placeholder (`git add -N`).
@@ -335,7 +754,8 @@ fn env_path(name: &str) -> Option<std::path::PathBuf> {
 /// `ignore` (so parents are always added before their children, as the
 /// last-match-wins order requires), then skips ignored entries — an ignored
 /// directory is not descended into. Non-ignored regular files and symbolic
-/// links go to `out`, when given (as git, other file types are not listed).
+/// links go to `out`, when given (as git, other file types are not listed), and
+/// so do the directories that are repositories of their own.
 ///
 /// The walk is race-free ([`toctou`]): each directory is held open and every
 /// entry is looked up from that handle, beneath it, with symbolic links
@@ -346,9 +766,48 @@ fn env_path(name: &str) -> Option<std::path::PathBuf> {
 fn walk_worktree(
     work: &crate::worktree_fs::WorkDir,
     ignore: &mut crate::ignore::Ignore,
-    out: &mut Option<&mut alloc::collections::BTreeSet<Vec<u8>>>,
+    out: &mut Option<&mut Found>,
 ) -> Result<()> {
     walk_dir(work.root(), Vec::new(), ignore, out)
+}
+
+/// What [`walk_worktree`] found, as repository-relative paths.
+#[derive(Default)]
+struct Found {
+    /// Every file and symbolic link that is not ignored.
+    files: BTreeSet<Vec<u8>>,
+    /// The directories below the root holding a repository of their own (a
+    /// checked-out submodule, or just a clone inside the work tree). Their
+    /// files are in `files` all the same; it is for the caller to treat such a
+    /// directory as one opaque entry, as git does.
+    repositories: BTreeSet<Vec<u8>>,
+}
+
+/// Whether the directory held open by `dir` is the work tree of a repository:
+/// `.git` is a `gitdir:` file, or a directory with the parts git insists on (a
+/// valid `HEAD`, `objects` and `refs`). A stray `.git` is not enough.
+fn is_repository(dir: &toctou::Dir) -> bool {
+    use toctou::oscall::fs::FileType;
+
+    let kind = |path: &str| dir.symlink_metadata(path).ok().map(|m| m.file_type());
+    let read = |path: &str| {
+        let handle = dir.open_file(path).ok()?;
+        read_handle(&handle).ok()
+    };
+    match kind(".git") {
+        Some(FileType::File) => read(".git").is_some_and(|b| b.starts_with(b"gitdir:")),
+        Some(FileType::Directory) => {
+            kind(".git/objects") == Some(FileType::Directory)
+                && kind(".git/refs") == Some(FileType::Directory)
+                && read(".git/HEAD").is_some_and(|b| {
+                    let b = b.trim_ascii();
+                    let target = b.strip_prefix(b"ref:").map(|t| t.trim_ascii());
+                    target.is_some_and(|t| t.starts_with(b"refs/"))
+                        || (b.len() >= 40 && b.iter().all(u8::is_ascii_hexdigit))
+                })
+        }
+        _ => false,
+    }
 }
 
 /// One directory of [`walk_worktree`]: `dir` is open on the work-tree
@@ -357,7 +816,7 @@ fn walk_dir(
     dir: &toctou::Dir,
     rel_dir: Vec<u8>,
     ignore: &mut crate::ignore::Ignore,
-    out: &mut Option<&mut alloc::collections::BTreeSet<Vec<u8>>>,
+    out: &mut Option<&mut Found>,
 ) -> Result<()> {
     use toctou::oscall::fs::FileType;
 
@@ -400,6 +859,11 @@ fn walk_dir(
                 // Refuses a link (and anything no longer a directory): the
                 // entry changed since the listing, so it is skipped.
                 if let Ok(sub) = dir.open_dir(&name[..]) {
+                    if let Some(out) = out.as_deref_mut()
+                        && is_repository(&sub)
+                    {
+                        out.repositories.insert(rel.clone());
+                    }
                     walk_dir(&sub, rel, ignore, out)?;
                 }
             }
@@ -407,7 +871,7 @@ fn walk_dir(
                 if !ignore.is_ignored(&rel)
                     && let Some(out) = out.as_deref_mut()
                 {
-                    out.insert(rel);
+                    out.files.insert(rel);
                 }
             }
             _ => {}
@@ -547,6 +1011,54 @@ mod tests {
             alloc::vec![(b"later.txt".to_vec(), Change::Added)]
         );
         assert!(st.untracked.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `status_with` pairs renames up; `status` keeps listing both halves.
+    #[test]
+    fn renames_are_reported_by_status_with_only() {
+        let dir = std::env::temp_dir().join(alloc::format!("puregit-status-ren-{}", core::line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        std::fs::write(dir.join("old.txt"), b"1\n2\n3\n4\n").unwrap();
+        repo.add_path("old.txt").unwrap();
+        repo.commit(b"c\n", sig(), sig()).unwrap();
+        repo.mv("old.txt", "new.txt").unwrap();
+        std::fs::write(dir.join("new.txt"), b"1\n2\n3\n5\n").unwrap();
+        repo.add_path("new.txt").unwrap();
+        std::fs::create_dir_all(dir.join("d/e")).unwrap();
+        std::fs::write(dir.join("d/e/f"), b"loose\n").unwrap();
+
+        let plain = status(&repo).unwrap();
+        assert_eq!(
+            plain.staged,
+            alloc::vec![
+                (b"new.txt".to_vec(), Change::Added),
+                (b"old.txt".to_vec(), Change::Deleted)
+            ]
+        );
+        assert_eq!(plain.untracked, alloc::vec![b"d/e/f".to_vec()]);
+
+        let options = StatusOptions::new();
+        let report = status_with(&repo, &options).unwrap();
+        assert_eq!(report.staged.len(), 1);
+        let change = &report.staged[0];
+        assert_eq!(change.kind, ChangeKind::Renamed);
+        assert_eq!(change.path, b"new.txt");
+        assert_eq!(change.old_path.as_deref(), Some(&b"old.txt"[..]));
+        assert_eq!(change.similarity.map(Similarity::percent), Some(75));
+        assert_eq!(report.untracked, alloc::vec![b"d/".to_vec()]);
+
+        let options = options
+            .with_renames(None)
+            .with_untracked(UntrackedFiles::All);
+        let report = status_with(&repo, &options).unwrap();
+        assert_eq!(report.staged.len(), 2);
+        assert_eq!(report.untracked, alloc::vec![b"d/e/f".to_vec()]);
+        let options = options.with_untracked(UntrackedFiles::No);
+        assert!(status_with(&repo, &options).unwrap().untracked.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
