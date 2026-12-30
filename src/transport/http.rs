@@ -292,9 +292,17 @@ impl Transport for HttpTransport {
 
         // Prefer v2 when the server advertised it (upload-pack only); otherwise
         // parse a v0/v1 smart advertisement, and failing that fall back to dumb.
+        //
+        // A v2 server may or may not precede its `version 2` advertisement with
+        // the smart-HTTP `# service=…` banner and flush: `git http-backend`
+        // omits it, but GitHub and GitLab send it. Git's own client accepts
+        // both, so strip the banner (when present) before trying v2 — otherwise
+        // a bannered v2 advert falls through to the v0 parser, which finds no
+        // ref lines and silently reports an empty repository.
         if service == Service::UploadPack
             && let Ok(packets) = pktline::decode_all(&response.body)
-            && let Ok(caps) = crate::protocol::v2::parse_capability_advertisement(&packets)
+            && let Ok(caps) =
+                crate::protocol::v2::parse_capability_advertisement(strip_service_banner(&packets))
         {
             self.v2 = true;
             self.dumb = false;
@@ -823,12 +831,30 @@ fn parse_smart_advertisement(algo: HashAlgo, body: &[u8]) -> Result<RefAdvertise
         ));
     }
 
-    // Skip the banner line and the flush that follows it.
+    let rest = strip_service_banner(&packets);
+    // A v2 capability advertisement is never a v0/v1 ref list; refuse it here
+    // rather than parse it into an empty advertisement (which would look like a
+    // repository with no refs). `discover` handles v2 before reaching this.
+    if matches!(rest.first(), Some(Packet::Data(d)) if d.starts_with(b"version 2")) {
+        return Err(Error::Protocol(
+            "info/refs: unexpected protocol v2 advertisement".into(),
+        ));
+    }
+    RefAdvertisement::parse(algo, rest)
+}
+
+/// Strips a leading smart-HTTP service banner (`# service=…` and the flush that
+/// follows it) from an `info/refs` response, returning the packets after it.
+/// Packets without a banner are returned unchanged.
+fn strip_service_banner(packets: &[Packet]) -> &[Packet] {
+    if !matches!(packets.first(), Some(Packet::Data(d)) if d.starts_with(b"# service=")) {
+        return packets;
+    }
     let mut start = 1;
     if matches!(packets.get(start), Some(Packet::Flush)) {
         start += 1;
     }
-    RefAdvertisement::parse(algo, &packets[start..])
+    &packets[start..]
 }
 
 /// How many times an idempotent request interrupted by a signal (`EINTR`) is
@@ -990,6 +1016,24 @@ mod tests {
             base_from_info_refs("https://new/r.git/git-upload-pack"),
             None
         );
+    }
+
+    #[test]
+    fn bannered_v2_advertisement_is_detected() {
+        // GitHub/GitLab shape: service banner + flush, then the v2 capabilities.
+        let mut body = pktline::encode_data(b"# service=git-upload-pack\n").unwrap();
+        body.extend_from_slice(&pktline::encode_control(&Packet::Flush));
+        body.extend_from_slice(&pktline::encode_data(b"version 2\n").unwrap());
+        body.extend_from_slice(&pktline::encode_data(b"ls-refs=unborn\n").unwrap());
+        body.extend_from_slice(&pktline::encode_data(b"fetch=shallow filter\n").unwrap());
+        body.extend_from_slice(&pktline::encode_control(&Packet::Flush));
+        let packets = pktline::decode_all(&body).unwrap();
+        let caps =
+            crate::protocol::v2::parse_capability_advertisement(strip_service_banner(&packets))
+                .unwrap();
+        assert!(caps.iter().any(|c| c == "ls-refs=unborn"));
+        // The v0 parser must refuse it rather than report zero refs.
+        assert!(parse_smart_advertisement(HashAlgo::Sha1, &body).is_err());
     }
 
     #[test]
