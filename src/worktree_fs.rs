@@ -293,6 +293,12 @@ impl WorkDir {
         }
     }
 
+    /// Lists the work-tree root, which has no path of its own, as
+    /// [`WorkDir::list_dir`] does the directories beneath it.
+    pub fn list_root(&self) -> Result<Vec<(Vec<u8>, FileType)>> {
+        list_open_dir(&self.root)
+    }
+
     /// Removes the directory `rel` with everything in it. Each directory is
     /// held open while it is emptied, and links are removed, never followed, so
     /// a directory swapped for a link meanwhile cannot redirect the removal
@@ -476,6 +482,8 @@ mod tests {
         }
         assert_eq!(wd.read_file(b"a/b/c.txt").unwrap().unwrap(), b"again\n");
         assert!(wd.read(b"a/missing").unwrap().is_none());
+        let root = wd.list_root().unwrap();
+        assert_eq!(root, [(b"a".to_vec(), FileType::Directory)]);
         wd.rename(b"a/b/c.txt", b"x/y.txt").unwrap();
         assert!(wd.remove_file(b"x/y.txt").unwrap());
         assert!(!wd.remove_file(b"x/y.txt").unwrap());

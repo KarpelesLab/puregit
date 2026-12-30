@@ -1111,57 +1111,100 @@ impl Repository {
         Ok(())
     }
 
-    /// Renames a tracked file in both the working tree and the index (`git mv`).
+    /// Renames a tracked file or directory in both the working tree and the
+    /// index (`git mv`).
     ///
-    /// `src` must be tracked at stage 0 and `dst` must not already be tracked.
-    /// The working-tree file is moved (creating destination directories) and the
-    /// index entry is re-pathed, preserving its blob id and mode — no re-hash.
-    /// Both paths are relative to the work-tree root and `dst` is validated
-    /// against path traversal.
+    /// `src` must be tracked and `dst` must not already be. The working-tree
+    /// file is moved (creating destination directories) and the index entry is
+    /// re-pathed, preserving its blob id and mode — no re-hash. A directory
+    /// moves with everything in it, tracked or not. Both paths are relative to
+    /// the work-tree root and `dst` is validated against path traversal.
     pub fn mv(&self, src: &str, dst: &str) -> Result<()> {
+        self.mv_all(&[(src, dst)], false)
+    }
+
+    /// [`mv`](Self::mv) for several `(source, destination)` pairs, with the
+    /// index written once at the end. Paths need not be UTF-8.
+    ///
+    /// With `overwrite`, a destination that is a file already, tracked or not,
+    /// is replaced. Without it, a tracked one is an error; the caller is to
+    /// look for untracked ones.
+    ///
+    /// All pairs are checked against the index before anything is moved. If
+    /// moving one fails nevertheless, the index still records the pairs moved
+    /// up to then, so that it agrees with the work tree.
+    pub fn mv_all<S, D>(&self, moves: &[(S, D)], overwrite: bool) -> Result<()>
+    where
+        S: AsRef<[u8]>,
+        D: AsRef<[u8]>,
+    {
+        /// Whether `path` is `dir`, or lies in it.
+        fn within(path: &[u8], dir: &[u8]) -> bool {
+            path.strip_prefix(dir)
+                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+        }
         let wd = self.work_dir("cannot mv: bare repository has no work tree")?;
 
         let mut index = self.index()?;
-        if !index
-            .entries
-            .iter()
-            .any(|e| e.stage == 0 && e.path == src.as_bytes())
-        {
-            return Err(Error::Io(alloc::format!(
-                "mv: '{src}' is not under version control"
-            )));
-        }
-        if index
-            .entries
-            .iter()
-            .any(|e| e.stage == 0 && e.path == dst.as_bytes())
-        {
-            return Err(Error::Io(alloc::format!(
-                "mv: destination '{dst}' already exists in the index"
-            )));
-        }
-        if !crate::index::is_safe_index_path(dst.as_bytes()) {
-            return Err(Error::Io(alloc::format!(
-                "mv: unsafe destination path '{dst}'"
-            )));
-        }
-
-        // `WorkDir::rename` creates `dst`'s missing parents and moves the
-        // entry with neither path crossing a link, so neither end of the move
-        // can be redirected outside the work tree. Every failure is reported
-        // as `Error::Io`, as before.
-        wd.rename(src.as_bytes(), dst.as_bytes())
-            .map_err(|e| match e {
-                Error::Io(m) => Error::Io(m),
-                other => Error::Io(other.to_string()),
-            })?;
-
-        for e in &mut index.entries {
-            if e.stage == 0 && e.path == src.as_bytes() {
-                e.path = dst.as_bytes().to_vec();
+        for (src, dst) in moves {
+            let (src, dst) = (src.as_ref(), dst.as_ref());
+            let (from, to) = (String::from_utf8_lossy(src), String::from_utf8_lossy(dst));
+            let mut sources = (index.entries.iter())
+                .filter(|e| within(&e.path, src))
+                .peekable();
+            if src.is_empty() || sources.peek().is_none() {
+                return Err(Error::Io(alloc::format!(
+                    "mv: '{from}' is not under version control"
+                )));
+            }
+            if sources.any(|e| e.stage != 0) {
+                return Err(Error::Io(alloc::format!("mv: '{from}' has conflicts")));
+            }
+            if !overwrite && index.entries.iter().any(|e| e.path == dst) {
+                return Err(Error::Io(alloc::format!(
+                    "mv: destination '{to}' already exists in the index"
+                )));
+            }
+            if !crate::index::is_safe_index_path(dst) {
+                return Err(Error::Io(alloc::format!(
+                    "mv: unsafe destination path '{to}'"
+                )));
+            }
+            if within(dst, src) {
+                return Err(Error::Io(alloc::format!(
+                    "mv: cannot move '{from}' into itself"
+                )));
             }
         }
-        self.write_index(&index)
+
+        let mut result = Ok(());
+        for (src, dst) in moves {
+            let (src, dst) = (src.as_ref(), dst.as_ref());
+            // `WorkDir::rename` creates `dst`'s missing parents and moves the
+            // entry with neither path crossing a link, so neither end of the
+            // move can be redirected outside the work tree. Every failure is
+            // reported as `Error::Io`, as before.
+            result = wd.rename(src, dst).map_err(|e| match e {
+                Error::Io(m) => Error::Io(m),
+                other => Error::Io(other.to_string()),
+            });
+            if result.is_err() {
+                break;
+            }
+            // What was tracked at the destination is gone. So is what was in a
+            // directory of that name, or a file in the place of a directory
+            // leading there: the index cannot hold both.
+            index.entries.retain(|e| {
+                within(&e.path, src) || !(within(&e.path, dst) || within(dst, &e.path))
+            });
+            for e in &mut index.entries {
+                if within(&e.path, src) {
+                    e.path.splice(..src.len(), dst.iter().copied());
+                }
+            }
+        }
+        self.write_index(&index)?;
+        result
     }
 
     /// Creates a commit from the current index and advances the current branch.
@@ -1667,6 +1710,41 @@ mod tests {
         let tree2 = crate::tree_builder::write_tree_from_index(repo.objects(), &idx).unwrap();
         assert_eq!(tree, tree2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mv_all_moves_directories_and_keeps_the_index_entries() {
+        let dir = scratch("mvall");
+        let repo = Repository::init(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for name in ["a", "b", "d/x", "d/s/y", "dd"] {
+            write(name, name);
+            repo.add_path(name).unwrap();
+        }
+        let id = |name: &str| repo.index().unwrap().get(name.as_bytes()).map(|e| e.id);
+        let (a, x) = (id("a"), id("d/x"));
+        write("a", "edited"); // must not be staged by the move
+        write("d/untracked", "u");
+
+        // Nothing moves unless every pair is fine.
+        assert!(repo.mv_all(&[("d", "e"), ("a", "b")], false).is_err());
+        assert!(repo.mv_all(&[("d", "e"), ("none", "n")], true).is_err());
+        assert!(repo.mv_all(&[("d", "d/in")], true).is_err());
+        assert!(repo.mv_all(&[("d", "e"), ("a", ".git/x")], true).is_err());
+        assert!(dir.join("d/x").exists());
+
+        repo.mv_all(&[("d", "e"), ("a", "b")], true).unwrap();
+        let index = repo.index().unwrap();
+        let paths: alloc::vec::Vec<_> = index.entries.iter().map(|e| &e.path[..]).collect();
+        assert_eq!(paths, [&b"b"[..], b"dd", b"e/s/y", b"e/x"]);
+        assert_eq!((id("b"), id("e/x")), (a, x));
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"edited");
+        assert!(dir.join("e/untracked").exists() && !dir.join("d").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
