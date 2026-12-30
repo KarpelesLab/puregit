@@ -1,0 +1,360 @@
+//! Differential tests of `puregit status` against the real `git`: the long
+//! format, renames in the short ones, and the text `commit` prints when there
+//! is nothing to commit.
+//!
+//! The harness sets `GIT_ADVICE=0`, which silences git's hints; most tests here
+//! want them, so [`same`] compares a command with and without.
+
+#[path = "interop_cli_support/mod.rs"]
+mod support;
+
+use std::path::Path;
+use support::{Ctx, Tool, assert_same, write};
+
+macro_rules! ctx {
+    ($label:expr) => {
+        match Ctx::new($label) {
+            Some(c) => c,
+            None => return,
+        }
+    };
+}
+
+/// Runs `args` with both tools in `dir`, hints on and off, and asserts
+/// identical stdout and exit code. `status` changes nothing, so one repository
+/// serves both.
+fn same(ctx: &Ctx, dir: &Path, args: &[&str]) {
+    for advice in ["1", "0"] {
+        let run = |tool| ctx.run_full(tool, dir, args, None, &[("GIT_ADVICE", advice)]);
+        assert_same(args, &run(Tool::Git), &run(Tool::Pure));
+    }
+}
+
+/// [`same`] for every format and untracked mode.
+fn same_status(ctx: &Ctx, dir: &Path) {
+    for args in [
+        &["status"][..],
+        &["status", "-uall"],
+        &["status", "-uno"],
+        &["status", "--no-renames"],
+        &["status", "-s"],
+        &["status", "--short", "-uall"],
+        &["status", "--porcelain"],
+        &["status", "--porcelain", "--no-renames"],
+    ] {
+        same(ctx, dir, args);
+    }
+}
+
+/// `n` distinct lines, numbered from `from`.
+fn lines(from: usize, n: usize) -> String {
+    (from..from + n).map(|i| format!("line {i}\n")).collect()
+}
+
+/// A repository with one commit of a few files.
+fn repo(ctx: &Ctx, name: &str) -> std::path::PathBuf {
+    let d = ctx.dir(name);
+    ctx.git_init(&d, &[]);
+    write(&d, "a.txt", &lines(0, 20));
+    write(&d, "b.txt", &lines(100, 20));
+    write(&d, "dir/c.txt", &lines(200, 20));
+    write(&d, "sp ace.txt", &lines(300, 20));
+    ctx.git_ok(&d, &["add", "-A"]);
+    ctx.git_ok(&d, &["commit", "-q", "-m", "one"]);
+    d
+}
+
+#[test]
+fn unborn_branch() {
+    let ctx = ctx!("st-unborn");
+    let d = ctx.dir("r");
+    ctx.git_init(&d, &[]);
+    same_status(&ctx, &d);
+    same(&ctx, &d, &["commit", "-m", "x"]);
+    write(&d, "a", "a\n");
+    same_status(&ctx, &d);
+    same(&ctx, &d, &["commit", "-m", "x"]);
+    ctx.git_ok(&d, &["add", "a"]);
+    write(&d, "later", "l\n");
+    ctx.git_ok(&d, &["add", "-N", "later"]);
+    same_status(&ctx, &d);
+}
+
+#[test]
+fn sections_and_summary() {
+    let ctx = ctx!("st-sections");
+    let d = repo(&ctx, "r");
+    same_status(&ctx, &d);
+    same(&ctx, &d, &["commit", "-m", "x"]);
+    write(&d, "loose/x", "x\n");
+    write(&d, "loose/y/z", "z\n");
+    same_status(&ctx, &d);
+    same(&ctx, &d, &["commit", "-m", "x"]);
+    write(&d, "a.txt", "changed\n");
+    same_status(&ctx, &d);
+    same(&ctx, &d, &["commit", "-m", "x"]);
+    std::fs::remove_file(d.join("dir/c.txt")).unwrap();
+    same_status(&ctx, &d);
+    write(&d, "new.txt", "n\n");
+    ctx.git_ok(&d, &["add", "new.txt", "dir/c.txt"]);
+    same_status(&ctx, &d);
+}
+
+#[test]
+fn head_detached_at_and_from() {
+    let ctx = ctx!("st-detached");
+    let d = ctx.copy("r");
+    for target in ["HEAD~1", "v1", "v2", "main", "HEAD"] {
+        ctx.git_ok(&d, &["checkout", "-q", "--detach", target]);
+        same(&ctx, &d, &["status"]);
+        ctx.git_ok(&d, &["commit", "-q", "--allow-empty", "-m", "on top"]);
+        same(&ctx, &d, &["status"]);
+        ctx.git_ok(&d, &["checkout", "-q", "main"]);
+    }
+}
+
+#[test]
+fn renames_staged_and_then_changed() {
+    let ctx = ctx!("st-renames");
+    let d = repo(&ctx, "r");
+    ctx.git_ok(&d, &["mv", "a.txt", "moved a.txt"]);
+    ctx.git_ok(&d, &["mv", "b.txt", "uni-\u{e9}.txt"]);
+    ctx.git_ok(&d, &["mv", "sp ace.txt", "dir/plain"]);
+    same_status(&ctx, &d);
+    // Edited and restaged: still a rename; edited again: `RM`; gone: `RD`.
+    write(&d, "moved a.txt", &(lines(0, 17) + "end\n"));
+    ctx.git_ok(&d, &["add", "-A"]);
+    write(&d, "moved a.txt", "other\n");
+    std::fs::remove_file(d.join("dir/plain")).unwrap();
+    same_status(&ctx, &d);
+    let short = ctx.pure_ok(&d, &["status", "-s"]);
+    assert!(short.contains("RM a.txt -> \"moved a.txt\"\n"), "{short}");
+    assert!(
+        short.contains("RD \"sp ace.txt\" -> dir/plain\n"),
+        "{short}"
+    );
+    same_status(&ctx, &d.join("dir"));
+}
+
+/// An intent-to-add file is an addition to the work tree, so a rename can show
+/// up there too.
+#[test]
+fn renames_in_the_work_tree() {
+    let ctx = ctx!("st-ita");
+    let d = repo(&ctx, "r");
+    std::fs::rename(d.join("a.txt"), d.join("z.txt")).unwrap();
+    ctx.git_ok(&d, &["add", "-N", "z.txt"]);
+    same_status(&ctx, &d);
+    assert_eq!(
+        ctx.pure_ok(&d, &["status", "-s"]),
+        " R a.txt -> z.txt\n".to_string()
+    );
+    // On top of a staged one: a.txt -> m.txt -> z.txt.
+    ctx.git_ok(&d, &["reset", "-q", "--hard"]);
+    let _ = std::fs::remove_file(d.join("z.txt"));
+    ctx.git_ok(&d, &["mv", "a.txt", "m.txt"]);
+    std::fs::rename(d.join("m.txt"), d.join("z.txt")).unwrap();
+    ctx.git_ok(&d, &["add", "-N", "z.txt"]);
+    same_status(&ctx, &d);
+    // Dropped from the index and put back as intent-to-add: `DA`.
+    ctx.git_ok(&d, &["rm", "-q", "--cached", "b.txt"]);
+    ctx.git_ok(&d, &["add", "-N", "b.txt"]);
+    same_status(&ctx, &d);
+}
+
+#[test]
+fn rename_settings() {
+    let ctx = ctx!("st-settings");
+    let d = repo(&ctx, "r");
+    for f in ["a.txt", "b.txt"] {
+        ctx.git_ok(&d, &["mv", f, &format!("{f}.new")]);
+        write(&d, &format!("{f}.new"), &(lines(0, 18) + "x\n"));
+    }
+    write(&d, "b.txt.new", &(lines(100, 12) + "x\n"));
+    ctx.git_ok(&d, &["add", "-A"]);
+    for opt in [
+        "-M",
+        "-M5",
+        "-M90%",
+        "-M9",
+        "-M0.7",
+        "-M1.0",
+        "-M100%",
+        "-M100",
+        "--find-renames=70%",
+        "--find-renames",
+        "--renames",
+    ] {
+        same(&ctx, &d, &["status", "-s", opt]);
+    }
+    for (key, value) in [
+        ("diff.renames", "false"),
+        ("status.renames", "true"),
+        ("diff.renames", "true"),
+        ("status.renames", "false"),
+        ("status.renames", "copies"),
+        ("diff.renameLimit", "1"),
+        ("status.renameLimit", "2"),
+        ("status.relativePaths", "false"),
+        ("status.showUntrackedFiles", "no"),
+        ("core.quotePath", "false"),
+        ("status.short", "true"),
+    ] {
+        ctx.git_ok(&d, &["config", key, value]);
+        for args in [
+            &["status"][..],
+            &["status", "--porcelain"],
+            &["status", "-s"],
+        ] {
+            same(&ctx, &d, args);
+            same(&ctx, &d.join("dir"), args);
+        }
+        same(&ctx, &d, &["status", "-s", "--renames"]);
+    }
+}
+
+/// Many similar files with ties: the choice of pairs has to be git's.
+#[test]
+fn rename_choices() {
+    let ctx = ctx!("st-choices");
+    let mut seed = 7u32;
+    let mut random = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) % n
+    };
+    for round in 0..12 {
+        let d = ctx.dir("r");
+        ctx.git_init(&d, &[]);
+        let mut fill = |side: &str| {
+            for i in 0..8 {
+                let name = ["x", "y", "z"][random(3) as usize];
+                let from = random(6) as usize;
+                let n = 2 + random(14) as usize;
+                write(&d, &format!("{side}{i}/{name}"), &lines(from, n));
+            }
+            ctx.git_ok(&d, &["add", "-A"]);
+        };
+        fill("old");
+        ctx.git_ok(&d, &["commit", "-q", "-m", "old"]);
+        ctx.git_ok(&d, &["rm", "-r", "-q", "."]);
+        fill("new");
+        for opt in ["--renames", "-M20%"] {
+            let args = ["status", "-s", opt];
+            let (g, p) = (ctx.git(&d, &args), ctx.pure(&d, &args));
+            assert!(g.ok());
+            assert_eq!(g.out(), p.out(), "round {round} {opt}");
+        }
+    }
+}
+
+#[test]
+fn subdirectories_and_untracked_directories() {
+    let ctx = ctx!("st-subdir");
+    let d = repo(&ctx, "r");
+    write(&d, "a.txt", "changed\n");
+    write(&d, "dir/c.txt", "changed\n");
+    write(&d, "dir/in/deep/x", "x\n");
+    write(&d, "other/y", "y\n");
+    // A directory in place of a tracked file, and a repository of its own.
+    std::fs::remove_file(d.join("b.txt")).unwrap();
+    write(&d, "b.txt/inside", "i\n");
+    std::fs::create_dir_all(d.join("nested")).unwrap();
+    ctx.git_ok(&d.join("nested"), &["init", "-q"]);
+    write(&d, "nested/f", "f\n");
+    for at in ["", "dir", "dir/in", "dir/in/deep", "other", "b.txt"] {
+        same_status(&ctx, &d.join(at));
+    }
+}
+
+#[test]
+fn merge_states() {
+    let ctx = ctx!("st-merge");
+    let d = ctx.dir("r");
+    ctx.git_init(&d, &[]);
+    for f in ["both", "ours-del", "theirs-del", "moved"] {
+        write(&d, f, &lines(f.len() * 100, 20));
+    }
+    let commit = |msg: &str| {
+        ctx.git_ok(&d, &["add", "-A"]);
+        ctx.git_ok(&d, &["commit", "-q", "-m", msg]);
+    };
+    commit("base");
+    ctx.git_ok(&d, &["checkout", "-q", "-b", "side"]);
+    for (f, other, by) in [
+        ("theirs-del", "ours-del", "side"),
+        ("ours-del", "theirs-del", "main"),
+    ] {
+        ctx.git_ok(&d, &["checkout", "-q", by]);
+        ctx.git_ok(&d, &["rm", "-q", f]);
+        ctx.git_ok(&d, &["mv", "moved", &format!("moved-{by}")]);
+        write(&d, other, &(lines(other.len() * 100, 20) + by + "\n"));
+        write(&d, "both", &(lines(400, 19) + by + "\n"));
+        write(&d, "added", &format!("{by}\n"));
+        commit(by);
+    }
+    assert!(!ctx.git(&d, &["merge", "side"]).ok());
+    same_status(&ctx, &d);
+    write(&d, "loose", "l\n");
+    ctx.git_ok(&d, &["add", "both"]);
+    same_status(&ctx, &d);
+    ctx.git_ok(&d, &["add", "-A"]);
+    same_status(&ctx, &d);
+
+    ctx.git_ok(&d, &["reset", "-q", "--hard"]);
+    ctx.git_ok(&d, &["merge", "-q", "-s", "ours", "--no-commit", "side"]);
+    same_status(&ctx, &d);
+    ctx.git_ok(&d, &["merge", "--abort"]);
+
+    for cmd in ["cherry-pick", "revert"] {
+        assert!(
+            !ctx.git(&d, &[cmd, if cmd == "revert" { "HEAD~1" } else { "side" }])
+                .ok()
+        );
+        same_status(&ctx, &d);
+        ctx.git_ok(&d, &["add", "-A"]);
+        same_status(&ctx, &d);
+        ctx.git_ok(&d, &["reset", "-q", "--hard"]);
+    }
+}
+
+#[test]
+fn upstream_ahead_and_behind() {
+    let ctx = ctx!("st-upstream");
+    let origin = ctx.copy("origin");
+    ctx.git_ok(ctx.root(), &["clone", "-q", "origin", "clone"]);
+    let d = ctx.root().join("clone");
+    let empty = |msg: &str| ctx.git_ok(&d, &["commit", "-q", "--allow-empty", "-m", msg]);
+    same(&ctx, &d, &["status"]);
+    same(&ctx, &d, &["commit", "-m", "x"]);
+    empty("1");
+    same(&ctx, &d, &["status"]);
+    empty("2");
+    same(&ctx, &d, &["status"]);
+    same(&ctx, &d, &["status", "--no-ahead-behind"]);
+    ctx.git_ok(&d, &["reset", "-q", "--hard", "origin/main~1"]);
+    same(&ctx, &d, &["status"]);
+    empty("3");
+    same(&ctx, &d, &["status"]);
+    // Tracking a local branch, then one that is gone, then none.
+    ctx.git_ok(&d, &["checkout", "-q", "-b", "topic", "--track", "main"]);
+    empty("4");
+    same(&ctx, &d, &["status"]);
+    ctx.git_ok(&d, &["branch", "-q", "-D", "main"]);
+    same(&ctx, &d, &["status"]);
+    ctx.git_ok(&d, &["config", "branch.topic.remote", "nowhere"]);
+    same(&ctx, &d, &["status"]);
+    drop(origin);
+}
+
+#[cfg(unix)]
+#[test]
+fn type_changes() {
+    let ctx = ctx!("st-type");
+    let d = repo(&ctx, "r");
+    std::fs::remove_file(d.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("b.txt", d.join("a.txt")).unwrap();
+    same_status(&ctx, &d);
+    ctx.git_ok(&d, &["add", "-A"]);
+    support::set_exec(&d.join("b.txt"));
+    same_status(&ctx, &d);
+}

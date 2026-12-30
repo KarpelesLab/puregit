@@ -265,10 +265,7 @@ pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusR
     let unstaged = with_renames(c.unstaged, options.renames.as_ref(), |side, f| match side {
         Side::Deleted => repo.objects().read_typed(&f.id, ObjectType::Blob),
         // Gone since it was compared: nothing to be similar to.
-        Side::Added => Ok(wd
-            .read(f.path)?
-            .map(|e| cleaned_content(&c.attributes, f.path, e))
-            .unwrap_or_default()),
+        Side::Added => Ok(wd.read(f.path)?.map(|e| e.content).unwrap_or_default()),
     })?;
     Ok(StatusReport {
         staged,
@@ -285,7 +282,8 @@ struct RawChange {
     kind: ChangeKind,
     /// Mode and content id on the older side, unless added.
     old: Option<(FileMode, ObjectId)>,
-    /// Mode and content id on the newer side, unless deleted.
+    /// Mode and content id on the newer side of an addition. Other changes
+    /// may leave it out: only additions are candidates for a rename.
     new: Option<(FileMode, ObjectId)>,
 }
 
@@ -414,8 +412,6 @@ struct Comparison {
     tracked: BTreeSet<Vec<u8>>,
     /// What the work-tree walk found (nothing if it was not asked for).
     found: Found,
-    /// The attributes of the paths in the index, for [`cleaned_content`].
-    attributes: crate::lfs::attributes::Attributes,
 }
 
 /// Compares `HEAD`, the index and the work tree of `repo`; `walk` says whether
@@ -520,16 +516,9 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
         let mut ignore = base_ignore(repo, &work, ExcludesFile::Default);
         walk_worktree(&wd, &mut ignore, &mut Some(&mut found))?;
     }
-    let filemode = repo
-        .config()
-        .ok()
-        .and_then(|c| c.get("core", None, "filemode").map(|v| v != "false"))
-        .unwrap_or(cfg!(unix));
-
     // Unstaged: index vs working tree. (Tracked paths are compared straight
     // from the index, so an ignore rule never hides a change to them.)
-    let attributes =
-        crate::lfs::attribute_files::for_paths(repo, index_map.keys().map(|p| &p[..]))?;
+    let compare = crate::checkout::WorkCompare::new(repo)?;
     let mut unstaged = Vec::new();
     for (path, e) in &index_map {
         // Defense in depth (D4): `Index::parse` rejects unsafe paths, but
@@ -565,21 +554,20 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
             change(ChangeKind::Deleted, Some(old), None);
             continue;
         };
-        let wt_mode = entry.mode;
-        let content = cleaned_content(&attributes, path, entry);
-        let wt_id = hash_object(repo.algo(), ObjectType::Blob, &content);
-        let new = Some((wt_mode, wt_id));
         if is_intent_to_add(e) {
-            change(ChangeKind::Added, None, new);
-        } else if !modes_agree(index_mode, wt_mode, filemode) {
-            let kind = if same_type(index_mode, wt_mode) {
+            let id = hash_object(repo.algo(), ObjectType::Blob, &entry.content);
+            change(ChangeKind::Added, None, Some((entry.mode, id)));
+        } else if !compare.matches(path, &entry, index_mode, &e.id)? {
+            // Without symbolic links, a link is checked out as a plain file:
+            // that is not a change of type.
+            let kind = if same_type(index_mode, entry.mode)
+                || (index_mode == FileMode::Symlink && !cfg!(unix))
+            {
                 ChangeKind::Modified
             } else {
                 ChangeKind::TypeChanged
             };
-            change(kind, Some(old), new);
-        } else if wt_id != e.id {
-            change(ChangeKind::Modified, Some(old), new);
+            change(kind, Some(old), None);
         }
     }
 
@@ -591,35 +579,7 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison> {
         unmerged,
         tracked,
         found,
-        attributes,
     })
-}
-
-/// The blob content that staging the work-tree `entry` at `path` would record,
-/// which is what the index has to be compared with: for a regular file under
-/// `filter=lfs` in `attributes`, the pointer that stands in for it; for
-/// anything else, the content itself.
-///
-/// Unlike [`Repository::lfs_clean`] this stores nothing: looking at a file must
-/// not copy it into the LFS store. As with `git lfs clean`, a file that is a
-/// pointer already (its object was never fetched) and an empty file stand for
-/// themselves.
-pub(crate) fn cleaned_content(
-    attributes: &crate::lfs::attributes::Attributes,
-    path: &[u8],
-    entry: crate::worktree_fs::WorkEntry,
-) -> Vec<u8> {
-    use crate::lfs::Pointer;
-
-    let content = entry.content;
-    if entry.mode == FileMode::Symlink
-        || content.is_empty()
-        || !attributes.is_lfs(path)
-        || (Pointer::is_pointer(&content) && Pointer::parse(&content).is_ok())
-    {
-        return content;
-    }
-    Pointer::for_content(&content).serialize()
 }
 
 /// Whether two modes are the same type of entry; the executable bit is not a
@@ -651,20 +611,6 @@ fn worktree_blob(
     rel: &[u8],
 ) -> Option<crate::worktree_fs::WorkEntry> {
     wd.read(rel).ok().flatten()
-}
-
-/// Whether the index mode and the working-tree file's mode agree, as git
-/// judges it: the executable bit only counts when `core.filemode` is on, and
-/// on a platform without symlinks a symlink is checked out as a plain file
-/// holding the target.
-fn modes_agree(index: FileMode, worktree: FileMode, filemode: bool) -> bool {
-    use FileMode::*;
-    match (index, worktree) {
-        (Symlink, Symlink) => true,
-        (Symlink, _) => !cfg!(unix),
-        (_, Symlink) => false,
-        (a, b) => !filemode || a == b,
-    }
 }
 
 /// Where to take the `core.excludesFile` (global, per-user ignore file) from.
