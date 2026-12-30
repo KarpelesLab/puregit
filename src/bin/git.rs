@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -17,6 +18,7 @@ use puregit::error::Overwrites;
 use puregit::object::{Commit, FileMode, Object, ObjectType, Signature, Tag, Tree};
 use puregit::odb::ObjectDatabase;
 use puregit::oid::{HashAlgo, ObjectId};
+use puregit::pathspec::{self, MatchKind, Pathspec, PathspecItem};
 use puregit::refs::Reference;
 use puregit::worktree_fs::WorkDir;
 use toctou::oscall::fs::FileType;
@@ -192,10 +194,12 @@ commands:
     cat-file -t|-p|-s|-e <object>  show an object's type, contents, or size
     cat-file --batch[-check]    print type/size[/contents] for names on stdin
     rev-parse <rev>...          resolve revisions to object ids
-    add <pathspec>...           stage working-tree files (or deletions)
+    add [-A|-u] [-f] [-n] [-N] <pathspec>...
+                                stage working-tree files (or deletions)
     rm [--cached] [-r] [-f] <file>...
                                 remove files from the index and work tree
-    mv <source> <dest>          move/rename a tracked file
+    mv [-f] [-k] [-n] [-v] <source>... <dest>
+                                move/rename tracked files and directories
     write-tree                  write the index out as a tree, print its id
     read-tree <tree-ish>        load a tree into the index (replacing it)
     mktree                      read `ls-tree` lines from stdin, write a tree
@@ -206,7 +210,8 @@ commands:
                                 show commit history
     reflog [<ref>]              show the update log of a ref (default HEAD)
     show [--cc|-c] [<object>]   show a commit (with patch), tag, tree, or blob
-    status [--porcelain]        show working-tree status
+    status [--porcelain] [--] [<pathspec>...]
+                                show working-tree status
     check-ignore <path>...      print the paths the ignore rules exclude
     branch [-d] [<name> [<start>]]  list, create, or delete branches
     checkout [-f] [-b <new>] <branch>|<commit>
@@ -216,7 +221,7 @@ commands:
     reset [--soft|--mixed|--hard] [<commit>]
                                 move HEAD (and index/work tree) to a commit
     config <key> [<value>]      get or set a repository config value
-    ls-files [-s] [--full-name] [<path>...]
+    ls-files [-s] [--full-name] [<pathspec>...]
                                 list the files in the index
     gc                          pack loose objects and prune them
     fsck                        verify object connectivity and integrity
@@ -592,6 +597,9 @@ enum RevErr {
     PathNotInTree { path: String, rev: String },
     /// `:<path>` where the path is not in the index.
     PathNotInIndex(String),
+    /// `<rev>:./<path>` that cannot be told relative to what, or that leads out
+    /// of the work tree: the whole message. This is fatal wherever it comes up.
+    BadRelativePath(String),
     /// A short hex prefix matching several objects.
     Ambiguous(String),
 }
@@ -607,6 +615,7 @@ impl RevErr {
             RevErr::PathNotInIndex(path) => {
                 format!("path '{path}' does not exist (neither on disk nor in the index)")
             }
+            RevErr::BadRelativePath(message) => message.clone(),
             RevErr::Ambiguous(p) => format!("short object ID {p} is ambiguous"),
             RevErr::Unknown => format!("Not a valid object name {spec}"),
         }
@@ -614,8 +623,11 @@ impl RevErr {
 
     /// The fatal message for a revision argument (log, show, rev-parse, reset).
     fn rev_message(&self, spec: &str) -> String {
+        // git has no more to say about a relative path missing in the index.
+        let relative = spec.strip_prefix(':').is_some_and(is_relative);
         match self {
-            RevErr::Unknown => format!(
+            RevErr::PathNotInIndex(_) if !relative => self.object_message(spec),
+            RevErr::Unknown | RevErr::PathNotInIndex(_) => format!(
                 "ambiguous argument '{spec}': unknown revision or path not in the working tree.\n\
                  Use '--' to separate paths from revisions, like this:\n\
                  'git <command> [<revision>...] -- [<file>...]'"
@@ -766,32 +778,63 @@ fn tree_lookup(repo: &Repository, tree: ObjectId, path: &str) -> Option<(FileMod
     Some(cur)
 }
 
+/// Splits `:<path>` or `:<n>:<path>` into the stage and the path; `None` for a
+/// revision that does not name an index entry.
+fn split_stage(spec: &str) -> Option<(u8, &str)> {
+    let rest = spec.strip_prefix(':')?;
+    Some(match rest.split_once(':') {
+        Some((n, p)) if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => {
+            (n.as_bytes()[0] - b'0', p)
+        }
+        _ => (0, rest),
+    })
+}
+
+/// Whether the path in `<rev>:<path>` is relative to the current directory. Any
+/// other is relative to the root of the tree.
+fn is_relative(path: &str) -> bool {
+    path.starts_with("./") || path.starts_with("../")
+}
+
+/// The path in `<rev>:<path>` or `:<path>` from the root of the tree, resolving
+/// one that [is relative](is_relative).
+fn rev_path(repo: &Repository, path: &str) -> Result<String, RevErr> {
+    if !is_relative(path) {
+        return Ok(path.to_string());
+    }
+    let cwd = Cwd::of(repo).ok().filter(|cwd| cwd.inside).ok_or_else(|| {
+        RevErr::BadRelativePath("relative path syntax can't be used outside working tree".into())
+    })?;
+    let found = cwd
+        .locate(path)
+        .ok_or_else(|| RevErr::BadRelativePath(cwd.outside(path)))?;
+    String::from_utf8(found).map_err(|_| RevErr::Unknown)
+}
+
 /// Resolves a git revision expression to an object id: full or abbreviated
 /// hex, ref names (with git's DWIM rules), `@`, `<ref>@{n}`, the `~<n>`,
-/// `^<n>`, `^{<type>}` and `^{}` suffixes, `<rev>:<path>` and `:[<n>:]<path>`.
+/// `^<n>`, `^{<type>}` and `^{}` suffixes, `<rev>:<path>` and `:[<n>:]<path>`,
+/// where a path starting with `./` or `../` is relative to the current
+/// directory.
 fn resolve(repo: &Repository, spec: &str) -> Result<ObjectId, RevErr> {
-    if let Some(rest) = spec.strip_prefix(':') {
-        let (stage, path) = match rest.split_once(':') {
-            Some((n, p)) if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => {
-                (n.as_bytes()[0] - b'0', p)
-            }
-            _ => (0, rest),
-        };
+    if let Some((stage, path)) = split_stage(spec) {
+        let path = rev_path(repo, path)?;
         let index = repo.index().map_err(|_| RevErr::Unknown)?;
         return index
             .entries
             .iter()
             .find(|e| e.stage == stage && e.path == path.as_bytes())
             .map(|e| e.id)
-            .ok_or_else(|| RevErr::PathNotInIndex(path.to_string()));
+            .ok_or(RevErr::PathNotInIndex(path));
     }
     if let Some((rev, path)) = spec.split_once(':') {
         let id = resolve(repo, rev)?;
         let tree = peel_to(repo, id, ObjectType::Tree)?;
-        return tree_lookup(repo, tree, path)
+        let path = rev_path(repo, path)?;
+        return tree_lookup(repo, tree, &path)
             .map(|(_, id)| id)
             .ok_or_else(|| RevErr::PathNotInTree {
-                path: path.to_string(),
+                path,
                 rev: rev.to_string(),
             });
     }
@@ -1580,7 +1623,12 @@ fn cat_file_batch(contents: bool, fmt: Option<&str>) -> CmdResult {
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         let name = line.trim_end_matches('\r');
-        let found = resolve(&repo, name)
+        let found = resolve(&repo, name);
+        if let Err(RevErr::BadRelativePath(message)) = found {
+            emit(&out);
+            return Err(Fail::Fatal(message));
+        }
+        let found = found
             .ok()
             .and_then(|id| read_raw(&repo, &id).ok().map(|(ty, p)| (id, ty, p)));
         match found {
@@ -1746,17 +1794,17 @@ fn cmd_rev_parse(args: &[String]) -> CmdResult {
                 };
                 out.push_str(&format!("{shown}\n"));
             }
+            Err(RevErr::BadRelativePath(message)) => {
+                emit(out.as_bytes());
+                return Err(Fail::Fatal(message));
+            }
             other => {
                 emit(out.as_bytes());
                 if verify {
                     if quiet {
                         return Err(Fail::Code(1, String::new()));
                     }
-                    return Err(match other {
-                        Err(e @ RevErr::PathNotInTree { .. }) => e.object_message(spec),
-                        _ => "Needed a single revision".into(),
-                    }
-                    .into());
+                    return Err("Needed a single revision".into());
                 }
                 // git echoes the unresolvable argument (taking it for a path).
                 println!("{spec}");
@@ -1904,35 +1952,53 @@ impl Cwd {
     /// tree. `..` is resolved textually, as git does, so a path never depends
     /// on what a symbolic link along it points at.
     fn locate(&self, arg: &str) -> Option<Vec<u8>> {
+        self.locate_from(arg).map(|(path, _)| path)
+    }
+
+    /// [`Cwd::locate`], also returning how much of the path is the current
+    /// directory's (see [`puregit::pathspec::normalize`]).
+    fn locate_from(&self, arg: &str) -> Option<(Vec<u8>, usize)> {
         let arg = if cfg!(windows) {
             arg.replace('\\', "/")
         } else {
             arg.to_string()
         };
-        let (base, rest) = if arg.starts_with('/') || Path::new(&arg).is_absolute() {
-            (Vec::new(), self.strip_root(Path::new(&arg))?)
-        } else {
-            (self.prefix.clone(), arg.clone().into_bytes())
-        };
-        let mut comps: Vec<&[u8]> = base
-            .split(|&b| b == b'/')
-            .filter(|c| !c.is_empty())
-            .collect();
-        for c in rest.split(|&b| b == b'/') {
-            match c {
-                b"" | b"." => {}
-                b".." => {
-                    comps.pop()?;
-                }
-                c => comps.push(c),
-            }
+        if !arg.starts_with('/') && !Path::new(&arg).is_absolute() {
+            return pathspec::normalize(&self.prefix, arg.as_bytes());
         }
-        let mut path = comps.join(&b'/');
-        let last = arg.rsplit('/').next().unwrap_or("");
-        if !path.is_empty() && matches!(last, "" | "." | "..") {
+        let mut path = self.strip_root(Path::new(&arg))?;
+        // Taking the path apart has dropped the end that says "a directory".
+        if matches!(arg.rsplit('/').next(), Some("" | "." | "..")) {
             path.push(b'/');
         }
-        Some(path)
+        pathspec::normalize(b"", &path)
+    }
+
+    /// Parses pathspecs given on the command line, wildcards and magic
+    /// included, for matching against repository paths. A malformed one, or one
+    /// outside the work tree, is git's fatal error.
+    ///
+    /// Without any, the result selects everything. If all of them are of the
+    /// `:(exclude)` sort it selects everything else, in the whole work tree; see
+    /// [`Pathspec::or_beneath`] for the commands that keep to the current
+    /// directory then.
+    fn pathspec<S: AsRef<str>>(&self, args: &[S]) -> Result<Pathspec, Fail> {
+        let mut items = Vec::new();
+        for arg in args {
+            let arg = arg.as_ref();
+            let (magic, rest) =
+                pathspec::Magic::split(arg.as_bytes()).map_err(|e| Fail::Fatal(e.to_string()))?;
+            // Magic is ASCII, so what follows it starts at a character.
+            let rest = &arg[arg.len() - rest.len()..];
+            let (path, fixed) = if magic.top {
+                (path_bytes(Path::new(rest)), 0)
+            } else {
+                self.locate_from(rest)
+                    .ok_or_else(|| format!("{arg}: {}", self.outside(rest)))?
+            };
+            items.push(PathspecItem::new(arg.as_bytes(), magic, path, fixed));
+        }
+        Ok(Pathspec::from_items(items))
     }
 
     /// The part of an absolute path below the work-tree root, or `None` if it
@@ -1969,8 +2035,12 @@ impl Cwd {
     /// A repository path as seen from the current directory (`../a`, `b`);
     /// the current directory itself is `./`, and one above it ends in `/`.
     fn relative(&self, path: &[u8]) -> Vec<u8> {
-        let mut here = self
-            .prefix
+        Cwd::relative_to(path, &self.prefix)
+    }
+
+    /// [`Cwd::relative`] for a current directory `prefix` (`""` or `a/b/`).
+    fn relative_to(path: &[u8], prefix: &[u8]) -> Vec<u8> {
+        let mut here = prefix
             .split(|&b| b == b'/')
             .filter(|c| !c.is_empty())
             .peekable();
@@ -2045,9 +2115,11 @@ fn check_beyond_symlink(wd: &WorkDir, arg: &str, spec: &[u8]) -> CmdResult {
 /// `check-ignore <path>...` — prints each path that the repository's ignore
 /// rules (`core.excludesFile`, `info/exclude`, and every `.gitignore`) exclude,
 /// and exits 1 when none is. Paths are relative to the current directory and
-/// are printed as given (quoted like any other path). A path that is a directory on disk (or is written
-/// with a trailing `/`) is checked as a directory; like git, a symbolic link
-/// to a directory is a link, not a directory, and is never followed.
+/// are printed as given (quoted like any other path). They are names, not
+/// patterns: of all pathspec magic only `:(top)` has a meaning here. A path
+/// that is a directory on disk (or is written with a trailing `/`) is checked
+/// as a directory; like git, a symbolic link to a directory is a link, not a
+/// directory, and is never followed.
 fn cmd_check_ignore(args: &[String]) -> CmdResult {
     const SYN: &str = "check-ignore [<options>] <pathname>...";
     let mut paths = Vec::new();
@@ -2066,10 +2138,22 @@ fn cmd_check_ignore(args: &[String]) -> CmdResult {
     let wd = open_work_dir(&cwd.root)?;
     // Every path is checked before anything is printed, as in git.
     let mut specs = Vec::new();
-    for p in &paths {
-        let spec = cwd.spec(p)?;
-        check_beyond_symlink(&wd, p, &spec)?;
-        specs.push((p, spec));
+    for (p, item) in paths.iter().zip(cwd.pathspec(&paths)?.items()) {
+        let magic = item.magic();
+        for (used, name) in [
+            (magic.exclude, "'exclude' (mnemonic: '!')"),
+            (magic.literal, "'literal'"),
+            (magic.glob, "'glob'"),
+            (magic.icase, "'icase'"),
+        ] {
+            if used {
+                return Err(
+                    format!("{p}: pathspec magic not supported by this command: {name}").into(),
+                );
+            }
+        }
+        check_beyond_symlink(&wd, p, item.path())?;
+        specs.push((p, item.path().to_vec()));
     }
     let ignore = repo.ignore()?;
     let mut any = false;
@@ -2087,76 +2171,421 @@ fn cmd_check_ignore(args: &[String]) -> CmdResult {
     }
 }
 
-/// `add [-A] <pathspec>...` — stages files, or their deletion. Pathspecs are
-/// relative to the current directory; `-A` alone stages the whole work tree,
-/// wherever it is run from.
+/// The directories leading to `path`, outermost first, without the `/`.
+fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'/')
+        .map(|(i, _)| &path[..i])
+}
+
+/// Splits clustered single-letter options (`-nv`) into one argument each. Only
+/// those made of `letters` alone are taken apart; anything else, and whatever
+/// follows `--`, is left for the caller to judge.
+fn split_flags(args: &[String], letters: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut only_paths = false;
+    for a in args {
+        only_paths |= a == "--";
+        match a.strip_prefix('-') {
+            Some(flags) if !only_paths && flags.chars().all(|c| letters.contains(c)) => {
+                if flags.is_empty() {
+                    out.push(a.clone());
+                }
+                out.extend(flags.chars().map(|c| format!("-{c}")));
+            }
+            _ => out.push(a.clone()),
+        }
+    }
+    out
+}
+
+/// Whether to print the hints that `advice.<name>` controls, which
+/// `GIT_ADVICE=0` turns off all at once.
+fn advice(repo: &Repository, name: &str) -> Result<bool, Fail> {
+    let on = std::env::var("GIT_ADVICE").map_or(Some(true), |v| status_bool(&v));
+    Ok(on != Some(false) && StatusConfig::load(repo).bool("advice", name)? != Some(false))
+}
+
+/// `add [-A | -u] [-f] [-n] [-N] [-v] <pathspec>...` — stages files, or their
+/// deletion. Pathspecs are relative to the current directory; `-A` and `-u`
+/// without any stage the whole work tree, wherever they are run from.
+///
+/// - `-u` touches tracked files only;
+/// - `-f` also adds ignored files;
+/// - `-N` records only that new files will be added, not their content;
+/// - `-n` stages nothing and, like `-v`, prints what is (or would be) done.
+///
+/// A pathspec that matches nothing is an error, and then nothing is staged.
+/// Naming an ignored file is one as well (exit 1), but the other files are
+/// staged all the same.
 fn cmd_add(args: &[String]) -> CmdResult {
     const SYN: &str = "add [<options>] [--] <pathspec>...";
-    let mut all = false;
+    let (mut all, mut update, mut force) = (false, false, false);
+    let (mut dry_run, mut verbose, mut intent) = (false, false, false);
     let mut only_paths = false;
     let mut paths = Vec::new();
-    for a in args {
+    let args = split_flags(args, "AufnvN");
+    for a in &args {
         match a.as_str() {
             s if only_paths => paths.push(s),
             "-A" | "--all" => all = true,
+            "-u" | "--update" => update = true,
+            "-f" | "--force" => force = true,
+            "-n" | "--dry-run" => dry_run = true,
+            "-v" | "--verbose" => verbose = true,
+            "-N" | "--intent-to-add" => intent = true,
             "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("add", s, SYN)),
             s => paths.push(s),
         }
     }
+    if all && update {
+        return Err("options '-A' and '-u' cannot be used together".into());
+    }
     let repo = open_here()?;
     let cwd = Cwd::in_work_tree(&repo)?;
-    if paths.is_empty() && !all {
-        println!("Nothing specified, nothing added.");
+    let spec = cwd.pathspec(&paths)?;
+    if paths.is_empty() && !all && !update {
+        eprintln!("Nothing specified, nothing added.");
+        if advice(&repo, "addEmptyPathspec")? {
+            eprintln!(
+                "hint: Maybe you wanted to say 'git add .'?\n\
+                 hint: Disable this message with \
+                 \"git config set advice.addEmptyPathspec false\""
+            );
+        }
         return Ok(());
     }
-    let mut specs = Vec::new();
-    for p in &paths {
-        specs.push((*p, cwd.spec(p)?));
-    }
-    if specs.is_empty() {
-        specs.push((".", Vec::new()));
-    }
     let wd = open_work_dir(&cwd.root)?;
-    let st = puregit::status::status(&repo)?;
     let index = repo.index()?;
-    // Candidate paths: changed tracked files plus untracked, unignored files.
-    let mut changed: BTreeSet<Vec<u8>> = st.unstaged.iter().map(|(p, _)| p.clone()).collect();
-    changed.extend(st.untracked.iter().cloned());
+    let tracked: BTreeMap<&[u8], u32> = index
+        .entries
+        .iter()
+        .map(|e| (&e.path[..], e.mode))
+        .collect();
+    let is_gitlink = |mode: u32| mode & 0o170000 == 0o160000;
 
-    let mut todo: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for (arg, spec) in &specs {
-        check_beyond_symlink(&wd, arg, spec)?;
-        let matched_index = index.entries.iter().any(|e| under(&e.path, spec));
-        // Looked up without following links (as git's `lstat`): a spec
-        // naming a file or link is staged as itself.
-        let kind = spec_kind(&wd, spec);
-        let on_disk = kind.is_some();
-        if !matched_index && !on_disk {
-            return Err(format!("pathspec '{arg}' did not match any files").into());
+    let mut options = puregit::status::StatusOptions::new().with_renames(None);
+    options.untracked = if update {
+        puregit::status::UntrackedFiles::No
+    } else {
+        puregit::status::UntrackedFiles::All
+    };
+    let status = puregit::status::status_with(&repo, &options)?;
+    // What is there to add: files, and other repositories (ending in `/`).
+    let mut untracked: BTreeSet<Vec<u8>> = status.untracked.into_iter().collect();
+    if force && !update {
+        list_untracked(&wd, b"", &spec, &tracked, &mut untracked)?;
+    }
+
+    // Everything is looked at before anything is staged.
+    let ignore = repo.ignore()?;
+    let mut ignored = BTreeSet::new();
+    let mut unchanged = Vec::new();
+    for item in spec.included() {
+        let arg = String::from_utf8_lossy(item.original());
+        let found = item.path().is_empty()
+            || tracked.keys().any(|p| item.matches(p).is_some())
+            || untracked.iter().any(|p| item.matches(p).is_some());
+        let mut on_disk = None;
+        if item.is_plain() {
+            let path = item.path().strip_suffix(b"/").unwrap_or(item.path());
+            check_beyond_symlink(&wd, &arg, path)?;
+            if let Some(module) =
+                parents(path).find(|d| tracked.get(d).is_some_and(|m| is_gitlink(*m)))
+            {
+                let module = String::from_utf8_lossy(module);
+                return Err(format!("Pathspec '{arg}' is in submodule '{module}'").into());
+            }
+            // Looked up without following links, as git's `lstat`. Resolving
+            // `..` in `:(top)` paths is not for us, so there is none to find.
+            let plain = item.path().is_empty()
+                || pathspec::normalize(b"", item.path()).is_some_and(|(p, _)| p == item.path());
+            on_disk = if plain {
+                spec_kind(&wd, item.path())
+            } else {
+                None
+            };
         }
-        if matches!(kind, Some(FileType::File | FileType::Symlink)) {
-            todo.insert(spec.clone());
-            continue;
-        }
-        for p in &changed {
-            if under(p, spec) {
-                todo.insert(p.clone());
+        if let Some(kind) = on_disk
+            && !force
+        {
+            // The outermost ignored directory on the way counts, if any.
+            let path = item.path().strip_suffix(b"/").unwrap_or(item.path());
+            let hit = (parents(path).map(|d| (d, true)))
+                .chain([(path, kind == FileType::Directory)])
+                .find(|(p, is_dir)| ignore.is_path_ignored(p, *is_dir))
+                .filter(|(p, _)| !tracked.contains_key(p));
+            if let Some((hit, _)) = hit {
+                ignored.insert(hit.to_vec());
             }
         }
+        if !found && update && on_disk.is_some() {
+            return Err(Fail::Code(
+                128,
+                format!("error: pathspec '{arg}' did not match any file(s) known to git"),
+            ));
+        }
+        if !found && on_disk.is_none() {
+            return Err(format!("pathspec '{arg}' did not match any files").into());
+        }
+        if matches!(on_disk, Some(FileType::File | FileType::Symlink))
+            && tracked.contains_key(item.path())
+        {
+            unchanged.push(item.path().to_vec());
+        }
     }
-    for p in todo {
-        let p = String::from_utf8(p).map_err(|e| {
-            let shown = quote_path(e.as_bytes());
-            Fail::Fatal(format!("cannot add {shown}: the path is not UTF-8"))
-        })?;
-        repo.add_path(&p)?;
+
+    // The tracked files first, then the new ones, as git goes about it.
+    let mut changed: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
+    for change in status.unstaged {
+        // An intent-to-add file counts as added in the work tree.
+        let gone = change.kind == puregit::status::ChangeKind::Deleted;
+        changed.insert(change.path, gone);
+    }
+    for path in status.unmerged.into_iter().map(|u| u.path) {
+        let gone = !matches!(
+            spec_kind(&wd, &path),
+            Some(FileType::File | FileType::Symlink)
+        );
+        changed.insert(path, gone);
+    }
+    changed.retain(|p, _| spec.matches(p));
+    let mut modules = Vec::new();
+    for e in index.entries.iter().filter(|e| is_gitlink(e.mode)) {
+        if spec.matches(&e.path)
+            && !changed.contains_key(&e.path)
+            && submodule_head(&cwd, &wd, &e.path).is_some_and(|head| head != e.id)
+        {
+            modules.push(e.path.clone());
+        }
+    }
+    untracked.retain(|p| spec.matches(p) && !tracked.contains_key(&p[..]));
+
+    let mut out = Vec::new();
+    let mut say = |verb: &str, path: &[u8]| {
+        if verbose || dry_run {
+            out.extend_from_slice(format!("{verb} '").as_bytes());
+            out.extend_from_slice(path);
+            out.extend_from_slice(b"'\n");
+        }
+    };
+    let mut stage = || -> CmdResult {
+        for (path, gone) in &changed {
+            say(if *gone { "remove" } else { "add" }, path);
+            // With `-N`, the changes to a file already tracked are left alone.
+            if !dry_run && (*gone || !intent) {
+                add_file(&repo, path)?;
+            }
+        }
+        for path in &modules {
+            say("add", path);
+            if !dry_run && !intent {
+                add_repository(&repo, &cwd, &wd, path)?;
+            }
+        }
+        for path in &unchanged {
+            // Nothing to stage, but the file's times are recorded anew.
+            if !dry_run && !intent && !changed.contains_key(path) && spec.matches(path) {
+                add_file(&repo, path)?;
+            }
+        }
+        for path in &untracked {
+            say("add", path);
+            if dry_run {
+                continue;
+            }
+            // A file cannot be tracked along with files beneath it.
+            let above = parents(path).filter(|d| tracked.contains_key(d));
+            let mut dir = path.strip_suffix(b"/").unwrap_or(path).to_vec();
+            dir.push(b'/');
+            let beneath = tracked
+                .range::<[u8], _>((Bound::Included(&dir[..]), Bound::Unbounded))
+                .map(|(p, _)| *p)
+                .take_while(|p| p.starts_with(&dir));
+            for other in above.chain(beneath) {
+                drop_entry(&repo, other)?;
+            }
+            match path.strip_suffix(b"/") {
+                Some(module) => {
+                    add_repository(&repo, &cwd, &wd, module)?;
+                    eprintln!(
+                        "warning: adding embedded git repository: {}",
+                        String::from_utf8_lossy(module)
+                    );
+                }
+                None if intent => add_intent(&repo, path)?,
+                None => add_file(&repo, path)?,
+            }
+        }
+        Ok(())
+    };
+    let result = stage();
+    emit(&out);
+    result?;
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let mut msg = b"The following paths are ignored by one of your .gitignore files:\n".to_vec();
+    for path in &ignored {
+        msg.extend_from_slice(path);
+        msg.push(b'\n');
+    }
+    if advice(&repo, "addIgnoredFile")? {
+        msg.extend_from_slice(
+            b"hint: Use -f if you really want to add them.\n\
+              hint: Disable this message with \"git config set advice.addIgnoredFile false\"\n",
+        );
+    }
+    emit_err(&msg);
+    Err(Fail::Code(1, String::new()))
+}
+
+/// Collects the files beneath the directory `dir` that are not tracked, ignored
+/// or not, as far as `spec` could select them. A directory with a repository of
+/// its own is one entry, ending in `/`.
+fn list_untracked(
+    wd: &WorkDir,
+    dir: &[u8],
+    spec: &Pathspec,
+    tracked: &BTreeMap<&[u8], u32>,
+    out: &mut BTreeSet<Vec<u8>>,
+) -> CmdResult {
+    let entries = if dir.is_empty() {
+        wd.list_root()?
+    } else {
+        wd.list_dir(dir)?
+    };
+    for (name, kind) in entries {
+        if name.eq_ignore_ascii_case(b".git") {
+            continue;
+        }
+        let mut path = dir.to_vec();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(&name);
+        match kind {
+            FileType::Directory if tracked.contains_key(&path[..]) => {}
+            FileType::Directory if wd.kind(&[&path[..], b"/.git"].concat())?.is_some() => {
+                path.push(b'/');
+                out.insert(path);
+            }
+            FileType::Directory if spec.may_match_beneath(&path) => {
+                list_untracked(wd, &path, spec, tracked, out)?;
+            }
+            FileType::File | FileType::Symlink if !tracked.contains_key(&path[..]) => {
+                out.insert(path);
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
 
+/// Stages the file `path` as it is in the work tree, or its deletion.
+fn add_file(repo: &Repository, path: &[u8]) -> CmdResult {
+    let Ok(name) = std::str::from_utf8(path) else {
+        let shown = quote_path(path);
+        return Err(format!("cannot add {shown}: the path is not UTF-8").into());
+    };
+    if !is_trackable(path) {
+        return Err(Fail::Code(
+            128,
+            format!(
+                "error: invalid path '{name}'\n\
+                 error: unable to add '{name}' to index\n\
+                 fatal: adding files failed"
+            ),
+        ));
+    }
+    repo.add_path(name)?;
+    Ok(())
+}
+
+/// Whether `path` may be in the index at all (see
+/// [`puregit::object::tree::is_safe_path_component`]).
+fn is_trackable(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/')
+        .all(puregit::object::tree::is_safe_path_component)
+}
+
+/// Removes `path` from the index, whatever the work tree has there.
+fn drop_entry(repo: &Repository, path: &[u8]) -> CmdResult {
+    let mut index = repo.index()?;
+    index.entries.retain(|e| e.path != path);
+    repo.write_index(&index)?;
+    Ok(())
+}
+
+/// Replaces the index entry for `path` by one with this mode, id and extended
+/// flags that says nothing about the file in the work tree.
+fn set_entry(repo: &Repository, path: &[u8], mode: u32, id: ObjectId, flags: u16) -> CmdResult {
+    let mut index = repo.index()?;
+    index.entries.retain(|e| e.path != path);
+    index.entries.push(puregit::index::IndexEntry {
+        ctime: (0, 0),
+        mtime: (0, 0),
+        dev: 0,
+        ino: 0,
+        mode,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        id,
+        stage: 0,
+        assume_valid: false,
+        extended_flags: flags,
+        path: path.to_vec(),
+    });
+    repo.write_index(&index)?;
+    Ok(())
+}
+
+/// Records that the new file `path` will be added later (`add -N`): an entry
+/// with its mode and the id of the empty blob, flagged as intent-to-add.
+fn add_intent(repo: &Repository, path: &[u8]) -> CmdResult {
+    // Staged and then overwritten: this has the file's mode, and the checks of
+    // the path, from where they are otherwise made.
+    add_file(repo, path)?;
+    let index = repo.index()?;
+    let Some(entry) = index.get(path) else {
+        return Ok(());
+    };
+    let empty = puregit::hash::hash_object(repo.algo(), ObjectType::Blob, b"");
+    let flags = puregit::index::EXT_INTENT_TO_ADD;
+    set_entry(repo, path, entry.mode, empty, flags)
+}
+
+/// The commit checked out in the repository at the work-tree directory `path`.
+/// `None` if there is no repository right there, or it has no commit.
+fn submodule_head(cwd: &Cwd, wd: &WorkDir, path: &[u8]) -> Option<ObjectId> {
+    // Without a `.git` of its own, opening it would find this repository.
+    wd.kind(&[path, b"/.git"].concat()).ok().flatten()?;
+    let path = std::str::from_utf8(path).ok()?;
+    Repository::open(cwd.root.join(path)).ok()?.head_id().ok()
+}
+
+/// Stages the repository at `path` as a submodule: the commit it is at, not its
+/// files.
+fn add_repository(repo: &Repository, cwd: &Cwd, wd: &WorkDir, path: &[u8]) -> CmdResult {
+    let Some(head) = submodule_head(cwd, wd, path) else {
+        let shown = String::from_utf8_lossy(path);
+        return Err(Fail::Code(
+            128,
+            format!(
+                "error: '{shown}/' does not have a commit checked out\n\
+                 error: unable to index file '{shown}/'\n\
+                 fatal: adding files failed"
+            ),
+        ));
+    };
+    set_entry(repo, path, 0o160000, head, 0)
+}
+
 /// `rm [--cached] [-r] <file>...` — removes files from the index and (without
-/// `--cached`) the work tree. Paths are relative to the current directory; the
+/// `--cached`) the work tree. Pathspecs are relative to the current directory; the
 /// `rm '<path>'` lines name them from the work-tree root, as git prints them.
 /// Nothing is removed if that would lose changes, unless forced with `-f`.
 fn cmd_rm(args: &[String]) -> CmdResult {
@@ -2185,28 +2614,30 @@ fn cmd_rm(args: &[String]) -> CmdResult {
     }
     let repo = open_here()?;
     let cwd = Cwd::in_work_tree(&repo)?;
-    let mut specs = Vec::new();
-    for p in &paths {
-        specs.push((*p, cwd.spec(p)?));
-    }
+    let spec = cwd.pathspec(&paths)?.or_beneath(&cwd.prefix);
     let mut index = repo.index()?;
-    // A set, since a conflicted path has several index entries.
-    let mut doomed: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for (arg, spec) in &specs {
-        let mut matched = false;
-        let mut in_dir = false;
-        for e in index.entries.iter().filter(|e| under(&e.path, spec)) {
-            matched = true;
-            in_dir |= e.path != *spec;
-            doomed.insert(e.path.clone());
-        }
-        if !matched {
-            return Err(format!("pathspec '{arg}' did not match any files").into());
-        }
-        if in_dir && !recursive {
-            return Err(format!("not removing '{arg}' recursively without -r").into());
+    for item in spec.included() {
+        let arg = String::from_utf8_lossy(item.original());
+        match index
+            .entries
+            .iter()
+            .filter_map(|e| item.matches(&e.path))
+            .max()
+        {
+            None => return Err(format!("pathspec '{arg}' did not match any files").into()),
+            // Naming a directory takes `-r`; matching files in one does not.
+            Some(MatchKind::Beneath) if !recursive => {
+                return Err(format!("not removing '{arg}' recursively without -r").into());
+            }
+            Some(_) => {}
         }
     }
+    if spec.included().next().is_none() && !recursive {
+        return Err("not removing '.' recursively without -r".into());
+    }
+    // A set, since a conflicted path has several index entries.
+    let paths = index.entries.iter().map(|e| &e.path);
+    let doomed: BTreeSet<Vec<u8>> = paths.filter(|p| spec.matches(p)).cloned().collect();
     if !force {
         refuse_lossy_rm(&repo, &index, &doomed, cached)?;
     }
@@ -2302,69 +2733,253 @@ fn refuse_lossy_rm(
     Err(Fail::Code(1, msg.trim_end().to_string()))
 }
 
-/// `mv <source> <destination>` — renames a tracked file, in the index and the
-/// work tree. Both are relative to the current directory; messages name them
-/// from the work-tree root, as git's do.
+/// `mv [-f] [-k] [-n] [-v] <source>... <destination>` — renames a tracked file
+/// or directory, or moves several into a directory, in the index and the work
+/// tree. All are relative to the current directory; messages name them from the
+/// work-tree root, as git's do.
+///
+/// The index keeps the entries as they are, so changes that were not staged are
+/// not staged by this either. Every move is checked before any is made.
+///
+/// - `-f` overwrites an existing file;
+/// - `-k` skips the moves that would fail;
+/// - `-n` only prints what would be done, `-v` prints what is done.
 fn cmd_mv(args: &[String]) -> CmdResult {
-    const SYN: &str = "mv [<options>] <source>... <destination>";
+    const SYN: &str = "mv [-v] [-f] [-n] [-k] <source> <destination>\n   \
+                       or: git mv [-v] [-f] [-n] [-k] <source>... <destination-directory>";
+    let (mut force, mut skip, mut dry_run, mut verbose) = (false, false, false, false);
     let mut only_paths = false;
     let mut paths = Vec::new();
-    for a in args {
+    let args = split_flags(args, "fknv");
+    for a in &args {
         match a.as_str() {
             s if only_paths => paths.push(s),
+            "-f" | "--force" => force = true,
+            "-k" => skip = true,
+            "-n" | "--dry-run" => dry_run = true,
+            "-v" | "--verbose" => verbose = true,
             "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("mv", s, SYN)),
             s => paths.push(s),
         }
     }
-    let [src, dst] = paths[..] else {
+    let Some((dst_arg, sources)) = paths.split_last().filter(|(_, s)| !s.is_empty()) else {
         return Err(usage("mv", SYN));
     };
     let repo = open_here()?;
     let cwd = Cwd::in_work_tree(&repo)?;
-    let locate = |arg: &str| -> Result<String, Fail> {
-        let path = cwd.locate(arg).ok_or_else(|| cwd.outside(arg))?;
-        String::from_utf8(path).map_err(|_| Fail::Fatal(format!("'{arg}': not a UTF-8 path")))
+    let locate = |arg: &str| -> Result<Vec<u8>, Fail> {
+        Ok(cwd.locate(arg).ok_or_else(|| cwd.outside(arg))?)
     };
-    let src = locate(src)?;
-    let src = src.strip_suffix('/').unwrap_or(&src);
-    let dst = locate(dst)?;
+    let text = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
     // Existence checks look paths up without following links (as git's
     // `lstat`): `mv f link-to-dir` finds the link in the way rather than
     // moving `f` through it into the directory it points at.
     let wd = open_work_dir(&cwd.root)?;
     let index = repo.index()?;
-    // `mv file dir` moves into an existing directory.
-    let name = src.rsplit('/').next().unwrap_or(src);
-    let into = match spec_kind(&wd, &dst) {
-        Some(FileType::Directory) if dst.is_empty() => name.to_string(),
-        Some(FileType::Directory) => format!("{}/{name}", dst.trim_end_matches('/')),
-        _ => dst.clone(),
-    };
-    let fail =
-        |why: &str| -> CmdResult { Err(format!("{why}, source={src}, destination={into}").into()) };
-    if spec_kind(&wd, src).is_none() {
-        return fail("bad source");
+    let dst = locate(dst_arg)?;
+    let into_dir = spec_kind(&wd, &dst) == Some(FileType::Directory);
+    if !into_dir && sources.len() > 1 {
+        return Err(format!("destination '{dst_arg}' is not a directory").into());
     }
-    if into == src {
-        return fail("can not move directory into itself");
+
+    // The sources as given, with their destinations, then the tracked files in
+    // those that are directories: they move along with it, but are printed too.
+    let mut moves: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for arg in sources {
+        let mut src = locate(arg)?;
+        if arg.ends_with(['/', std::path::MAIN_SEPARATOR]) && src.ends_with(b"/") {
+            src.pop();
+        }
+        let to = if into_dir {
+            let name = src.rsplit(|&b| b == b'/').next().unwrap_or(b"");
+            let dir = dst.strip_suffix(b"/").unwrap_or(&dst);
+            let slash = if dir.is_empty() { &b""[..] } else { b"/" };
+            [dir, slash, name].concat()
+        } else {
+            dst.clone()
+        };
+        moves.push((src, to));
     }
-    if !index.entries.iter().any(|e| e.path == src.as_bytes()) {
-        return fail("not under version control");
+
+    let mut out = Vec::new();
+    let mut listed: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut inside: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut taken = BTreeSet::new();
+    // Keeps the order in which git goes through them, for what `-n` prints.
+    for (src, to) in moves {
+        if dry_run {
+            out.extend_from_slice(
+                format!("Checking rename of '{}' to '{}'\n", text(&src), text(&to)).as_bytes(),
+            );
+        }
+        let kind = spec_kind(&wd, &src).filter(|_| !src.is_empty());
+        let is_dir = kind == Some(FileType::Directory);
+        // What is there; a trailing `/` stands for a directory.
+        let there = spec_kind(&wd, to.strip_suffix(b"/").filter(|_| is_dir).unwrap_or(&to));
+        let entries = || index.entries.iter().filter(|e| e.path == src);
+        let within = || {
+            let dir = [&src[..], b"/"].concat();
+            (index.entries.iter()).filter_map(move |e| e.path.strip_prefix(&dir[..]))
+        };
+        let gitlink = entries().find(|e| e.mode & 0o170000 == 0o160000);
+        let mut overwrites = false;
+        let why = if kind.is_none() {
+            Some("bad source")
+        } else if to == src || (to.starts_with(&src) && to[src.len()] == b'/') {
+            Some("can not move directory into itself")
+        } else if is_dir && gitlink.is_none() {
+            if there.is_some() {
+                Some("destination already exists")
+            } else if within().next().is_none() {
+                Some("source directory is empty")
+            } else {
+                None
+            }
+        } else if entries().next().is_none() {
+            Some("not under version control")
+        } else if entries().any(|e| e.stage != 0) {
+            Some("conflicted")
+        } else if let Some(there) = there {
+            overwrites = force && there != FileType::Directory && gitlink.is_none();
+            (!overwrites).then_some("destination exists")
+        } else if !is_dir && to.ends_with(b"/") {
+            Some("destination directory does not exist")
+        } else {
+            None
+        };
+        let to = match to.strip_suffix(b"/") {
+            Some(t) if why.is_none() => t.to_vec(),
+            _ => to,
+        };
+        let why = why.or_else(|| {
+            (!taken.insert(to.clone())).then_some("multiple sources for the same target")
+        });
+        if let Some(why) = why {
+            if skip {
+                continue;
+            }
+            emit(&out);
+            return Err(format!("{why}, source={}, destination={}", text(&src), text(&to)).into());
+        }
+        if !is_trackable(&to) {
+            emit(&out);
+            return Err(format!("invalid path '{}'", text(&to)).into());
+        }
+        if !can_move_repositories(&wd, &index, &src) {
+            emit(&out);
+            return Err(format!(
+                "cannot move '{}': moving a submodule set up in .gitmodules is not supported",
+                text(&src)
+            )
+            .into());
+        }
+        if overwrites && verbose {
+            warnings.push(format!("warning: overwriting '{}'", text(&to)));
+        }
+        if is_dir && gitlink.is_none() {
+            // Conflicted files have several entries.
+            let names: BTreeSet<&[u8]> = within().collect();
+            for name in names {
+                inside.push((
+                    [&src[..], b"/", name].concat(),
+                    [&to[..], b"/", name].concat(),
+                ));
+            }
+        }
+        listed.push((src, to));
     }
-    if into.ends_with('/') {
-        return fail("destination directory does not exist");
+    if dry_run {
+        for (src, to) in &inside {
+            out.extend_from_slice(
+                format!("Checking rename of '{}' to '{}'\n", text(src), text(to)).as_bytes(),
+            );
+        }
     }
-    if spec_kind(&wd, &into).is_some() {
-        return fail("destination exists");
+    for (src, _) in &listed {
+        if let Some((dir, _)) =
+            (listed.iter()).find(|(dir, _)| dir != src && parents(src).any(|p| p == dir))
+        {
+            emit(&out);
+            return Err(format!(
+                "cannot move both '{}' and its parent directory '{}'",
+                text(src),
+                text(dir)
+            )
+            .into());
+        }
     }
-    // The source's directory stays, even when this empties it (as in git).
-    repo.mv(src, &into)?;
+    for w in warnings {
+        eprintln!("{w}");
+    }
+
+    // Nothing makes the missing directories on the way to the destination, and
+    // a symbolic link among them is not a way.
+    let mut failed = None;
+    let mut doable = Vec::new();
+    for (src, to) in listed {
+        let parent = parents(&to).last().unwrap_or(b"");
+        let problem = match spec_kind(&wd, parent) {
+            Some(FileType::Directory) => None,
+            Some(_) => Some("Not a directory"),
+            None if check_beyond_symlink(&wd, "", &to).is_err() => {
+                Some("the destination is beyond a symbolic link")
+            }
+            None if parents(&to)
+                .any(|p| spec_kind(&wd, p).is_some_and(|k| k != FileType::Directory)) =>
+            {
+                Some("Not a directory")
+            }
+            None => Some("No such file or directory"),
+        };
+        match problem {
+            // Only the attempt itself fails in git, which `-n` does not make.
+            Some(why) if !dry_run => {
+                if !skip {
+                    failed = Some(format!("renaming '{}' failed: {why}", text(&src)));
+                    break;
+                }
+                inside.retain(|(s, _)| !parents(s).any(|p| p == src));
+            }
+            _ => doable.push((src, to)),
+        }
+    }
+    if let Some(why) = failed {
+        emit(&out);
+        return Err(why.into());
+    }
+    if verbose || dry_run {
+        for (src, to) in doable.iter().chain(&inside) {
+            out.extend_from_slice(format!("Renaming {} to {}\n", text(src), text(to)).as_bytes());
+        }
+    }
+    emit(&out);
+    if !dry_run {
+        // The source's directory stays, even when this empties it (as in git).
+        // Whatever is at a destination was judged above; an index entry left there
+        // by a file that is gone is no obstacle.
+        repo.mv_all(&doable, true)?;
+    }
     Ok(())
 }
 
+/// Whether the repositories tracked at or beneath `path` can simply be moved.
+/// Not so if `.gitmodules` may record where they are, or if a `.git` file in
+/// one points at its repository, which in turn points back.
+fn can_move_repositories(wd: &WorkDir, index: &puregit::index::Index, path: &[u8]) -> bool {
+    let mut modules = (index.entries.iter())
+        .filter(|e| e.mode & 0o170000 == 0o160000 && under(&e.path, path))
+        .peekable();
+    if modules.peek().is_none() {
+        return true;
+    }
+    spec_kind(wd, b".gitmodules").is_none()
+        && modules.all(|e| spec_kind(wd, [&e.path[..], b"/.git"].concat()) != Some(FileType::File))
+}
+
 /// `ls-files [-s] [-z] [--full-name] [<path>...]` — lists the index entries
-/// under the current directory (or the given paths), named relative to the
+/// under the current directory (or those the pathspecs select), named relative to the
 /// current directory, or to the work-tree root with `--full-name`.
 fn cmd_ls_files(args: &[String]) -> CmdResult {
     const SYN: &str = "ls-files [<options>] [<file>...]";
@@ -2387,19 +3002,13 @@ fn cmd_ls_files(args: &[String]) -> CmdResult {
     }
     let repo = open_here()?;
     let cwd = Cwd::of(&repo)?;
-    let mut specs = Vec::new();
-    for p in &paths {
-        specs.push(cwd.spec(p)?);
-    }
-    if specs.is_empty() {
-        specs.push(cwd.prefix.clone());
-    }
+    let spec = cwd.pathspec(&paths)?.or_beneath(&cwd.prefix);
     let mut index = repo.index()?;
     index
         .entries
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
     let mut out = Vec::new();
-    for e in index.entries.iter().filter(|e| selected(&e.path, &specs)) {
+    for e in index.entries.iter().filter(|e| spec.matches(&e.path)) {
         if stage {
             out.extend_from_slice(format!("{:06o} {} {}\t", e.mode, e.id, e.stage).as_bytes());
         }
@@ -4034,7 +4643,7 @@ impl StatusConfig {
             prefix: if self.bool("status", "relativePaths")? == Some(false) {
                 Vec::new()
             } else {
-                status_prefix(repo)
+                Cwd::of(repo)?.prefix
             },
             quote_high: self.bool("core", "quotePath")? != Some(false),
             hints: advice != Some(false) && self.bool("advice", "statusHints")? != Some(false),
@@ -4096,44 +4705,10 @@ fn rename_threshold(v: &str) -> Option<puregit::rename::Similarity> {
     Some(Similarity::from_ratio(value, scale)).filter(|s| *s > Similarity::MIN)
 }
 
-/// The current directory relative to the work-tree root, `/`-separated with a
-/// trailing `/`; empty at the root.
-fn status_prefix(repo: &Repository) -> Vec<u8> {
-    let (Ok(cwd), Some(work)) = (std::env::current_dir(), repo.work_tree()) else {
-        return Vec::new();
-    };
-    let Ok(rel) = cwd.strip_prefix(work) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for c in rel.components() {
-        out.extend_from_slice(c.as_os_str().as_encoded_bytes());
-        out.push(b'/');
-    }
-    out
-}
-
-/// `path` as seen from the directory `prefix` (see [`status_prefix`]): `../`
-/// for each level up, `./` for that directory itself.
-fn relative_to(path: &[u8], prefix: &[u8]) -> Vec<u8> {
-    if prefix.is_empty() {
-        return path.to_vec();
-    }
-    let path: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
-    let prefix: Vec<&[u8]> = prefix[..prefix.len() - 1].split(|&b| b == b'/').collect();
-    let common = path.iter().zip(&prefix).take_while(|(a, b)| a == b).count();
-    let mut out = b"../".repeat(prefix.len() - common);
-    out.extend_from_slice(&path[common..].join(&b'/'));
-    if out.is_empty() {
-        out.extend_from_slice(b"./");
-    }
-    out
-}
-
 impl StatusView {
     /// `path` relative to the current directory, quoted for the long format.
     fn path(&self, path: &[u8]) -> Vec<u8> {
-        let path = relative_to(path, &self.prefix);
+        let path = Cwd::relative_to(path, &self.prefix);
         if self.quote_high || path.is_ascii() {
             return quote_path(&path).into_bytes();
         }
@@ -4660,6 +5235,73 @@ fn ahead_behind(
     Ok((count(0b01), count(0b10)))
 }
 
+/// The part of a status report that the pathspecs in `spec` select.
+///
+/// A rename counts as one only if both of its ends are selected; with one of
+/// them out of sight, it is an addition or a deletion. Untracked directories
+/// are looked into: one is a single entry only if the pathspecs select it as
+/// such (`dir`, `dir/*`), while `dir/*.c` names files in it.
+fn status_of(
+    repo: &Repository,
+    options: &puregit::status::StatusOptions,
+    spec: &Pathspec,
+) -> Result<puregit::status::StatusReport, Fail> {
+    use puregit::status::{ChangeKind, UntrackedFiles, status_with};
+    let mut options = options.clone();
+    let collapse = options.untracked == UntrackedFiles::Normal;
+    if collapse {
+        options.untracked = UntrackedFiles::All;
+    }
+    let mut report = status_with(repo, &options)?;
+    for list in [&mut report.staged, &mut report.unstaged] {
+        list.retain_mut(|change| {
+            if let Some(old) = change.old_path.take_if(|old| !spec.matches(old)) {
+                // The old path is out of the picture: a new file.
+                drop(old);
+                change.kind = ChangeKind::Added;
+                change.similarity = None;
+            }
+            if spec.matches(&change.path) {
+                return true;
+            }
+            let Some(old) = change.old_path.take() else {
+                return false;
+            };
+            // Only the old path is left: a deleted file.
+            change.path = old;
+            change.kind = ChangeKind::Deleted;
+            change.similarity = None;
+            true
+        });
+        list.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    report.unmerged.retain(|u| spec.matches(&u.path));
+    report.untracked.retain(|p| spec.matches(p));
+    if collapse && !report.untracked.is_empty() {
+        let index = repo.index()?;
+        let tracked: BTreeSet<&[u8]> = index.entries.iter().map(|e| &e.path[..]).collect();
+        let tracked_dirs: BTreeSet<&[u8]> = tracked.iter().flat_map(|p| parents(p)).collect();
+        let mut shown = BTreeSet::new();
+        for path in &report.untracked {
+            let dir = parents(path)
+                .filter(|d| !tracked_dirs.contains(d))
+                .find(|d| spec.matches(&[d, &b"/"[..]].concat()));
+            match dir {
+                // In the place of a tracked file, which is reported deleted.
+                Some(dir) if tracked.contains(dir) => {}
+                Some(dir) => {
+                    shown.insert([dir, b"/"].concat());
+                }
+                None => {
+                    shown.insert(path.clone());
+                }
+            }
+        }
+        report.untracked = shown.into_iter().collect();
+    }
+    Ok(report)
+}
+
 fn cmd_status(args: &[String]) -> CmdResult {
     use puregit::status::UntrackedFiles;
     const SYN: &str = "status [<options>] [--] [<pathspec>...]";
@@ -4675,8 +5317,12 @@ fn cmd_status(args: &[String]) -> CmdResult {
     // `Some(None)` is `-M` without a number.
     let mut find_renames = None;
     let mut no_renames = false;
+    let mut only_paths = false;
+    let mut paths = Vec::new();
     for a in args {
         match a.as_str() {
+            s if only_paths => paths.push(s),
+            "--" => only_paths = true,
             "--porcelain" | "--porcelain=v1" | "--porcelain=1" => format = Some(Format::Porcelain),
             "-s" | "--short" => format = Some(Format::Short),
             "--long" | "--no-short" => format = Some(Format::Long),
@@ -4694,10 +5340,12 @@ fn cmd_status(args: &[String]) -> CmdResult {
             s if s.starts_with("--find-renames=") => {
                 find_renames = Some(rename_threshold(&s[15..]));
             }
-            s => return Err(unknown_option("status", s, SYN)),
+            s if s.starts_with('-') => return Err(unknown_option("status", s, SYN)),
+            s => paths.push(s),
         }
     }
     let repo = open_here()?;
+    let spec = Cwd::of(&repo)?.pathspec(&paths)?;
     let config = StatusConfig::load(&repo);
     let mut options = config.options()?;
     if let Some(mode) = untracked {
@@ -4721,7 +5369,11 @@ fn cmd_status(args: &[String]) -> CmdResult {
         None => Format::Long,
     };
 
-    let report = puregit::status::status_with(&repo, &options)?;
+    let report = if spec.is_empty() {
+        puregit::status::status_with(&repo, &options)?
+    } else {
+        status_of(&repo, &options, &spec)?
+    };
     let mut view = config.view(&repo)?;
     if let Some(on) = ahead_behind {
         view.ahead_behind = on;
