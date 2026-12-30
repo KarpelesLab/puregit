@@ -35,6 +35,7 @@ use alloc::vec::Vec;
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::lfs::attributes::Attributes;
 use crate::object::tree::FileMode;
 use crate::object::tree::is_safe_path_component;
 use crate::object::{Object, Tree};
@@ -60,7 +61,7 @@ pub enum FileStatus {
 /// Recursively writes the contents of the tree `tree_id` into `dest`.
 ///
 /// Regular and executable files are created with their blob contents (after
-/// the LFS smudge filter); subtrees become subdirectories; symlink entries
+/// the LFS smudge filter, where the tree's `.gitattributes` apply it); subtrees become subdirectories; symlink entries
 /// become symlinks (a regular file with the target text on platforms without
 /// symlink support); and gitlink (submodule) entries create an empty
 /// mount-point directory (the submodule is not recursed into). Existing files
@@ -87,7 +88,9 @@ pub fn checkout_tree(repo: &Repository, tree_id: &ObjectId, dest: &Path) -> Resu
     std::fs::create_dir_all(dest)?;
     let wd = WorkDir::open(dest)?;
     let mut prefix = Vec::new();
-    write_tree(repo, &wd, &tree, &mut prefix)
+    // The tree's own `.gitattributes` say which files go through LFS.
+    let attrs = crate::lfs::attribute_files::for_checkout(repo, tree_id, &wd)?;
+    write_tree(repo, &wd, &attrs, &tree, &mut prefix)
 }
 
 /// Writes `tree`'s entries beneath the repository-relative directory
@@ -96,7 +99,13 @@ pub fn checkout_tree(repo: &Repository, tree_id: &ObjectId, dest: &Path) -> Resu
 /// `prefix` is a scratch buffer shared across the recursion: each entry's
 /// path is appended for the duration of that entry and truncated back
 /// afterwards, so a deep tree costs one allocation rather than one per level.
-fn write_tree(repo: &Repository, wd: &WorkDir, tree: &Tree, prefix: &mut Vec<u8>) -> Result<()> {
+fn write_tree(
+    repo: &Repository,
+    wd: &WorkDir,
+    attrs: &Attributes,
+    tree: &Tree,
+    prefix: &mut Vec<u8>,
+) -> Result<()> {
     for entry in &tree.entries {
         // The name comes from a possibly hostile remote. Reject anything that
         // is not a single safe component (traversal, absolute path, `.git`)
@@ -114,9 +123,9 @@ fn write_tree(repo: &Repository, wd: &WorkDir, tree: &Tree, prefix: &mut Vec<u8>
         }
         prefix.extend_from_slice(&entry.name);
         let result = if entry.mode == FileMode::Tree {
-            write_subtree(repo, wd, &entry.id, prefix)
+            write_subtree(repo, wd, attrs, &entry.id, prefix)
         } else {
-            write_path(repo, wd, entry.mode, &entry.id, prefix)
+            write_path(repo, wd, attrs, entry.mode, &entry.id, prefix)
         };
         prefix.truncate(base);
         result?;
@@ -125,7 +134,13 @@ fn write_tree(repo: &Repository, wd: &WorkDir, tree: &Tree, prefix: &mut Vec<u8>
 }
 
 /// Materializes the subtree `id` at the repository-relative directory `rel`.
-fn write_subtree(repo: &Repository, wd: &WorkDir, id: &ObjectId, rel: &mut Vec<u8>) -> Result<()> {
+fn write_subtree(
+    repo: &Repository,
+    wd: &WorkDir,
+    attrs: &Attributes,
+    id: &ObjectId,
+    rel: &mut Vec<u8>,
+) -> Result<()> {
     let sub = match repo.read_object(id)? {
         Object::Tree(t) => t,
         _ => return Err(Error::Parse("checkout: tree entry is not a tree".into())),
@@ -133,7 +148,7 @@ fn write_subtree(repo: &Repository, wd: &WorkDir, id: &ObjectId, rel: &mut Vec<u
     // Create the directory first so that an empty subtree still appears, and
     // so that a link in the way fails here, up front.
     wd.create_dir_all(rel)?;
-    write_tree(repo, wd, &sub, rel)
+    write_tree(repo, wd, attrs, &sub, rel)
 }
 
 /// Materializes one non-tree entry at the repository-relative path `rel`.
@@ -145,6 +160,7 @@ fn write_subtree(repo: &Repository, wd: &WorkDir, id: &ObjectId, rel: &mut Vec<u
 pub(crate) fn write_path(
     repo: &Repository,
     wd: &WorkDir,
+    attrs: &Attributes,
     mode: FileMode,
     id: &ObjectId,
     rel: &[u8],
@@ -155,9 +171,14 @@ pub(crate) fn write_path(
         )),
         FileMode::Regular | FileMode::Executable => {
             let blob = read_blob(repo, id)?;
-            // Apply the LFS smudge filter: an LFS pointer whose object is in
-            // the local store is materialized to its real content.
-            let content = repo.lfs_smudge(&blob)?;
+            // Apply the LFS smudge filter where the attributes ask for it: a
+            // pointer whose object is in the local store is materialized to
+            // its real content. Elsewhere, a pointer is an ordinary file.
+            let content = if attrs.is_lfs(rel) {
+                repo.lfs_smudge(&blob)?
+            } else {
+                blob
+            };
             wd.write_file(rel, &content, mode == FileMode::Executable)
         }
         FileMode::Symlink => {
