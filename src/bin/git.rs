@@ -8337,6 +8337,16 @@ fn cmd_merge(args: &[String]) -> CmdResult {
         other => other?,
     };
 
+    if let Some(needed) = report.rename_limit_needed {
+        emit_err(
+            format!(
+                "warning: exhaustive rename detection was skipped due to too many files.\n\
+                 warning: you may want to set your merge.renamelimit variable to at least \
+                 {needed} and retry the command.\n"
+            )
+            .as_bytes(),
+        );
+    }
     let mut out = Vec::new();
     for line in &report.messages {
         out.extend_from_slice(line);

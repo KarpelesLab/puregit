@@ -5,7 +5,9 @@
 //!
 //! 1. **Renames.** A file one side renamed and the other side changed is one
 //!    file, not a deletion and an addition: the other side's change is applied
-//!    at the new path. Renames that make no difference are left alone.
+//!    at the new path. Renames that make no difference are left alone. Where the
+//!    renames show that a whole *directory* was renamed, files the other side
+//!    added to it follow.
 //! 2. **Every path** is settled by comparing its three versions. A side that
 //!    did not change it yields to the one that did; regular files both sides
 //!    changed are merged line by line ([`crate::diff::merge3_with`]); anything
@@ -17,9 +19,19 @@
 //! of a binary file, the surviving version of one that the other side deleted.
 //! The versions that went into a conflict are listed with it, by index stage.
 //!
-//! What git does and this module does not: noticing that a *directory* was
-//! renamed (a file added to the old directory on the other side stays where it
-//! was added), and running external merge drivers.
+//! What git does and this module does not: running external merge drivers.
+//!
+//! In a few rare situations the result is deliberately not git's (2.55), which
+//! loses content there:
+//!
+//! - One side renamed a file, the other changed it and also added the very file
+//!   the first one has at the new path. git takes one of the two and drops the
+//!   change, or keeps conflict markers without reporting a conflict. Here, it is
+//!   a conflict.
+//! - Something follows a renamed directory to where a file is or was, or into a
+//!   directory that only one side changed. git then stops with an internal
+//!   error, or loses files. Here, the file makes way as usual, and everything is
+//!   kept.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -34,9 +46,11 @@ use crate::object::tree::FileMode;
 use crate::object::{Object, ObjectType};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
-use crate::rename::{self, Candidate, RenameOptions};
+use crate::rename::{self, Candidate, Focus, RenameOptions, RenamePair};
 use crate::tree_builder::write_tree_from_entries;
 use crate::walk;
+
+use super::directories::{self, Questions, Renamed, SearchOrder};
 
 /// What a tree has at a path.
 pub(super) type Version = (FileMode, ObjectId);
@@ -72,6 +86,31 @@ pub enum ConflictKind {
     FileDirectory,
     /// Both sides moved a submodule to different commits.
     Submodule,
+    /// One side added a file to a directory that the other side renamed. It is
+    /// at the path it would have in the renamed directory, for the user to
+    /// confirm ([`DirectoryRenames::Conflict`]).
+    FileLocation,
+    /// The path is, or is in, a directory that the other side renamed, but it is
+    /// unclear where it should go: the directory was split evenly, or something
+    /// is in the way. It stays where it was added. There is nothing to resolve
+    /// in the file itself, so all [stages](Conflict::stages) are `None`.
+    DirectoryRename,
+}
+
+/// What to do about a file one side added to a directory that the other side
+/// renamed (git's `merge.directoryRenames`). Only matters with
+/// [`TreeMergeOptions::renames`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum DirectoryRenames {
+    /// Leave it in the old directory (`false`).
+    Ignore,
+    /// Move it to the new directory, and report that as a
+    /// [conflict](ConflictKind::FileLocation) (`conflict`, git's default).
+    #[default]
+    Conflict,
+    /// Move it to the new directory (`true`).
+    Apply,
 }
 
 /// A path that needs attention, as [`merge_trees_with`] reports it and the
@@ -83,7 +122,9 @@ pub struct Conflict {
     pub path: Vec<u8>,
     /// What kind of conflict it is.
     pub kind: ConflictKind,
-    /// The ancestor's, our and their version: the index stages 1, 2 and 3.
+    /// The ancestor's, our and their version: the index stages 1, 2 and 3. All
+    /// `None` if the path has no conflict in the index, although the merge is
+    /// not clean because of it ([`ConflictKind::DirectoryRename`]).
     pub stages: [Option<(FileMode, ObjectId)>; 3],
 }
 
@@ -113,6 +154,8 @@ pub struct TreeMergeOptions<'a> {
     pub style: ConflictStyle,
     /// How renames are detected; `None` turns that off.
     pub renames: Option<&'a RenameOptions>,
+    /// Whether files follow a directory the other side renamed.
+    pub directory_renames: DirectoryRenames,
     /// The attributes of the files: `merge` (`union`, `binary` or unset; other
     /// drivers are not run) and `conflict-marker-size` are honoured, and Git
     /// LFS pointers are treated as the binary files they stand for.
@@ -128,6 +171,7 @@ impl core::fmt::Debug for TreeMergeOptions<'_> {
             .field("labels", &self.labels.map(String::from_utf8_lossy))
             .field("style", &self.style)
             .field("renames", &self.renames)
+            .field("directory_renames", &self.directory_renames)
             .field("submodules", &self.submodules.is_some())
             .finish_non_exhaustive()
     }
@@ -143,6 +187,7 @@ impl Default for TreeMergeOptions<'_> {
             labels: [b"base", b"ours", b"theirs"],
             style: ConflictStyle::default(),
             renames: None,
+            directory_renames: DirectoryRenames::default(),
             attributes: None,
             submodules: None,
         }
@@ -171,6 +216,12 @@ impl<'a> TreeMergeOptions<'a> {
     /// Sets [`renames`](Self::renames).
     pub fn with_renames(mut self, renames: Option<&'a RenameOptions>) -> Self {
         self.renames = renames;
+        self
+    }
+
+    /// Sets [`directory_renames`](Self::directory_renames).
+    pub fn with_directory_renames(mut self, directory_renames: DirectoryRenames) -> Self {
+        self.directory_renames = directory_renames;
         self
     }
 
@@ -204,6 +255,9 @@ pub struct TreeMerge {
     /// What `git merge` prints about the merge, without the line ends: files
     /// merged, and conflicts. Paths are raw bytes.
     pub messages: Vec<Vec<u8>>,
+    /// Set when not all files were compared to find renames, because of
+    /// [`RenameOptions::limit`]: the limit that would have allowed it.
+    pub rename_limit_needed: Option<usize>,
 }
 
 /// Three-way merges `ours` and `theirs` against their `base` tree (`None` for
@@ -263,6 +317,15 @@ fn merge_at_depth<D: ObjectDatabase>(
         depth,
         slots: BTreeMap::new(),
         messages: BTreeMap::new(),
+        unclear: BTreeSet::new(),
+        taken_whole: BTreeSet::new(),
+        limit_needed: None,
+        moved: BTreeMap::new(),
+        unremarkable: BTreeSet::new(),
+        searched: [0, 1].map(|n| {
+            let gone = directories::vacated(&base, &sides[n]);
+            !directories::sources(&base, &sides[n], &sides[1 - n], &gone).is_empty()
+        }),
     };
     for (path, v) in &base {
         merger.slot(path).stages[0] = Some(*v);
@@ -405,6 +468,19 @@ struct Merger<'a, D: ObjectDatabase> {
     slots: BTreeMap<Vec<u8>, Slot>,
     /// What to print, by the path it is about.
     messages: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+    /// Paths with a [`ConflictKind::DirectoryRename`].
+    unclear: BTreeSet<Vec<u8>>,
+    /// Whether our and their side miss files that may have been renamed.
+    searched: [bool; 2],
+    /// See [`directories::taken_whole`].
+    taken_whole: BTreeSet<Vec<u8>>,
+    /// See [`TreeMerge::rename_limit_needed`].
+    limit_needed: Option<usize>,
+    /// Files that followed a directory: new path → original path by stage.
+    moved: BTreeMap<Vec<u8>, [Option<Vec<u8>>; 3]>,
+    /// Files the other side left alone, of which one side renamed, or has replaced
+    /// the directory they are in.
+    unremarkable: BTreeSet<Vec<u8>>,
 }
 
 /// The outcome of merging the content of two entries of the same type.
@@ -442,9 +518,62 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         let Some(options) = self.options.renames else {
             return Ok(());
         };
+        // Those of the ancestors do not matter enough to follow directories.
+        let follow = self.depth == 0 && self.options.directory_renames != DirectoryRenames::Ignore;
         let mut renamed = [BTreeMap::new(), BTreeMap::new()];
-        for (side, renamed) in sides.iter().zip(&mut renamed) {
-            *renamed = self.detect(base, side, options)?;
+        let mut directories = [Renamed::default(), Renamed::default()];
+        let gone = [0, 1].map(|n| directories::vacated(base, &sides[n]));
+        let questions = gone
+            .each_ref()
+            .map(|gone| Questions::new(base, sides, gone));
+        for n in 0..2 {
+            renamed[n] = self.detect(base, sides, n, &questions[n], options)?;
+        }
+        let orders = [0, 1].map(|n| SearchOrder::new(base, sides, n));
+        let two_rounds = self.limit_needed.is_none()
+            && directories::two_rounds(base, sides, &orders, self.searched);
+        if two_rounds {
+            for n in 0..2 {
+                let matters = directories::sources(base, &sides[n], &sides[1 - n], &gone[n]);
+                renamed[n].retain(|old, _| matters.contains(&old[..]));
+                // The second time around, directories only one side changed are
+                // of no interest, unless a renamed file went there.
+                let targets = directories::all(renamed[n].values());
+                let paths = base.keys().filter(|p| {
+                    let below = [p, &b"/"[..]].concat();
+                    orders[n].own_directory(&below).is_some() && !targets.contains(&p[..])
+                });
+                self.unremarkable.extend(paths.cloned());
+            }
+        }
+        self.taken_whole = directories::taken_whole(
+            base,
+            sides,
+            &orders,
+            &renamed,
+            self.searched.map(|searched| two_rounds || !searched),
+        );
+        for n in 0..2 {
+            if follow {
+                let files = renamed[n].iter().map(|(old, new)| (&old[..], &new[..]));
+                directories[n] = Renamed::conclude(files, &questions[n]);
+            }
+        }
+        for dir in directories.iter().flat_map(|d| &d.split) {
+            self.unclear(
+                dir,
+                &[
+                    b"CONFLICT (directory rename split): Unclear where to rename ",
+                    dir,
+                    b" to; it was renamed to multiple other directories, with no destination \
+                      getting a majority of the files.",
+                ],
+            );
+        }
+        let [ours, theirs] = &mut directories;
+        ours.drop_shared(theirs);
+        for n in 0..2 {
+            self.follow_directories(base, sides, &directories, n + 1, &mut renamed);
         }
         let sources: BTreeSet<Vec<u8>> = renamed.iter().flat_map(|r| r.keys()).cloned().collect();
         for old in &sources {
@@ -467,35 +596,238 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         Ok(())
     }
 
-    /// The renames between the ancestor and one side, old path → new path.
+    /// The renames between the ancestor and side `n` of `sides`, old path → new
+    /// path, as far as they matter for the merge.
+    ///
+    /// Files that are merely identical are always paired. Everything else is only
+    /// compared if it matters, as in git: see [`Relevant`]. (This is not just
+    /// faster: a file could otherwise take the place of one that matters.)
     fn detect(
-        &self,
+        &mut self,
         base: &FlatTree,
-        side: &FlatTree,
+        sides: &[FlatTree; 2],
+        n: usize,
+        questions: &Questions<'_>,
         options: &RenameOptions,
     ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         // Empty files are all alike; one is not evidence of anything.
         let empty = crate::hash::hash_object(self.odb.algo(), ObjectType::Blob, b"");
+        let order = SearchOrder::new(base, sides, n);
         let only_in = |x: &'_ FlatTree, y: &FlatTree| -> Vec<(Vec<u8>, Version)> {
-            x.iter()
+            let mut list: Vec<(Vec<u8>, Version)> = x
+                .iter()
                 .filter(|(p, v)| !y.contains_key(*p) && v.1 != empty)
                 .map(|(p, v)| (p.clone(), *v))
-                .collect()
+                .collect();
+            order.sort(&mut list);
+            list
         };
-        let (gone, added) = (only_in(base, side), only_in(side, base));
+        let (deleted, added) = (only_in(base, &sides[n]), only_in(&sides[n], base));
+        let gone = directories::vacated(base, &sides[n]);
+        let relevant = Relevant {
+            other: &sides[1 - n],
+            deleted: &deleted,
+            added: &added,
+            matters: directories::sources(base, &sides[n], &sides[1 - n], &gone),
+            questions,
+            gone,
+        };
+        if !deleted
+            .iter()
+            .any(|(p, _)| relevant.matters.contains(&p[..]))
+        {
+            return Ok(BTreeMap::new());
+        }
         fn candidates(list: &[(Vec<u8>, Version)]) -> Vec<Candidate<'_>> {
             list.iter()
                 .map(|(p, (mode, id))| Candidate::new(p, *mode, *id))
                 .collect()
         }
-        let found = rename::detect(&candidates(&gone), &candidates(&added), options, |_, c| {
-            read_blob(self.odb, &c.id)
-        })?;
+        let found = rename::detect_for_merge(
+            &candidates(&deleted),
+            &candidates(&added),
+            options,
+            relevant,
+            |_, c| read_blob(self.odb, &c.id),
+        )?;
+        self.limit_needed = self.limit_needed.max(found.limit_needed);
         Ok(found
             .pairs
             .iter()
-            .map(|p| (gone[p.deleted].0.clone(), added[p.added].0.clone()))
+            .map(|p| (deleted[p.deleted].0.clone(), added[p.added].0.clone()))
             .collect())
+    }
+
+    /// Moves the files `side` added to a directory the other side renamed along
+    /// to the new directory. `renamed`, the renames of both sides, is brought up
+    /// to date.
+    fn follow_directories(
+        &mut self,
+        base: &FlatTree,
+        sides: &[FlatTree; 2],
+        directories: &[Renamed; 2],
+        side: usize,
+        renamed: &mut [BTreeMap<Vec<u8>, Vec<u8>>; 2],
+    ) {
+        let (tree, other) = (&sides[side - 1], &sides[2 - side]);
+        let (own, others) = (&directories[side - 1], &directories[2 - side]);
+        // Paths that would have to be in two places at once: something of the
+        // other side would move here, while this moves on.
+        let crossed: BTreeSet<Vec<u8>> = other
+            .keys()
+            .filter(|p| !base.contains_key(*p))
+            .filter_map(|p| own.destination(p))
+            .collect();
+        // New path → the paths that would end up there.
+        let mut targets: BTreeMap<Vec<u8>, Vec<&[u8]>> = BTreeMap::new();
+        let mut moves = Vec::new();
+        for path in tree.keys().filter(|p| !base.contains_key(*p)) {
+            let Some((old, new)) = others.around(path) else {
+                continue;
+            };
+            if crossed.contains(path) {
+                continue;
+            }
+            if own.contains(new) {
+                self.say(
+                    old,
+                    &[
+                        b"WARNING: Avoiding applying ",
+                        old,
+                        b" -> ",
+                        new,
+                        b" rename to ",
+                        path,
+                        b", because ",
+                        new,
+                        b" itself was renamed.",
+                    ],
+                );
+                continue;
+            }
+            let to = directories::moved(path, old, new);
+            targets.entry(to.clone()).or_default().push(path);
+            moves.push((path, to));
+        }
+
+        // Directories are in the way if this side has them, and also if git had
+        // no reason to look into them.
+        let mut there = directories::all(tree.keys());
+        let taken_whole = core::mem::take(&mut self.taken_whole);
+        there.extend(taken_whole.iter().map(|dir| &dir[..]));
+        // The files among them that were renamed: new path → old path.
+        let origins: BTreeMap<Vec<u8>, Vec<u8>> = renamed[side - 1]
+            .iter()
+            .map(|(old, new)| (new.clone(), old.clone()))
+            .collect();
+        for (path, to) in moves {
+            let Some(from) = targets.get(&to) else {
+                continue; // reported before
+            };
+            // Moved out of the directory, a file may now be moved back.
+            let back = from.len() == 1 && renamed[side - 1].get(&to) == Some(path);
+            if directories::parents(&to).any(|dir| taken_whole.contains(dir)) {
+                // Not looked into either. If this side deleted what was there,
+                // and the other left it alone, the place is free.
+                let slot = self.slot(&to);
+                if slot.stages[side].is_none() && slot.stages[0] == slot.stages[3 - side] {
+                    slot.stages = [None; 3];
+                }
+            }
+            let stages = self.slot(&to).stages;
+            if stages[side].is_some() || stages[0].is_some() && !back || there.contains(&to[..]) {
+                self.unclear(
+                    &to,
+                    &[
+                        b"CONFLICT (implicit dir rename): Existing file/dir at ",
+                        &to,
+                        b" in the way of implicit directory rename(s) putting the following \
+                          path(s) there: ",
+                        &from.join(&b", "[..]),
+                        b".",
+                    ],
+                );
+                targets.remove(&to);
+            } else if from.len() > 1 {
+                self.unclear(
+                    &to,
+                    &[
+                        b"CONFLICT (implicit dir rename): Cannot map more than one path to ",
+                        &to,
+                        b"; implicit directory renames tried to put these paths there: ",
+                        &from.join(&b", "[..]),
+                    ],
+                );
+                targets.remove(&to);
+            } else {
+                let origin = origins.get(path).map(Vec::as_slice);
+                self.follow_directory(path, &to, side, origin);
+                if let Some(old) = origin {
+                    renamed[side - 1].insert(old.to_vec(), to.clone());
+                }
+                // Back where it was, it was not renamed at all. (Where both
+                // sides renamed the file, git sees that only for ours.)
+                let twice = renamed[2 - side].contains_key(&to);
+                if back && (side == 1 || !twice) {
+                    renamed[side - 1].remove(&to);
+                    let slot = self.slot(&to);
+                    if twice {
+                        slot.conflict = None;
+                    } else if slot.stages[3 - side].is_none() && slot.conflict.is_none() {
+                        // Deleted by the other side. Even if the content is the
+                        // ancestor's, this side did something with the file.
+                        slot.conflict = Some(ConflictKind::ModifyDelete);
+                    }
+                }
+            }
+        }
+        self.taken_whole = taken_whole;
+    }
+
+    /// Records that a renamed directory leaves a question open about `path`.
+    fn unclear(&mut self, path: &[u8], parts: &[&[u8]]) {
+        self.say(path, parts);
+        self.unclear.insert(path.to_vec());
+    }
+
+    /// `side` added `path` (perhaps by renaming a file, `origin`), but the other side renamed the directory: `to` is the right place now.
+    fn follow_directory(&mut self, path: &[u8], to: &[u8], side: usize, origin: Option<&[u8]>) {
+        let version = self.slot(path).stages[side].take();
+        self.slot(to).stages[side] = version;
+        self.moved.entry(to.to_vec()).or_default()[side] = Some(path.to_vec());
+        let what = match origin {
+            Some(old) => [old, b" renamed to ", path].concat(),
+            None => [path, b" added"].concat(),
+        };
+        let sides = [self.side(side), self.side(3 - side)];
+        // The comma is git's.
+        let comma: &[u8] = if origin.is_some() { b"," } else { b"" };
+        let conflict = self.options.directory_renames == DirectoryRenames::Conflict;
+        let (before, after): (&[u8], &[u8]) = match conflict {
+            true => (
+                b"CONFLICT (file location): ",
+                b", suggesting it should perhaps be moved to ",
+            ),
+            false => (b"Path updated: ", b"; moving it to "),
+        };
+        self.say(
+            to,
+            &[
+                before,
+                &what,
+                b" in ",
+                sides[0],
+                comma,
+                b" inside a directory that was renamed in ",
+                sides[1],
+                after,
+                to,
+                b".",
+            ],
+        );
+        if conflict {
+            self.slot(to).conflict = Some(ConflictKind::FileLocation);
+        }
     }
 
     /// `side` renamed `old` to `new`; the other side did not rename it.
@@ -505,9 +837,10 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         let (Some(ancestor), theirs) = (source[0], source[other]) else {
             return Ok(());
         };
-        if theirs == Some(ancestor) {
+        if theirs == Some(ancestor) && self.slot(new).conflict.is_none() {
             // The other side did not touch it: a deletion here and an addition
             // there describe the same thing.
+            self.unremarkable.insert(old.to_vec());
             return Ok(());
         }
         // Something else in place of the old file is not a new version of it.
@@ -623,35 +956,51 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             directories.extend(slashes.map(|(at, _)| &path[..at]));
         }
         for (path, slot) in &slots {
-            if !directories.contains(&path[..]) || !slot.survives() {
+            if !directories.contains(&path[..]) {
                 settled.extend(self.settle(path, slot, &taken)?);
+                continue;
+            }
+            if !slot.survives() {
+                // One side replaced the file by a directory, the other left it
+                // alone: nobody wants it any more. git still says that it is
+                // moved aside, provided it looked for renames without finding
+                // out where the file went.
+                if slot.conflict.is_none()
+                    && !self.unremarkable.contains(path)
+                    && let Some(kept) = (1..3).find(|&n| slot.stages[n].is_some())
+                    && self.searched[2 - kept]
+                {
+                    let to = unique_path(path, self.side(kept), |p| taken.contains(p));
+                    self.say_in_the_way(path, kept, &to);
+                }
+                // The ancestor's version alone cannot be recorded for what is a
+                // directory now, and it would be of no use.
                 continue;
             }
             // A file, where the other side has a directory of the same name
             // with something in it: the file makes way.
             let below = [&path[..], b"/"].concat();
-            let side = match ours.range(below.clone()..).next() {
+            let named = match ours.range(below.clone()..).next() {
                 Some((p, _)) if p.starts_with(&below) => 2,
                 _ => 1,
             };
-            let from = self.side(side);
-            let to = unique_path(path, from, |p| {
+            // If the directory only got here by a rename, git names the file after
+            // our side, whoever it is from.
+            let side = match slot.stages {
+                [_, Some(_), None] => 1,
+                [_, None, Some(_)] => 2,
+                _ => named,
+            };
+            let to = unique_path(path, self.side(named), |p| {
                 taken.contains(p) || settled.contains_key(p) || directories.contains(p)
             });
-            self.say(
-                &to,
-                &[
-                    b"CONFLICT (file/directory): directory in the way of ",
-                    path,
-                    b" from ",
-                    from,
-                    b"; moving it to ",
-                    &to,
-                    b" instead.",
-                ],
-            );
+            self.say_in_the_way(path, named, &to);
             for (path, mut s) in self.settle(&to, slot, &taken)? {
-                if s.conflict.is_none() {
+                // Merged cleanly, only its place is in doubt.
+                let located = s.conflict == Some(ConflictKind::FileLocation)
+                    && s.stages[1].is_some()
+                    && s.stages[2].is_some();
+                if s.conflict.is_none() || located {
                     s.conflict = Some(ConflictKind::FileDirectory);
                     s.stages = [None; 3];
                     s.stages[side] = s.result;
@@ -701,11 +1050,40 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                 });
             }
         }
+        for path in core::mem::take(&mut self.unclear) {
+            // Any other conflict there is reason enough to stop.
+            if !conflicts.iter().any(|c| c.path == path) {
+                conflicts.push(Conflict {
+                    path,
+                    kind: ConflictKind::DirectoryRename,
+                    stages: [None; 3],
+                });
+            }
+        }
+        conflicts.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(TreeMerge {
             tree: write_tree_from_entries(self.odb, entries)?,
             conflicts,
             messages: self.messages.into_values().flatten().collect(),
+            rename_limit_needed: self.limit_needed,
         })
+    }
+
+    /// Reports that the file `path` of `side` goes to `to`, because there is a
+    /// directory at `path`.
+    fn say_in_the_way(&mut self, path: &[u8], side: usize, to: &[u8]) {
+        self.say(
+            to,
+            &[
+                b"CONFLICT (file/directory): directory in the way of ",
+                path,
+                b" from ",
+                self.side(side),
+                b"; moving it to ",
+                to,
+                b" instead.",
+            ],
+        );
     }
 
     /// Settles one path by its three versions. Usually yields that path; if
@@ -738,7 +1116,16 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         }
         match (ours, theirs) {
             (Some(a), Some(b)) if same_type(a.0, b.0) => {
-                let merged = self.content(path, slot.stages, slot.names.as_ref(), 0)?;
+                let mut names = slot.names.clone();
+                if let Some(originals) = self.moved.get(path) {
+                    let names = names.get_or_insert_with(|| [(); 3].map(|()| path.to_vec()));
+                    for (name, original) in names.iter_mut().zip(originals) {
+                        if let Some(original) = original {
+                            name.clone_from(original);
+                        }
+                    }
+                }
+                let merged = self.content(path, slot.stages, names.as_ref(), 0)?;
                 let kind = match base {
                     _ if a.0 == FileMode::Gitlink => ConflictKind::Submodule,
                     Some(_) => ConflictKind::Content,
@@ -800,7 +1187,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             (one, other) => {
                 let survivor = one.or(other);
                 // Of a rename, only a change to the content is worth a word.
-                let modify_delete = base.is_some() && survivor != base;
+                let modify_delete = base.is_some()
+                    && (survivor != base || slot.conflict == Some(ConflictKind::ModifyDelete));
                 let result = if self.depth > 0 && base.is_some() {
                     base
                 } else {
@@ -949,6 +1337,51 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         }
         self.say(path, &[b"Auto-merging ", path]);
         done(id, clean)
+    }
+}
+
+/// What to look for when detecting the renames of one side of a merge.
+struct Relevant<'a> {
+    /// The other side.
+    other: &'a FlatTree,
+    /// The candidates.
+    deleted: &'a [(Vec<u8>, Version)],
+    added: &'a [(Vec<u8>, Version)],
+    /// The files that matter ([`directories::sources`]).
+    matters: BTreeSet<&'a [u8]>,
+    /// The directories that may have been renamed.
+    questions: &'a Questions<'a>,
+    /// All directories that are gone.
+    gone: BTreeSet<&'a [u8]>,
+}
+
+impl Relevant<'_> {
+    /// The paths of `pairs`.
+    fn files<'p>(&'p self, pairs: &'p [RenamePair]) -> impl Iterator<Item = (&'p [u8], &'p [u8])> {
+        let files = pairs.iter();
+        files.map(|p| (&self.deleted[p.deleted].0[..], &self.added[p.added].0[..]))
+    }
+}
+
+impl Focus for Relevant<'_> {
+    /// Drops the files the other side has unchanged, unless they are from a
+    /// directory in question.
+    fn after_exact(&self, pairs: &[RenamePair], left: &mut Vec<usize>) -> rename::Directories {
+        left.retain(|&d| self.matters.contains(&self.deleted[d].0[..]));
+        self.questions
+            .about_all(&self.gone)
+            .guess(self.files(pairs))
+    }
+
+    /// Drops unchanged files from directories about which there is no question any
+    /// more.
+    fn after_names(&self, pairs: &[RenamePair], left: &mut Vec<usize>) {
+        let unpaired: Vec<&[u8]> = left.iter().map(|&d| &self.deleted[d].0[..]).collect();
+        let undecided = self.questions.undecided(&unpaired, self.files(pairs));
+        left.retain(|&d| {
+            let (path, version) = &self.deleted[d];
+            self.other.get(path) != Some(version) || undecided.contains(&path[..])
+        });
     }
 }
 

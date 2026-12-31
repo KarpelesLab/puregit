@@ -34,14 +34,16 @@ use crate::object::{ObjectType, Signature};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
 use crate::refs::{Expected, Reference};
+use crate::rename::RenameOptions;
 use crate::repository::Repository;
 use crate::walk;
 
+mod directories;
 mod tree;
 
 pub use tree::{
-    Conflict, ConflictKind, SubmoduleDecider, SubmoduleMerge, TreeMerge, TreeMergeOptions,
-    TreeMergeResult, default_merge_renames, merge_trees, merge_trees_with,
+    Conflict, ConflictKind, DirectoryRenames, SubmoduleDecider, SubmoduleMerge, TreeMerge,
+    TreeMergeOptions, TreeMergeResult, default_merge_renames, merge_trees, merge_trees_with,
 };
 
 /// The outcome of [`Repository::merge`].
@@ -176,11 +178,16 @@ pub enum MergeStatus {
 pub struct MergeReport {
     /// How far it got.
     pub status: MergeStatus,
-    /// The conflicts, ordered by path.
+    /// The conflicts, ordered by path. Those without
+    /// [stages](Conflict::stages) do not show in the index: there is nothing to
+    /// resolve, but the merge stopped for the user to have a look.
     pub conflicts: Vec<Conflict>,
     /// What `git merge` prints about the individual files, one line each
     /// without the line end.
     pub messages: Vec<Vec<u8>>,
+    /// Set when not all files were compared to find renames, because there were
+    /// too many: the `merge.renameLimit` that would have allowed it.
+    pub rename_limit_needed: Option<usize>,
 }
 
 /// A merge in progress: see [`Repository::merge_state`].
@@ -317,6 +324,7 @@ impl Repository {
             status,
             conflicts: Vec::new(),
             messages: Vec::new(),
+            rename_limit_needed: None,
         };
         let action =
             |what: &str| alloc::format!("merge {}: {what}", String::from_utf8_lossy(options.name));
@@ -382,6 +390,7 @@ impl Repository {
             status: MergeStatus::Conflicted,
             conflicts: merged.conflicts,
             messages: merged.messages,
+            rename_limit_needed: merged.rename_limit_needed,
         };
         if !clean && !run.leave_in_progress {
             return Ok(result);
@@ -410,8 +419,10 @@ impl Repository {
             return Ok(result);
         }
 
+        let mut unmerged = result.conflicts.clone();
+        unmerged.retain(|c| c.stages.iter().any(Option::is_some));
         if let Some(plan) = &mut plan {
-            plan.add_conflicts(self, &result.conflicts)?;
+            plan.add_conflicts(self, &unmerged)?;
         }
         // The state comes first: should writing the files fail half way, it is
         // at least clear what was going on.
@@ -421,7 +432,7 @@ impl Repository {
         }
         if !clean {
             message.extend_from_slice(b"\n# Conflicts:\n");
-            for c in &result.conflicts {
+            for c in &unmerged {
                 message.extend_from_slice(b"#\t");
                 message.extend_from_slice(&c.path);
                 message.push(b'\n');
@@ -467,19 +478,16 @@ impl Repository {
                 }
             },
         };
-        let setting = |name| {
-            let merge = config.get("merge", None, name);
-            merge.or_else(|| config.get("diff", None, name))
+        let renames = rename_settings(&config)?;
+        let directory_renames = match config.get("merge", None, "directoryrenames") {
+            Some(v) => match boolean(v) {
+                Some(true) => DirectoryRenames::Apply,
+                Some(false) => DirectoryRenames::Ignore,
+                // `conflict`, and like git, anything else.
+                None => DirectoryRenames::Conflict,
+            },
+            None => DirectoryRenames::Conflict,
         };
-        let mut renames = default_merge_renames();
-        if let Some(limit) = setting("renamelimit").and_then(|v| v.parse().ok()) {
-            renames = renames.with_limit(limit);
-        }
-        let wanted = setting("renames").is_none_or(|v| {
-            !["false", "no", "off", "0", ""]
-                .iter()
-                .any(|f| v.eq_ignore_ascii_case(f))
-        });
 
         // The attributes of the files that differ; as git does, those of the
         // work tree, before the merge changes any.
@@ -505,7 +513,8 @@ impl Repository {
         let options = TreeMergeOptions::new()
             .with_labels(ancestor, b"HEAD", options.name)
             .with_style(style)
-            .with_renames(wanted.then_some(&renames))
+            .with_renames(renames.as_ref())
+            .with_directory_renames(directory_renames)
             .with_attributes(Some(&attributes))
             .with_submodules(&submodules);
         let base = tree::ancestor_tree(self.objects(), bases, &options)?;
@@ -652,6 +661,64 @@ impl Repository {
         self.write_reflog(&name, old.unwrap_or(&zero), new, message);
         Ok(())
     }
+}
+
+/// How merges detect renames, by `merge.renames` and `merge.renameLimit`, or
+/// `diff.renames` and `diff.renameLimit` where those are not set. `None` is not
+/// at all.
+fn rename_settings(config: &crate::config::Config) -> Result<Option<RenameOptions>> {
+    let mut wanted = true;
+    let mut limit = 0;
+    // git complains about a bad value even if the other setting overrides it.
+    for section in ["diff", "merge"] {
+        if let Some(v) = config.get(section, None, "renames") {
+            // Merges have no use for copies: `copies` just means yes.
+            let copies = ["copies", "copy"].iter().any(|c| v.eq_ignore_ascii_case(c));
+            wanted = match boolean(v) {
+                _ if copies => true,
+                Some(wanted) => wanted,
+                None => {
+                    return Err(Error::Config(alloc::format!(
+                        "bad boolean config value '{v}' for '{section}.renames'"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = config.get(section, None, "renamelimit") {
+            limit = integer(v).ok_or_else(|| {
+                Error::Config(alloc::format!(
+                    "bad numeric config value '{v}' for '{section}.renamelimit'"
+                ))
+            })?;
+        }
+    }
+    let mut renames = default_merge_renames();
+    if let Some(limit) = usize::try_from(limit).ok().filter(|&limit| limit > 0) {
+        renames = renames.with_limit(limit);
+    }
+    Ok(wanted.then_some(renames))
+}
+
+/// A boolean setting; numbers count as well.
+fn boolean(v: &str) -> Option<bool> {
+    let is = |words: &[&str]| words.iter().any(|w| v.eq_ignore_ascii_case(w));
+    match v {
+        _ if is(&["true", "yes", "on"]) => Some(true),
+        _ if is(&["false", "no", "off", ""]) => Some(false),
+        _ => integer(v).map(|n| n != 0),
+    }
+}
+
+/// A numeric setting, which may end in `k`, `m` or `g`.
+fn integer(v: &str) -> Option<i64> {
+    let v = v.trim_start();
+    let (digits, unit) = match v.as_bytes().last()?.to_ascii_lowercase() {
+        b'k' => (&v[..v.len() - 1], 1 << 10),
+        b'm' => (&v[..v.len() - 1], 1 << 20),
+        b'g' => (&v[..v.len() - 1], 1 << 30),
+        _ => (v, 1),
+    };
+    digits.parse::<i64>().ok()?.checked_mul(unit)
 }
 
 /// The parts of a merge that are not a matter of settings.

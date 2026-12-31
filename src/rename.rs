@@ -262,9 +262,67 @@ pub fn detect<F>(
     deleted: &[Candidate<'_>],
     added: &[Candidate<'_>],
     options: &RenameOptions,
+    read: F,
+) -> Result<Renames>
+where
+    F: FnMut(Side, &Candidate<'_>) -> Result<Vec<u8>>,
+{
+    let orders = [by_path(deleted), by_path(added)];
+    detect_ordered(deleted, added, orders, options, Everything, read)
+}
+
+/// [`detect`] as merges need it. The candidates are considered in the order they
+/// are given in, which decides between equally good pairs, and `focus` narrows
+/// the search down to what matters.
+#[cfg(feature = "std")] // like merges
+pub(crate) fn detect_for_merge<S, F>(
+    deleted: &[Candidate<'_>],
+    added: &[Candidate<'_>],
+    options: &RenameOptions,
+    focus: S,
+    read: F,
+) -> Result<Renames>
+where
+    S: Focus,
+    F: FnMut(Side, &Candidate<'_>) -> Result<Vec<u8>>,
+{
+    let orders = [(0..deleted.len()).collect(), (0..added.len()).collect()];
+    detect_ordered(deleted, added, orders, options, focus, read)
+}
+
+/// Gets to see the pairs made so far between the passes of [`detect_for_merge`],
+/// and can drop deleted paths from `left`, the positions of those not paired yet,
+/// that are not worth reading files for.
+pub(crate) trait Focus {
+    /// After the first pass. Returns what the pairs say about where directories
+    /// went; the second pass makes use of it where a file name is not unique.
+    fn after_exact(&self, _pairs: &[RenamePair], _left: &mut Vec<usize>) -> Directories {
+        Directories::new()
+    }
+    /// After the second pass.
+    fn after_names(&self, _pairs: &[RenamePair], _left: &mut Vec<usize>) {}
+}
+
+/// Every path matters.
+struct Everything;
+
+impl Focus for Everything {}
+
+/// Old directories and what they seem to have been renamed to.
+pub(crate) type Directories = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Both of the above. `orders` lists the positions in either list in the order
+/// to consider them in.
+fn detect_ordered<S, F>(
+    deleted: &[Candidate<'_>],
+    added: &[Candidate<'_>],
+    [old, new]: [Vec<usize>; 2],
+    options: &RenameOptions,
+    focus: S,
     mut read: F,
 ) -> Result<Renames>
 where
+    S: Focus,
     F: FnMut(Side, &Candidate<'_>) -> Result<Vec<u8>>,
 {
     let mut result = Renames::default();
@@ -274,13 +332,16 @@ where
     let mut state = Matcher {
         deleted,
         added,
-        old: by_path(deleted),
-        new: by_path(added),
+        old,
+        new,
         used: (0..deleted.len()).filter(|&d| deleted[d].kept).collect(),
         copies: options.copies,
         pairs: Vec::new(),
     };
     state.exact();
+    // What `focus` drops still makes a file name ambiguous.
+    let unpaired = state.old.clone();
+    let directories = focus.after_exact(&state.pairs, &mut state.old);
 
     // Nothing can reach a threshold of 100% but the exact renames.
     if options.min_similarity < Similarity::MAX && !state.old.is_empty() && !state.new.is_empty() {
@@ -293,8 +354,15 @@ where
         contents.new.resize_with(added.len(), || None);
 
         if !options.copies {
-            state.same_file_name(options.min_similarity, &mut contents)?;
+            state.same_file_name(
+                options.min_similarity,
+                &unpaired,
+                &directories,
+                &mut contents,
+            )?;
         }
+
+        focus.after_names(&state.pairs, &mut state.old);
 
         let (n_old, n_new) = (state.old.len(), state.new.len());
         if options.limit != 0
@@ -338,10 +406,11 @@ fn by_path(list: &[Candidate<'_>]) -> Vec<usize> {
 struct Matcher<'a> {
     deleted: &'a [Candidate<'a>],
     added: &'a [Candidate<'a>],
-    /// Deleted paths that can still be paired (positions, in path order):
+    /// Deleted paths that can still be paired (positions, in the order to
+    /// consider them in):
     /// those that are not yet, or with `copies` all of them.
     old: Vec<usize>,
-    /// Added paths not paired yet (positions, in path order).
+    /// Added paths not paired yet (positions, in the order to consider them in).
     new: Vec<usize>,
     /// Old paths that are in a pair already, or still there.
     used: BTreeSet<usize>,
@@ -424,7 +493,15 @@ impl Matcher<'_> {
     }
 
     /// Pass 2: file names that occur once on either side.
-    fn same_file_name<F>(&mut self, min: Similarity, contents: &mut Contents<'_, F>) -> Result<()>
+    /// Unique among all `unpaired` deleted paths, that is, considered or not.
+    /// Where a name is repeated, `directories` may tell which one to compare with.
+    fn same_file_name<F>(
+        &mut self,
+        min: Similarity,
+        unpaired: &[usize],
+        directories: &Directories,
+        contents: &mut Contents<'_, F>,
+    ) -> Result<()>
     where
         F: FnMut(Side, &Candidate<'_>) -> Result<Vec<u8>>,
     {
@@ -442,16 +519,24 @@ impl Matcher<'_> {
             }
             names
         }
-        let old_names = unique(self.deleted, &self.old);
+        let old_names = unique(self.deleted, unpaired);
         let new_names = unique(self.added, &self.new);
         let wanted = Similarity((min.0 + Similarity::MAX.0) / 2);
         let mut pairs = Vec::new();
-        for (name, d) in old_names {
-            let (Some(d), Some(&Some(a))) = (d, new_names.get(name)) else {
+        let mut taken = BTreeSet::new();
+        for &d in &self.old {
+            let name = self.deleted[d].file_name();
+            let a = match (old_names.get(name), new_names.get(name)) {
+                (Some(Some(_)), Some(&Some(a))) => Some(a),
+                (_, Some(_)) => self.in_new_directory(d, directories),
+                _ => None,
+            };
+            let Some(a) = a.filter(|a| !taken.contains(a)) else {
                 continue;
             };
             let similarity = contents.compare(self.deleted, d, self.added, a, min)?;
             if similarity >= wanted {
+                taken.insert(a);
                 pairs.push(RenamePair {
                     deleted: d,
                     added: a,
@@ -462,6 +547,22 @@ impl Matcher<'_> {
         }
         self.accept(pairs);
         Ok(())
+    }
+
+    /// The unpaired added path where the deleted path `d` would be if it had moved
+    /// along with its directory.
+    fn in_new_directory(&self, d: usize, directories: &Directories) -> Option<usize> {
+        let path = self.deleted[d].path;
+        let name = self.deleted[d].file_name();
+        let dir = path[..path.len() - name.len()].strip_suffix(b"/")?;
+        // (Not for directories that dissolved into the root, says git.)
+        let mut wanted = directories.get(dir).filter(|d| !d.is_empty())?.clone();
+        wanted.push(b'/');
+        wanted.extend_from_slice(name);
+        self.new
+            .iter()
+            .copied()
+            .find(|&a| self.added[a].path == wanted)
     }
 
     /// Pass 3: everything against everything.
