@@ -309,7 +309,59 @@ impl Repository {
     /// Writes the staging index back to `.git/index`.
     pub fn write_index(&self, index: &Index) -> Result<()> {
         let fs = StdFs::new(&self.git_dir);
-        fs.write("index", &index.serialize())
+        let checked = self.smudge_racy_entries(index)?;
+        fs.write("index", &checked.as_ref().unwrap_or(index).serialize())
+    }
+
+    /// Clears the cached size of every entry whose file was edited within the
+    /// same clock tick as the index about to be replaced (git's "racily clean"
+    /// entries). Returns the corrected index, or `None` if nothing changed.
+    ///
+    /// Git trusts an entry's stat data to tell that a file is unmodified, except
+    /// when the file is not older than the index itself: it may then have been
+    /// edited after it was staged without its times showing it. Writing the
+    /// index again makes it newer than that file, which would lift the doubt
+    /// and hide the edit for good, from git and from anything else that trusts
+    /// the stat data. A size of zero never matches, so the content is compared.
+    fn smudge_racy_entries(&self, index: &Index) -> Result<Option<Index>> {
+        use crate::checkout::WorkCompare;
+
+        let Some(work) = self.work_tree() else {
+            return Ok(None);
+        };
+        let Ok(old) = std::fs::metadata(self.git_dir.join("index")) else {
+            return Ok(None); // the first index: nothing was staged before it
+        };
+        let written = stat_fields(&old).1;
+        let racy = |e: &crate::index::IndexEntry| {
+            e.stage == 0
+                && e.size != 0
+                && e.mtime != (0, 0)
+                && e.mtime >= written
+                && crate::index::is_safe_index_path(&e.path)
+        };
+        if !work.is_dir() || !index.entries.iter().any(racy) {
+            return Ok(None);
+        }
+        let wd = crate::worktree_fs::WorkDir::open(work)?;
+        let compare = WorkCompare::new(self)?;
+        let mut out: Option<Index> = None;
+        for (at, e) in index.entries.iter().enumerate().filter(|(_, e)| racy(e)) {
+            // A missing or unreadable file does not match its stat data anyway.
+            let Ok(Some(file)) = wd.read(&e.path) else {
+                continue;
+            };
+            // Only stat data that still describes the file can mislead.
+            let size = file.metadata.len().min(u32::MAX as u64) as u32;
+            if size != e.size || stat_fields(&file.metadata).1 != e.mtime {
+                continue;
+            }
+            let mode = crate::object::tree::FileMode::from_mode_bits(e.mode)?;
+            if !compare.matches(&e.path, &file, mode, &e.id)? {
+                out.get_or_insert_with(|| index.clone()).entries[at].size = 0;
+            }
+        }
+        Ok(out)
     }
 
     /// Reads a tree object recursively into the index, replacing its contents
@@ -2185,5 +2237,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// An edit made in the same clock tick as the index must stay visible
+    /// after the index is written again.
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_the_index_does_not_hide_a_racy_edit() {
+        let dir = std::env::temp_dir().join(alloc::format!("puregit-racy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        for name in ["edited", "kept", "old"] {
+            std::fs::write(dir.join(name), b"one\n").unwrap();
+            repo.add_path(name).unwrap();
+        }
+        // Same size, and stat data that matches: what an edit within the
+        // tick looks like.
+        std::fs::write(dir.join("edited"), b"two\n").unwrap();
+        std::fs::write(dir.join("old"), b"two\n").unwrap();
+        let mut index = repo.index().unwrap();
+        for e in &mut index.entries {
+            let path = dir.join(core::str::from_utf8(&e.path).unwrap());
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            *e = build_index_entry(&meta, false, &e.path.clone(), e.id);
+        }
+        let set_time = |name: &str, time| {
+            let file = std::fs::File::options().write(true).open(dir.join(name));
+            file.unwrap().set_modified(time).unwrap();
+        };
+        let tick = std::fs::metadata(dir.join("edited")).unwrap();
+        let tick = tick.modified().unwrap();
+        // `old` is older than the index: its stat data is beyond doubt, so the
+        // file is not even read.
+        let past = tick - std::time::Duration::from_secs(10);
+        set_time("old", past);
+        let kept = std::fs::metadata(dir.join("kept")).unwrap().modified();
+        set_time(".git/index", tick.min(kept.unwrap()));
+        let old = std::fs::metadata(dir.join("old")).unwrap();
+        let entry = index.entries.iter_mut().find(|e| e.path == b"old").unwrap();
+        entry.mtime = stat_fields(&old).1;
+
+        repo.write_index(&index).unwrap();
+        let sizes: Vec<_> = (repo.index().unwrap().entries.iter())
+            .map(|e| (String::from_utf8(e.path.clone()).unwrap(), e.size))
+            .collect();
+        let expected = [("edited", 0), ("kept", 4), ("old", 4)];
+        assert_eq!(sizes, expected.map(|(n, s)| (n.to_string(), s)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
