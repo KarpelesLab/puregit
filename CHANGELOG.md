@@ -6,6 +6,73 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/KarpelesLab/puregit/compare/v0.0.3...v0.0.4) - 2026-12-31
+
+### Added
+
+- *(merge)* follow directories the other side renamed, as git
+- *(refs)* compare-and-swap updates and deletions under git's locks
+- *(walk)* check that new ref tips are fully connected
+- *(cli)* git's repository discovery, worktree commands and rev-parse paths
+- identities, local time zones, any file name and submodule status, as git
+- *(rename)* copy detection
+- *(diff)* git's choice of hunks in linear space; byte-exact output
+- *(cli)* merge, commit, checkout and reset around a merge in progress, as git
+- *(merge)* start_merge, merges in progress, renames and several merge bases
+- *(diff)* merge3_with, a line merge that matches git's
+- *(cli)* pathspecs in add, rm, ls-files and status; add and mv options; <rev>:./path
+- *(repository)* mv_all, moving directories and several paths at once
+- pathspec module, gitglossary(7) pathspecs with globs and magic
+- *(config)* one lookup through system, user and repository files
+- *(ignore)* case-insensitive matching for ignore and attribute patterns
+- *(checkout)* Repository::work_tree_changes, the work tree as staging would record it
+- *(diff)* combined diffs of several parents, as git shows for merges
+- *(cli)* print status as git does, renames and long format included
+- *(status)* status_with reports renames, type changes and conflicts
+- *(rename)* reusable rename detection matching git's pairs and percentages
+- *(worktree_fs)* race-free work-tree access via toctou
+
+### Fixed
+
+- *(index)* keep any edit in the second of the index visible
+- *(cli)* branch and tag changes never overwrite a concurrent update
+- *(server)* hide refs from fetches and check what a client asks for
+- *(client)* show the server's ERR line when a fetch is refused
+- *(server)* make receive-pack as safe as git's
+- *(client)* report a push without a status for its ref as failed
+- *(cli)* git 2.56 wording for mv onto a file used as a directory
+- *(repository)* linked worktrees, submodules and separate git directories
+- *(index)* keep an edit made in the same clock tick visible
+- *(cli)* log of a path, renames and git's output formats in diff, show and log
+- accept names with backslashes and colons on Unix, as git does
+- *(config)* identity, upstream and advice honour the user's global config
+- *(status)* compare an intent-to-add LFS file by its pointer
+- *(lfs)* leave pointers alone in the clean filter, expand only tracked ones
+- *(cli)* cwd-relative paths, diff of a commit against the work tree, combined diffs
+- *(status)* compare LFS files by their pointer
+- *(lfs)* compare work-tree files after the clean filter, smudge by attribute
+- checkout and merge never destroy local work
+- *(lfs)* match .gitattributes the way git does
+- *(ignore)* POSIX classes, malformed patterns and star runs as git matches them
+- *(repository)* race-free work-tree access via WorkDir
+- *(cli)* route work-tree file access through WorkDir
+- *(status)* compare index entries via the race-free WorkDir
+
+### Other
+
+- *(interop)* work around a hang of Git for Windows pushing over git://
+- README lists what works now and what does not
+- *(interop)* more patience with slow CI machines
+- *(interop)* merges with renamed directories against git
+- *(interop)* what Git for Windows does differently; report every failed case
+- require an oscall with account lookups
+- *(interop)* accept git 2.56 wording and git-lfs CRLF; run every test binary
+- *(lfs)* interop for pointers, ignoreCase and configuration layers
+- *(status)* share the LFS-aware comparison; interop tests for status
+- remove the completed ROADMAP, refresh stale module docs
+- *(worktree)* drop link_target_bytes, now unused
+- *(worktree)* race-free checkout via WorkDir
+
 ## [0.0.3](https://github.com/KarpelesLab/puregit/compare/v0.0.2...v0.0.3) - 2026-12-30
 
 ### Added
