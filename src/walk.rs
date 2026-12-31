@@ -9,6 +9,8 @@
 //!   set of roots (commits → parents and tree; trees → entries; tags → target).
 //! - [`objects_to_send`] — the closure of `wants` with everything reachable
 //!   from `haves` excluded: exactly the object set a fetch/push must transfer.
+//! - [`check_connected`] — whether everything new tips lead to is there, which a
+//!   push must show before a ref may point at them.
 //! - [`RevWalk`] — an iterator over commits in `git log` (newest-first date) order.
 //!
 //! Gitlink (submodule) tree entries are *not* followed — they name commits in
@@ -16,14 +18,14 @@
 //! than erroring, so a traversal bounded by `haves` (whose own history may be
 //! incomplete in a shallow clone) does not fail.
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
 use crate::object::tree::FileMode;
 use crate::object::{Commit, ObjectType, Tag, Tree};
 use crate::odb::ObjectDatabase;
-use crate::oid::ObjectId;
+use crate::oid::{HashAlgo, ObjectId};
 
 /// Returns every object id reachable from `roots` (inclusive).
 pub fn reachable_objects<D: ObjectDatabase>(
@@ -259,6 +261,220 @@ fn push_if_new(
     if !seen.contains(&id) && !exclude.contains(&id) {
         stack.push(id);
     }
+}
+
+/// Checks that everything `tips` lead to is there, so that refs can be pointed
+/// at them (git's *connectivity check*), and returns the ids of the objects
+/// looked at: all that `existing` does not account for, and possibly more.
+///
+/// `existing` are the objects the refs name already. What can be reached from
+/// those is taken to be complete, which is what keeps the check affordable: a
+/// push of one commit to a large repository reads that commit, its new trees
+/// and the trees of its parents. An object merely being *present* does not say
+/// as much; it may be left over from a transfer that was cut short. `is_new`
+/// tells which objects have just arrived, and so cannot be part of the history
+/// of `existing` unless they were sent for nothing.
+///
+/// The parents of the commits in `shallow` are missing on purpose, and gitlinks
+/// name commits of other repositories.
+///
+/// # Errors
+///
+/// [`Error::NotFound`] names the first object found missing, and
+/// [`Error::UnexpectedType`] says that one is not what the object referring to
+/// it takes it for. Otherwise an object could not be read or made sense of.
+/// Peculiarities that git puts up with, such as odd file modes, do not count.
+pub fn check_connected<D: ObjectDatabase>(
+    odb: &D,
+    tips: &[ObjectId],
+    existing: &[ObjectId],
+    shallow: &BTreeSet<ObjectId>,
+    is_new: &dyn Fn(&ObjectId) -> bool,
+) -> Result<BTreeSet<ObjectId>> {
+    let read = |id: &ObjectId, expected: Option<ObjectType>| {
+        let (actual, payload) = odb.read(id)?;
+        match expected {
+            Some(expected) if expected != actual => Err(Error::UnexpectedType { expected, actual }),
+            _ => Ok((actual, payload)),
+        }
+    };
+    let ref_tips: BTreeSet<ObjectId> = existing.iter().copied().collect();
+    // Every commit and tag the refs lead to. Only needed for commits that no
+    // ref names directly, as when a branch is made from an older commit.
+    let mut history: Option<BTreeSet<ObjectId>> = None;
+
+    // Commits and tags first, down to where the known history begins.
+    let mut seen = BTreeSet::new();
+    let mut boundary = Vec::new();
+    let mut content: Vec<Link> = Vec::new();
+    let mut stack: Vec<(ObjectId, Option<ObjectType>)> = tips.iter().map(|t| (*t, None)).collect();
+    while let Some((id, expected)) = stack.pop() {
+        if seen.contains(&id) && expected.is_none() {
+            continue;
+        }
+        let (ty, payload) = read(&id, expected)?;
+        if !seen.insert(id) {
+            continue;
+        }
+        let known = matches!(ty, ObjectType::Commit | ObjectType::Tag)
+            && (ref_tips.contains(&id)
+                || !is_new(&id)
+                    && history
+                        .get_or_insert_with(|| history_of(odb, existing))
+                        .contains(&id));
+        if known {
+            boundary.push(id);
+            continue;
+        }
+        match ty {
+            ObjectType::Commit | ObjectType::Tag => {
+                for (child, kind) in links(odb.algo(), ty, &payload)? {
+                    match kind {
+                        ObjectType::Commit if ty == ObjectType::Commit && shallow.contains(&id) => {
+                        }
+                        ObjectType::Commit | ObjectType::Tag => stack.push((child, Some(kind))),
+                        _ => content.push((child, kind)),
+                    }
+                }
+            }
+            ObjectType::Tree => content.extend(links(odb.algo(), ty, &payload)?),
+            ObjectType::Blob => {}
+        }
+    }
+    if content.is_empty() {
+        return Ok(seen);
+    }
+
+    // What the commits at the boundary contain is there; most of the new trees
+    // consists of the same objects.
+    let mut known: BTreeMap<ObjectId, ObjectType> = BTreeMap::new();
+    let mut stack: Vec<Link> = Vec::new();
+    for id in boundary {
+        if let Ok((ty, payload)) = odb.read(&id) {
+            stack.extend(links(odb.algo(), ty, &payload).unwrap_or_default());
+        }
+    }
+    while let Some((id, ty)) = stack.pop() {
+        if matches!(ty, ObjectType::Commit | ObjectType::Tag)
+            || known.insert(id, ty).is_some()
+            || ty == ObjectType::Blob
+        {
+            continue;
+        }
+        // Damage that was there before is not for this check to report.
+        if let Ok(payload) = odb.read_typed(&id, ObjectType::Tree) {
+            stack.extend(links(odb.algo(), ObjectType::Tree, &payload).unwrap_or_default());
+        }
+    }
+
+    let mut checked: BTreeMap<ObjectId, ObjectType> = BTreeMap::new();
+    while let Some((id, expected)) = content.pop() {
+        match known.get(&id).or_else(|| checked.get(&id)) {
+            Some(actual) if *actual == expected => continue,
+            Some(actual) => {
+                return Err(Error::UnexpectedType {
+                    expected,
+                    actual: *actual,
+                });
+            }
+            None => {}
+        }
+        let (ty, payload) = read(&id, Some(expected))?;
+        checked.insert(id, ty);
+        if ty == ObjectType::Tree {
+            content.extend(links(odb.algo(), ty, &payload)?);
+        }
+    }
+    seen.extend(checked.into_keys());
+    Ok(seen)
+}
+
+/// All commits and tags that can be reached from `tips`, as far as they exist.
+fn history_of<D: ObjectDatabase>(odb: &D, tips: &[ObjectId]) -> BTreeSet<ObjectId> {
+    let mut seen = BTreeSet::new();
+    let mut stack = tips.to_vec();
+    while let Some(id) = stack.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        let Ok((ty @ (ObjectType::Commit | ObjectType::Tag), payload)) = odb.read(&id) else {
+            continue;
+        };
+        seen.insert(id);
+        for (child, kind) in links(odb.algo(), ty, &payload).unwrap_or_default() {
+            if matches!(kind, ObjectType::Commit | ObjectType::Tag) {
+                stack.push(child);
+            }
+        }
+    }
+    seen
+}
+
+/// A reference from one object to another, with the type the latter must have.
+type Link = (ObjectId, ObjectType);
+
+/// The objects that an object of type `ty` refers to.
+///
+/// This looks at no more than it needs, where [`Commit::parse`] and
+/// [`Tree::parse`] insist on a well-formed object: old histories contain file
+/// modes and dates that nobody writes any more, and are complete all the same.
+fn links(algo: HashAlgo, ty: ObjectType, payload: &[u8]) -> Result<Vec<Link>> {
+    let id_of = |hex: &[u8]| {
+        let hex = core::str::from_utf8(hex)
+            .map_err(|_| Error::Parse("object id is not hexadecimal".into()))?;
+        ObjectId::from_hex(algo, hex)
+    };
+    let mut out = Vec::new();
+    match ty {
+        ObjectType::Blob => {}
+        ObjectType::Commit => {
+            let mut lines = payload.split(|&b| b == b'\n');
+            let tree = (lines.next().and_then(|l| l.strip_prefix(b"tree ")))
+                .ok_or_else(|| Error::Parse("commit: missing tree".into()))?;
+            out.push((id_of(tree)?, ObjectType::Tree));
+            for parent in lines.map_while(|l| l.strip_prefix(b"parent ")) {
+                out.push((id_of(parent)?, ObjectType::Commit));
+            }
+        }
+        ObjectType::Tag => {
+            let mut lines = payload.split(|&b| b == b'\n');
+            let object = (lines.next().and_then(|l| l.strip_prefix(b"object ")))
+                .ok_or_else(|| Error::Parse("tag: missing object".into()))?;
+            let kind = (lines.next().and_then(|l| l.strip_prefix(b"type ")))
+                .and_then(|l| core::str::from_utf8(l).ok())
+                .ok_or_else(|| Error::Parse("tag: missing type".into()))?;
+            out.push((id_of(object)?, ObjectType::from_str(kind)?));
+        }
+        ObjectType::Tree => {
+            let mut rest = payload;
+            while !rest.is_empty() {
+                let malformed = || Error::Parse("tree: malformed entry".into());
+                let space = (rest.iter().position(|&b| b == b' ')).ok_or_else(malformed)?;
+                let mode = core::str::from_utf8(&rest[..space])
+                    .ok()
+                    .and_then(|m| u32::from_str_radix(m, 8).ok())
+                    .ok_or_else(malformed)?;
+                rest = &rest[space + 1..];
+                let nul = (rest.iter().position(|&b| b == 0)).ok_or_else(malformed)?;
+                let name = &rest[..nul];
+                // No file can have such a name, and nothing here reads it.
+                if name.is_empty() || name.contains(&b'/') {
+                    return Err(malformed());
+                }
+                let (id, after) = rest[nul + 1..]
+                    .split_at_checked(algo.raw_len())
+                    .ok_or_else(malformed)?;
+                rest = after;
+                let kind = match FileMode::from_mode_bits(mode)? {
+                    FileMode::Gitlink => continue, // a commit in another repository
+                    FileMode::Tree => ObjectType::Tree,
+                    _ => ObjectType::Blob,
+                };
+                out.push((ObjectId::from_bytes(algo, id)?, kind));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `ancestor` is reachable from `descendant` by following commit
@@ -814,6 +1030,99 @@ mod tests {
         assert_eq!(find(b"keep"), Some(TreeChange::Modified));
         assert_eq!(find(b"gone"), Some(TreeChange::Deleted));
         assert_eq!(diff.len(), 3);
+    }
+
+    /// [`check_connected`] with the objects of `received` on top of `odb`.
+    fn connected(
+        odb: &MemoryOdb,
+        received: &[ObjectId],
+        tip: ObjectId,
+        existing: &[ObjectId],
+    ) -> Result<BTreeSet<ObjectId>> {
+        let is_new = |id: &ObjectId| received.contains(id);
+        check_connected(odb, &[tip], existing, &BTreeSet::new(), &is_new)
+    }
+
+    /// Copies the objects `ids` into a store of their own.
+    fn only(from: &MemoryOdb, ids: &[ObjectId]) -> MemoryOdb {
+        let to = MemoryOdb::new(HashAlgo::Sha1);
+        for id in ids {
+            let (ty, payload) = from.read(id).unwrap();
+            to.write(ty, &payload).unwrap();
+        }
+        to
+    }
+
+    #[test]
+    fn connectivity_finds_whatever_is_missing() {
+        let all = MemoryOdb::new(HashAlgo::Sha1);
+        let blob = all.write(ObjectType::Blob, b"x\n").unwrap();
+        let entry = |mode, name: &[u8], id| TreeEntry {
+            mode,
+            name: name.to_vec(),
+            id,
+        };
+        let tree_of =
+            |entries| (all.write(ObjectType::Tree, &Tree { entries }.serialize())).unwrap();
+        let elsewhere = ObjectId::from_bytes(HashAlgo::Sha1, &[7; 20]).unwrap();
+        let sub = tree_of(alloc::vec![entry(FileMode::Regular, b"f", blob)]);
+        let top = tree_of(alloc::vec![
+            entry(FileMode::Gitlink, b"module", elsewhere),
+            entry(FileMode::Tree, b"sub", sub),
+        ]);
+        let c1 = commit(&all, top, Vec::new());
+        let c2 = commit_msg(&all, top, alloc::vec![c1], b"two\n");
+        let objects = [blob, sub, top, c1, c2];
+
+        let whole = only(&all, &objects);
+        assert_eq!(connected(&whole, &objects, c2, &[]).unwrap().len(), 5);
+        for missing in objects {
+            let rest: Vec<ObjectId> = (objects.into_iter()).filter(|i| *i != missing).collect();
+            let odb = only(&all, &rest);
+            // Whether what is there has just come or was lying about already.
+            for received in [&rest[..], &[]] {
+                let err = connected(&odb, received, c2, &[]).unwrap_err();
+                assert!(matches!(err, Error::NotFound(_)), "{missing}: {err}");
+            }
+        }
+
+        // What the refs lead to is not looked at again, damaged or not: neither
+        // a tip nor an ancestor of one.
+        let c3 = commit_msg(&all, top, alloc::vec![c1], b"three\n");
+        let odb = only(&all, &[c1, c2, c3, top]);
+        assert!(connected(&odb, &[c2], c2, &[c1]).is_ok());
+        assert!(connected(&odb, &[c3], c3, &[c2]).is_ok());
+        assert!(connected(&odb, &[], c1, &[c2]).is_ok());
+        assert!(connected(&odb, &[c3], c3, &[]).is_err());
+
+        // A shallow boundary ends the history.
+        let odb = only(&all, &[blob, sub, top, c2]);
+        let shallow = [c2].into_iter().collect();
+        assert!(check_connected(&odb, &[c2], &[], &shallow, &|_| true).is_ok());
+    }
+
+    #[test]
+    fn connectivity_minds_the_types() {
+        let odb = MemoryOdb::new(HashAlgo::Sha1);
+        let blob = odb.write(ObjectType::Blob, b"x\n").unwrap();
+        let bad = Tree {
+            entries: alloc::vec![TreeEntry {
+                mode: FileMode::Tree,
+                name: b"d".to_vec(),
+                id: blob,
+            }],
+        };
+        let tree = odb.write(ObjectType::Tree, &bad.serialize()).unwrap();
+        let not_a_tree = commit(&odb, blob, Vec::new());
+        for tip in [commit(&odb, tree, Vec::new()), not_a_tree] {
+            let err = connected(&odb, &[], tip, &[]).unwrap_err();
+            assert!(matches!(err, Error::UnexpectedType { .. }), "{err}");
+        }
+        // A mode of old times is not a defect.
+        let mut old = b"100664 f\0".to_vec();
+        old.extend_from_slice(blob.as_bytes());
+        let old = odb.write(ObjectType::Tree, &old).unwrap();
+        assert!(connected(&odb, &[], commit(&odb, old, Vec::new()), &[]).is_ok());
     }
 
     #[test]
