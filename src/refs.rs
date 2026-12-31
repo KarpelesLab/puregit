@@ -176,13 +176,36 @@ pub fn parse_packed_refs(algo: HashAlgo, contents: &[u8]) -> Result<Vec<PackedRe
     Ok(out)
 }
 
+/// The directories of refs that each worktree has for itself.
+const PER_WORKTREE_DIRS: [&str; 3] = ["refs/bisect", "refs/worktree", "refs/rewritten"];
+
+/// Whether each worktree has a ref `name` of its own, as `git-worktree(1)`
+/// lays down: true for `HEAD` and every other name outside `refs/`, and below
+/// `refs/bisect/`, `refs/worktree/` and `refs/rewritten/`. All other refs are
+/// shared between the worktrees of a repository.
+pub fn is_per_worktree_ref(name: &str) -> bool {
+    !(name == "refs" || name.starts_with("refs/"))
+        || PER_WORKTREE_DIRS.iter().any(|dir| {
+            name.strip_prefix(dir)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
 /// A [`crate::vfs::Vfs`]-backed reference store rooted at the git directory.
 ///
 /// Resolves loose refs first, then falls back to `packed-refs`, and follows
 /// symbolic refs (with a depth limit) to a final object id.
+///
+/// In a linked worktree there are two directories to consider: the worktree's
+/// own holds `HEAD` and what else [`is_per_worktree_ref`] says, the common one
+/// everything else, `packed-refs` included (see
+/// [`with_common`](Self::with_common)). From any worktree,
+/// `main-worktree/HEAD` and `worktrees/<id>/HEAD` name the refs of another.
 #[derive(Debug, Clone)]
 pub struct RefStore<V: Vfs> {
     vfs: V,
+    /// The common directory, if that is not where `vfs` is rooted.
+    common: Option<V>,
     algo: HashAlgo,
 }
 
@@ -192,19 +215,61 @@ impl<V: Vfs> RefStore<V> {
     /// Creates a ref store over a VFS rooted at the git directory (so it reads
     /// `HEAD`, `refs/…`, and `packed-refs` directly).
     pub fn new(vfs: V, algo: HashAlgo) -> Self {
-        RefStore { vfs, algo }
+        RefStore {
+            vfs,
+            common: None,
+            algo,
+        }
+    }
+
+    /// Creates the ref store of a linked worktree: `vfs` is rooted at its own
+    /// git directory, `common` at the one it shares with the other worktrees.
+    pub fn with_common(vfs: V, common: V, algo: HashAlgo) -> Self {
+        RefStore {
+            vfs,
+            common: Some(common),
+            algo,
+        }
+    }
+
+    /// The directory with the refs all worktrees share.
+    fn common(&self) -> &V {
+        self.common.as_ref().unwrap_or(&self.vfs)
+    }
+
+    /// Where the ref `name` lives: the directory, and its path in there.
+    fn place<'a>(&self, name: &'a str) -> (&V, &'a str) {
+        // The refs of another worktree. Naming a shared ref in this way is
+        // possible too, and means just that ref.
+        if let Some(rest) = name.strip_prefix("main-worktree/") {
+            return (self.common(), rest);
+        }
+        if let Some(rest) = name
+            .strip_prefix("worktrees/")
+            .and_then(|r| r.split_once('/'))
+            .map(|(_, rest)| rest)
+        {
+            let shared = !is_per_worktree_ref(rest);
+            return (self.common(), if shared { rest } else { name });
+        }
+        if is_per_worktree_ref(name) {
+            (&self.vfs, name)
+        } else {
+            (self.common(), name)
+        }
     }
 
     /// Reads a single ref's value without following symrefs. Consults the loose
     /// file first, then `packed-refs`. Returns [`Error::NotFound`] if neither
     /// has it.
     pub fn lookup(&self, name: &str) -> Result<Reference> {
-        if self.vfs.exists(name) {
-            let contents = self.vfs.read(name)?;
+        let (vfs, path) = self.place(name);
+        if vfs.exists(path) {
+            let contents = vfs.read(path)?;
             return Reference::parse(self.algo, &contents);
         }
         for entry in self.packed()? {
-            if entry.name == name {
+            if entry.name == path {
                 return Ok(Reference::Direct(entry.id));
             }
         }
@@ -238,16 +303,17 @@ impl<V: Vfs> RefStore<V> {
         // rejected, write the new value into it, then atomically rename it into
         // place. A ref name can never end in `.lock` (see `is_valid_ref_name`),
         // so the lock path never collides with a real ref.
-        let lock = format!("{name}.lock");
-        self.vfs.create_new(&lock, &contents).map_err(|_| {
+        let (vfs, path) = self.place(name);
+        let lock = format!("{path}.lock");
+        vfs.create_new(&lock, &contents).map_err(|_| {
             Error::Reference(format!(
                 "cannot lock ref {name:?}: it is already locked (another update in progress?)"
             ))
         })?;
-        match self.vfs.rename(&lock, name) {
+        match vfs.rename(&lock, path) {
             Ok(()) => Ok(()),
             Err(e) => {
-                let _ = self.vfs.remove_file(&lock);
+                let _ = vfs.remove_file(&lock);
                 Err(e)
             }
         }
@@ -259,17 +325,19 @@ impl<V: Vfs> RefStore<V> {
     /// nonexistent loose ref is a no-op.
     pub fn delete(&self, name: &str) -> Result<()> {
         // Remove the loose ref file if present.
-        if self.vfs.exists(name) {
-            self.vfs.remove_file(name)?;
+        let (vfs, path) = self.place(name);
+        if vfs.exists(path) {
+            vfs.remove_file(path)?;
         }
         // A ref can also live only in `packed-refs`; drop it there too, rewriting
         // the file without it (otherwise a "deleted" packed ref would reappear).
-        if self.vfs.exists("packed-refs") {
-            let contents = self.vfs.read("packed-refs")?;
+        let common = self.common();
+        if common.exists("packed-refs") {
+            let contents = common.read("packed-refs")?;
             let entries = parse_packed_refs(self.algo, &contents)?;
-            if entries.iter().any(|e| e.name == name) {
-                let rewritten = serialize_packed_refs(entries.iter().filter(|e| e.name != name));
-                self.vfs.write("packed-refs", &rewritten)?;
+            if entries.iter().any(|e| e.name == path) {
+                let rewritten = serialize_packed_refs(entries.iter().filter(|e| e.name != path));
+                common.write("packed-refs", &rewritten)?;
             }
         }
         Ok(())
@@ -277,30 +345,42 @@ impl<V: Vfs> RefStore<V> {
 
     /// Reads and parses `packed-refs` (empty if the file is absent).
     pub fn packed(&self) -> Result<Vec<PackedRef>> {
-        if !self.vfs.exists("packed-refs") {
+        let common = self.common();
+        if !common.exists("packed-refs") {
             return Ok(Vec::new());
         }
-        let contents = self.vfs.read("packed-refs")?;
+        let contents = common.read("packed-refs")?;
         parse_packed_refs(self.algo, &contents)
     }
 
     /// Lists all refs (loose and packed) under `refs/`, resolved to ids,
-    /// as a name→id map. Loose refs win over packed on conflict.
+    /// as a name→id map. Loose refs win over packed on conflict. Of the refs
+    /// that are not shared, these are the ones of this worktree.
     pub fn list(&self) -> Result<BTreeMap<String, ObjectId>> {
         let mut map = BTreeMap::new();
         for entry in self.packed()? {
             map.insert(entry.name, entry.id);
         }
         self.collect_loose("refs", &mut map)?;
+        if self.common.is_some() {
+            for dir in PER_WORKTREE_DIRS {
+                self.collect_loose(dir, &mut map)?;
+            }
+        }
         Ok(map)
     }
 
     fn collect_loose(&self, dir: &str, map: &mut BTreeMap<String, ObjectId>) -> Result<()> {
-        if !self.vfs.exists(dir) {
+        let (vfs, _) = self.place(dir);
+        if !vfs.exists(dir) {
             return Ok(());
         }
-        for entry in self.vfs.read_dir(dir)? {
+        for entry in vfs.read_dir(dir)? {
             let child = format!("{dir}/{}", entry.name);
+            // In the common directory these are the main worktree's.
+            if dir == "refs" && self.common.is_some() && is_per_worktree_ref(&child) {
+                continue;
+            }
             match entry.file_type {
                 crate::vfs::FileType::Dir => self.collect_loose(&child, map)?,
                 _ => {
@@ -317,6 +397,22 @@ impl<V: Vfs> RefStore<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refs_of_a_worktree_and_shared_ones() {
+        for own in [
+            "HEAD",
+            "ORIG_HEAD",
+            "refs/bisect/bad",
+            "refs/worktree/x",
+            "refs/rewritten",
+        ] {
+            assert!(is_per_worktree_ref(own), "{own}");
+        }
+        for shared in ["refs", "refs/heads/x", "refs/bisected", "refs/stash"] {
+            assert!(!is_per_worktree_ref(shared), "{shared}");
+        }
+    }
 
     #[test]
     fn valid_names() {

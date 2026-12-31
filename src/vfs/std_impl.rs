@@ -63,22 +63,7 @@ impl Vfs for StdFs {
     }
 
     fn write(&self, path: &str, data: &[u8]) -> Result<()> {
-        // Write to a temp sibling then rename, so a reader never sees a
-        // half-written object or ref. The temp name embeds the target leaf to
-        // avoid collisions between concurrent writers of different files.
-        let full = self.resolve(path)?;
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = tmp_sibling(&full);
-        fs::write(&tmp, data)?;
-        match fs::rename(&tmp, &full) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(e.into())
-            }
-        }
+        write_file(&self.resolve(path)?, data)
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -158,6 +143,26 @@ impl Vfs for StdFs {
             self.root.join(p)
         };
         Ok(StdFs::new(root))
+    }
+}
+
+/// Writes the file `full` as [`Vfs::write`] does, for a path that is trusted
+/// configuration (as [`Vfs::open_relative`] takes) rather than one in a root.
+pub(crate) fn write_file(full: &Path, data: &[u8]) -> Result<()> {
+    // Write to a temp sibling then rename, so a reader never sees a
+    // half-written object or ref. The temp name embeds the target leaf to
+    // avoid collisions between concurrent writers of different files.
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = tmp_sibling(full);
+    fs::write(&tmp, data)?;
+    match fs::rename(&tmp, full) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e.into())
+        }
     }
 }
 

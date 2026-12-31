@@ -18,6 +18,7 @@ pub mod identity;
 pub(crate) mod submodule;
 
 use crate::config::Config;
+use crate::discovery::{Environment, Location};
 use crate::error::{Error, Result};
 use crate::index::Index;
 use crate::object::{Object, ObjectType};
@@ -41,11 +42,8 @@ pub enum ResetMode {
 
 /// An opened git repository.
 pub struct Repository {
-    /// Absolute path to the git directory (the `.git` dir, or the repo root for
-    /// a bare repo).
-    git_dir: PathBuf,
-    /// Absolute path to the working tree root, if this is not a bare repo.
-    work_tree: Option<PathBuf>,
+    /// The git directory, the common directory and the work tree.
+    location: Location,
     algo: HashAlgo,
     odb: CombinedOdb<StdFs>,
     refs: RefStore<StdFs>,
@@ -65,7 +63,22 @@ impl Repository {
     /// Initializes a new repository with an explicit hash algorithm.
     pub fn init_with(path: impl AsRef<Path>, algo: HashAlgo) -> Result<Self> {
         let work_tree = path.as_ref().to_path_buf();
-        let git_dir = work_tree.join(".git");
+        Self::init_at(work_tree.join(".git"), Some(work_tree), algo)
+    }
+
+    /// Initializes a new repository with its git directory at `git_dir`: a bare
+    /// one if there is no `work_tree`.
+    ///
+    /// If the work tree is not the directory with `git_dir` as its `.git`, it is
+    /// for the caller to have the repository found from there, by a `.git` file
+    /// (`git init --separate-git-dir`), or the work tree from the repository, by
+    /// setting `core.worktree`.
+    pub fn init_at(
+        git_dir: impl Into<PathBuf>,
+        work_tree: Option<PathBuf>,
+        algo: HashAlgo,
+    ) -> Result<Self> {
+        let git_dir = git_dir.into();
         let fs = StdFs::new(&git_dir);
 
         fs.create_dir_all("objects/pack")?;
@@ -93,7 +106,8 @@ impl Repository {
             // target there; tell git and libgit2 so, as `git init` does.
             config.set("core", None, "symlinks", "false");
         }
-        config.set("core", None, "bare", "false");
+        let bare = if work_tree.is_none() { "true" } else { "false" };
+        config.set("core", None, "bare", bare);
         if algo == HashAlgo::Sha256 {
             // The extensions.objectformat marker required by SHA-256 repos.
             config.set("extensions", None, "objectformat", "sha256");
@@ -107,49 +121,66 @@ impl Repository {
         }
         fs.write("HEAD", b"ref: refs/heads/main\n")?;
 
-        Self::assemble(git_dir, Some(work_tree), algo)
+        Self::assemble(Location::known(git_dir, work_tree), algo)
     }
 
     /// Opens an existing repository by discovering the git directory at or above
     /// `path`.
     ///
     /// Ascends from `path` toward the filesystem root: the first directory with
-    /// a `.git` subdirectory becomes the work tree (its `.git` the git
-    /// directory). If `path` itself looks like a bare git directory (has `HEAD`
-    /// and `objects/`), it is opened bare. This mirrors `git`'s discovery, so
-    /// commands work from any subdirectory of a repository.
+    /// a `.git` becomes the work tree. That is the git directory, or a file
+    /// saying where it is, as in linked worktrees and submodules; a file that
+    /// does not lead to a repository is an error. A directory that is a git
+    /// directory itself, such as a bare repository, is accepted as well. This
+    /// mirrors `git`'s discovery, so commands work from any subdirectory of a
+    /// repository.
+    ///
+    /// The `GIT_*` environment variables are not consulted: see
+    /// [`open_from_env`](Self::open_from_env), and [`crate::discovery`] for the
+    /// details.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let start = path.as_ref();
-
-        // Walk up looking for `<dir>/.git`.
-        let mut cur = Some(start);
-        while let Some(dir) = cur {
-            let dot_git = dir.join(".git");
-            if dot_git.is_dir() {
-                let algo = detect_algo(&dot_git)?;
-                return Self::assemble(dot_git, Some(dir.to_path_buf()), algo);
-            }
-            cur = dir.parent();
+        let path = path.as_ref();
+        match Location::discover(path)? {
+            Some(location) => Self::open_at(location),
+            None => Err(Error::Io(alloc::format!(
+                "no git repository found at {}",
+                path.display()
+            ))),
         }
-
-        // Otherwise accept `path` itself as a bare repository.
-        if start.join("HEAD").is_file() && start.join("objects").is_dir() {
-            let algo = detect_algo(start)?;
-            return Self::assemble(start.to_path_buf(), None, algo);
-        }
-
-        Err(Error::Io(alloc::format!(
-            "no git repository found at {}",
-            start.display()
-        )))
     }
 
-    fn assemble(git_dir: PathBuf, work_tree: Option<PathBuf>, algo: HashAlgo) -> Result<Self> {
-        let odb = CombinedOdb::open(StdFs::new(git_dir.join("objects")), algo)?;
-        let refs = RefStore::new(StdFs::new(&git_dir), algo);
+    /// Opens the repository that the `git` command would use in the current
+    /// directory, as told by `GIT_DIR`, `GIT_WORK_TREE` and the other variables
+    /// of [`Environment`].
+    ///
+    /// Whether the repository belongs to somebody else, which `git` is careful
+    /// about, is not checked.
+    pub fn open_from_env() -> Result<Self> {
+        let cwd = std::env::current_dir()?;
+        match Location::from_environment(&cwd, &Environment::from_process())? {
+            Some(location) => Self::open_at(location),
+            None => Err(Error::Io(
+                "not a git repository (or any of the parent directories): .git".into(),
+            )),
+        }
+    }
+
+    /// Opens the repository at a location found before.
+    pub fn open_at(location: Location) -> Result<Self> {
+        let algo = detect_algo(location.common_dir())?;
+        Self::assemble(location, algo)
+    }
+
+    fn assemble(location: Location, algo: HashAlgo) -> Result<Self> {
+        let odb = CombinedOdb::open(StdFs::new(location.object_directory()), algo)?;
+        let own = StdFs::new(location.git_dir());
+        let refs = if location.git_dir() == location.common_dir() {
+            RefStore::new(own, algo)
+        } else {
+            RefStore::with_common(own, StdFs::new(location.common_dir()), algo)
+        };
         Ok(Repository {
-            git_dir,
-            work_tree,
+            location,
             algo,
             odb,
             refs,
@@ -162,13 +193,76 @@ impl Repository {
     /// after this repository was opened (e.g. by a just-completed fetch) is not
     /// visible until the store is rebuilt. Call this after ingesting a pack.
     pub fn reload_odb(&mut self) -> Result<()> {
-        self.odb = CombinedOdb::open(StdFs::new(self.git_dir.join("objects")), self.algo)?;
+        self.odb = CombinedOdb::open(StdFs::new(self.location.object_directory()), self.algo)?;
         Ok(())
     }
 
-    /// The git directory path.
+    /// The git directory path. In a linked worktree this is the directory with
+    /// what is particular to that worktree, like its `HEAD` and index; see
+    /// [`common_dir`](Self::common_dir) for the rest, and
+    /// [`git_path`](Self::git_path) to find a given file.
     pub fn git_dir(&self) -> &Path {
-        &self.git_dir
+        self.location.git_dir()
+    }
+
+    /// The directory with what all worktrees of the repository share, such as
+    /// the objects, branches and configuration. In the main worktree, and
+    /// without any linked ones, it is the [`git_dir`](Self::git_dir).
+    pub fn common_dir(&self) -> &Path {
+        self.location.common_dir()
+    }
+
+    /// Where the repository was found.
+    pub fn location(&self) -> &Location {
+        &self.location
+    }
+
+    /// Whether the repository is a bare one.
+    pub fn is_bare(&self) -> bool {
+        self.location.is_bare()
+    }
+
+    /// Where the file or directory `name` of a git directory (`info/exclude`,
+    /// `MERGE_HEAD`) is: in this worktree's own directory or in the common one,
+    /// as `gitrepository-layout(5)` has it, or where `GIT_INDEX_FILE` or
+    /// `GIT_OBJECT_DIRECTORY` says, if the repository was opened with regard to
+    /// them. This is `git rev-parse --git-path`.
+    pub fn git_path(&self, name: &str) -> PathBuf {
+        if name == "index" {
+            return self.location.index_file();
+        }
+        if let Some(rest) = name.strip_prefix("objects")
+            && let Some(rest) = rest.strip_prefix('/').or(rest.is_empty().then_some(""))
+        {
+            let objects = self.location.object_directory();
+            return match rest {
+                "" => objects,
+                _ => objects.join(rest),
+            };
+        }
+        match is_shared_path(name) {
+            true => self.common_dir().join(name),
+            false => self.git_dir().join(name),
+        }
+    }
+
+    /// The file with the reflog of the ref `refname`, a full name.
+    pub fn reflog_path(&self, refname: &str) -> PathBuf {
+        // The refs of other worktrees, as `RefStore` knows them.
+        let other = match refname.strip_prefix("main-worktree/") {
+            Some(rest) => Some((self.common_dir().to_path_buf(), rest)),
+            None => refname
+                .strip_prefix("worktrees/")
+                .and_then(|r| r.split_once('/'))
+                .map(|(name, rest)| (self.common_dir().join("worktrees").join(name), rest)),
+        };
+        match other {
+            Some((dir, name)) if crate::refs::is_per_worktree_ref(name) => {
+                dir.join("logs").join(name)
+            }
+            Some((_, name)) => self.git_path(&alloc::format!("logs/{name}")),
+            None => self.git_path(&alloc::format!("logs/{refname}")),
+        }
     }
 
     /// Records the shallow boundary in `.git/shallow` (the commits whose parents
@@ -176,7 +270,7 @@ impl Repository {
     /// boundary is empty (the repository is complete). Reading these ids back
     /// bounds later history walks so a missing parent is not an error.
     pub fn write_shallow(&self, oids: &[ObjectId]) -> Result<()> {
-        let fs = StdFs::new(&self.git_dir);
+        let fs = StdFs::new(self.common_dir());
         if oids.is_empty() {
             let _ = fs.remove_file("shallow");
             return Ok(());
@@ -192,7 +286,7 @@ impl Repository {
     /// Reads the shallow boundary from `.git/shallow` (empty if the file is
     /// absent — the repository is complete).
     pub fn shallow(&self) -> Result<alloc::vec::Vec<ObjectId>> {
-        let fs = StdFs::new(&self.git_dir);
+        let fs = StdFs::new(self.common_dir());
         let Ok(bytes) = fs.read("shallow") else {
             return Ok(alloc::vec::Vec::new());
         };
@@ -210,7 +304,7 @@ impl Repository {
 
     /// The working-tree root, or `None` for a bare repository.
     pub fn work_tree(&self) -> Option<&Path> {
-        self.work_tree.as_deref()
+        self.location.work_tree()
     }
 
     /// Loads the repository's complete ignore rules — `core.excludesFile`,
@@ -266,7 +360,7 @@ impl Repository {
     /// can be changed and written back. For the value of a setting, the user's
     /// configuration counts too: see [`effective_config`](Self::effective_config).
     pub fn config(&self) -> Result<Config> {
-        let fs = StdFs::new(&self.git_dir);
+        let fs = StdFs::new(self.common_dir());
         match fs.read("config") {
             Ok(bytes) => Config::parse(
                 core::str::from_utf8(&bytes)
@@ -277,7 +371,8 @@ impl Repository {
     }
 
     /// Loads the configuration that applies to this repository: the system's,
-    /// the user's and the repository's files chained in this order, so that
+    /// the user's and the repository's files (with `config.worktree`, if that is
+    /// enabled) chained in this order, so that
     /// [`Config::get`] returns the setting that wins. Never pass the result to
     /// [`write_config`](Self::write_config).
     ///
@@ -292,25 +387,25 @@ impl Repository {
 
     /// Writes the repository configuration back to `.git/config`.
     pub fn write_config(&self, config: &Config) -> Result<()> {
-        let fs = StdFs::new(&self.git_dir);
+        let fs = StdFs::new(self.common_dir());
         fs.write("config", config.serialize().as_bytes())
     }
 
     /// Loads the staging index (`.git/index`), or an empty index if absent.
     pub fn index(&self) -> Result<Index> {
-        let fs = StdFs::new(&self.git_dir);
-        if !fs.exists("index") {
+        let file = self.git_path("index");
+        if !file.exists() {
             return Ok(Index::new(self.algo));
         }
-        let bytes = fs.read("index")?;
+        let bytes = std::fs::read(file)?;
         Index::parse(self.algo, &bytes)
     }
 
     /// Writes the staging index back to `.git/index`.
     pub fn write_index(&self, index: &Index) -> Result<()> {
-        let fs = StdFs::new(&self.git_dir);
         let checked = self.smudge_racy_entries(index)?;
-        fs.write("index", &checked.as_ref().unwrap_or(index).serialize())
+        let bytes = checked.as_ref().unwrap_or(index).serialize();
+        crate::vfs::write_file(&self.git_path("index"), &bytes)
     }
 
     /// Clears the cached size of every entry whose file was edited within the
@@ -329,7 +424,7 @@ impl Repository {
         let Some(work) = self.work_tree() else {
             return Ok(None);
         };
-        let Ok(old) = std::fs::metadata(self.git_dir.join("index")) else {
+        let Ok(old) = std::fs::metadata(self.git_path("index")) else {
             return Ok(None); // the first index: nothing was staged before it
         };
         let written = stat_fields(&old).1;
@@ -393,7 +488,7 @@ impl Repository {
     /// [`Repository::reload_odb`] afterwards to make the packed objects visible
     /// to this handle's object database.
     pub fn write_pack(&self, output: &crate::pack::PackOutput) -> Result<()> {
-        let fs = StdFs::new(self.git_dir.join("objects"));
+        let fs = StdFs::new(self.git_path("objects"));
         let stem = alloc::format!("pack/pack-{}", output.hash.to_hex());
         fs.write(&alloc::format!("{stem}.pack"), &output.pack)?;
         fs.write(&alloc::format!("{stem}.idx"), &output.idx)?;
@@ -402,7 +497,7 @@ impl Repository {
 
     /// Enumerates the ids of all loose objects (`objects/ab/cdef…`).
     pub fn loose_object_ids(&self) -> Result<alloc::vec::Vec<ObjectId>> {
-        let objects_dir = self.git_dir.join("objects");
+        let objects_dir = self.git_path("objects");
         let mut ids = alloc::vec::Vec::new();
         let hex_len = self.algo.hex_len();
 
@@ -497,7 +592,7 @@ impl Repository {
         let idx = crate::pack::PackIndex::parse(self.algo, &out.idx)?;
         let bitmap = crate::pack::bitmap::write_bitmap(&self.odb, &idx, &out.hash, &commits)?;
         let rev = crate::pack::bitmap::write_reverse_index(&idx, &out.hash)?;
-        let fs = StdFs::new(self.git_dir.join("objects"));
+        let fs = StdFs::new(self.git_path("objects"));
         let stem = alloc::format!("pack/pack-{}", out.hash.to_hex());
         fs.write(&alloc::format!("{stem}.bitmap"), &bitmap)?;
         fs.write(&alloc::format!("{stem}.rev"), &rev)?;
@@ -519,9 +614,8 @@ impl Repository {
         use alloc::collections::{BTreeSet, VecDeque};
 
         let mut roots: alloc::vec::Vec<ObjectId> = alloc::vec::Vec::new();
-        if let Ok(h) = self.head_id() {
-            roots.push(h);
-        }
+        roots.extend(self.head_id().ok());
+        roots.extend(self.worktree_list()?.into_iter().filter_map(|w| w.head));
         for (_name, id) in self.refs.list()? {
             roots.push(id);
         }
@@ -549,7 +643,7 @@ impl Repository {
         }
         let commits: alloc::vec::Vec<ObjectId> = commits.into_iter().collect();
         let bytes = crate::commit_graph::write_commit_graph(&self.odb, &commits)?;
-        let fs = StdFs::new(self.git_dir.join("objects"));
+        let fs = StdFs::new(self.git_path("objects"));
         fs.create_dir_all("info")?;
         fs.write("info/commit-graph", &bytes)?;
         Ok(commits.len())
@@ -560,7 +654,7 @@ impl Repository {
     /// there are none). The MIDX lets a repository with many packs resolve an
     /// object in one lookup.
     pub fn write_multi_pack_index(&self) -> Result<usize> {
-        let pack_dir = self.git_dir.join("objects").join("pack");
+        let pack_dir = self.git_path("objects/pack");
         let mut names: alloc::vec::Vec<String> = alloc::vec::Vec::new();
         if let Ok(entries) = std::fs::read_dir(&pack_dir) {
             for entry in entries.flatten() {
@@ -593,18 +687,38 @@ impl Repository {
     /// The on-disk path of a loose object (`objects/ab/cdef…`).
     fn loose_path(&self, id: &ObjectId) -> PathBuf {
         let hex = id.to_hex();
-        self.git_dir.join("objects").join(&hex[..2]).join(&hex[2..])
+        self.git_path("objects").join(&hex[..2]).join(&hex[2..])
     }
 
     /// Removes unreachable loose objects (`git prune`), returning the count.
     ///
-    /// Reachability is computed from the refs, `HEAD`, and the index (the same
-    /// roots as [`crate::fsck`]); every loose object not reachable from them is
+    /// Reachability is computed from the refs and, for every worktree of the
+    /// repository, `HEAD`, the index and the reflogs (the same roots as
+    /// [`crate::fsck`]), as well as `ORIG_HEAD`, `MERGE_HEAD` and similar files;
+    /// every loose object not reachable from them is
     /// deleted. Packed objects are left untouched. Unlike git there is no
     /// grace period — all dangling loose objects are removed immediately, so do
     /// not run this concurrently with an operation staging new objects.
+    ///
+    /// Fails, deleting nothing, if any of that cannot be read or an object is
+    /// missing or damaged: what else it refers to is then not known. (Missing
+    /// objects are to be expected in a partial clone, and do not count there.)
     pub fn prune(&mut self) -> Result<usize> {
-        let dangling = crate::fsck::fsck(self)?.dangling;
+        let mut roots = self.roots()?;
+        roots.extend(self.recent_roots()?);
+        let report = crate::fsck::check_from(self, &roots)?;
+        let partial = self
+            .config()?
+            .get("extensions", None, "partialclone")
+            .is_some();
+        if let Some(p) = (report.problems.iter()).find(|p| !partial || !p.is_missing()) {
+            return Err(Error::Io(alloc::format!(
+                "prune: not deleting anything, as the repository is damaged: {} {}",
+                p.message,
+                p.id
+            )));
+        }
+        let dangling = report.dangling;
         for id in &dangling {
             let _ = std::fs::remove_file(self.loose_path(id));
         }
@@ -676,6 +790,9 @@ impl Repository {
     /// A merge in progress is refused while it has unresolved conflicts; once
     /// they are resolved, switching abandons it, keeping its result as local
     /// changes (as `git checkout` does).
+    ///
+    /// A branch that another worktree of the repository has checked out is
+    /// refused, whatever the mode.
     pub fn checkout(&self, name: &str) -> Result<()> {
         self.checkout_with(name, crate::checkout::CheckoutMode::Safe)
     }
@@ -687,6 +804,7 @@ impl Repository {
     pub fn checkout_with(&self, name: &str, mode: crate::checkout::CheckoutMode) -> Result<()> {
         let full = alloc::format!("refs/heads/{name}");
         let commit_id = self.refs.resolve(&full)?;
+        self.check_branch_is_free(&full)?;
 
         // Capture where HEAD was, for the reflog "moving from X to Y" entry.
         let old = self.head_id().ok();
@@ -708,81 +826,23 @@ impl Repository {
         self.clear_merge_state()
     }
 
-    /// Adds a linked worktree at `path` checked out at `commit` (detached),
-    /// creating git's linked-worktree layout so `git worktree list` (real git)
-    /// recognizes it: `.git/worktrees/<name>/{HEAD,commondir,gitdir,index}` and a
-    /// `<path>/.git` file pointing back. Requires a non-bare repository.
+    /// Adds a linked worktree at `path` checked out at `commit` (detached), as
+    /// `git worktree add --detach` does. Its git directory is named after `path`.
+    /// See [`create_worktree`](Self::create_worktree) for one with a branch.
     pub fn add_worktree(&self, path: &Path, commit: &ObjectId) -> Result<()> {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| Error::Io("worktree: could not derive a name from the path".into()))?
-            .to_string();
-        let io = |e: std::io::Error| Error::Io(e.to_string());
-        // Absolute paths are required in the link files so git can resolve them
-        // from either the main repo or the linked worktree.
-        let common_git = std::fs::canonicalize(&self.git_dir).map_err(io)?;
-        let wt_git = common_git.join("worktrees").join(&name);
-        if wt_git.exists() {
-            return Err(Error::Io(alloc::format!(
-                "worktree {name:?} already exists"
-            )));
-        }
-        let commit_obj = match self.read_object(commit)? {
-            Object::Commit(c) => c,
-            other => {
-                return Err(Error::UnexpectedType {
-                    expected: ObjectType::Commit,
-                    actual: other.object_type(),
-                });
-            }
-        };
-
-        std::fs::create_dir_all(&wt_git).map_err(io)?;
-        std::fs::create_dir_all(path).map_err(io)?;
-        let wt_dotgit = std::fs::canonicalize(path).map_err(io)?.join(".git");
-
-        // Detached HEAD at the commit; commondir points back to the main git dir.
-        std::fs::write(wt_git.join("HEAD"), alloc::format!("{}\n", commit.to_hex())).map_err(io)?;
-        std::fs::write(wt_git.join("commondir"), b"../..\n").map_err(io)?;
-        std::fs::write(
-            wt_git.join("gitdir"),
-            alloc::format!("{}\n", wt_dotgit.display()),
-        )
-        .map_err(io)?;
-        // The linked working tree's `.git` pointer file (absolute).
-        std::fs::write(&wt_dotgit, alloc::format!("gitdir: {}\n", wt_git.display())).map_err(io)?;
-
-        // Materialize the tree and write the worktree's own index.
-        crate::worktree::checkout_tree(self, &commit_obj.tree, path)?;
-        let index = self.index_from_tree(&commit_obj.tree)?;
-        std::fs::write(wt_git.join("index"), index.serialize()).map_err(io)?;
+        use crate::worktrees::{NewWorktree, WorktreeHead};
+        self.create_worktree(&NewWorktree::new(path, WorktreeHead::Detached(*commit)))?;
         Ok(())
     }
 
-    /// Lists the linked worktrees (name → checked-out commit), read from
-    /// `.git/worktrees/*/HEAD`. Does not include the main working tree.
+    /// Lists the linked worktrees that have a commit checked out (name →
+    /// commit), whichever worktree this is opened in. See
+    /// [`worktree_list`](Self::worktree_list) for more about them, and for the
+    /// main one.
     pub fn worktrees(&self) -> Result<alloc::vec::Vec<(String, ObjectId)>> {
-        let dir = self.git_dir.join("worktrees");
-        let mut out = alloc::vec::Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let head = entry.path().join("HEAD");
-                if let Ok(bytes) = std::fs::read(&head)
-                    && let Ok(reference) = crate::refs::Reference::parse(self.algo, &bytes)
-                {
-                    // Resolve HEAD (a direct id or a symref) against the shared refs.
-                    let id = match reference {
-                        Reference::Direct(id) => Some(id),
-                        Reference::Symbolic(t) => self.refs.resolve(&t).ok(),
-                    };
-                    if let Some(id) = id {
-                        out.push((name, id));
-                    }
-                }
-            }
-        }
+        let mut out: alloc::vec::Vec<_> = (self.worktree_list()?.into_iter())
+            .filter_map(|w| Some((w.name?, w.head?)))
+            .collect();
         out.sort();
         Ok(out)
     }
@@ -829,7 +889,7 @@ impl Repository {
 
         // Everything that can be checked is, before the branch moves.
         let plan = if mode == ResetMode::Hard {
-            if self.work_tree.is_none() {
+            if self.work_tree().is_none() {
                 return Err(Error::Io(
                     "reset --hard: bare repository has no work tree".into(),
                 ));
@@ -865,10 +925,7 @@ impl Repository {
     /// bare repository — each caller names its own operation in that
     /// message, as the error text has always done.
     fn work_dir(&self, bare_msg: &str) -> Result<crate::worktree_fs::WorkDir> {
-        let work = self
-            .work_tree
-            .as_ref()
-            .ok_or_else(|| Error::Io(bare_msg.into()))?;
+        let work = self.work_tree().ok_or_else(|| Error::Io(bare_msg.into()))?;
         crate::worktree_fs::WorkDir::open(work)
     }
 
@@ -941,9 +998,10 @@ impl Repository {
 
     // ---- Git LFS ------------------------------------------------------------
 
-    /// The local LFS object store (`<git-dir>/lfs/objects/`).
+    /// The local LFS object store (`<git-dir>/lfs/objects/`), which like the
+    /// object database is shared by all worktrees.
     pub fn lfs_store(&self) -> crate::lfs::LfsStore<StdFs> {
-        crate::lfs::LfsStore::new(StdFs::new(self.git_dir.join("lfs")))
+        crate::lfs::LfsStore::new(StdFs::new(self.common_dir().join("lfs")))
     }
 
     /// Loads the repository's attribute rules, for any path in it: the per-user
@@ -1203,7 +1261,7 @@ impl Repository {
         // through `WorkDir`, so a path under a directory that is (now) a link
         // removes nothing outside the work tree; a link at the leaf is
         // removed itself.
-        if let Some(work) = &self.work_tree
+        if let Some(work) = self.work_tree()
             && let Ok(wd) = crate::worktree_fs::WorkDir::open(work)
         {
             let _ = wd.remove_file(path);
@@ -1395,7 +1453,12 @@ impl Repository {
             .unwrap_or_else(|_| self.signature_now());
         let mut line = alloc::format!("{} {} ", old.to_hex(), new.to_hex()).into_bytes();
         sig.write_to(&mut line);
-        line.extend_from_slice(alloc::format!("\t{message}\n").as_bytes());
+        // Git leaves out the tab if there is nothing to follow.
+        if !message.is_empty() {
+            line.push(b'\t');
+            line.extend_from_slice(message.as_bytes());
+        }
+        line.push(b'\n');
         let _ = self.append_log_file(refname, &line);
         if refname != "HEAD"
             && let Ok(Reference::Symbolic(head_branch)) = self.head()
@@ -1411,7 +1474,7 @@ impl Repository {
     /// This is `git reflog expire`'s core: prune stale history so unreachable
     /// objects it pinned can later be `gc`'d.
     pub fn reflog_expire(&self, refname: &str, expire_before: i64) -> Result<usize> {
-        let path = self.git_dir.join("logs").join(refname);
+        let path = self.reflog_path(refname);
         // As bytes: names in there need not be UTF-8.
         let content = match std::fs::read(&path) {
             Ok(c) => c,
@@ -1441,7 +1504,7 @@ impl Repository {
     /// Appends one raw line to `logs/<refname>`, creating parent directories.
     fn append_log_file(&self, refname: &str, line: &[u8]) -> Result<()> {
         use std::io::Write;
-        let path = self.git_dir.join("logs").join(refname);
+        let path = self.reflog_path(refname);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
         }
@@ -1534,6 +1597,23 @@ pub(crate) fn mode_bits(mode: crate::object::tree::FileMode) -> u32 {
     }
 }
 
+/// Whether the file `name` of a git directory is one all worktrees share.
+fn is_shared_path(name: &str) -> bool {
+    use crate::refs::is_per_worktree_ref;
+    let (first, rest) = name.split_once('/').unwrap_or((name, ""));
+    match first {
+        "refs" => !is_per_worktree_ref(name),
+        "logs" => rest.is_empty() || !is_per_worktree_ref(rest),
+        "info" => rest != "sparse-checkout",
+        "branches" | "common" | "hooks" | "lost-found" | "objects" | "remotes" | "rr-cache"
+        | "svn" | "worktrees" => true,
+        _ => matches!(
+            name.strip_suffix(".lock").unwrap_or(name),
+            "config" | "gc.pid" | "packed-refs" | "shallow"
+        ),
+    }
+}
+
 /// Determines a repository's object format from its config
 /// (`extensions.objectformat`), defaulting to SHA-1.
 fn detect_algo(git_dir: &Path) -> Result<HashAlgo> {
@@ -1542,8 +1622,7 @@ fn detect_algo(git_dir: &Path) -> Result<HashAlgo> {
         Ok(b) => b,
         Err(_) => return Ok(HashAlgo::Sha1),
     };
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    let cfg = Config::parse(&text)?;
+    let cfg = Config::parse(&String::from_utf8_lossy(&bytes))?;
     match cfg.get("extensions", None, "objectformat") {
         Some("sha256") => Ok(HashAlgo::Sha256),
         _ => Ok(HashAlgo::Sha1),
@@ -1602,6 +1681,39 @@ mod tests {
         assert!(found.objects().contains(&id));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_and_private_files() {
+        for shared in [
+            "config",
+            "config.lock",
+            "packed-refs",
+            "shallow",
+            "info/exclude",
+            "logs",
+            "logs/refs/heads/x",
+            "refs/heads/x",
+            "objects/pack",
+            "hooks",
+            "worktrees/x/HEAD",
+        ] {
+            assert!(is_shared_path(shared), "{shared}");
+        }
+        for own in [
+            "HEAD",
+            "HEAD.lock",
+            "MERGE_HEAD",
+            "config.worktree",
+            "info/sparse-checkout",
+            "logs/HEAD",
+            "logs/refs/bisect/bad",
+            "refs/worktree/x",
+            "modules/x",
+            "commondir",
+        ] {
+            assert!(!is_shared_path(own), "{own}");
+        }
     }
 
     #[test]
@@ -2000,6 +2112,11 @@ mod tests {
 
         // worktrees() lists it, resolving HEAD to the tip.
         assert!(repo.worktrees().unwrap().iter().any(|(_n, id)| *id == tip));
+        // It is one that can be worked in.
+        let linked = Repository::open(&wt_path).unwrap();
+        assert_ne!(linked.git_dir(), repo.git_dir());
+        assert_eq!(linked.head_id().unwrap(), tip);
+        assert_eq!(linked.worktrees().unwrap(), repo.worktrees().unwrap());
         // Re-adding the same worktree fails.
         assert!(repo.add_worktree(&wt_path, &tip).is_err());
 

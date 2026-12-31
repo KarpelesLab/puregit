@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use std::path::PathBuf;
 
 use crate::config::Config;
+use crate::discovery::Location;
 use crate::error::{Error, Result};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
@@ -156,24 +157,20 @@ impl Repository {
         let wd = WorkDir::open(work).ok()?;
         let git = [path, b"/.git"].concat();
         let work = work.join(os_path(path)?);
-        // Opened as exactly this: a search from there on would go on to the
-        // repository around it.
-        let git_dir = match wd.kind(&git).ok()?? {
-            toctou::oscall::fs::FileType::Directory => work.join(".git"),
-            toctou::oscall::fs::FileType::File => {
-                let file = wd.read_file(&git).ok()??;
-                let target = file.strip_prefix(b"gitdir:")?.trim_ascii();
-                // An absolute path replaces the first part.
-                work.join(os_path(target)?)
-            }
-            _ => return None,
-        };
-        // What points elsewhere for its objects is a linked worktree.
-        if !git_dir.join("objects").is_dir() || !git_dir.join("HEAD").is_file() {
+        if !matches!(
+            wd.kind(&git).ok()??,
+            toctou::oscall::fs::FileType::Directory | toctou::oscall::fs::FileType::File
+        ) {
             return None;
         }
-        let algo = super::detect_algo(&git_dir).ok()?;
-        Self::assemble(git_dir, Some(work), algo).ok()
+        // Looked for in this place alone: a search from there on would go on to
+        // the repository around it.
+        let location = Location::at(&work).ok()??;
+        // It must be by its `.git` that it was found.
+        if location.gitfile().is_none() && !location.git_dir().ends_with(".git") {
+            return None;
+        }
+        Self::open_at(location).ok()
     }
 
     /// Compares the submodule at `path` with the commit `recorded` for it.

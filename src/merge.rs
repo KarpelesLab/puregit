@@ -632,6 +632,8 @@ impl Repository {
         let name = match self.head()? {
             // Staying put is news for `HEAD` only.
             Reference::Symbolic(branch) if old != Some(new) => branch,
+            // And not even that if it is detached.
+            Reference::Direct(_) if old == Some(new) => return Ok(()),
             _ => "HEAD".into(),
         };
         let zero = ObjectId::zero(self.algo());

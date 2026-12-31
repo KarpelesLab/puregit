@@ -171,6 +171,29 @@ impl Config {
         out
     }
 
+    /// Adds the settings of `other` after these, which they override.
+    #[cfg(feature = "std")]
+    pub(crate) fn append(&mut self, other: Config) {
+        self.entries.extend(other.entries);
+    }
+
+    /// Removes every value of a key.
+    #[cfg(feature = "std")]
+    pub(crate) fn unset(&mut self, section: &str, subsection: Option<&str>, name: &str) {
+        let key = Key::new(section, subsection, name);
+        self.entries.retain(|(k, _)| *k != key);
+    }
+
+    /// The configuration of the user and the system (`~/.gitconfig` and so on),
+    /// without that of any repository. This is what `git-config(1)` calls
+    /// protected configuration, where alone settings such as `safe.directory`
+    /// count. The files are those of `Repository::effective_config`; an include
+    /// with a condition about the repository is not followed.
+    #[cfg(feature = "std")]
+    pub fn of_user() -> Result<Config> {
+        layered::Places::current().user_config()
+    }
+
     /// Serializes back to canonical config text, grouping by section.
     pub fn serialize(&self) -> String {
         let mut out = String::new();

@@ -12,7 +12,9 @@
 //!    installation. Not read if `$GIT_CONFIG_NOSYSTEM` is true;
 //! 2. the user's: `$GIT_CONFIG_GLOBAL`, by default both
 //!    `$XDG_CONFIG_HOME/git/config` (`~/.config/git/config`) and `~/.gitconfig`;
-//! 3. the repository's `config`.
+//! 3. the repository's `config`, which all its worktrees share, and then, if
+//!    `extensions.worktreeConfig` is set in it, this worktree's own
+//!    `config.worktree`.
 //!
 //! `include.path` puts another file in place of the setting naming it, and
 //! `includeIf.<condition>.path` does so if the condition holds: `gitdir:`,
@@ -137,7 +139,26 @@ impl Places {
         for file in self.system.iter().chain(&self.global) {
             loader.file(file, 0)?;
         }
-        loader.entries(repo.config()?, &repo.git_dir().join("config"), 0)?;
+        let own = repo.config()?;
+        let per_worktree = own.get_bool("extensions", None, "worktreeconfig") == Some(true);
+        loader.entries(own, &repo.common_dir().join("config"), 0)?;
+        if per_worktree {
+            loader.file(&repo.git_dir().join("config.worktree"), 0)?;
+        }
+        Ok(loader.out)
+    }
+
+    /// Chains the files outside any repository.
+    pub(crate) fn user_config(&self) -> Result<Config> {
+        let mut loader = Loader {
+            places: self,
+            git_dirs: Vec::new(),
+            branch: None,
+            out: Config::new(),
+        };
+        for file in self.system.iter().chain(&self.global) {
+            loader.file(file, 0)?;
+        }
         Ok(loader.out)
     }
 
@@ -176,7 +197,7 @@ pub(crate) fn case(repo: &Repository, config: &Config) -> Case {
     let fold = config.get_bool("core", None, "ignorecase") == Some(true);
     Case {
         fold_patterns: fold,
-        fold_dirs: fold && folds_case(repo.git_dir()),
+        fold_dirs: fold && folds_case(repo.common_dir()),
     }
 }
 

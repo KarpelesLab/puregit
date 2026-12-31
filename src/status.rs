@@ -741,7 +741,7 @@ pub fn load_ignore_with(
     excludes: ExcludesFile<'_>,
 ) -> Result<crate::ignore::Ignore> {
     let Some(work) = repo.work_tree().map(Path::to_path_buf) else {
-        return base_ignore(repo, repo.git_dir(), excludes);
+        return base_ignore(repo, repo.common_dir(), excludes);
     };
     let mut ignore = base_ignore(repo, &work, excludes)?;
     let wd = crate::worktree_fs::WorkDir::open(&work)?;
@@ -770,7 +770,7 @@ fn base_ignore(
     {
         ignore.add_bytes(&bytes);
     }
-    if let Ok(bytes) = std::fs::read(repo.git_dir().join("info").join("exclude")) {
+    if let Ok(bytes) = std::fs::read(repo.git_path("info/exclude")) {
         ignore.add_bytes(&bytes);
     }
     Ok(ignore)

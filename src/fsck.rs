@@ -1,7 +1,8 @@
 //! Object-graph integrity checking (`git fsck`).
 //!
 //! [`fsck`] verifies a repository's connectivity and object well-formedness: it
-//! walks every object reachable from the refs, `HEAD`, and the index, and for
+//! walks every object reachable from the refs and, in every worktree, `HEAD`, the
+//! index and the reflogs, and for
 //! each one confirms the object is present, readable (loose objects are
 //! re-hashed by the object store on read, so a content/​id mismatch surfaces as
 //! an unreadable object), and parses as its declared type. Anything missing or
@@ -37,6 +38,16 @@ pub struct Problem {
     pub message: String,
 }
 
+/// The message about an object that does not exist.
+const MISSING: &str = "missing object";
+
+impl Problem {
+    /// Whether the object is simply not there, as opposed to damaged.
+    pub(crate) fn is_missing(&self) -> bool {
+        self.message == MISSING
+    }
+}
+
 /// The result of an [`fsck`] run.
 #[derive(Debug, Clone, Default)]
 pub struct Report {
@@ -58,20 +69,17 @@ impl Report {
 
 /// Checks the integrity of `repo`'s object graph. See the module docs.
 pub fn fsck(repo: &Repository) -> Result<Report> {
-    let odb = repo.objects();
+    // Of every worktree: HEAD (if born), the refs, what the reflogs remember,
+    // and every staged index blob (so a staged-but-uncommitted object is not
+    // flagged dangling, matching git).
+    check_from(repo, &repo.roots()?)
+}
 
-    // Roots: HEAD (if born), every ref, and every staged index blob (so a
-    // staged-but-uncommitted object is not flagged dangling, matching git).
-    let mut roots: Vec<ObjectId> = Vec::new();
-    if let Ok(head) = repo.head_id() {
-        roots.push(head);
-    }
-    for (_name, id) in repo.refs().list()? {
-        roots.push(id);
-    }
-    for entry in &repo.index()?.entries {
-        roots.push(entry.id);
-    }
+/// [`fsck`] with everything reachable from `roots` taken to be in use.
+pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report> {
+    let odb = repo.objects();
+    // Where a shallow clone ends, parents are missing on purpose.
+    let shallow = repo.shallow()?;
 
     let mut seen = BTreeSet::new();
     let mut problems = Vec::new();
@@ -89,7 +97,7 @@ pub fn fsck(repo: &Repository) -> Result<Report> {
                 problems.push(Problem {
                     id,
                     referenced_by: parent,
-                    message: "missing object".into(),
+                    message: MISSING.into(),
                 });
                 continue;
             }
@@ -110,8 +118,10 @@ pub fn fsck(repo: &Repository) -> Result<Report> {
             ObjectType::Commit => match Commit::parse(odb.algo(), &payload) {
                 Ok(c) => {
                     queue.push_back((c.tree, Some(id)));
-                    for p in c.parents {
-                        queue.push_back((p, Some(id)));
+                    if !shallow.contains(&id) {
+                        for p in c.parents {
+                            queue.push_back((p, Some(id)));
+                        }
                     }
                 }
                 Err(e) => problems.push(malformed(id, parent, "commit", e)),

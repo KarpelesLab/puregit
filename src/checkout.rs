@@ -225,7 +225,7 @@ impl Repository {
         let to = self.commit_tree(to)?;
         // With no index file at all (`clone --no-checkout`) nothing was ever
         // checked out, as opposed to everything having been removed.
-        let initial = !self.git_dir().join("index").exists();
+        let initial = !self.git_path("index").exists();
         self.plan_trees(from.as_ref(), &to, mode, initial)
     }
 

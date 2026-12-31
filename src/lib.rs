@@ -71,6 +71,8 @@
 //! Shell (feature `std`):
 //! - [`vfs`]        — the filesystem abstraction and its std backend.
 //! - `repository` — `Repository`, the on-disk repo tying it all together.
+//! - `discovery`  — finding the repository a path belongs to.
+//! - `worktrees`  — the linked worktrees of a repository.
 //! - `checkout`   — switching the work tree and index between commits without
 //!   losing local changes.
 //! - `worktree`   — working-tree checkout, status, and diff.
@@ -115,6 +117,8 @@ pub mod walk;
 #[cfg(feature = "std")]
 pub mod checkout;
 #[cfg(feature = "std")]
+pub mod discovery;
+#[cfg(feature = "std")]
 pub mod fsck;
 #[cfg(feature = "std")]
 pub mod merge;
@@ -128,6 +132,8 @@ mod tz;
 pub mod worktree;
 #[cfg(feature = "std")]
 pub mod worktree_fs;
+#[cfg(feature = "std")]
+pub mod worktrees;
 
 #[cfg(any(
     feature = "client",

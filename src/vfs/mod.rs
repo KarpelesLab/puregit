@@ -113,3 +113,5 @@ pub trait Vfs {
 mod std_impl;
 #[cfg(feature = "std")]
 pub use std_impl::StdFs;
+#[cfg(feature = "std")]
+pub(crate) use std_impl::write_file;

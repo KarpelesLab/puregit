@@ -151,7 +151,7 @@ pub(crate) fn assemble(repo: &Repository, places: &Places, files: Files) -> Resu
     for (dir, data) in &files {
         attrs.add_bytes_in(dir, data);
     }
-    if let Ok(data) = std::fs::read(repo.git_dir().join("info").join("attributes")) {
+    if let Ok(data) = std::fs::read(repo.git_path("info/attributes")) {
         attrs.add_bytes(&data);
     }
     Ok(attrs)
