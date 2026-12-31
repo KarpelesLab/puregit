@@ -454,12 +454,12 @@ fn binary_by_attribute() {
     for name in names {
         put(&dir, name, lines(0..20));
     }
-    put(&dir, "nul.yes", "a\0\nb\n");
+    put(&dir, "zero.yes", "a\0\nb\n");
     commit(&ctx, &dir, "one", 1);
     for name in names {
         put(&dir, name, lines(0..21));
     }
-    put(&dir, "nul.yes", "a\0\nc\n");
+    put(&dir, "zero.yes", "a\0\nc\n");
     std::fs::rename(dir.join("old"), dir.join("new")).unwrap();
     commit(&ctx, &dir, "two", 2);
     put(&dir, "a.no", "edited\n");

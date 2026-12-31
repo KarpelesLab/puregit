@@ -9,7 +9,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use support::{Ctx, Tool, write};
+use support::{Ctx, Tool, check_all, write};
 
 /// Creates the context or skips the test when git is missing.
 macro_rules! ctx {
@@ -139,6 +139,12 @@ fn list(dir: &Path, prefix: &str, out: &mut Vec<String>) {
             out.push(format!("{path}: {}", String::from_utf8_lossy(&content)));
         }
     }
+}
+
+/// Whether a case names a *file* with a slash at the end. Git for Windows takes
+/// the slash for nothing there, git elsewhere and puregit for a directory.
+fn file_with_slash(args: &[&str]) -> bool {
+    cfg!(windows) && args.iter().any(|a| ["n/", "b/"].contains(a))
 }
 
 /// Messages that git 2.56 words differently from earlier versions, as (earlier,
@@ -397,7 +403,7 @@ fn add_pair<'a>(ctx: &'a Ctx, name: &str) -> Pair<'a> {
 #[test]
 fn add_options_and_refusals() {
     let ctx = ctx!("ps-add");
-    for (n, (sub, args)) in [
+    let cases = [
         ("", &["add"][..]),
         ("", &["add", "-n"]),
         ("", &["add", "."]),
@@ -460,15 +466,16 @@ fn add_options_and_refusals() {
         ("", &["add", "-N", "."]),
         ("", &["add", "-N", "x.log"]),
         ("", &["add", "-N", "-f", "x.log"]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    check_all(cases.into_iter().enumerate(), |(n, (sub, args))| {
+        if file_with_slash(args) {
+            return;
+        }
         let r = add_pair(&ctx, &format!("add{n}"));
         r.step(sub, args);
         // Whatever is staged, adding the rest must come out the same.
         r.step("", &["add", "-A"]);
-    }
+    });
 }
 
 #[test]
@@ -599,7 +606,7 @@ fn mv_pair<'a>(ctx: &'a Ctx, name: &str) -> Pair<'a> {
 #[test]
 fn mv_moves_as_git_does() {
     let ctx = ctx!("ps-mv");
-    for (n, (sub, args)) in [
+    let cases = [
         ("", &["mv", "a", "z"][..]),
         ("", &["mv", "-v", "a", "b", "e"]),
         ("", &["mv", "d", "e"]),
@@ -669,12 +676,13 @@ fn mv_moves_as_git_does() {
         ("", &["mv", "a", "../b"]),
         ("", &["mv", "../a", "b"]),
         ("", &["mv", ".git", "z"]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    check_all(cases.into_iter().enumerate(), |(n, (sub, args))| {
+        if file_with_slash(args) {
+            return;
+        }
         mv_pair(&ctx, &format!("mv{n}")).step(sub, args);
-    }
+    });
 
     // In and out of a directory in the way.
     let r = mv_pair(&ctx, "in-the-way");

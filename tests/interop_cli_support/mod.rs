@@ -502,3 +502,14 @@ pub fn copy_dir(src: &Path, dst: &Path) {
         }
     }
 }
+
+/// Runs `check` on every case and fails at the end if any did, so that one run
+/// (on a platform not at hand, say) shows every difference, not only the first.
+pub fn check_all<T>(cases: impl IntoIterator<Item = T>, mut check: impl FnMut(T)) {
+    let failed = (cases.into_iter())
+        .filter_map(|case| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(case))).err()
+        })
+        .count();
+    assert_eq!(failed, 0, "number of failed cases (reported above)");
+}

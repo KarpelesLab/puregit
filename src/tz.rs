@@ -733,7 +733,7 @@ mod tests {
             "+0400"
         );
         assert_eq!(zone(":EST5"), "-0500");
-        for utc in ["", ":", "Some", "text", "Some/Where ", "/dev/zero"] {
+        for utc in ["", ":", "Some", "text", "Some/Where/", "/dev/zero"] {
             assert_eq!(zone(utc), "+0000", "{utc:?}");
         }
         std::fs::remove_dir_all(&dir).unwrap();

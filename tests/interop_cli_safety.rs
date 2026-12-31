@@ -315,7 +315,7 @@ fn checkout_carries_local_changes_over() {
 fn checkout_refuses_to_lose_work() {
     let ctx = ctx!("safety-refuse");
     let b = base(&ctx);
-    for (name, steps) in [
+    let cases = [
         ("modified", &[W("f", "local\n")][..]),
         ("untracked", &[W("new", "u\n")]),
         ("untracked, same content", &[W("new", "new\n")]),
@@ -404,12 +404,17 @@ fn checkout_refuses_to_lose_work() {
                 W("f", "local\n"),
             ],
         ),
-    ] {
+    ];
+    support::check_all(cases, |(name, steps)| {
+        // Git for Windows goes ahead here and destroys the file.
+        if cfg!(windows) && name == "staged file, becoming a directory" {
+            return;
+        }
         let o = case(&ctx, &b, name, steps, OTHER);
         assert_eq!(o.code, 1, "{name}: {}", o.err());
         // The same rules, whichever way the switch is spelled.
         case(&ctx, &b, name, steps, &["switch", "--detach", "other"]);
-    }
+    });
 }
 
 #[cfg(unix)]
