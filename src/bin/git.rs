@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 use puregit::Repository;
 use puregit::checkout::{CheckoutMode, LocalChange, SwitchPlan};
+use puregit::discovery::{self, Environment, Location};
 use puregit::error::Overwrites;
 use puregit::object::{Commit, FileMode, Object, ObjectType, Signature, Tag, Tree};
 use puregit::odb::ObjectDatabase;
@@ -23,6 +24,7 @@ use puregit::refs::Reference;
 use puregit::repository::identity::{IdentityError, Role};
 use puregit::status::IgnoreSubmodules;
 use puregit::worktree_fs::WorkDir;
+use puregit::worktrees::{NewWorktree, Worktree, WorktreeHead};
 use toctou::oscall::fs::FileType;
 
 // ---------------------------------------------------------------------------
@@ -278,7 +280,10 @@ commands:
     prune                       delete unreachable loose objects
     commit-graph write|verify   write or verify the commit-graph cache
     multi-pack-index write|verify  write or verify the multi-pack-index
-    worktree add <path> [<commit>] | list   manage linked worktrees
+    worktree add [-b <new-branch>] <path> [<commit>]
+                                check out a branch or commit in another directory
+    worktree list|remove|prune|lock|unlock
+                                manage linked worktrees
     merge-base <a> <b>          print the best common ancestor of two commits
     merge <branch>              merge a branch into the current branch
     lfs track <pattern>         track a path pattern with Git LFS
@@ -438,6 +443,7 @@ const SUBCOMMANDS: &[&str] = &[
     "repack",
     "fsck",
     "prune",
+    "worktree",
     "merge-base",
     "merge",
     "lfs",
@@ -478,12 +484,110 @@ fn cmd_completion(args: &[String]) -> CmdResult {
 // Repository discovery and small helpers
 // ---------------------------------------------------------------------------
 
-/// Opens the repository containing the current directory (searching upward).
+/// Opens the repository containing the current directory (searching upward), or
+/// the one that `GIT_DIR` and the other variables of [`Environment`] name.
 fn open_here() -> Result<Repository, Fail> {
     let cwd = std::env::current_dir()?;
-    Repository::open(&cwd).map_err(|_| {
-        Fail::Fatal("not a git repository (or any of the parent directories): .git".into())
-    })
+    let env = Environment::from_process();
+    let location = Location::from_environment(&cwd, &env)
+        .map_err(plain)?
+        .ok_or("not a git repository (or any of the parent directories): .git")?;
+    // Naming a repository is as good as trusting it.
+    if env.git_dir.is_none() {
+        let root = if cwd.starts_with(location.git_dir()) {
+            location.git_dir()
+        } else {
+            (location.gitfile().unwrap_or(location.git_dir()))
+                .parent()
+                .unwrap_or(location.git_dir())
+        };
+        check_owner(&location, root)?;
+    }
+    Repository::open_at(location).map_err(plain)
+}
+
+/// An error whose text is git's message already, without the kind of error that
+/// the library puts before it.
+fn plain(e: puregit::Error) -> Fail {
+    match e {
+        puregit::Error::Io(m) | puregit::Error::Reference(m) => Fail::Fatal(m),
+        e => e.into(),
+    }
+}
+
+/// Refuses a repository that somebody else owns, unless the user's (or the
+/// system's) `safe.directory` lists it: its configuration may be a trap.
+///
+/// `root` is what identifies the repository to the user, its work tree or, if
+/// that is not how it was found, its git directory. On Windows, the owner of a
+/// file is not available, and nothing is checked.
+fn check_owner(location: &Location, root: &Path) -> CmdResult {
+    let mut paths = [Some(root), location.gitfile(), Some(location.git_dir())]
+        .into_iter()
+        .flatten();
+    if paths.all(is_own) || is_safe_directory(root) {
+        return Ok(());
+    }
+    let shown = String::from_utf8_lossy(&path_bytes(root)).into_owned();
+    Err(format!(
+        "detected dubious ownership in repository at '{shown}'\n\
+         To add an exception for this directory, call:\n\n\
+         \tgit config --global --add safe.directory {shown}"
+    )
+    .into())
+}
+
+/// Whether the user running this owns `path`. For root, that includes the user
+/// who became root with `sudo`.
+fn is_own(path: &Path) -> bool {
+    // As git has it for its own tests, for want of a second user.
+    let pretend = std::env::var("GIT_TEST_ASSUME_DIFFERENT_OWNER");
+    if pretend.is_ok_and(|v| !is_false(&v)) {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = toctou::oscall::process::unix::accounts::effective_user_id();
+        let sudo = || std::env::var("SUDO_UID").ok()?.parse::<u32>().ok();
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.uid() == me || (me == 0 && Some(m.uid()) == sudo()))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// Whether `safe.directory` covers `path`. The configuration of the repository
+/// itself has no say in this.
+fn is_safe_directory(path: &Path) -> bool {
+    let Ok(config) = puregit::config::Config::of_user() else {
+        return false;
+    };
+    let real = |p: &Path| discovery::real_path(p).unwrap_or_else(|_| p.to_path_buf());
+    let path = real(path);
+    let mut safe = false;
+    for value in config.get_all("safe", None, "directory") {
+        let home = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let named = match (value.strip_prefix("~/"), home()) {
+            (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+            _ => PathBuf::from(value),
+        };
+        match value {
+            // Forgets what files of lower precedence say.
+            "" => safe = false,
+            "*" => safe = true,
+            _ if named.ends_with("*") => {
+                let parent = real(named.parent().unwrap_or(&named));
+                safe |= path != parent && path.starts_with(parent);
+            }
+            _ if named.is_absolute() || value == "." => safe |= path == real(&named),
+            _ => {}
+        }
+    }
+    safe
 }
 
 /// The work tree, or a fatal error in a bare repository.
@@ -604,7 +708,7 @@ fn all_object_ids(repo: &Repository) -> Vec<ObjectId> {
         .unwrap_or_default()
         .into_iter()
         .collect();
-    if let Ok(rd) = std::fs::read_dir(repo.git_dir().join("objects").join("pack")) {
+    if let Ok(rd) = std::fs::read_dir(repo.git_path("objects/pack")) {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|s| s.to_str()) != Some("idx") {
@@ -722,6 +826,8 @@ fn dwim_ref(repo: &Repository, name: &str) -> Option<(String, ObjectId)> {
     let mut candidates = Vec::new();
     if name == "HEAD"
         || name.starts_with("refs/")
+        || name.starts_with("main-worktree/")
+        || name.starts_with("worktrees/")
         || name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
     {
         candidates.push(name.to_string());
@@ -1095,11 +1201,12 @@ fn clean_message(paragraphs: &[String]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 fn cmd_init(args: &[String]) -> CmdResult {
-    const SYN: &str = "init [-q | --quiet] [--bare] [--object-format=<format>] [-b <branch-name> | --initial-branch=<branch-name>] [<directory>]";
+    const SYN: &str = "init [-q | --quiet] [--bare] [--separate-git-dir <git-dir>] [--object-format=<format>] [-b <branch-name> | --initial-branch=<branch-name>] [<directory>]";
     let mut quiet = false;
     let mut bare = false;
     let mut algo = HashAlgo::Sha1;
     let mut branch: Option<String> = None;
+    let mut separate: Option<String> = None;
     let mut dir: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1110,6 +1217,13 @@ fn cmd_init(args: &[String]) -> CmdResult {
             "-b" | "--initial-branch" => {
                 i += 1;
                 branch = Some(args.get(i).ok_or_else(|| usage("init", SYN))?.clone());
+            }
+            "--separate-git-dir" => {
+                i += 1;
+                separate = Some(args.get(i).ok_or_else(|| usage("init", SYN))?.clone());
+            }
+            _ if a.starts_with("--separate-git-dir=") => {
+                separate = Some(a["--separate-git-dir=".len()..].to_string());
             }
             _ if a.starts_with("--initial-branch=") => {
                 branch = Some(a["--initial-branch=".len()..].to_string());
@@ -1136,16 +1250,48 @@ fn cmd_init(args: &[String]) -> CmdResult {
         Some(d) => cwd.join(d),
         None => cwd.clone(),
     };
-    let git_dir = if bare {
-        target.clone()
-    } else {
-        target.join(".git")
+    let env = Environment::from_process();
+    if bare && separate.is_some() {
+        return Err("options '--separate-git-dir' and '--bare' cannot be used together".into());
+    }
+    if env.work_tree.is_some() && (env.git_dir.is_none() || bare) {
+        return Err(
+            "GIT_WORK_TREE (or --work-tree=<directory>) not allowed without specifying \
+             GIT_DIR (or --git-dir=<directory>)"
+                .into(),
+        );
+    }
+    // `GIT_DIR` is relative to the directory to initialize.
+    let named = env.git_dir.as_ref().filter(|_| !bare || dir.is_none());
+    let dot_git = target.join(".git");
+    let git_dir = match (named, &separate) {
+        (Some(named), _) => target.join(named),
+        (None, _) if bare => target.clone(),
+        // A `.git` file: this is the work tree of a repository elsewhere. One
+        // that leads nowhere is an error, rather than something to replace.
+        (None, _) if dot_git.is_file() => match Location::at(&target).map_err(plain)? {
+            Some(location) => location.git_dir().to_path_buf(),
+            None => dot_git.clone(),
+        },
+        (None, Some(path)) if !dot_git.exists() => cwd.join(path),
+        (None, _) => dot_git.clone(),
     };
-    let shown = format!("{}{}", git_dir.display(), std::path::MAIN_SEPARATOR);
+    let shown = |git_dir: &Path| {
+        let dir = discovery::real_path(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+        format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR)
+    };
 
     if git_dir.join("HEAD").is_file() {
+        if separate.is_some() {
+            return Err(
+                "moving the git directory of an existing repository is not supported".into(),
+            );
+        }
         if !quiet {
-            println!("Reinitialized existing Git repository in {shown}");
+            println!(
+                "Reinitialized existing Git repository in {}",
+                shown(&git_dir)
+            );
         }
         return Ok(());
     }
@@ -1154,39 +1300,46 @@ fn cmd_init(args: &[String]) -> CmdResult {
     {
         return Err(format!("invalid initial branch name: '{b}'").into());
     }
-    if bare {
-        init_bare(&target, algo)?;
-    } else {
-        Repository::init_with(&target, algo)?;
+    // A git directory by another name than `.git` is taken for a bare
+    // repository, unless it is said where the work tree is.
+    let work = match (&env.work_tree, named) {
+        _ if bare => None,
+        (Some(work), _) => Some(cwd.join(work)),
+        (None, Some(_)) if !git_dir.ends_with(".git") => None,
+        _ => Some(target.clone()),
+    };
+    let repo = Repository::init_at(&git_dir, work, algo)?;
+    if env.work_tree.is_some()
+        && let Some(work) = repo.work_tree()
+    {
+        let work = discovery::real_path(work)?;
+        let mut cfg = repo.config()?;
+        cfg.set(
+            "core",
+            None,
+            "worktree",
+            &String::from_utf8_lossy(&path_bytes(&work)),
+        );
+        repo.write_config(&cfg)?;
     }
     let b = branch.unwrap_or_else(|| "main".into());
     std::fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{b}\n"))?;
+    if separate.is_some() && named.is_none() {
+        let mut line = b"gitdir: ".to_vec();
+        line.extend_from_slice(&path_bytes(&discovery::real_path(&git_dir)?));
+        line.push(b'\n');
+        std::fs::create_dir_all(&target)?;
+        std::fs::write(&dot_git, line)?;
+    }
     if !quiet {
-        println!("Initialized empty Git repository in {shown}");
+        println!("Initialized empty Git repository in {}", shown(&git_dir));
     }
     Ok(())
 }
 
 /// Creates a bare repository layout at `dir`.
 fn init_bare(dir: &Path, algo: HashAlgo) -> CmdResult {
-    for sub in ["objects/pack", "objects/info", "refs/heads", "refs/tags"] {
-        std::fs::create_dir_all(dir.join(sub))?;
-    }
-    let mut cfg = puregit::config::Config::new();
-    let version = if algo == HashAlgo::Sha256 { "1" } else { "0" };
-    cfg.set("core", None, "repositoryformatversion", version);
-    cfg.set("core", None, "filemode", "true");
-    cfg.set("core", None, "bare", "true");
-    if algo == HashAlgo::Sha256 {
-        cfg.set("extensions", None, "objectformat", "sha256");
-    }
-    std::fs::write(dir.join("config"), cfg.serialize())?;
-    // A file system that disregards case finds it under this name too.
-    if dir.join("CoNfIg").exists() {
-        cfg.set("core", None, "ignorecase", "true");
-        std::fs::write(dir.join("config"), cfg.serialize())?;
-    }
-    std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n")?;
+    Repository::init_at(dir, None, algo)?;
     Ok(())
 }
 
@@ -1244,12 +1397,7 @@ fn local_clone_source(url: &str) -> Option<PathBuf> {
         }
         None => PathBuf::from(url),
     };
-    if path.join(".git").is_dir() || (path.join("HEAD").is_file() && path.join("objects").is_dir())
-    {
-        Some(path)
-    } else {
-        None
-    }
+    matches!(Location::at(&path), Ok(Some(_))).then_some(path)
 }
 
 /// Copies every file under `src` into `dst` (creating directories).
@@ -1273,8 +1421,11 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// `--bare`), copies tags, records the origin, and checks out the source's
 /// current branch.
 fn clone_local(url: &str, src: &Path, dir: &str, bare: bool, quiet: bool) -> CmdResult {
-    let source = Repository::open(src)
-        .map_err(|_| Fail::Fatal(format!("repository '{url}' does not exist")))?;
+    let location = Location::at(src)
+        .map_err(plain)?
+        .ok_or_else(|| format!("repository '{url}' does not exist"))?;
+    check_owner(&location, location.git_dir())?;
+    let source = Repository::open_at(location)?;
     let dest = std::env::current_dir()?.join(dir);
     if dest.exists()
         && std::fs::read_dir(&dest)
@@ -1299,7 +1450,7 @@ fn clone_local(url: &str, src: &Path, dir: &str, bare: bool, quiet: bool) -> Cmd
         Repository::init_with(&dest, source.algo())?;
         dest.join(".git")
     };
-    copy_tree(&source.git_dir().join("objects"), &git_dir.join("objects"))?;
+    copy_tree(&source.git_path("objects"), &git_dir.join("objects"))?;
     let repo = Repository::open(&dest)?;
 
     let src_head = match source.refs().lookup("HEAD") {
@@ -1657,24 +1808,41 @@ fn cmd_rev_parse(args: &[String]) -> CmdResult {
     let mut out = String::new();
     let mut revs = Vec::new();
     let repo = open_here();
+    let mut format = PathFormat::Default;
+    let mut args = args.iter();
 
-    for a in args {
+    while let Some(a) = args.next() {
         match a.as_str() {
             "--verify" => verify = true,
             "-q" | "--quiet" => quiet = true,
             "--short" => short = Some(7),
             "--abbrev-ref" => abbrev_ref = true,
             "--symbolic-full-name" => full_name = true,
+            "--path-format=absolute" => format = PathFormat::Absolute,
+            "--path-format=relative" => format = PathFormat::Relative,
             "--git-dir" => {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
-                let cwd = std::env::current_dir()?;
-                let gd = r.git_dir();
-                let shown = match gd.strip_prefix(&cwd) {
-                    Ok(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
-                    Ok(_) => ".".into(),
-                    Err(_) => gd.display().to_string(),
-                };
-                out.push_str(&format!("{shown}\n"));
+                out.push_str(&format!("{}\n", show_git_dir(r, format)?));
+            }
+            "--absolute-git-dir" => {
+                let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
+                out.push_str(&format!("{}\n", show_git_dir(r, PathFormat::Absolute)?));
+            }
+            "--git-common-dir" => {
+                let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
+                out.push_str(&format!("{}\n", show_git_path(r, "", format)?));
+            }
+            "--git-path" => {
+                let name = args.next().ok_or("--git-path requires an argument")?;
+                let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
+                out.push_str(&format!("{}\n", show_git_path(r, name, format)?));
+            }
+            "--is-inside-git-dir" => {
+                let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
+                let real = |p: &Path| discovery::real_path(p);
+                let inside = std::env::current_dir()?.starts_with(r.git_dir())
+                    || real(Path::new("."))?.starts_with(real(r.git_dir())?);
+                out.push_str(if inside { "true\n" } else { "false\n" });
             }
             "--is-inside-work-tree" => {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
@@ -1692,24 +1860,28 @@ fn cmd_rev_parse(args: &[String]) -> CmdResult {
             "--show-cdup" => {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
                 let cwd = Cwd::of(r)?;
-                // Outside the work tree there is no way up to it: git prints
-                // nothing at all, not even an empty line.
                 if cwd.inside {
                     let up = cwd.prefix.iter().filter(|&&b| b == b'/').count();
                     out.push_str(&format!("{}\n", "../".repeat(up)));
+                } else if r.work_tree().is_some() {
+                    out.push_str(&format!("{}\n", cwd.root_name()));
                 }
+                // Without a work tree there is no way up to it: git prints
+                // nothing at all, not even an empty line.
             }
             "--show-toplevel" => {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
-                out.push_str(&format!("{}\n", Cwd::in_work_tree(r)?.root_name()));
+                Cwd::in_work_tree(r)?;
+                let root = r.work_tree().unwrap_or(r.git_dir());
+                let shown = match format {
+                    PathFormat::Relative => relative_path(root)?,
+                    _ => absolute_path(root),
+                };
+                out.push_str(&format!("{shown}\n"));
             }
             "--is-bare-repository" => {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
-                out.push_str(if r.work_tree().is_some() {
-                    "false\n"
-                } else {
-                    "true\n"
-                });
+                out.push_str(if r.is_bare() { "true\n" } else { "false\n" });
             }
             "--show-object-format" => {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
@@ -1810,6 +1982,98 @@ fn cmd_rev_parse(args: &[String]) -> CmdResult {
     }
     emit(out.as_bytes());
     Ok(())
+}
+
+/// How `rev-parse` prints the path of a directory (`--path-format`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathFormat {
+    /// Whatever git has always printed for it.
+    Default,
+    Absolute,
+    Relative,
+}
+
+/// The real path of `path`, with `/` separators.
+fn absolute_path(path: &Path) -> String {
+    let path = discovery::real_path(path).unwrap_or_else(|_| path.to_path_buf());
+    String::from_utf8_lossy(&path_bytes(&path)).into_owned()
+}
+
+/// `path` as seen from the current directory.
+fn relative_path(path: &Path) -> Result<String, Fail> {
+    let here = absolute_path(Path::new(".")) + "/";
+    // What does not exist cannot be resolved, but the directory it is in can.
+    let there = match (path.exists(), path.parent(), path.file_name()) {
+        (false, Some(dir), Some(name)) => {
+            format!("{}/{}", absolute_path(dir), name.to_string_lossy())
+        }
+        _ => absolute_path(path),
+    };
+    let relative = Cwd::relative_to(there.trim_start_matches('/').as_bytes(), here.as_bytes());
+    Ok(String::from_utf8_lossy(&relative).into_owned())
+}
+
+/// The git directory as `rev-parse --git-dir` prints it: relative if that is
+/// `.git` or `.`, as it was given in `GIT_DIR`, and absolute otherwise.
+fn show_git_dir(repo: &Repository, format: PathFormat) -> Result<String, Fail> {
+    let dir = repo.git_dir();
+    match format {
+        PathFormat::Absolute => return Ok(absolute_path(dir)),
+        PathFormat::Relative => return relative_path(dir),
+        PathFormat::Default => {}
+    }
+    let location = repo.location();
+    if let Some(named) = Environment::from_process().git_dir
+        && location.gitfile().is_none()
+        && Cwd::of(repo)?.prefix.is_empty()
+    {
+        return Ok(named.display().to_string());
+    }
+    let cwd = std::env::current_dir()?;
+    Ok(match dir.strip_prefix(&cwd) {
+        // A path that a file led to is never abbreviated.
+        Ok(rel) if location.gitfile().is_none() => match rel.as_os_str().is_empty() {
+            true => ".".into(),
+            false => rel.display().to_string(),
+        },
+        _ => absolute_path(dir),
+    })
+}
+
+/// Where the file `name` of the git directory is, as `rev-parse --git-path`
+/// prints it; for an empty `name`, the common directory (`--git-common-dir`).
+fn show_git_path(repo: &Repository, name: &str, format: PathFormat) -> Result<String, Fail> {
+    let path = match name {
+        "" => repo.common_dir().to_path_buf(),
+        _ => repo.git_path(name),
+    };
+    match format {
+        PathFormat::Absolute => return Ok(absolute_path(&path)),
+        PathFormat::Relative => return relative_path(&path),
+        PathFormat::Default => {}
+    }
+    // Relative to the git directory, as that is printed, except that in a
+    // subdirectory of the work tree `.git` is given relative to there.
+    let Ok(rel) = path.strip_prefix(repo.git_dir()) else {
+        return Ok(String::from_utf8_lossy(&path_bytes(&path)).into_owned());
+    };
+    let cwd = Cwd::of(repo)?;
+    let ordinary = cwd.inside
+        && Environment::from_process().git_dir.is_none()
+        && repo.git_dir() == cwd.root.join(".git");
+    let base = match ordinary {
+        true => {
+            let up = cwd.prefix.iter().filter(|&&b| b == b'/').count();
+            format!("{}.git", "../".repeat(up))
+        }
+        false => show_git_dir(repo, format)?,
+    };
+    let rel = String::from_utf8_lossy(&path_bytes(rel)).into_owned();
+    Ok(match (base.as_str(), rel.as_str()) {
+        (_, "") => base,
+        (".", _) => rel,
+        _ => format!("{base}/{rel}"),
+    })
 }
 
 /// The shortest unambiguous display form of a full ref name.
@@ -1923,12 +2187,14 @@ impl Cwd {
 
     /// [`Cwd::of`] for a command that needs a work tree: a fatal error in a
     /// bare repository or inside `.git`.
+    ///
+    /// If the current directory is not in the work tree, which then is one that
+    /// `GIT_WORK_TREE` or `core.worktree` names, paths start at its root.
     fn in_work_tree(repo: &Repository) -> Result<Cwd, Fail> {
-        let cwd = Cwd::of(repo)?;
-        if !cwd.inside {
+        if !repo.work_tree().is_some_and(Path::is_dir) {
             return Err("this operation must be run in a work tree".into());
         }
-        Ok(cwd)
+        Cwd::of(repo)
     }
 
     /// The root as git prints it (with `/` separators on Windows too).
@@ -3231,6 +3497,7 @@ fn cmd_commit(args: &[String]) -> CmdResult {
         i += 1;
     }
     let repo = open_here()?;
+    work_tree(&repo, "commit")?;
     // A merge, cherry-pick or squash in progress has left a message to use.
     let prepared = match messages.is_empty() {
         true => ["MERGE_MSG", "SQUASH_MSG"]
@@ -5422,7 +5689,7 @@ fn split_revs_and_paths(
     if let Some(after) = after {
         return Ok((before.to_vec(), cwd.pathspec(after)?));
     }
-    let wd = cwd.inside.then(|| open_work_dir(&cwd.root)).transpose()?;
+    let wd = repo.work_tree().map(open_work_dir).transpose()?;
     let exists = |arg: &str| match (&wd, cwd.locate(arg)) {
         _ if looks_like_pathspec(arg) => true,
         (Some(wd), Some(spec)) => spec_kind(wd, &spec).is_some(),
@@ -6539,7 +6806,7 @@ fn cmd_status(args: &[Vec<u8>]) -> CmdResult {
         }
     }
     let repo = open_here()?;
-    let spec = Cwd::of(&repo)?.pathspec(&paths)?;
+    let spec = Cwd::in_work_tree(&repo)?.pathspec(&paths)?;
     let config = StatusConfig::load(&repo);
     let mut options = config.options()?;
     if let Some(mode) = untracked {
@@ -6628,6 +6895,7 @@ fn detached_label(repo: &Repository, head: &ObjectId) -> Option<String> {
 fn cmd_branch(args: &[String]) -> CmdResult {
     const SYN: &str = "branch [<options>] [-l] [<pattern>...]\n   or: git branch [<options>] <branch-name> [<start-point>]\n   or: git branch [<options>] (-d | -D) <branch-name>...";
     let mut delete: Option<bool> = None; // Some(force)
+    let mut force = false;
     let mut list = false;
     let mut show_current = false;
     let mut positional = Vec::new();
@@ -6635,6 +6903,7 @@ fn cmd_branch(args: &[String]) -> CmdResult {
         match a.as_str() {
             "-d" | "--delete" => delete = Some(false),
             "-D" => delete = Some(true),
+            "-f" | "--force" => force = true,
             "-l" | "--list" => list = true,
             "--show-current" => show_current = true,
             s if s.starts_with('-') => return Err(unknown_option("branch", s, SYN)),
@@ -6648,44 +6917,48 @@ fn cmd_branch(args: &[String]) -> CmdResult {
         }
         return Ok(());
     }
-    if let Some(force) = delete {
+    if let Some(anyway) = delete {
         if positional.is_empty() {
             return Err("branch name required".into());
         }
-        let mut out = String::new();
         let head = repo.head_id().ok();
+        let worktrees = repo.worktree_list()?;
+        let mut out = String::new();
+        let mut errors = Vec::new();
         for name in &positional {
             let full = format!("refs/heads/{name}");
-            let id = repo
-                .refs()
-                .resolve(&full)
-                .map_err(|_| Fail::Code(1, format!("error: branch '{name}' not found")))?;
-            if head_branch(&repo).as_deref() == Some(full.as_str()) {
-                return Err(Fail::Code(
-                    1,
-                    format!("error: cannot delete branch '{name}' used by worktree"),
+            let Ok(id) = repo.refs().resolve(&full) else {
+                errors.push(format!("error: branch '{name}' not found"));
+                continue;
+            };
+            if let Some(user) = worktrees.iter().find(|w| w.uses(&full)) {
+                errors.push(format!(
+                    "error: cannot delete branch '{name}' used by worktree at '{}'",
+                    worktree_name(user)
                 ));
+                continue;
             }
-            if !force
+            if !(anyway || force)
                 && let Some(h) = head
                 && !puregit::walk::is_ancestor(repo.objects(), &id, &h)?
             {
-                return Err(Fail::Code(
-                    1,
-                    format!(
-                        "error: the branch '{name}' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D {name}'"
-                    ),
+                errors.push(format!(
+                    "error: the branch '{name}' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D {name}'"
                 ));
+                continue;
             }
             repo.refs().delete(&full)?;
-            let _ = std::fs::remove_file(repo.git_dir().join("logs").join(&full));
+            let _ = std::fs::remove_file(repo.reflog_path(&full));
             out.push_str(&format!(
                 "Deleted branch {name} (was {}).\n",
                 abbrev(&repo, &id)
             ));
         }
         emit(out.as_bytes());
-        return Ok(());
+        return match errors.is_empty() {
+            true => Ok(()),
+            false => Err(Fail::Code(1, errors.join("\n"))),
+        };
     }
     if positional.is_empty() || list {
         let mut out = String::new();
@@ -6696,10 +6969,14 @@ fn cmd_branch(args: &[String]) -> CmdResult {
             let label = detached_label(&repo, &h).unwrap_or_else(|| "no branch".into());
             out.push_str(&format!("* ({label})\n"));
         }
+        let worktrees = repo.worktree_list()?;
         for (name, _) in repo.refs().list()? {
             if let Some(short) = name.strip_prefix("refs/heads/") {
-                let mark = if current.as_deref() == Some(name.as_str()) {
+                let is_this = |branch: &Option<String>| branch.as_ref() == Some(&name);
+                let mark = if is_this(&current) {
                     '*'
+                } else if worktrees.iter().any(|w| is_this(&w.branch)) {
+                    '+'
                 } else {
                     ' '
                 };
@@ -6716,7 +6993,17 @@ fn cmd_branch(args: &[String]) -> CmdResult {
     if !puregit::refs::is_valid_ref_name(&format!("refs/heads/{name}")) || name.starts_with('-') {
         return Err(format!("'{name}' is not a valid branch name").into());
     }
-    if repo.refs().lookup(&format!("refs/heads/{name}")).is_ok() {
+    let full = format!("refs/heads/{name}");
+    let old = repo.refs().resolve(&full).ok();
+    if force {
+        if let Some(user) = repo.worktree_list()?.iter().find(|w| w.uses(&full)) {
+            return Err(format!(
+                "cannot force update the branch '{name}' used by worktree at '{}'",
+                worktree_name(user)
+            )
+            .into());
+        }
+    } else if repo.refs().lookup(&full).is_ok() {
         return Err(format!("a branch named '{name}' already exists").into());
     }
     let start = match positional.get(1) {
@@ -6726,8 +7013,31 @@ fn cmd_branch(args: &[String]) -> CmdResult {
             .head_id()
             .map_err(|_| Fail::Fatal("not a valid object name: 'HEAD'".into()))?,
     };
-    repo.create_branch(name, Some(start))?;
+    match old {
+        Some(old) => {
+            let from = positional.get(1).map_or("HEAD", String::as_str);
+            reset_branch(&repo, &full, &old, &start, from)
+        }
+        None => Ok(repo.create_branch(name, Some(start))?),
+    }
+}
+
+/// Moves the branch `full` from `old` to `new`, which was given as `name`.
+fn reset_branch(
+    repo: &Repository,
+    full: &str,
+    old: &ObjectId,
+    new: &ObjectId,
+    name: &str,
+) -> CmdResult {
+    repo.refs().update(full, &Reference::Direct(*new))?;
+    repo.write_reflog(full, old, new, &format!("branch: Reset to {name}"));
     Ok(())
+}
+
+/// The path of a worktree as git prints it (with `/` separators on Windows too).
+fn worktree_name(worktree: &Worktree) -> String {
+    String::from_utf8_lossy(&path_bytes(&worktree.path)).into_owned()
 }
 
 /// Moves `HEAD` to `new_head` (a branch ref or a detached commit) and makes the
@@ -6775,6 +7085,8 @@ fn switch_head(
 struct SwitchOpts {
     quiet: bool,
     mode: CheckoutMode,
+    /// Whether to switch to a branch that another worktree uses.
+    ignore_worktrees: bool,
 }
 
 /// Verifies a switch from `HEAD` to `commit_id`, reporting a refusal as git does.
@@ -6937,7 +7249,7 @@ fn emit_err(bytes: &[u8]) {
 /// The reflog of `refname`, if there is one. The names in it need not be UTF-8,
 /// but nothing here is after those.
 fn read_log(repo: &Repository, refname: &str) -> Option<String> {
-    let log = std::fs::read(repo.git_dir().join("logs").join(refname)).ok()?;
+    let log = std::fs::read(repo.reflog_path(refname)).ok()?;
     Some(String::from_utf8_lossy(&log).into_owned())
 }
 
@@ -6971,6 +7283,16 @@ fn switch_branch(repo: &Repository, name: &str, opts: SwitchOpts) -> CmdResult {
     let id = repo.refs().resolve(&full)?;
     let was_detached = head_branch(repo).is_none();
     let current = head_branch(repo);
+    if !opts.ignore_worktrees
+        && current.as_ref() != Some(&full)
+        && let Some(user) = repo.branch_used_elsewhere(&full)?
+    {
+        return Err(format!(
+            "'{name}' is already used by worktree at '{}'",
+            worktree_name(&user)
+        )
+        .into());
+    }
     let prev = repo.head_id().ok();
     let head = Reference::Symbolic(full.clone());
     switch_head(repo, head, &id, name, None, opts)?;
@@ -7054,6 +7376,7 @@ fn cmd_checkout(args: &[String]) -> CmdResult {
         "checkout [<options>] <branch>\n   or: git checkout [<options>] [<branch>] -- <file>...";
     let mut quiet = false;
     let mut detach = false;
+    let mut ignore_worktrees = false;
     let mut mode = CheckoutMode::Safe;
     let mut new_branch: Option<String> = None;
     let mut positional = Vec::new();
@@ -7062,6 +7385,7 @@ fn cmd_checkout(args: &[String]) -> CmdResult {
         match args[i].as_str() {
             "-q" | "--quiet" => quiet = true,
             "-f" | "--force" => mode = CheckoutMode::Force,
+            "--ignore-other-worktrees" => ignore_worktrees = true,
             "--detach" => detach = true,
             "-b" => {
                 i += 1;
@@ -7073,7 +7397,11 @@ fn cmd_checkout(args: &[String]) -> CmdResult {
         i += 1;
     }
     let repo = open_here()?;
-    let opts = SwitchOpts { quiet, mode };
+    let opts = SwitchOpts {
+        quiet,
+        mode,
+        ignore_worktrees,
+    };
     if let Some(nb) = new_branch {
         return switch_new(&repo, &nb, positional.first().map(String::as_str), opts);
     }
@@ -7102,6 +7430,7 @@ fn cmd_switch(args: &[String]) -> CmdResult {
     const SYN: &str = "switch [<options>] [<branch>]";
     let mut quiet = false;
     let mut detach = false;
+    let mut ignore_worktrees = false;
     let mut mode = CheckoutMode::Safe;
     let mut create: Option<String> = None;
     let mut positional = Vec::new();
@@ -7116,6 +7445,7 @@ fn cmd_switch(args: &[String]) -> CmdResult {
                     mode = CheckoutMode::DiscardChanges;
                 }
             }
+            "--ignore-other-worktrees" => ignore_worktrees = true,
             "-d" | "--detach" => detach = true,
             "-c" | "--create" => {
                 i += 1;
@@ -7141,7 +7471,11 @@ fn cmd_switch(args: &[String]) -> CmdResult {
             .into());
         }
     }
-    let opts = SwitchOpts { quiet, mode };
+    let opts = SwitchOpts {
+        quiet,
+        mode,
+        ignore_worktrees,
+    };
     if let Some(nb) = create {
         let opts = match positional.is_empty() {
             // With no start point there is nothing to switch, so git keeps the
@@ -7210,6 +7544,8 @@ fn cmd_reset(args: &[String]) -> CmdResult {
     }
     match mode {
         ResetMode::Hard => println!("HEAD is now at {}", one_line(&repo, &commit)),
+        // Inside the git directory there are no files to compare with.
+        ResetMode::Mixed if repo.work_tree().is_none() => {}
         ResetMode::Mixed => {
             let st = puregit::status::status(&repo)?;
             if !st.unstaged.is_empty() {
@@ -8449,7 +8785,7 @@ fn cmd_commit_graph(args: &[String]) -> CmdResult {
             Ok(())
         }
         "verify" => {
-            let path = repo.git_dir().join("objects/info/commit-graph");
+            let path = repo.git_path("objects/info/commit-graph");
             let data = std::fs::read(&path).map_err(|e| format!("reading commit-graph: {e}"))?;
             let g = puregit::commit_graph::CommitGraph::parse(repo.algo(), &data)?;
             eprintln!("commit-graph: OK, {} commit(s)", g.len());
@@ -8471,7 +8807,7 @@ fn cmd_multi_pack_index(args: &[String]) -> CmdResult {
             Ok(())
         }
         "verify" => {
-            let path = repo.git_dir().join("objects/pack/multi-pack-index");
+            let path = repo.git_path("objects/pack/multi-pack-index");
             let data =
                 std::fs::read(&path).map_err(|e| format!("reading multi-pack-index: {e}"))?;
             let m = puregit::multi_pack_index::MultiPackIndex::parse(repo.algo(), &data)?;
@@ -8486,33 +8822,409 @@ fn cmd_multi_pack_index(args: &[String]) -> CmdResult {
     }
 }
 
-/// `worktree add <path> [<commit>]` — create a linked worktree checked out at
-/// `<commit>` (default `HEAD`); `worktree list` — list linked worktrees.
+const WORKTREE_ADD_SYN: &str = "add [-f] [--detach] [--checkout] [--lock [--reason <string>]]\n                        [(-b | -B) <new-branch>] <path> [<commit-ish>]";
+
+/// `worktree add|list|lock|prune|remove|unlock` — manages linked worktrees.
 fn cmd_worktree(args: &[String]) -> CmdResult {
-    let repo = open_here()?;
-    match args.first().map(String::as_str) {
-        Some("add") => {
-            let path = args.get(1).ok_or("worktree add: missing <path>")?;
-            let commit = match args.get(2) {
-                Some(rev) => resolve_commit(&repo, rev)?,
-                None => repo.head_id()?,
+    let usages = || {
+        [
+            WORKTREE_ADD_SYN,
+            "list [-v | --porcelain [-z]]",
+            "lock [--reason <string>] <worktree>",
+            "prune [-n] [-v] [--expire <expire>]",
+            "remove [-f] <worktree>",
+            "unlock <worktree>",
+        ]
+        .join("\n   or: git worktree ")
+    };
+    let Some(sub) = args.first() else {
+        let usages = usages();
+        return Err(Fail::Usage(format!(
+            "error: need a subcommand\nusage: git worktree {usages}"
+        )));
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "add" => worktree_add(rest),
+        "list" => worktree_list(rest),
+        "lock" => worktree_lock(rest),
+        "prune" => worktree_prune(rest),
+        "remove" => worktree_remove(rest),
+        "unlock" => {
+            let [arg] = rest else {
+                return Err(usage("worktree", "unlock <worktree>"));
             };
-            repo.add_worktree(Path::new(path), &commit)?;
-            println!("Prepared worktree at {path} ({})", abbrev(&repo, &commit));
-            Ok(())
-        }
-        Some("list") | None => {
-            // The main working tree first, then the linked ones.
-            if let (Some(work), Ok(head)) = (repo.work_tree(), repo.head_id()) {
-                println!("{}  {}", work.display(), abbrev(&repo, &head));
+            let repo = open_here()?;
+            let worktree = the_worktree(&repo, arg)?;
+            // Named in messages as it was given.
+            if worktree.name.is_some() && worktree.locked.is_none() {
+                return Err(format!("'{arg}' is not locked").into());
             }
-            for (name, id) in repo.worktrees()? {
-                println!("worktrees/{name}  {}", abbrev(&repo, &id));
-            }
-            Ok(())
+            repo.unlock_worktree(&worktree).map_err(plain)
         }
-        Some(other) => Err(format!("worktree: unknown subcommand '{other}'").into()),
+        "move" | "repair" => Err(format!("worktree {sub} is not supported").into()),
+        _ => Err(Fail::Usage(format!(
+            "error: unknown subcommand: `{sub}'\nusage: git worktree {}",
+            usages()
+        ))),
     }
+}
+
+/// The worktree that `arg` names on the command line.
+fn the_worktree(repo: &Repository, arg: &str) -> Result<Worktree, Fail> {
+    repo.find_worktree(Path::new(arg))?
+        .ok_or_else(|| format!("'{arg}' is not a working tree").into())
+}
+
+/// `worktree add <path> [<commit-ish>]` — checks out a branch or commit in a new
+/// linked worktree. Without either, a branch named after the directory is
+/// checked out, and created first if there is none.
+fn worktree_add(args: &[String]) -> CmdResult {
+    let bad_usage = || usage("worktree", WORKTREE_ADD_SYN);
+    let (mut quiet, mut detach, mut lock) = (false, false, false);
+    let mut checkout = true;
+    let mut force = 0u8;
+    // The branch to create, and whether it may exist already (`-B`).
+    let mut create: Option<(String, bool)> = None;
+    let mut reason = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-f" | "--force" => force = force.saturating_add(1),
+            "-q" | "--quiet" => quiet = true,
+            "-d" | "--detach" => detach = true,
+            "--checkout" => checkout = true,
+            "--no-checkout" => checkout = false,
+            "--lock" => lock = true,
+            "-b" | "-B" => {
+                let name = args.next().ok_or_else(|| {
+                    Fail::Usage(format!("error: switch `{}' requires a value", &a[1..]))
+                })?;
+                if create.is_some() {
+                    detach = true; // refused below
+                }
+                create = Some((name.clone(), a == "-B"));
+            }
+            "--reason" => reason = Some(args.next().ok_or_else(bad_usage)?.clone()),
+            s if s.starts_with("--reason=") => reason = Some(s["--reason=".len()..].into()),
+            "--" => positional.extend(args.by_ref().map(String::as_str)),
+            s if s.starts_with('-') && s.len() > 1 => {
+                return Err(unknown_option("worktree", s, WORKTREE_ADD_SYN));
+            }
+            s => positional.push(s),
+        }
+    }
+    if detach && create.is_some() {
+        return Err("options '-b', '-B', and '--detach' cannot be used together".into());
+    }
+    if reason.is_some() && !lock {
+        return Err("the option '--reason' requires '--lock'".into());
+    }
+    let (path, commit_ish) = match positional[..] {
+        [path] => (path, None),
+        [path, commit_ish] => (path, Some(commit_ish)),
+        _ => return Err(bad_usage()),
+    };
+
+    let repo = open_here()?;
+    let exists = |name: &str| repo.refs().lookup(&format!("refs/heads/{name}")).is_ok();
+    // The branch to check out, if it is one.
+    let mut branch = create.as_ref().map(|(name, _)| name.clone());
+    let mut new = create.is_some();
+    if !detach && branch.is_none() {
+        match commit_ish {
+            Some(name) => branch = exists(name).then(|| name.to_string()),
+            None => {
+                let trimmed = path.trim_end_matches(std::path::is_separator);
+                let name = trimmed.rsplit(std::path::is_separator).next();
+                let name = name.unwrap_or_default().to_string();
+                new = !exists(&name);
+                branch = Some(name);
+            }
+        }
+    }
+    let start = commit_ish.unwrap_or("HEAD");
+    let commit = resolve_commit(&repo, start)
+        .map_err(|_| Fail::Fatal(format!("invalid reference: {start}")))?;
+
+    let full = branch.as_ref().map(|name| format!("refs/heads/{name}"));
+    let user = match &full {
+        Some(full) => (repo.worktree_list()?.into_iter()).find(|w| w.uses(full)),
+        None => None,
+    };
+    let may_exist = create.as_ref().is_some_and(|(_, reset)| *reset);
+    let used = |name: &str, user: &Worktree| -> Fail {
+        let at = worktree_name(user);
+        format!("'{name}' is already used by worktree at '{at}'").into()
+    };
+    if may_exist
+        && force == 0
+        && let (Some(name), Some(user)) = (&branch, &user)
+    {
+        return Err(used(name, user));
+    }
+    let old = full
+        .as_ref()
+        .and_then(|full| repo.refs().resolve(full).ok());
+    if !quiet {
+        eprintln!(
+            "Preparing worktree ({})",
+            match (&branch, &old) {
+                (Some(name), Some(old)) if may_exist => {
+                    format!("resetting branch '{name}'; was at {}", abbrev(&repo, old))
+                }
+                (Some(name), _) if new => format!("new branch '{name}'"),
+                (Some(name), _) => format!("checking out '{name}'"),
+                (None, _) => format!("detached HEAD {}", abbrev(&repo, &commit)),
+            }
+        );
+    }
+
+    let mut undo = None;
+    if let (Some(name), Some(full), true) = (&branch, &full, new) {
+        // Git has another process of its own create the branch, which is
+        // where this exit code is from.
+        if !puregit::refs::is_valid_ref_name(full) || name.starts_with('-') {
+            let message = format!("fatal: '{name}' is not a valid branch name");
+            return Err(Fail::Code(255, message));
+        }
+        if exists(name) && !may_exist {
+            let message = format!("fatal: a branch named '{name}' already exists");
+            return Err(Fail::Code(255, message));
+        }
+        match &old {
+            Some(old) => reset_branch(&repo, full, old, &commit, start)?,
+            None => repo.create_branch(name, Some(commit))?,
+        }
+        undo = Some((full.clone(), old));
+    }
+    let head = match full {
+        Some(full) => WorktreeHead::Branch(full),
+        None => WorktreeHead::Detached(commit),
+    };
+    let mut worktree = NewWorktree::new(path, head);
+    worktree.checkout = checkout;
+    worktree.force = force;
+    worktree.lock = lock.then(|| reason.unwrap_or_default());
+    let made = match repo.create_worktree(&worktree) {
+        Ok(made) => made,
+        Err(e) => {
+            // The branch was made for this alone.
+            match undo {
+                Some((full, None)) => {
+                    let _ = repo.refs().delete(&full);
+                    let _ = std::fs::remove_file(repo.reflog_path(&full));
+                }
+                Some((full, Some(old))) => {
+                    let _ = reset_branch(&repo, &full, &commit, &old, &old.to_hex());
+                }
+                None => {}
+            }
+            return Err(plain(e));
+        }
+    };
+    if !quiet && checkout {
+        println!("HEAD is now at {}", one_line(&made, &made.head_id()?));
+    }
+    Ok(())
+}
+
+/// `worktree list [-v | --porcelain [-z]]` — the main worktree, then the linked
+/// ones, each with what it has checked out.
+fn worktree_list(args: &[String]) -> CmdResult {
+    const SYN: &str = "list [-v | --porcelain [-z]]";
+    let (mut verbose, mut porcelain, mut nul) = (false, false, false);
+    for a in args {
+        match a.as_str() {
+            "-v" | "--verbose" => verbose = true,
+            "--porcelain" => porcelain = true,
+            "-z" => nul = true,
+            s if s.starts_with('-') => return Err(unknown_option("worktree", s, SYN)),
+            _ => return Err(usage("worktree", SYN)),
+        }
+    }
+    if verbose && porcelain {
+        return Err("options '--verbose' and '--porcelain' cannot be used together".into());
+    }
+    if nul && !porcelain {
+        return Err("the option '-z' requires '--porcelain'".into());
+    }
+    let repo = open_here()?;
+    let list = repo.worktree_list()?;
+    let null = ObjectId::zero(repo.algo());
+    let mut out = String::new();
+    if porcelain {
+        let end = if nul { '\0' } else { '\n' };
+        for w in &list {
+            let mut line = |text: String| {
+                out.push_str(&text);
+                out.push(end);
+            };
+            line(format!("worktree {}", worktree_name(w)));
+            if w.bare {
+                line("bare".into());
+            } else {
+                line(format!("HEAD {}", w.head.unwrap_or(null)));
+                match &w.branch {
+                    Some(branch) => line(format!("branch {branch}")),
+                    None => line("detached".into()),
+                }
+            }
+            for (what, reason) in [("locked", &w.locked), ("prunable", &w.prunable)] {
+                match reason.as_deref() {
+                    None => {}
+                    Some("") => line(what.into()),
+                    Some(reason) if nul => line(format!("{what} {reason}")),
+                    Some(reason) => line(format!("{what} {}", quote_path(reason.as_bytes()))),
+                }
+            }
+            line(String::new());
+        }
+        emit(out.as_bytes());
+        return Ok(());
+    }
+
+    let paths: Vec<String> = (list.iter())
+        .map(|w| quote_path(&path_bytes(&w.path)))
+        .collect();
+    let width = paths.iter().map(|p| p.chars().count()).max().unwrap_or(0);
+    let ids: Vec<String> = (list.iter())
+        .map(|w| match &w.head {
+            Some(id) => abbrev(&repo, id),
+            None => null.to_hex()[..7].to_string(),
+        })
+        .collect();
+    let id_width = ids.iter().map(String::len).max().unwrap_or(0);
+    for ((w, path), id) in list.iter().zip(&paths).zip(&ids) {
+        out.push_str(&format!("{path:<width$} "));
+        out.push_str(&match (&w.branch, w.bare) {
+            (_, true) => "(bare)".to_string(),
+            (Some(branch), _) => format!("{id:<id_width$} [{}]", shorten_ref(branch)),
+            (None, _) => format!("{id:<id_width$} (detached HEAD)"),
+        });
+        for (what, reason) in [("locked", &w.locked), ("prunable", &w.prunable)] {
+            match reason.as_deref() {
+                None => {}
+                Some(reason) if verbose && !reason.is_empty() => {
+                    out.push_str(&format!("\n\t{what}: {reason}"));
+                }
+                Some(_) => out.push_str(&format!(" {what}")),
+            }
+        }
+        out.push('\n');
+    }
+    emit(out.as_bytes());
+    Ok(())
+}
+
+/// `worktree lock [--reason <string>] <worktree>` — protects a linked worktree
+/// from being removed or pruned, say while the disk it is on is not there.
+fn worktree_lock(args: &[String]) -> CmdResult {
+    const SYN: &str = "lock [--reason <string>] <worktree>";
+    let mut reason = String::new();
+    let mut positional = Vec::new();
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--reason" => reason = args.next().ok_or_else(|| usage("worktree", SYN))?.clone(),
+            s if s.starts_with("--reason=") => reason = s["--reason=".len()..].to_string(),
+            s if s.starts_with('-') => return Err(unknown_option("worktree", s, SYN)),
+            s => positional.push(s),
+        }
+    }
+    let [arg] = positional[..] else {
+        return Err(usage("worktree", SYN));
+    };
+    let repo = open_here()?;
+    let worktree = the_worktree(&repo, arg)?;
+    if worktree.name.is_some()
+        && let Some(old) = &worktree.locked
+    {
+        return Err(match old.as_str() {
+            "" => format!("'{arg}' is already locked"),
+            _ => format!("'{arg}' is already locked, reason: {old}"),
+        }
+        .into());
+    }
+    repo.lock_worktree(&worktree, &reason).map_err(plain)
+}
+
+/// `worktree remove [-f] <worktree>` — deletes a linked worktree and its files.
+fn worktree_remove(args: &[String]) -> CmdResult {
+    const SYN: &str = "remove [-f] <worktree>";
+    let mut force = 0u8;
+    let mut positional = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-f" | "--force" => force = force.saturating_add(1),
+            "-ff" => force = 2,
+            s if s.starts_with('-') => return Err(unknown_option("worktree", s, SYN)),
+            s => positional.push(s),
+        }
+    }
+    let [arg] = positional[..] else {
+        return Err(usage("worktree", SYN));
+    };
+    let repo = open_here()?;
+    let mut worktree = the_worktree(&repo, arg)?;
+    let result = repo.remove_worktree(&worktree, force);
+    result.map_err(|e| match plain(e) {
+        // Git names it in its messages as it was given.
+        Fail::Fatal(m) => {
+            let path = std::mem::take(&mut worktree.path);
+            let ours = format!("'{}'", path.display());
+            Fail::Fatal(match m.strip_prefix(&ours) {
+                Some(rest) => format!("'{arg}'{rest}"),
+                None => m,
+            })
+        }
+        other => other,
+    })
+}
+
+/// `worktree prune [-n] [-v] [--expire <time>]` — cleans up after worktrees whose
+/// files were deleted.
+fn worktree_prune(args: &[String]) -> CmdResult {
+    const SYN: &str = "prune [-n] [-v] [--expire <expire>]";
+    let (mut dry_run, mut verbose) = (false, false);
+    let mut expire = None;
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        let time = match a.as_str() {
+            "-n" | "--dry-run" => {
+                dry_run = true;
+                continue;
+            }
+            "-v" | "--verbose" => {
+                verbose = true;
+                continue;
+            }
+            "--expire" => args.next().ok_or_else(|| usage("worktree", SYN))?.as_str(),
+            s if s.starts_with("--expire=") => &s["--expire=".len()..],
+            s if s.starts_with('-') => return Err(unknown_option("worktree", s, SYN)),
+            _ => return Err(usage("worktree", SYN)),
+        };
+        expire = Some(match time {
+            "now" | "all" => None,
+            "never" => return Ok(()),
+            // In seconds since 1970; no other form is understood.
+            _ => {
+                let seconds: u32 = (time.strip_prefix('@').unwrap_or(time).parse())
+                    .map_err(|_| format!("malformed expiration date '{time}'"))?;
+                let since = std::time::Duration::from_secs(seconds.into());
+                Some(std::time::SystemTime::UNIX_EPOCH + since)
+            }
+        });
+    }
+    let repo = open_here()?;
+    let pruned = repo.prune_worktrees(expire.flatten(), dry_run)?;
+    if dry_run || verbose {
+        for (name, why) in pruned {
+            eprintln!("Removing worktrees/{name}: {why}");
+        }
+    }
+    Ok(())
 }
 
 fn cmd_prune(_args: &[String]) -> CmdResult {

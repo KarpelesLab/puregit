@@ -1,0 +1,954 @@
+//! puregit in linked worktrees, submodules and other places where `.git` is not
+//! simply a directory next to the files, compared with real git.
+//!
+//! What must never happen is that a command acts on another checkout than the
+//! one it was started in, so most tests also look at the main one. The two tools
+//! get a directory each, laid out in the same way; as linked worktrees refer to
+//! each other by absolute paths, they cannot be copied.
+
+#[path = "interop_cli_support/mod.rs"]
+mod support;
+
+use std::path::{Path, PathBuf};
+use support::*;
+
+macro_rules! ctx {
+    ($label:expr) => {
+        match Ctx::new($label) {
+            Some(ctx) => ctx,
+            None => return,
+        }
+    };
+}
+
+/// A directory for each tool, with the same content.
+struct Pair<'c> {
+    ctx: &'c Ctx,
+    git: PathBuf,
+    pure: PathBuf,
+}
+
+impl<'c> Pair<'c> {
+    /// Two directories holding a repository `main`, with branches `main` (two
+    /// commits), `topic` and `other` (one behind).
+    fn new(ctx: &'c Ctx) -> Pair<'c> {
+        let pair = Pair::empty(ctx);
+        for root in pair.roots() {
+            let main = root.join("main");
+            std::fs::create_dir_all(&main).unwrap();
+            ctx.git_init(&main, &[]);
+            write(&main, "a", "one\n");
+            write(&main, "d/b", "b\n");
+            write(&main, ".gitignore", "*.log\n");
+            ctx.git_ok(&main, &["add", "."]);
+            ctx.git_ok(&main, &["commit", "-q", "-m", "one"]);
+            ctx.git_ok(&main, &["branch", "other"]);
+            write(&main, "a", "two\n");
+            ctx.git_ok(&main, &["commit", "-q", "-am", "two"]);
+            ctx.git_ok(&main, &["branch", "topic"]);
+        }
+        pair
+    }
+
+    fn empty(ctx: &'c Ctx) -> Pair<'c> {
+        Pair {
+            ctx,
+            git: ctx.dir("g"),
+            pure: ctx.dir("p"),
+        }
+    }
+
+    fn roots(&self) -> [&Path; 2] {
+        [&self.git, &self.pure]
+    }
+
+    /// Runs real git in `sub` of both.
+    fn setup(&self, sub: &str, args: &[&str]) -> &Self {
+        for root in self.roots() {
+            self.ctx.git_ok(&root.join(sub), args);
+        }
+        self
+    }
+
+    /// Writes a file in both.
+    fn write(&self, name: &str, content: &str) -> &Self {
+        for root in self.roots() {
+            write(root, name, &content.replace("ROOT", &slashed(root)));
+        }
+        self
+    }
+
+    /// Runs git and puregit, each in its own `sub`, with `ROOT` in `args` and the
+    /// environment standing for its directory. Returns the exit code, stdout and
+    /// stderr of both, with the directory replaced by `ROOT` again.
+    fn run(&self, sub: &str, args: &[&str], env: &[(&str, &str)]) -> [(i32, String, String); 2] {
+        [(Tool::Git, &self.git), (Tool::Pure, &self.pure)].map(|(tool, root)| {
+            let fill = |s: &str| s.replace("ROOT", &slashed(root));
+            let args: Vec<String> = args.iter().map(|a| fill(a)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let env: Vec<(&str, String)> = env.iter().map(|(k, v)| (*k, fill(v))).collect();
+            let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let o = self.ctx.run_full(tool, &root.join(sub), &args, None, &env);
+            (o.code, anonymous(root, &o.out()), anonymous(root, &o.err()))
+        })
+    }
+
+    /// The exit code and stdout must be the same.
+    fn same(&self, sub: &str, args: &[&str]) -> &Self {
+        self.same_env(sub, args, &[])
+    }
+
+    fn same_env(&self, sub: &str, args: &[&str], env: &[(&str, &str)]) -> &Self {
+        let [git, pure] = self.run(sub, args, env);
+        assert_eq!(
+            (git.0, &git.1),
+            (pure.0, &pure.1),
+            "in {sub:?}: {args:?} {env:?}\n--- git: {}\n--- puregit: {}",
+            git.2,
+            pure.2
+        );
+        self
+    }
+
+    /// Both must fail in the same way, puregit with `message` somewhere in what
+    /// it says. (The exact words of git depend on its version.)
+    fn refused(&self, sub: &str, args: &[&str], message: &str) -> &Self {
+        self.refused_env(sub, args, &[], message)
+    }
+
+    fn refused_env(&self, sub: &str, args: &[&str], env: &[(&str, &str)], message: &str) -> &Self {
+        self.same_env(sub, args, env);
+        let [_, (code, _, err)] = self.run(sub, args, env);
+        assert_ne!(code, 0, "in {sub:?}: {args:?}");
+        assert!(err.contains(message), "in {sub:?}: {args:?}: {err}");
+        self
+    }
+
+    /// The checkouts `subs` must be in the same state, as real git sees it.
+    fn agree(&self, subs: &[&str]) -> &Self {
+        for sub in subs {
+            assert_eq!(
+                self.state(&self.git, sub),
+                self.state(&self.pure, sub),
+                "state of {sub:?}"
+            );
+        }
+        self
+    }
+
+    /// Runs a command that changes something with each tool; the checkouts
+    /// `subs` must be in the same state afterwards.
+    fn step(&self, sub: &str, args: &[&str], subs: &[&str]) -> &Self {
+        self.same(sub, args).agree(subs)
+    }
+
+    fn state(&self, root: &Path, sub: &str) -> String {
+        let dir = root.join(sub);
+        let mut s = self.ctx.state(&dir);
+        for args in [
+            &["reflog", "--format=%h %gs"][..],
+            &["worktree", "list", "--porcelain"],
+        ] {
+            s.push_str(&self.ctx.git_ok(&dir, args));
+        }
+        anonymous(root, &s)
+    }
+}
+
+fn slashed(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+/// `text` with `ROOT` for the directory `root`, in whichever way that is spelled:
+/// on Windows a temporary directory may have a short name and a long one.
+fn anonymous(root: &Path, text: &str) -> String {
+    let real = slashed(&std::fs::canonicalize(root).unwrap());
+    let real = real.strip_prefix("//?/").unwrap_or(&real);
+    let mut text = text.replace('\\', "/");
+    for name in [real, &slashed(root)] {
+        text = text.replace(name, "ROOT");
+    }
+    text
+}
+
+/// What a session of everyday work in the checkout `sub` does. Every other
+/// checkout in `all` must come out of it as with git: unaffected, that is, but
+/// for the branches they share.
+fn everyday(pair: &Pair, sub: &str, all: &[&str]) {
+    let step = |args: &[&str]| {
+        pair.step(sub, args, all);
+    };
+    let file = |name: &str| format!("{sub}/{name}");
+    pair.same(sub, &["status", "--porcelain"]);
+    pair.write(&file("new"), "new\n");
+    pair.write(&file("a"), "changed\n");
+    pair.write(&file("x.log"), "");
+    pair.same(sub, &["status", "--porcelain"]);
+    pair.same(sub, &["diff"]);
+    step(&["add", "new"]);
+    step(&["commit", "-a", "-m", "work"]);
+    pair.same(sub, &["log", "--oneline"]);
+    step(&["checkout", "-b", "fresh"]);
+    pair.write(&file("d/b"), "in fresh\n");
+    // Paths are relative to where in the work tree this is.
+    pair.same(&file("d"), &["add", "b"]).agree(all);
+    pair.same(&file("d"), &["ls-files"]);
+    step(&["commit", "-m", "on fresh"]);
+    step(&["tag", "mark"]);
+    step(&["checkout", "--detach", "HEAD~1"]);
+    pair.same(sub, &["branch"]);
+    step(&["merge", "--no-ff", "-m", "merged", "fresh"]);
+    step(&["switch", "fresh"]);
+    step(&["reset", "--hard", "HEAD~1"]);
+    pair.write(&file("a"), "staged\n");
+    step(&["add", "a"]);
+    step(&["reset"]);
+    step(&["checkout", "-f"]);
+    step(&["mv", "a", "moved"]);
+    step(&["rm", "--cached", "new"]);
+    pair.same(sub, &["reset", "--hard"]);
+    step(&["branch", "-D", "other"]);
+    pair.same(sub, &["rev-parse", "HEAD", "fresh@{1}", "HEAD@{2}"]);
+    pair.same(sub, &["config", "user.shared", "value"]);
+    for sub in all {
+        pair.ctx.fsck_clean(&pair.pure.join(sub));
+    }
+}
+
+#[test]
+fn everyday_work_in_a_linked_worktree() {
+    let ctx = ctx!("wt-daily");
+    // One next to the main checkout, and one inside of it, which is where the
+    // `.git` of the main one is found if that of the worktree is overlooked.
+    for path in ["wt", "main/inner/wt"] {
+        let pair = Pair::new(&ctx);
+        let branch = [
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            &format!("ROOT/{path}"),
+        ];
+        for (tool, root) in [(Tool::Git, &pair.git), (Tool::Git, &pair.pure)] {
+            let to = branch[5].replace("ROOT", &slashed(root));
+            let mut args = branch;
+            args[5] = &to;
+            assert!(ctx.run(tool, &root.join("main"), &args).ok());
+        }
+        let main = |root: &Path| {
+            let dir = root.join("main");
+            let index = std::fs::read(dir.join(".git/index")).unwrap();
+            let log = std::fs::read(dir.join(".git/logs/HEAD")).unwrap();
+            let head = std::fs::read(dir.join(".git/HEAD")).unwrap();
+            (head, index, log, std::fs::read(dir.join("a")).unwrap())
+        };
+        let before = main(&pair.pure);
+        everyday(&pair, path, &[path, "main"]);
+        assert!(before == main(&pair.pure), "the main checkout was touched");
+        // Configuration is shared.
+        assert_eq!(
+            ctx.git_ok(&pair.pure.join("main"), &["config", "user.shared"]),
+            "value\n"
+        );
+    }
+}
+
+#[test]
+fn a_merge_belongs_to_its_worktree() {
+    let ctx = ctx!("wt-merge");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../wt", "topic"]);
+    let both = &["wt", "main"][..];
+    pair.write("main/a", "theirs\n");
+    pair.step("main", &["commit", "-a", "-m", "theirs"], both);
+    pair.write("wt/a", "ours\n");
+    pair.step("wt", &["commit", "-a", "-m", "ours"], both);
+    pair.step("wt", &["merge", "main"], both);
+    // Conflicts here, and nothing going on there.
+    pair.same("wt", &["status", "--porcelain"]);
+    pair.same("main", &["status"]);
+    assert!(!pair.pure.join("main/.git/MERGE_HEAD").exists());
+    assert!(pair.pure.join("main/.git/worktrees/wt/MERGE_HEAD").exists());
+    pair.step("wt", &["merge", "--abort"], both);
+    pair.step("wt", &["merge", "main"], both);
+    pair.write("wt/a", "both\n");
+    pair.step("wt", &["add", "a"], both);
+    pair.step("wt", &["commit", "-m", "resolved"], both);
+}
+
+#[test]
+fn submodules_and_separate_git_directories() {
+    let ctx = ctx!("wt-sub");
+    let pair = Pair::new(&ctx);
+    for root in pair.roots() {
+        let sup = root.join("sup");
+        std::fs::create_dir(&sup).unwrap();
+        ctx.git_init(&sup, &[]);
+        let allow = "protocol.file.allow=always";
+        ctx.git_ok(
+            &sup,
+            &["-c", allow, "submodule", "--quiet", "add", "../main", "sm"],
+        );
+        ctx.git_ok(&sup, &["commit", "-q", "-m", "sup"]);
+        ctx.pin_config(&sup.join("sm"));
+        ctx.git_ok(&sup.join("sm"), &["branch", "other", "HEAD~1"]);
+        let to = format!("--separate-git-dir={}", slashed(&root.join("elsewhere")));
+        ctx.git_ok(&root.join("main"), &["init", "-q", &to]);
+    }
+    assert!(pair.pure.join("sup/sm/.git").is_file());
+    everyday(&pair, "sup/sm", &["sup/sm", "sup"]);
+    pair.setup("main", &["branch", "-q", "again"]);
+    everyday(&pair, "main", &["main"]);
+}
+
+/// The submodules of a linked worktree have their repositories in its own git
+/// directory, and one can have linked worktrees itself.
+#[test]
+fn submodules_of_a_linked_worktree() {
+    let ctx = ctx!("wt-sub-linked");
+    let pair = Pair::new(&ctx);
+    let allow = "protocol.file.allow=always";
+    for root in pair.roots() {
+        let sup = root.join("sup");
+        std::fs::create_dir(&sup).unwrap();
+        ctx.git_init(&sup, &[]);
+        ctx.git_ok(
+            &sup,
+            &["-c", allow, "submodule", "--quiet", "add", "../main", "sm"],
+        );
+        ctx.git_ok(&sup, &["commit", "-q", "-m", "sup"]);
+        ctx.git_ok(&sup, &["worktree", "add", "-q", "../wt"]);
+        ctx.git_ok(
+            &root.join("wt"),
+            &["-c", allow, "submodule", "--quiet", "update", "--init"],
+        );
+        // In the place of a submodule, a linked worktree of its repository.
+        ctx.git_ok(&sup.join("sm"), &["worktree", "add", "-q", "../other"]);
+    }
+    let status = |sub: &str| {
+        pair.same(sub, &["status", "--porcelain"]);
+        pair.same(sub, &["status"]);
+    };
+    status("wt");
+    status("sup");
+    pair.write("wt/sm/a", "changed\n").write("wt/sm/new", "");
+    status("wt");
+    status("sup");
+    pair.step(
+        "wt/sm",
+        &["commit", "-a", "-m", "in the submodule"],
+        &["wt", "sup/sm"],
+    );
+    status("wt");
+    pair.step("wt", &["add", "sm"], &["wt", "sup"]);
+    pair.step("sup", &["add", "other"], &["wt", "sup"]);
+    pair.write("sup/other/a", "changed\n");
+    status("sup");
+    pair.refused("sup", &["worktree", "remove", "../wt"], "");
+    pair.step("sup", &["worktree", "remove", "-f", "../wt"], &["sup"]);
+}
+
+const PLACES: &[&str] = &[
+    "--git-dir",
+    "--git-common-dir",
+    "--absolute-git-dir",
+    "--show-toplevel",
+    "--is-inside-git-dir",
+    "--is-inside-work-tree",
+    "--is-bare-repository",
+    "--show-cdup",
+    "--show-prefix",
+];
+
+#[test]
+fn rev_parse_says_where_everything_is() {
+    let ctx = ctx!("wt-where");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../wt"]);
+    pair.setup("", &["clone", "-q", "--bare", "main", "bare"]);
+    for dir in [
+        "main",
+        "main/d",
+        "main/.git",
+        "main/.git/refs",
+        "main/.git/worktrees/wt",
+        "wt",
+        "wt/d",
+        "bare",
+        "bare/refs",
+    ] {
+        for what in PLACES {
+            pair.same(dir, &["rev-parse", what]);
+        }
+        for format in ["absolute", "relative"] {
+            let format = format!("--path-format={format}");
+            for what in ["--git-dir", "--git-common-dir"] {
+                pair.same(dir, &["rev-parse", &format, what]);
+            }
+        }
+        for file in [
+            "HEAD",
+            "index",
+            "config",
+            "config.worktree",
+            "info/exclude",
+            "info/sparse-checkout",
+            "logs/HEAD",
+            "logs/refs/heads/main",
+            "objects",
+            "objects/pack",
+            "refs/heads/main",
+            "refs/worktree/x",
+            "refs/bisect/bad",
+            "packed-refs",
+            "shallow",
+            "hooks",
+            "MERGE_HEAD",
+        ] {
+            pair.same(dir, &["rev-parse", "--git-path", file]);
+        }
+    }
+    pair.refused("main", &["rev-parse", "--git-path"], "requires an argument");
+}
+
+#[test]
+fn the_environment_names_the_repository() {
+    let ctx = ctx!("wt-env");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../wt"]);
+    pair.write("main/a", "edited\n");
+    pair.write("out/a", "other\n").write("objs/keep", "");
+    let envs: &[&[(&str, &str)]] = &[
+        &[("GIT_DIR", "../main/.git")],
+        &[
+            ("GIT_DIR", "ROOT/main/.git"),
+            ("GIT_WORK_TREE", "ROOT/main"),
+        ],
+        &[("GIT_DIR", "../main/.git"), ("GIT_WORK_TREE", "../main")],
+        &[("GIT_DIR", "../wt/.git")],
+        &[("GIT_DIR", "../main/.git/worktrees/wt")],
+        &[
+            ("GIT_DIR", "../main/.git/worktrees/wt"),
+            ("GIT_COMMON_DIR", "../main/.git"),
+        ],
+        &[("GIT_WORK_TREE", "ROOT/out")],
+        &[("GIT_DIR", "../nonesuch")],
+        &[("GIT_DIR", "../main")],
+        &[("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")],
+    ];
+    for env in envs {
+        for dir in ["out", "main"] {
+            for what in PLACES {
+                // How a directory given in a variable is spelled is up to git.
+                let format = "--path-format=absolute";
+                pair.same_env(dir, &["rev-parse", format, what], env);
+            }
+            pair.same_env(dir, &["status", "--porcelain"], env);
+            pair.same_env(dir, &["log", "--oneline"], env);
+            pair.same_env(dir, &["branch"], env);
+        }
+    }
+    // Windows does not tell an empty variable from none.
+    if cfg!(unix) {
+        for name in ["GIT_DIR", "GIT_WORK_TREE"] {
+            pair.refused_env("main", &["status"], &[(name, "")], "");
+        }
+    }
+    // From outside of the work tree, paths start at its root.
+    let there = &[("GIT_DIR", "../main/.git"), ("GIT_WORK_TREE", "../main")][..];
+    for args in [
+        &["add", "a"][..],
+        &["commit", "-m", "from afar"],
+        &["ls-files"],
+        &["log", "--oneline", "--", "a"],
+        &["reset", "--hard", "HEAD~1"],
+    ] {
+        pair.same_env("out", args, there);
+    }
+    pair.agree(&["main", "wt"]);
+
+    // Another index, and other places for new objects.
+    let index = &[("GIT_INDEX_FILE", "ROOT/index")][..];
+    pair.write("main/n", "n\n");
+    pair.same_env("main", &["read-tree", "HEAD"], index);
+    pair.same_env("main", &["add", "n"], index);
+    pair.same_env("main", &["ls-files"], index);
+    pair.same_env("main/d", &["ls-files"], &[("GIT_INDEX_FILE", "../index")]);
+    pair.same("main", &["ls-files"]).agree(&["main"]);
+    let objects = &[("GIT_OBJECT_DIRECTORY", "ROOT/objs")][..];
+    pair.write("main/unique", "unique\n");
+    pair.same_env("main", &["hash-object", "-w", "unique"], objects);
+    pair.same_env("main", &["rev-parse", "--git-path", "objects/x"], objects);
+    let id = ctx.pure_ok(&pair.pure.join("main"), &["hash-object", "unique"]);
+    assert!(pair.pure.join("objs").join(&id[..2]).is_dir());
+    pair.refused("main", &["cat-file", "-p", id.trim()], "");
+}
+
+#[test]
+fn the_search_ends_where_it_should() {
+    let ctx = ctx!("wt-search");
+    let pair = Pair::new(&ctx);
+    pair.write("main/x/y/f", "");
+    let find = ["rev-parse", "--show-toplevel"];
+    for ceiling in [
+        "ROOT",
+        "ROOT/main",
+        "ROOT/main/x",
+        "ROOT/main/x/y",
+        "ROOT/main/x/y/z",
+        "main",
+    ] {
+        pair.same_env("main/x/y", &find, &[("GIT_CEILING_DIRECTORIES", ceiling)]);
+    }
+    pair.same_env("main", &find, &[("GIT_CEILING_DIRECTORIES", "ROOT/main")]);
+    pair.refused("", &["status"], "not a git repository");
+
+    // A file that leads nowhere is not passed over for the repository above.
+    for bad in [
+        "gitdir: nowhere\n",
+        "junk\n",
+        "",
+        "gitdir: \n",
+        "gitdir: ../d\n",
+    ] {
+        pair.write("main/x/.git", bad);
+        for args in [&["status"][..], &["checkout", "-b", "oops"], &["branch"]] {
+            pair.refused("main/x/y", args, "git");
+        }
+        pair.refused("main/x/y", &["add", "f"], "git");
+    }
+    pair.agree(&["main"]);
+    // One that works, with a relative path, for another work tree.
+    pair.write("main/x/.git", "gitdir: ../.git\n");
+    pair.same("main/x/y", &find);
+    pair.same("main/x/y", &["status", "--porcelain"]);
+    // A directory without a repository in it is.
+    for root in pair.roots() {
+        std::fs::remove_file(root.join("main/x/.git")).unwrap();
+        std::fs::create_dir(root.join("main/x/.git")).unwrap();
+    }
+    pair.same("main/x/y", &find);
+    // Likewise a worktree whose repository has forgotten it.
+    pair.setup("main", &["worktree", "add", "-q", "wt"]);
+    for root in pair.roots() {
+        std::fs::remove_dir_all(root.join("main/.git/worktrees")).unwrap();
+    }
+    pair.refused("main/wt", &["status"], "not a git repository");
+    pair.refused(
+        "main/wt",
+        &["checkout", "-b", "oops"],
+        "not a git repository",
+    );
+}
+
+#[test]
+fn the_git_directory_has_no_work_tree() {
+    let ctx = ctx!("wt-inside");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../wt"]);
+    pair.setup("", &["clone", "-q", "--bare", "main", "bare"]);
+    for dir in ["main/.git", "main/.git/worktrees/wt", "bare"] {
+        for args in [
+            &["status"][..],
+            &["add", "HEAD"],
+            &["checkout", "topic"],
+            &["reset", "--hard"],
+            &["merge", "main"],
+            &["commit", "-m", "x"],
+        ] {
+            pair.refused(dir, args, "work tree");
+        }
+        pair.same(dir, &["log", "--oneline"]);
+        pair.same(dir, &["branch"]);
+        pair.same(dir, &["worktree", "list"]);
+    }
+    pair.agree(&["main", "wt"]);
+}
+
+#[test]
+fn the_configured_work_tree() {
+    let ctx = ctx!("wt-config");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../wt"]);
+    pair.write("out/a", "other\n");
+    let look = |dirs: &[&str]| {
+        for dir in dirs {
+            for what in PLACES {
+                pair.same(dir, &["rev-parse", what]);
+            }
+            pair.same(dir, &["status", "--porcelain"]);
+        }
+    };
+    pair.setup("main", &["config", "core.worktree", "../../out"]);
+    // Of the main worktree, that is.
+    look(&["main", "main/.git", "wt"]);
+    pair.setup("main", &["config", "--unset", "core.worktree"]);
+    pair.setup("main", &["config", "core.bare", "true"]);
+    look(&["main", "wt"]);
+    pair.same("wt", &["worktree", "list"]);
+    pair.setup("main", &["config", "core.bare", "false"]);
+
+    // Each worktree with some configuration of its own.
+    pair.setup("main", &["config", "extensions.worktreeConfig", "true"]);
+    pair.setup("wt", &["config", "--worktree", "user.x", "linked"]);
+    pair.setup("main", &["config", "--worktree", "user.x", "main"]);
+    pair.setup("main", &["config", "user.x", "shared"]);
+    for root in pair.roots() {
+        let dir = root.join("wt");
+        let out = slashed(&root.join("out"));
+        ctx.git_ok(&dir, &["config", "--worktree", "core.worktree", &out]);
+    }
+    for dir in ["main", "wt"] {
+        pair.same(dir, &["config", "user.x"]);
+        pair.same(dir, &["config", "--local", "user.x"]);
+    }
+    look(&["wt"]);
+    // A new worktree starts with that of the one it is made from, other than
+    // the place.
+    pair.same("wt", &["worktree", "add", "../third"]);
+    pair.same("third", &["config", "user.x"]);
+    pair.same("third", &["rev-parse", "--show-toplevel"]);
+    pair.agree(&["main", "third"]);
+}
+
+#[test]
+fn worktree_add() {
+    let ctx = ctx!("wt-add");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["tag", "v1", "HEAD~1"]);
+    let mut made = vec!["main"];
+    for (path, args) in [
+        ("wt", &["../wt"][..]),
+        ("w-topic", &["../w-topic", "topic"]),
+        ("w-tag", &["../w-tag", "v1"]),
+        ("w-side", &["-b", "side", "../w-side", "HEAD~1"]),
+        ("w-detached", &["--detach", "../w-detached"]),
+        ("w-branch", &["--detach", "../w-branch", "topic"]),
+        ("main/in/side", &["-b", "in", "in/side"]),
+        ("deep/er/wt", &["-q", "-b", "deep", "ROOT/deep/er/wt"]),
+        ("sp ace", &["../sp ace", "-b", "space"]),
+        ("w-locked", &["--lock", "--reason", "why", "../w-locked"]),
+        ("w-forced", &["-f", "../w-forced", "topic"]),
+        ("w-reset", &["-B", "other", "../w-reset", "HEAD"]),
+        ("w-empty", &["--no-checkout", "../w-empty"]),
+    ] {
+        made.push(path);
+        pair.step("main", &[&["worktree", "add"], args].concat(), &made);
+    }
+    // From a linked one, relative to where that is.
+    made.push("wt/d/more");
+    pair.step("wt/d", &["worktree", "add", "more"], &made);
+    // The same name twice: they get another in `worktrees/`.
+    assert!(pair.pure.join("main/.git/worktrees/wt1").is_dir());
+    for dir in ["main", "wt", "deep/er/wt", "main/.git"] {
+        pair.same(dir, &["worktree", "list"]);
+        pair.same(dir, &["worktree", "list", "-v"]);
+        pair.same(dir, &["worktree", "list", "--porcelain"]);
+        pair.same(dir, &["worktree", "list", "--porcelain", "-z"]);
+        pair.same(dir, &["branch"]);
+    }
+    for dir in &made {
+        ctx.fsck_clean(&pair.pure.join(dir));
+        pair.same(dir, &["status", "--porcelain"]);
+    }
+
+    pair.write("full/file", "");
+    let used = "is already used by worktree at 'ROOT/w";
+    for (args, message) in [
+        (&["../n", "topic"][..], used),
+        (&["../topic"], used),
+        (
+            &["../n", "main"],
+            "is already used by worktree at 'ROOT/main'",
+        ),
+        (&["-B", "topic", "../n"], used),
+        (&["../n", "nosuch"], "invalid reference: nosuch"),
+        (&["-b", "main", "../n"], "already exists"),
+        (&["-b", "a b", "../n"], "not a valid branch name"),
+        (&["../full"], "'../full' already exists"),
+        (&["../wt"], "'../wt' already exists"),
+        (&["-b", "x", "--detach", "../n"], "cannot be used together"),
+        (&["--reason", "x", "../n"], "requires '--lock'"),
+        (&[], "usage: git worktree add"),
+        (&["../n", "HEAD", "x"], "usage: git worktree add"),
+        (&["--frob", "../n"], "unknown option `frob'"),
+    ] {
+        pair.refused("main", &[&["worktree", "add"], args].concat(), message);
+        assert!(!pair.pure.join("n").exists(), "{args:?}");
+    }
+    // (Git leaves the branch it made for `../full` behind; puregit does not.)
+    pair.same("main", &["worktree", "list"]);
+    pair.refused("main", &["worktree"], "need a subcommand");
+    pair.refused("main", &["worktree", "frob"], "unknown subcommand");
+}
+
+#[test]
+fn worktree_remove_lock_and_prune() {
+    let ctx = ctx!("wt-remove");
+    let pair = Pair::new(&ctx);
+    for name in ["a1", "a2", "a3", "a4", "a5", "x/same", "y/same"] {
+        let branch = name.replace('/', "-");
+        let path = format!("../{name}");
+        pair.setup("main", &["worktree", "add", "-q", "-b", &branch, &path]);
+    }
+    let step = |args: &[&str]| {
+        pair.step("main", &[&["worktree"], args].concat(), &["main"]);
+    };
+    let refused = |args: &[&str], message: &str| {
+        pair.refused("main", &[&["worktree"], args].concat(), message);
+    };
+    pair.write("a1/x.log", "ignored files do not count\n");
+    step(&["remove", "../a1"]);
+    assert!(!pair.pure.join("a1").exists());
+    pair.write("a2/new", "");
+    refused(
+        &["remove", "../a2"],
+        "'../a2' contains modified or untracked",
+    );
+    step(&["lock", "../a2"]);
+    refused(&["lock", "../a2"], "'../a2' is already locked");
+    refused(
+        &["remove", "-f", "../a2"],
+        "cannot remove a locked working tree",
+    );
+    step(&["unlock", "../a2"]);
+    refused(&["unlock", "../a2"], "'../a2' is not locked");
+    step(&["remove", "--force", "../a2"]);
+    step(&["lock", "--reason", "it is away", "a3"]);
+    refused(&["lock", "a3"], "reason: it is away");
+    pair.same("main", &["worktree", "list", "-v"]);
+    refused(&["remove", "../a3"], "lock reason: it is away");
+    step(&["remove", "-f", "-f", "../a3"]);
+    // By a part of the path, if that is clear enough.
+    refused(&["remove", "same"], "'same' is not a working tree");
+    step(&["remove", "x/same"]);
+    step(&["remove", "same"]);
+    for (args, message) in [
+        (&["remove", "."][..], "'.' is a main working tree"),
+        (
+            &["remove", "-f", "-f", "ROOT/main"],
+            "is a main working tree",
+        ),
+        (&["lock", "."], "main working tree cannot be locked"),
+        (&["unlock", "."], "main working tree cannot be locked"),
+        (&["remove", "../nosuch"], "is not a working tree"),
+        (&["remove"], "usage: git worktree remove"),
+        (&["lock"], "usage: git worktree lock"),
+        (&["prune", "x"], "usage: git worktree prune"),
+        (&["list", "x"], "usage: git worktree list"),
+    ] {
+        refused(args, message);
+    }
+
+    // Files deleted by hand.
+    for root in pair.roots() {
+        std::fs::remove_dir_all(root.join("a4")).unwrap();
+        std::fs::remove_file(root.join("a5/.git")).unwrap();
+    }
+    refused(&["remove", "../a5"], "validation failed");
+    pair.same("main", &["worktree", "list"]);
+    pair.same("main", &["worktree", "list", "-v"]);
+    refused(&["add", "../a4", "topic"], "missing but already registered");
+    step(&["lock", "../a4"]);
+    refused(&["add", "-f", "../a4", "topic"], "missing but locked");
+    step(&["prune"]); // a5, not a4
+    assert!(pair.pure.join("a5/a").exists());
+    step(&["unlock", "../a4"]);
+    step(&["prune", "--dry-run"]);
+    step(&["add", "-f", "../a4", "topic"]);
+    for root in pair.roots() {
+        std::fs::remove_dir_all(root.join("a4")).unwrap();
+    }
+    step(&["prune", "-v"]);
+    pair.same("main", &["worktree", "list"]);
+    pair.same("main", &["branch"]);
+}
+
+#[test]
+fn branches_of_other_worktrees_are_left_alone() {
+    let ctx = ctx!("wt-branches");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../wt", "topic"]);
+    let all = &["main", "wt"][..];
+    let used = "used by worktree at 'ROOT/wt'";
+    for args in [
+        &["checkout", "topic"][..],
+        &["checkout", "-f", "topic"],
+        &["switch", "topic"],
+        &["branch", "-d", "topic"],
+        &["branch", "-D", "topic"],
+        &["branch", "-f", "topic", "HEAD~1"],
+    ] {
+        pair.refused("main", args, used).agree(all);
+    }
+    let used = "used by worktree at 'ROOT/main'";
+    pair.refused("wt", &["switch", "main"], used);
+    pair.refused("wt", &["branch", "-f", "main", "HEAD~1"], used);
+    pair.refused("main", &["branch", "-f", "main", "HEAD~1"], used);
+    // The others go on after one that cannot be deleted.
+    pair.setup("main", &["branch", "gone"]);
+    pair.refused(
+        "main",
+        &["branch", "-d", "topic", "gone", "nosuch"],
+        "nosuch",
+    );
+    pair.agree(all);
+    // That leaves the rest.
+    pair.step("main", &["branch", "-f", "other", "main"], all);
+    pair.step("main", &["branch", "-f", "brandnew"], all);
+    pair.step("main", &["checkout", "--detach", "topic"], all);
+    pair.step("main", &["checkout", "main"], all);
+    pair.step(
+        "main",
+        &["switch", "--ignore-other-worktrees", "topic"],
+        all,
+    );
+    pair.step("main", &["switch", "topic"], all);
+    pair.same("main", &["branch"]).same("wt", &["branch"]);
+    pair.step("main", &["checkout", "main"], all);
+
+    // A branch that is being rebased or bisected comes back.
+    pair.setup("wt", &["bisect", "start"]);
+    pair.setup("wt", &["checkout", "-q", "--detach"]);
+    let used = "used by worktree at 'ROOT/wt'";
+    pair.refused("main", &["checkout", "topic"], used);
+    pair.refused("main", &["branch", "-D", "topic"], used);
+    pair.same("main", &["branch"]);
+    pair.setup("wt", &["bisect", "reset"]);
+
+    // Refs that each worktree has for itself, seen from another.
+    pair.setup("wt", &["update-ref", "refs/worktree/own", "HEAD~1"]);
+    pair.setup("wt", &["checkout", "-q", "--detach", "HEAD~1"]);
+    for dir in all {
+        for rev in [
+            "refs/worktree/own",
+            "worktrees/wt/refs/worktree/own",
+            "worktrees/wt/HEAD",
+            "main-worktree/HEAD",
+        ] {
+            pair.same(dir, &["rev-parse", rev]);
+        }
+    }
+}
+
+#[test]
+fn maintenance_keeps_what_any_worktree_needs() {
+    let ctx = ctx!("wt-gc");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "--detach", "../wt"]);
+    // On no branch: a commit, one only the reflog still has, and something
+    // that is just staged.
+    pair.write("wt/a", "detached\n");
+    pair.setup("wt", &["commit", "-q", "-am", "undone"]);
+    pair.setup("wt", &["reset", "-q", "--hard", "HEAD~1"]);
+    pair.write("wt/a", "kept\n");
+    pair.setup("wt", &["commit", "-q", "-am", "kept"]);
+    pair.write("wt/staged", "staged\n");
+    pair.setup("wt", &["add", "staged"]);
+    // The same in the main one, with the maintenance done in the other.
+    pair.write("main/staged", "staged in main\n");
+    pair.setup("main", &["add", "staged"]);
+    pair.write("main/stray", "stray\n");
+    pair.setup("main", &["hash-object", "-w", "stray"]);
+
+    let stray = ctx.git_ok(&pair.pure.join("main"), &["hash-object", "stray"]);
+    for dir in ["main", "wt"] {
+        let dir = &pair.pure.join(dir);
+        ctx.pure_ok(dir, &["fsck"]);
+        ctx.pure_ok(dir, &["prune"]);
+        assert!(!ctx.git(dir, &["cat-file", "-e", stray.trim()]).ok());
+        ctx.pure_ok(dir, &["gc"]);
+        ctx.pure_ok(dir, &["commit-graph", "write"]);
+        for dir in ["main", "wt"] {
+            ctx.fsck_clean(&pair.pure.join(dir));
+        }
+        pair.agree(&["main", "wt"]);
+        pair.same("wt", &["show", "HEAD@{2}"]);
+        pair.same("wt", &["cat-file", "-p", ":staged"]);
+    }
+    assert!(!pair.pure.join("main/.git/worktrees/wt/objects").exists());
+}
+
+#[test]
+fn init_where_a_repository_is_elsewhere() {
+    let ctx = ctx!("wt-init");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../wt"]);
+    pair.write("n/f", "").write("bad/.git", "gitdir: nowhere\n");
+    let same = |sub: &str, args: &[&str], env: &[(&str, &str)]| {
+        pair.same_env(sub, &[&["init"], args].concat(), env);
+    };
+    // Again, in what has one already.
+    same("wt", &[], &[]);
+    same("", &["wt"], &[]);
+    pair.agree(&["main", "wt"]);
+    pair.refused("", &["init", "bad"], "not a git repository");
+    assert!(pair.pure.join("bad/.git").is_file());
+
+    same("", &["--separate-git-dir=sep", "s"], &[]);
+    same("s", &[], &[]);
+    pair.same("s", &["rev-parse", "--git-dir"]);
+    same("n", &[], &[("GIT_DIR", "../gd")]);
+    pair.same("gd", &["rev-parse", "--is-bare-repository"]);
+    same("n", &[], &[("GIT_DIR", "../gd2"), ("GIT_WORK_TREE", ".")]);
+    pair.same("gd2", &["rev-parse", "--show-toplevel"]);
+    pair.same("gd2", &["status", "--porcelain"]);
+    let bad = [("GIT_WORK_TREE", ".")];
+    pair.refused_env("n", &["init"], &bad, "GIT_WORK_TREE");
+
+    // Clones of a linked worktree have its branch.
+    pair.same("", &["clone", "-q", "wt", "copy"]);
+    pair.same("copy", &["branch"])
+        .same("copy", &["log", "--oneline"]);
+}
+
+/// Git pretends that every file belongs to somebody else, for its own tests.
+#[cfg(unix)]
+#[test]
+fn repositories_of_somebody_else() {
+    let ctx = ctx!("wt-owner");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../wt"]);
+    pair.setup("", &["clone", "-q", "--bare", "main", "bare"]);
+    let alien = &[("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")][..];
+    for (dir, root) in [
+        ("main", "main"),
+        ("main/d", "main"),
+        ("main/.git", "main/.git"),
+        ("wt", "wt"),
+        ("bare", "bare"),
+    ] {
+        let message = format!("dubious ownership in repository at 'ROOT/{root}'\n");
+        pair.refused_env(dir, &["log"], alien, &message);
+    }
+    pair.refused_env("", &["clone", "-q", "main", "copy"], alien, "dubious");
+    // The repository cannot vouch for itself, but being named is enough.
+    pair.setup("main", &["config", "safe.directory", "*"]);
+    pair.refused_env("main", &["log"], alien, "dubious");
+    let named = [alien[0], ("GIT_DIR", ".git")];
+    pair.same_env("main", &["log", "--oneline"], &named);
+
+    let global = ctx.root().join("home/gitconfig");
+    let root = ctx.root().display().to_string();
+    for list in [
+        &["*"][..],
+        &["*", ""],
+        &["", "ROOT/*/main"],
+        &["ROOT/g/main", "ROOT/p/main"],
+        &["ROOT/g/main/", "ROOT/p/main/"],
+        &["ROOT/g/*", "ROOT/p/*"],
+        &["ROOT/*"],
+        &["ROOT/g", "ROOT/p"],
+        &["."],
+    ] {
+        let mut text = String::from("[safe]\n");
+        for dir in list {
+            text += &format!("\tdirectory = \"{}\"\n", dir.replace("ROOT", &root));
+        }
+        std::fs::write(&global, text).unwrap();
+        for dir in ["main", "wt"] {
+            pair.same_env(dir, &["log", "--oneline"], alien);
+        }
+    }
+}
