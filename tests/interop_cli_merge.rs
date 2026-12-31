@@ -5,6 +5,11 @@
 //!
 //! The line merge itself is compared with `git merge-file` on random inputs.
 //!
+//! Exit codes, files, the index, refs and commits are held to whatever git is
+//! installed. The wording of messages changes between git versions, though, so it
+//! is only required to match for the version it was taken from (see
+//! [`verified_git`]); with any other, a difference is printed and passed over.
+//!
 //! Skips (with a notice) when `git` is not on `PATH`, unless
 //! `PUREGIT_REQUIRE_GIT=1`.
 
@@ -13,9 +18,12 @@
 #[path = "interop_cli_support/mod.rs"]
 mod support;
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use puregit::diff::{ConflictStyle, Merge3Options, merge3_with};
 
-use support::Ctx;
+use support::{Ctx, Tool, copy_dir, write};
 
 macro_rules! ctx {
     ($label:expr) => {
@@ -26,8 +34,858 @@ macro_rules! ctx {
     };
 }
 
-/// A small deterministic generator (xorshift), so that failures reproduce.
-struct Rng(u64);
+/// One step of preparing a commit, or of the work done between two commands.
+#[derive(Clone, Copy)]
+enum Do {
+    /// Write a file, creating its parents.
+    W(&'static str, &'static str),
+    /// Append to a file.
+    A(&'static str, &'static str),
+    /// Remove a file or directory.
+    Rm(&'static str),
+    /// Rename a file.
+    Mv(&'static str, &'static str),
+    /// Make a file executable.
+    #[cfg(unix)]
+    Exec(&'static str),
+    /// Create a symbolic link: (path, target).
+    #[cfg(unix)]
+    Link(&'static str, &'static str),
+    /// Run real git in both repositories.
+    Git(&'static [&'static str]),
+    /// Run the command with each tool in its own repository and compare
+    /// everything.
+    Run(&'static [&'static str]),
+}
+use Do::*;
+
+impl Do {
+    fn aborts(self) -> bool {
+        matches!(self, Run(["merge", "--abort"]))
+    }
+}
+
+fn apply(ctx: &Ctx, d: &Path, step: Do) {
+    match step {
+        W(p, c) => write(d, p, c),
+        A(p, c) => {
+            let old = std::fs::read_to_string(d.join(p)).unwrap();
+            write(d, p, &(old + c));
+        }
+        Rm(p) => {
+            let p = d.join(p);
+            if p.is_dir() {
+                std::fs::remove_dir_all(p).unwrap();
+            } else {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+        Mv(from, to) => {
+            std::fs::create_dir_all(d.join(to).parent().unwrap()).unwrap();
+            std::fs::rename(d.join(from), d.join(to)).unwrap();
+        }
+        #[cfg(unix)]
+        Exec(p) => support::set_exec(&d.join(p)),
+        #[cfg(unix)]
+        Link(p, target) => {
+            let _ = std::fs::remove_file(d.join(p));
+            std::os::unix::fs::symlink(target, d.join(p)).unwrap();
+        }
+        Git(args) => {
+            ctx.git_ok(d, args);
+        }
+        Run(_) => unreachable!("only between commands"),
+    }
+}
+
+/// `10` to `19`, one per line: long enough to be recognized when renamed.
+const TEN: &str = "10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n";
+const TEN_A: &str = "10\n11\nA\n13\n14\n15\n16\n17\n18\n19\n";
+const TEN_B: &str = "10\n11\nB\n13\n14\n15\n16\n17\n18\n19\n";
+const TWENTY: &str = "20\n21\n22\n23\n24\n25\n26\n27\n28\n29\n";
+
+const TWENTY_FRONT: &str = "front\n20\n21\n22\n23\n24\n25\n26\n27\n28\n29\n";
+
+/// A repository with `main` (checked out, tagged `start`) and `side` branching
+/// off a common commit.
+fn repo(ctx: &Ctx, base: &[Do], ours: &[Do], theirs: &[Do]) -> PathBuf {
+    let d = ctx.dir("base");
+    ctx.git_init(&d, &[]);
+    let commit = |steps: &[Do], msg: &str| {
+        for step in steps {
+            apply(ctx, &d, *step);
+        }
+        ctx.git_ok(&d, &["add", "-A"]);
+        ctx.git_ok(&d, &["commit", "-q", "--allow-empty", "-m", msg]);
+    };
+    commit(&[W("f1", TEN), W("f2", TWENTY), W("keep", "k\n")], "root");
+    commit(base, "base");
+    ctx.git_ok(&d, &["checkout", "-q", "-b", "side"]);
+    commit(theirs, "side");
+    ctx.git_ok(&d, &["checkout", "-q", "main"]);
+    commit(ours, "ours");
+    ctx.git_ok(&d, &["tag", "start"]);
+    d
+}
+
+/// Every file in the work tree, with content and mode, and every directory.
+fn files(root: &Path) -> BTreeMap<String, String> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            let rel = path.strip_prefix(root).unwrap();
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if rel.ends_with(".git") {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let what = if meta.is_dir() {
+                walk(root, &path, out);
+                "dir".to_string()
+            } else if meta.is_symlink() {
+                format!("link {}", std::fs::read_link(&path).unwrap().display())
+            } else {
+                #[cfg(unix)]
+                let exec = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o100 != 0
+                };
+                #[cfg(not(unix))]
+                let exec = false;
+                let content = std::fs::read(&path).unwrap();
+                format!("exec={exec} {}", String::from_utf8_lossy(&content))
+            };
+            out.insert(rel, what);
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// The state of an operation in progress, and what the reflogs say happened.
+fn git_dir_state(d: &Path) -> String {
+    let mut s = String::new();
+    // Without a merge in progress it is a leftover git may or may not clean up.
+    let merging = d.join(".git/MERGE_HEAD").exists();
+    for name in [
+        "MERGE_HEAD",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "ORIG_HEAD",
+        "AUTO_MERGE",
+        "SQUASH_MSG",
+        "CHERRY_PICK_HEAD",
+    ] {
+        if name == "AUTO_MERGE" && !merging {
+            continue;
+        }
+        if let Ok(data) = std::fs::read(d.join(".git").join(name)) {
+            s.push_str(&format!("-- {name}\n{}\n", String::from_utf8_lossy(&data)));
+        }
+    }
+    for name in ["HEAD", "refs/heads/main"] {
+        let log = std::fs::read_to_string(d.join(".git/logs").join(name)).unwrap_or_default();
+        for line in log.lines() {
+            let (ids, what) = line.split_once('\t').unwrap_or((line, ""));
+            let ids: Vec<&str> = ids.split(' ').take(2).collect();
+            s.push_str(&format!("{name}: {} {what}\n", ids.join(" ")));
+        }
+    }
+    s
+}
+
+/// Whether the installed git is of the version whose messages, and choices among
+/// equally good diffs, puregit was compared with.
+fn verified_git(ctx: &Ctx) -> bool {
+    ctx.git_ok(ctx.root(), &["--version"])
+        .starts_with("git version 2.55.")
+}
+
+/// Compares what the tools printed: exactly for a verified git, otherwise only
+/// whether there was anything.
+fn same_text(ctx: &Ctx, what: &str, git: &str, pure: &str) {
+    if git == pure {
+        return;
+    }
+    if verified_git(ctx) || git.is_empty() != pure.is_empty() {
+        panic!("{what} differs\n git: {git:?}\npure: {pure:?}");
+    }
+    eprintln!("note: {what} is worded differently\n git: {git:?}\npure: {pure:?}");
+}
+
+/// Goes through `steps` in two copies of `base`, comparing the outcome of every
+/// command. Returns the exit code of the last.
+fn case(ctx: &Ctx, base: &Path, name: &str, steps: &[Do]) -> i32 {
+    case_with(ctx, base, name, steps, "1")
+}
+
+fn case_with(ctx: &Ctx, base: &Path, name: &str, steps: &[Do], advice: &str) -> i32 {
+    let [g, p] = ["git", "pure"].map(|tool| {
+        let d = ctx.dir(&format!("case-{tool}"));
+        copy_dir(base, &d);
+        // Not copied: links.
+        ctx.git_ok(&d, &["reset", "-q", "--hard"]);
+        let _ = std::fs::remove_file(d.join(".git/ORIG_HEAD"));
+        d
+    });
+    let mut code = 0;
+    for step in steps {
+        let Run(args) = step else {
+            for d in [&g, &p] {
+                apply(ctx, d, *step);
+            }
+            continue;
+        };
+        let env = [("GIT_ADVICE", advice), ("GIT_EDITOR", "true")];
+        let a = ctx.run_full(Tool::Git, &g, args, None, &env);
+        let b = ctx.run_full(Tool::Pure, &p, args, None, &env);
+        assert_eq!(
+            a.code,
+            b.code,
+            "{name}: exit code of {args:?}\n git: {}\npure: {}",
+            a.err(),
+            b.err()
+        );
+        same_text(
+            ctx,
+            &format!("{name}: stdout of {args:?}"),
+            &a.out(),
+            &b.out(),
+        );
+        // After a usage error comes the list of options.
+        let (x, y) = match a.code {
+            129 => (a.err_line(), b.err_line()),
+            _ => (a.err(), b.err()),
+        };
+        same_text(ctx, &format!("{name}: stderr of {args:?}"), &x, &y);
+        assert_eq!(files(&g), files(&p), "{name}: files after {args:?}");
+        for (what, a, b) in [
+            ("index, HEAD or refs", ctx.state(&g), ctx.state(&p)),
+            (".git", git_dir_state(&g), git_dir_state(&p)),
+        ] {
+            if a != b {
+                let only = |x: &str, y: &str| -> Vec<String> {
+                    let other: Vec<&str> = y.lines().collect();
+                    let lines = x.lines().filter(|l| !other.contains(l));
+                    lines.map(String::from).collect()
+                };
+                panic!(
+                    "{name}: {what} after {args:?}\n git: {:#?}\npure: {:#?}\n(git's:)\n{a}",
+                    only(&a, &b),
+                    only(&b, &a)
+                );
+            }
+        }
+        code = a.code;
+    }
+    code
+}
+
+const MERGE: Do = Run(&["merge", "side"]);
+
+/// A name, and the changes of the common commit, ours and theirs.
+type Sides = (&'static str, &'static [Do], &'static [Do], &'static [Do]);
+
+/// Merges with conflicts of every kind, and what becomes of them.
+#[test]
+fn conflicts() {
+    let ctx = ctx!("merge-conflicts");
+    // What to do with the conflicts: give up, or stage everything and conclude.
+    let finish: [&[Do]; 3] = [
+        &[Run(&["merge", "--abort"])],
+        &[Run(&["add", "-A"]), Run(&["commit"])],
+        &[Run(&["reset", "--hard"])],
+    ];
+    const BIN_A: &str = "a\0";
+    const BIN_B: &str = "b\0";
+    #[allow(unused_mut)]
+    let mut cases: Vec<Sides> = vec![
+        ("content", &[], &[W("f1", TEN_A)], &[W("f1", TEN_B)]),
+        (
+            "content, and clean changes",
+            &[W("gone", "g\n"), W("d/x", "x\n")],
+            &[W("f1", TEN_A), W("mine", "m\n")],
+            &[W("f1", TEN_B), W("new", "n\n"), Rm("gone"), A("d/x", "y\n")],
+        ),
+        ("add/add", &[], &[W("n", "a\n")], &[W("n", "b\n")]),
+        ("deleted by them", &[], &[W("f1", TEN_A)], &[Rm("f1")]),
+        ("deleted by us", &[], &[Rm("f1")], &[W("f1", TEN_A)]),
+        (
+            "binary",
+            &[W("b", "0\0")],
+            &[W("b", BIN_A), W("n", BIN_A)],
+            &[W("b", BIN_B), W("n", BIN_B)],
+        ),
+        (
+            "file against directory",
+            &[],
+            &[W("t", "file\n")],
+            &[W("t/x", "x\n")],
+        ),
+        (
+            "directory against file",
+            &[],
+            &[W("t/x", "x\n")],
+            &[W("t", "file\n")],
+        ),
+        (
+            "changed file against directory",
+            &[],
+            &[W("f1", TEN_A)],
+            &[Rm("f1"), W("f1/x", "x\n")],
+        ),
+        (
+            "directory against changed file",
+            &[W("d/q", "q\n")],
+            &[Rm("d"), W("d", "file\n"), Rm("f1"), W("f1/x", "x\n")],
+            &[A("d/q", "more\n"), W("f1", TEN_A)],
+        ),
+        (
+            "names taken",
+            &[],
+            &[W("t", "file\n"), W("t~HEAD", "1\n")],
+            &[W("t/x", "x\n"), W("t~HEAD_0/x", "1\n")],
+        ),
+        (
+            "renamed by us, changed by both",
+            &[],
+            &[Rm("f1"), W("g1", TEN_A)],
+            &[W("f1", TEN_B)],
+        ),
+        (
+            "renamed by them, changed by both",
+            &[],
+            &[W("f1", TEN_A)],
+            &[Rm("f1"), W("dir/g1", TEN_B)],
+        ),
+        (
+            "renamed the same way",
+            &[],
+            &[Rm("f1"), W("g", TEN_A)],
+            &[Rm("f1"), W("g", TEN_B)],
+        ),
+        (
+            "renamed differently",
+            &[],
+            &[Mv("f1", "g")],
+            &[Mv("f1", "h")],
+        ),
+        (
+            "renamed differently, and changed",
+            &[],
+            &[Rm("f1"), W("g", TEN_A)],
+            &[Rm("f1"), W("h", TEN_B)],
+        ),
+        (
+            "renamed to the same name",
+            &[],
+            &[Mv("f1", "g"), A("f2", "a\n")],
+            &[Mv("f2", "g"), A("f1", "b\n")],
+        ),
+        (
+            "renamed to an added name",
+            &[],
+            &[Mv("f1", "g")],
+            &[A("f1", "b\n"), W("g", "hello\n")],
+        ),
+        ("renamed and deleted", &[], &[Mv("f1", "g")], &[Rm("f1")]),
+        (
+            "deleted and renamed, changed",
+            &[],
+            &[Rm("f1")],
+            &[Rm("f1"), W("g", TEN_A)],
+        ),
+        (
+            "renamed onto a directory",
+            &[],
+            &[Mv("f1", "g")],
+            &[A("f1", "x\n"), W("g/x", "x\n")],
+        ),
+        (
+            "attributes",
+            &[W(
+                ".gitattributes",
+                "f1 conflict-marker-size=12\nf2 -merge\nkeep merge=union\n",
+            )],
+            &[W("f1", TEN_A), A("f2", "a\n"), A("keep", "a\n")],
+            &[W("f1", TEN_B), A("f2", "b\n"), A("keep", "b\n")],
+        ),
+        (
+            "names git quotes",
+            &[],
+            &[W("a b", "1\n"), W("\u{e9}", "1\n")],
+            &[W("a b", "2\n"), W("\u{e9}", "2\n")],
+        ),
+        (
+            "CR LF, and no final newline",
+            &[W("cr", "1\r\n2\r\n"), W("n", "1\n2")],
+            &[W("cr", "1\r\na\r\n"), W("n", "1\na")],
+            &[W("cr", "1\r\nb\r\n"), W("n", "1\nb")],
+        ),
+    ];
+    #[cfg(unix)]
+    cases.extend([
+        (
+            "links",
+            &[Link("l", "0")] as &[Do],
+            &[Link("l", "1"), Link("n", "1")] as &[Do],
+            &[Link("l", "2"), Link("n", "2")] as &[Do],
+        ),
+        (
+            "link against changed file",
+            &[],
+            &[Link("f1", "x")],
+            &[W("f1", TEN_A)],
+        ),
+        (
+            "added file against link",
+            &[],
+            &[W("n", "n\n")],
+            &[Link("n", "x")],
+        ),
+        (
+            "executable against not",
+            &[],
+            &[W("n", "n\n"), Exec("n")],
+            &[W("n", "n\n")],
+        ),
+        ("link against nothing", &[], &[Link("f1", "x")], &[Rm("f1")]),
+    ]);
+    for (name, base, ours, theirs) in cases {
+        let b = repo(&ctx, base, ours, theirs);
+        for rest in finish {
+            if name == "directory against changed file" && rest.len() == 1 && rest[0].aborts() {
+                // git cannot: it stumbles over the file that stands where the
+                // directory is to come back.
+                case(&ctx, &b, name, &[MERGE]);
+                let d = ctx.root().join("case-pure");
+                ctx.pure_ok(&d, &["merge", "--abort"]);
+                assert_eq!(files(&d), files(&b), "{name}");
+                assert_eq!(ctx.state(&d), ctx.state(&b), "{name}");
+                continue;
+            }
+            let code = case(&ctx, &b, name, &[&[MERGE], rest].concat());
+            assert_eq!(code, 0, "{name}");
+        }
+        let d = ctx.root().join("case-pure");
+        ctx.fsck_clean(&d);
+    }
+}
+
+#[test]
+fn conflict_styles() {
+    let ctx = ctx!("merge-style");
+    let b = repo(
+        &ctx,
+        &[W("r", TEN)],
+        &[W("f1", TEN_A), Rm("r"), W("s", TEN_A), W("n", "x\na\n")],
+        &[W("f1", TEN_B), W("r", TEN_B), W("n", "x\nb\n")],
+    );
+    for style in [
+        Git(&["config", "merge.conflictStyle", "merge"]),
+        Git(&["config", "merge.conflictStyle", "diff3"]),
+        Git(&["config", "merge.conflictStyle", "zdiff3"]),
+    ] {
+        assert_eq!(case(&ctx, &b, "style", &[style, MERGE]), 1);
+    }
+    let off = Git(&["config", "merge.renames", "false"]);
+    assert_eq!(case(&ctx, &b, "without renames", &[off, MERGE]), 1);
+}
+
+/// Merges that succeed: the commit, its message, and the output.
+#[test]
+fn clean_merges() {
+    let ctx = ctx!("merge-clean");
+    let b = repo(
+        &ctx,
+        &[W("d/gone", "g\n"), W("bin", "\0\0"), W("mode", "m\n")],
+        &[W("mine", "m\n"), A("f2", "end\n")],
+        &[
+            W("f1", TEN_A),
+            W("f2", TWENTY_FRONT),
+            Rm("d/gone"),
+            W("bin", "\0\0\0"),
+            #[cfg(unix)]
+            Exec("mode"),
+            Mv("keep", "x/kept"),
+        ],
+    );
+    ctx.git_ok(&b, &["tag", "light", "side"]);
+    ctx.git_ok(&b, &["tag", "-a", "-m", "tag msg\n\nmore", "ann", "side"]);
+    ctx.git_ok(&b, &["update-ref", "refs/remotes/origin/side", "side"]);
+    ctx.git_ok(&b, &["branch", "with/slash", "side"]);
+    for args in [
+        &["merge", "side"][..],
+        &["merge", "-q", "side"],
+        &["merge", "-n", "side"],
+        &["merge", "--no-stat", "--stat", "side"],
+        &["merge", "--no-ff", "side"],
+        &["merge", "--ff", "--no-edit", "side"],
+        &["merge", "--ff-only", "side"],
+        &["merge", "--no-ff", "--ff-only", "side"],
+        &["merge", "-m", "one", "-m", "two  \n\n\n# three", "side"],
+        &["merge", "-mshort", "side"],
+        &["merge", "--message=long", "side"],
+        &["merge", "-m", "", "side"],
+        &["merge", "-F", "f1", "side"],
+        &["merge", "-F", "nope", "side"],
+        &["merge", "--no-commit", "side"],
+        &["merge", "-q", "--no-commit", "side"],
+        &["merge", "--no-commit", "--no-ff", "side"],
+        &["merge", "--into-name", "zork", "side"],
+        &["merge", "--log", "side"],
+        &["merge", "light"],
+        &["merge", "ann"],
+        &["merge", "origin/side"],
+        &["merge", "refs/heads/side"],
+        &["merge", "with/slash"],
+        &["merge", "side~0"],
+        &["merge", "side^0"],
+        &["merge", "--no-ff", "side~1"],
+        &["merge", "--no-ff", "HEAD"],
+        &["merge", "nope"],
+        &["merge", "side:f1"],
+        &["merge", "--bogus", "side"],
+        &["merge", "-Z", "side"],
+        &["merge", "side", "-m"],
+        &["merge"],
+        &["merge", "--abort"],
+        &["merge", "--continue"],
+        &["merge", "--abort", "side"],
+        &["merge", "--continue", "--no-ff"],
+        &["merge", "--quit"],
+    ] {
+        case(&ctx, &b, "clean", &[Run(args)]);
+        if args.contains(&"") {
+            // Fast-forwarding with an empty message, git updates the files but
+            // not the branch.
+            continue;
+        }
+        // The same where the branch can just be moved forward.
+        let back = Git(&["reset", "-q", "--hard", "side~1"]);
+        case(&ctx, &b, "forward", &[back, Run(args)]);
+        if args.contains(&"--ff-only") {
+            case_with(&ctx, &b, "clean, no advice", &[Run(args)], "0");
+        }
+    }
+    let topic = Git(&["checkout", "-q", "-b", "topic"]);
+    let master = Git(&["checkout", "-q", "-b", "master"]);
+    let detached = Git(&["checkout", "-q", "--detach"]);
+    let suppress = Git(&["config", "merge.suppressDest", "to*"]);
+    let cfg = |v: &'static [&'static str]| Git(v);
+    for steps in [
+        &[topic, MERGE][..],
+        &[master, MERGE],
+        &[detached, MERGE],
+        &[topic, suppress, MERGE],
+        &[master, suppress, MERGE],
+        &[cfg(&["config", "merge.ff", "only"]), MERGE],
+        &[cfg(&["config", "merge.ff", "false"]), MERGE],
+        &[cfg(&["config", "merge.stat", "false"]), MERGE],
+        &[cfg(&["config", "merge.log", "true"]), MERGE],
+        // The user's own settings count as well.
+        &[cfg(&["config", "--global", "merge.stat", "false"]), MERGE],
+        &[cfg(&["config", "--global", "merge.stat", "true"]), MERGE],
+        &[
+            cfg(&["config", "branch.main.remote", "."]),
+            cfg(&["config", "branch.main.merge", "refs/heads/side"]),
+            Run(&["merge"]),
+        ],
+    ] {
+        case(&ctx, &b, "settings", steps);
+    }
+}
+
+/// Everything that can be done while a merge is in progress.
+#[test]
+fn in_progress() {
+    let ctx = ctx!("merge-progress");
+    let b = repo(
+        &ctx,
+        &[W("gone", "g\n"), W("other", "o\n")],
+        &[W("f1", TEN_A)],
+        &[
+            W("f1", TEN_B),
+            A("other", "t\n"),
+            W("new", "n\n"),
+            Rm("gone"),
+        ],
+    );
+    ctx.git_ok(&b, &["checkout", "-q", "-b", "clean", "side~1"]);
+    write(&b, "zz", "z\n");
+    ctx.git_ok(&b, &["add", "zz"]);
+    ctx.git_ok(&b, &["commit", "-q", "-m", "clean"]);
+    ctx.git_ok(&b, &["checkout", "-q", "main"]);
+
+    let resolved: &[Do] = &[MERGE, W("f1", "resolved\n"), Run(&["add", "f1"])];
+    let uncommitted: &[Do] = &[Run(&["merge", "--no-commit", "clean"])];
+    for start in [&[MERGE][..], resolved, uncommitted] {
+        for args in [
+            &["merge", "side"][..],
+            &["merge", "nope"],
+            &["merge", "--abort"],
+            &["merge", "--quit"],
+            &["merge", "--continue"],
+            &["commit"],
+            &["commit", "-q"],
+            &["commit", "--no-edit"],
+            &["commit", "-m", "mine"],
+            &["commit", "-m", ""],
+            &["commit", "-a", "-m", "all"],
+            &["checkout"],
+            &["checkout", "HEAD"],
+            &["checkout", "main"],
+            &["checkout", "side"],
+            &["checkout", "clean"],
+            &["checkout", "-b", "nb"],
+            &["checkout", "-b", "nb", "HEAD"],
+            &["checkout", "--detach"],
+            &["checkout", "-f"],
+            &["checkout", "-f", "main"],
+            &["checkout", "-f", "side"],
+            &["checkout", "-f", "-b", "nb"],
+            &["switch", "main"],
+            &["switch", "clean"],
+            &["switch", "-c", "nb"],
+            &["switch", "--detach"],
+            &["switch", "--discard-changes", "main"],
+            &["reset"],
+            &["reset", "-q", "clean"],
+            &["reset", "--hard"],
+            &["reset", "--hard", "clean"],
+            &["reset", "--soft"],
+            &["reset", "--soft", "clean"],
+            &["status"],
+        ] {
+            let steps = [start, &[Run(args), Run(&["status"])]].concat();
+            case(&ctx, &b, "in progress", &steps);
+            if ["merge", "commit"].contains(&args[0]) {
+                case_with(&ctx, &b, "in progress, no advice", &steps, "0");
+            }
+        }
+    }
+    // Aborting keeps what is unrelated and refuses to lose anything.
+    let abort = Run(&["merge", "--abort"]);
+    for (name, steps, code) in [
+        (
+            "unrelated changes",
+            &[
+                W("keep", "l\n"),
+                W("u", "u\n"),
+                MERGE,
+                A("f1", "e\n"),
+                abort,
+            ][..],
+            0,
+        ),
+        (
+            "merged file changed",
+            &[MERGE, W("other", "l\n"), abort],
+            128,
+        ),
+        ("added file changed", &[MERGE, W("new", "l\n"), abort], 128),
+        ("deleted file back", &[MERGE, W("gone", "l\n"), abort], 128),
+        ("files missing", &[MERGE, Rm("f1"), Rm("other"), abort], 0),
+        (
+            "staged elsewhere",
+            &[MERGE, W("keep", "s\n"), Run(&["add", "keep"]), abort],
+            0,
+        ),
+        (
+            "resolved, then changed",
+            &[
+                MERGE,
+                W("f1", "r\n"),
+                Run(&["add", "f1"]),
+                W("f1", "s\n"),
+                abort,
+            ],
+            128,
+        ),
+        (
+            "resolved by removing",
+            &[MERGE, Run(&["rm", "f1"]), Run(&["merge", "--continue"])],
+            0,
+        ),
+        (
+            "local work in the way",
+            &[W("new", "l\n"), W("other", "l\n"), MERGE],
+            2,
+        ),
+    ] {
+        assert_eq!(case(&ctx, &b, name, steps), code, "{name}");
+    }
+}
+
+#[test]
+fn unborn_and_unrelated() {
+    let ctx = ctx!("merge-unborn");
+    let b = repo(
+        &ctx,
+        &[],
+        &[W("f1", TEN_A)],
+        &[W("f1", TEN_B), W("new", "n\n")],
+    );
+    let orphan = Git(&["checkout", "-q", "--orphan", "fresh"]);
+    let empty = Git(&["rm", "-rfq", "."]);
+    for (name, steps, code) in [
+        ("empty", &[orphan, empty, MERGE][..], 0),
+        ("staged", &[orphan, MERGE], 128),
+        ("untracked", &[orphan, empty, W("new", "u\n"), MERGE], 128),
+        (
+            "kept",
+            &[orphan, empty, W("zz", "z\n"), Git(&["add", "zz"]), MERGE],
+            0,
+        ),
+        (
+            "--no-ff",
+            &[orphan, empty, Run(&["merge", "--no-ff", "side"])],
+            128,
+        ),
+        ("bad name", &[orphan, empty, Run(&["merge", "nope"])], 1),
+        ("abort", &[orphan, empty, Run(&["merge", "--abort"])], 128),
+    ] {
+        assert_eq!(case(&ctx, &b, name, steps), code, "{name}");
+    }
+    let unrelated = [
+        orphan,
+        empty,
+        W("f1", "z\n"),
+        Git(&["add", "."]),
+        Git(&["commit", "-qm", "orphan"]),
+    ];
+    let steps = [&unrelated[..], &[MERGE]].concat();
+    assert_eq!(case(&ctx, &b, "unrelated", &steps), 128);
+    let allowed = Run(&["merge", "--allow-unrelated-histories", "side"]);
+    let steps = [&unrelated[..], &[allowed, Run(&["merge", "--abort"])]].concat();
+    assert_eq!(case(&ctx, &b, "unrelated, allowed", &steps), 0);
+}
+
+/// Files marked as unchanged that were changed: git goes by the mark until it
+/// has to replace the file, then stops even when told to force it.
+#[test]
+fn assumed_unchanged() {
+    let ctx = ctx!("merge-assume");
+    let b = repo(&ctx, &[], &[], &[W("f1", TEN_B)]);
+    let mark = |f| match f {
+        "f1" => Git(&["update-index", "--assume-unchanged", "f1"]),
+        _ => Git(&["update-index", "--assume-unchanged", "f2"]),
+    };
+    for args in [
+        &["checkout", "-f"][..],
+        &["checkout", "-f", "side"],
+        &["switch", "-f", "side"],
+        &["switch", "--discard-changes", "side"],
+        &["reset", "--hard"],
+    ] {
+        for steps in [
+            &[mark("f1"), W("f1", "l\n")][..],
+            &[mark("f1")],
+            &[mark("f1"), Rm("f1")],
+            &[mark("f2"), W("f2", "l\n")],
+            &[
+                W("f2", "s\n"),
+                Git(&["add", "f2"]),
+                mark("f2"),
+                W("f2", "l\n"),
+            ],
+        ] {
+            case(&ctx, &b, "assumed", &[steps, &[Run(args)]].concat());
+        }
+    }
+}
+
+/// A submodule at another commit than recorded, or with changes in it, is
+/// listed as carried over.
+#[test]
+fn submodules() {
+    let ctx = ctx!("merge-submodule");
+    let commit_in = Git(&["-C", "s", "commit", "-q", "--allow-empty", "-m", "2"]);
+    let b = repo(&ctx, &[], &[], &[W("new", "n\n")]);
+    let add = [
+        Git(&["init", "-q", "s"]),
+        W("s/c", "c\n"),
+        Git(&["-C", "s", "add", "c"]),
+        Git(&["-C", "s", "commit", "-q", "-m", "1"]),
+        Git(&["add", "s"]),
+        Git(&["commit", "-q", "-m", "submodule"]),
+    ];
+    for (name, more) in [
+        ("clean", &[][..]),
+        ("moved", &[commit_in]),
+        ("moved and staged", &[commit_in, Git(&["add", "s"])]),
+        ("changed", &[A("s/c", "more\n")]),
+        ("untracked", &[W("s/u", "u\n")]),
+        ("missing", &[Rm("s")]),
+        ("not checked out", &[Rm("s/.git")]),
+        ("a file", &[Rm("s"), W("s", "s\n")]),
+    ] {
+        case(
+            &ctx,
+            &b,
+            name,
+            &[&add[..], more, &[Run(&["checkout", "main"])]].concat(),
+        );
+    }
+}
+
+/// Binary-like treatment of LFS files: their pointers are never merged as text.
+#[test]
+fn lfs_conflicts_keep_whole_files() {
+    let ctx = ctx!("merge-lfs");
+    let d = ctx.dir("lfs");
+    ctx.git_init(&d, &[]);
+    write(
+        &d,
+        ".gitattributes",
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    let commit = |content: &str| {
+        write(&d, "a.bin", content);
+        ctx.pure_ok(&d, &["add", "-A"]);
+        ctx.pure_ok(&d, &["commit", "-q", "-m", content]);
+    };
+    commit("base\n");
+    ctx.pure_ok(&d, &["checkout", "-q", "-b", "side"]);
+    commit("theirs\n");
+    ctx.pure_ok(&d, &["checkout", "-q", "main"]);
+    commit("ours\n");
+    let o = ctx.pure(&d, &["merge", "side"]);
+    assert_eq!(o.code, 1, "{}", o.err());
+    assert!(
+        o.out()
+            .contains("Cannot merge binary files: a.bin (HEAD vs. side)")
+    );
+    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), b"ours\n");
+    let stages = ctx.pure_ok(&d, &["ls-files", "-s"]);
+    assert_eq!(stages.lines().filter(|l| l.ends_with("a.bin")).count(), 3);
+    write(&d, "a.bin", "both\n");
+    ctx.pure_ok(&d, &["add", "a.bin"]);
+    ctx.pure_ok(&d, &["merge", "--continue"]);
+    let blob = ctx.pure_ok(&d, &["cat-file", "-p", "HEAD:a.bin"]);
+    assert!(blob.starts_with("version https://git-lfs"), "{blob}");
+    let parents = ctx.git_ok(&d, &["log", "-1", "--format=%P"]);
+    assert_eq!(parents.split_whitespace().count(), 2);
+}
+
+/// git starts this merge, and aborting it would then lose the change.
+#[test]
+fn stricter_than_git_about_conflicted_files() {
+    let ctx = ctx!("merge-strict");
+    let b = repo(&ctx, &[W("b", "0\0")], &[W("b", "1\0")], &[W("b", "2\0")]);
+    write(&b, "b", "local\0");
+    let before = (files(&b), ctx.state(&b));
+    let o = ctx.pure(&b, &["merge", "side"]);
+    assert_eq!(o.code, 2);
+    assert!(o.err().contains("\tb\n"), "{}", o.err());
+    assert_eq!(before, (files(&b), ctx.state(&b)));
+    assert!(!b.join(".git/MERGE_HEAD").exists());
+}
+
+/// A small deterministic generator (xorshift), so that failures reproduce, and a
+/// clock for dating commits.
+struct Rng(u64, u64);
 
 impl Rng {
     /// `PUREGIT_FUZZ_SEED` picks another sequence.
@@ -36,7 +894,7 @@ impl Rng {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
-        Rng((seed ^ extra.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1)
+        Rng((seed ^ extra.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1, 0)
     }
     fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
@@ -57,9 +915,13 @@ fn cases(default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// A line: one of `letters` different ones, few of them common.
+/// So many different lines that they hardly ever repeat.
+const UNIQUE: usize = 1_000_000_000;
+
+/// A line: one of `letters` different ones, two of them common unless there are
+/// very many.
 fn random_line(rng: &mut Rng, letters: usize) -> String {
-    let n = match rng.chance(30) {
+    let n = match letters < UNIQUE && rng.chance(30) {
         true => rng.below(2),
         false => rng.below(letters),
     };
@@ -105,9 +967,16 @@ fn random_content_merges_match_merge_file() {
         eprintln!("skipping: git merge-file has no --diff-algorithm");
         return;
     }
+    // How a change among repeated lines is described has changed between git
+    // versions; where lines are not repeated, there is no choice.
+    let repeats = verified_git(&ctx);
     let mut rng = Rng::new(0x5eed);
     for case in 0..cases(150) {
-        let letters = [3, 8, 60][case % 3];
+        let letters = if repeats {
+            [3, 8, 60][case % 3]
+        } else {
+            100_000
+        };
         let max = [6, 15, 40][rng.below(3)];
         let base = random_text(&mut rng, letters, max);
         let mut versions = vec![
@@ -160,6 +1029,121 @@ fn random_content_merges_match_merge_file() {
                 versions[2],
             );
             assert_eq!(git.code != 0, pure.conflicted, "case {case} {flag}");
+        }
+    }
+}
+
+/// Changes a random selection of files: edits, deletions, additions, renames,
+/// and files turned into directories.
+fn random_changes(ctx: &Ctx, d: &Path, rng: &mut Rng, letters: usize, msg: &str) {
+    let tracked = ctx.git_ok(d, &["ls-files"]);
+    let tracked: Vec<&str> = tracked.lines().collect();
+    const NAMES: [&str; 8] = ["a", "b", "c", "d", "a/x", "b/x", "n/y", "n/z"];
+    for _ in 0..1 + rng.below(4) {
+        let path = d.join(tracked[rng.below(tracked.len())]);
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+        let edited = random_edit(rng, &lines, letters).concat();
+        match rng.below(10) {
+            0..5 => std::fs::write(&path, edited).unwrap(),
+            5 => std::fs::remove_file(&path).unwrap(),
+            choice => {
+                let to = d.join(NAMES[rng.below(NAMES.len())]);
+                let parent = to.parent().unwrap();
+                if to.exists() || (parent.exists() && !parent.is_dir()) {
+                    continue;
+                }
+                std::fs::create_dir_all(parent).unwrap();
+                match choice {
+                    6 | 7 => std::fs::rename(&path, &to).unwrap(),
+                    8 => {
+                        std::fs::remove_file(&path).unwrap();
+                        let _ = std::fs::create_dir_all(parent);
+                        std::fs::write(&to, edited).unwrap();
+                    }
+                    _ => std::fs::write(&to, random_text(rng, letters, 8).concat()).unwrap(),
+                }
+            }
+        }
+    }
+    ctx.git_ok(d, &["add", "-A"]);
+    later(ctx, d, rng, &["commit", "-q", "--allow-empty", "-m", msg]);
+}
+
+/// Runs a command that creates a commit, dated later than all before: the order
+/// of merge bases depends on their dates.
+fn later(ctx: &Ctx, d: &Path, rng: &mut Rng, args: &[&str]) -> bool {
+    rng.1 += 60;
+    let date = format!("{} +0000", 1_700_000_000 + rng.1);
+    let env = [
+        ("GIT_AUTHOR_DATE", &date[..]),
+        ("GIT_COMMITTER_DATE", &date),
+    ];
+    ctx.run_full(Tool::Git, d, args, None, &env).ok()
+}
+
+/// Random histories, some with several merge bases, merged by both tools.
+#[test]
+fn random_merges_match() {
+    let ctx = ctx!("merge-random");
+    let mut rng = Rng::new(0xcafe);
+    let letters = if verified_git(&ctx) { 500 } else { UNIQUE };
+    for case_no in 0..cases(25) {
+        let d = ctx.dir("random");
+        ctx.git_init(&d, &[]);
+        // Not implemented: it only ever adds conflicts to look at.
+        ctx.git_ok(&d, &["config", "merge.directoryRenames", "false"]);
+        if rng.chance(30) {
+            ctx.git_ok(&d, &["config", "merge.conflictStyle", "diff3"]);
+        }
+        for name in ["one", "two", "three", "dir/four", "dir/five"] {
+            let text: String = (0..12).map(|_| random_line(&mut rng, letters)).collect();
+            write(&d, name, &format!("{name}\n{text}"));
+        }
+        ctx.git_ok(&d, &["add", "-A"]);
+        ctx.git_ok(&d, &["commit", "-q", "-m", "base"]);
+        ctx.git_ok(&d, &["branch", "side"]);
+        random_changes(&ctx, &d, &mut rng, letters, "ours");
+        ctx.git_ok(&d, &["checkout", "-q", "side"]);
+        random_changes(&ctx, &d, &mut rng, letters, "theirs");
+        let criss_cross = rng.chance(40);
+        if criss_cross {
+            // Each side merges the other's first commit in its own way.
+            ctx.git_ok(&d, &["tag", "their-first"]);
+            let merge = |rng: &mut Rng, favour: &str, what: &str| {
+                let args = ["merge", "-q", "--no-ff", "-m", "cross", "-X", favour, what];
+                if !later(&ctx, &d, rng, &args) {
+                    ctx.git_ok(&d, &["add", "-A"]);
+                    assert!(later(&ctx, &d, rng, &["commit", "-qm", "cross"]));
+                }
+            };
+            merge(&mut rng, "ours", "main");
+            random_changes(&ctx, &d, &mut rng, letters, "theirs again");
+            ctx.git_ok(&d, &["checkout", "-q", "main"]);
+            merge(&mut rng, "ours", "their-first");
+            random_changes(&ctx, &d, &mut rng, letters, "ours again");
+        } else {
+            ctx.git_ok(&d, &["checkout", "-q", "main"]);
+        }
+        let name = format!("random {case_no}, criss-cross {criss_cross}");
+        // Without the diffstat: git's is not always the shortest possible, as
+        // puregit's is, when lines are repeated.
+        if case(&ctx, &d, &name, &[Run(&["merge", "-n", "side"])]) != 0 {
+            // (git itself cannot always abort with files and directories in
+            // each other's place.)
+            let p = ctx.root().join("case-pure");
+            ctx.pure_ok(&p, &["merge", "--abort"]);
+            // The renames above can leave empty directories behind.
+            let content = |d: &Path| {
+                let mut all = files(d);
+                all.retain(|_, what| what != "dir");
+                all
+            };
+            assert_eq!(content(&p), content(&d), "{name}: aborted");
+            assert_eq!(ctx.state(&p), ctx.state(&d), "{name}: aborted");
         }
     }
 }

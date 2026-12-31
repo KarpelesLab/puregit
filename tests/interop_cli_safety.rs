@@ -60,8 +60,6 @@ use Do::*;
 fn base(ctx: &Ctx) -> PathBuf {
     let d = ctx.dir("base");
     ctx.git_init(&d, &[]);
-    // Keep " into <branch>" out of merge messages: puregit does not write it.
-    ctx.git_ok(&d, &["config", "merge.suppressDest", "*"]);
     let commit = |msg: &str| {
         ctx.git_ok(&d, &["add", "-A"]);
         ctx.git_ok(&d, &["commit", "-q", "-m", msg]);
@@ -211,6 +209,7 @@ fn case(ctx: &Ctx, base: &Path, name: &str, steps: &[Do], args: &[&str]) -> Out 
         (b.code, b.err()),
         "{name}: exit code or stderr of {args:?} differs (left: git)"
     );
+    // What a merge prints is compared in `interop_cli_merge`.
     if args[0] != "merge" {
         assert_eq!(a.out(), b.out(), "{name}: stdout of {args:?} differs");
     }

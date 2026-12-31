@@ -795,6 +795,8 @@ fn middle(a: &[u32], b: &[u32]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use alloc::string::String;
 
     fn merge(base: &str, ours: &str, theirs: &str, options: &Merge3Options<'_>) -> (String, bool) {
         let m = merge3_with(base.as_bytes(), ours.as_bytes(), theirs.as_bytes(), options);

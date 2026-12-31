@@ -3177,11 +3177,12 @@ fn cmd_commit_tree(args: &[String]) -> CmdResult {
 }
 
 fn cmd_commit(args: &[String]) -> CmdResult {
-    const SYN: &str = "commit [-q] [--allow-empty] [-a] -m <msg>...";
+    const SYN: &str = "commit [-q] [--allow-empty] [-a] [--no-edit] [-m <msg>...]";
     let mut messages = Vec::new();
     let mut quiet = false;
     let mut allow_empty = false;
     let mut all = false;
+    let mut no_edit = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -3193,32 +3194,64 @@ fn cmd_commit(args: &[String]) -> CmdResult {
             s if s.starts_with("-m") && s.len() > 2 => messages.push(s[2..].to_string()),
             "-q" | "--quiet" => quiet = true,
             "--allow-empty" => allow_empty = true,
+            "--no-edit" => no_edit = true,
             "-a" | "--all" => all = true,
             s => return Err(unknown_option("commit", s, SYN)),
         }
         i += 1;
     }
-    if messages.is_empty() {
+    let repo = open_here()?;
+    // A merge, cherry-pick or squash in progress has left a message to use.
+    let prepared = match messages.is_empty() {
+        true => ["MERGE_MSG", "SQUASH_MSG"]
+            .iter()
+            .find_map(|f| std::fs::read(repo.git_dir().join(f)).ok()),
+        false => None,
+    };
+    if messages.is_empty() && prepared.is_none() {
         return Err(Fail::Usage(format!(
             "error: puregit commit requires -m <message>\nusage: git {SYN}"
         )));
     }
-
-    let repo = open_here()?;
+    let merging = repo.merge_state()?.is_some();
     if all {
         let st = puregit::status::status(&repo)?;
-        for (p, _) in &st.unstaged {
+        // That resolves conflicts, too: with whatever the files hold now.
+        let unmerged: BTreeSet<Vec<u8>> = repo
+            .index()?
+            .entries
+            .into_iter()
+            .filter(|e| e.stage != 0)
+            .map(|e| e.path)
+            .collect();
+        for p in st.unstaged.iter().map(|(p, _)| p).chain(&unmerged) {
             repo.add_path(&String::from_utf8_lossy(p))?;
         }
     }
     let index = repo.index()?;
+    let unmerged: BTreeSet<&Vec<u8>> = index
+        .entries
+        .iter()
+        .filter(|e| e.stage != 0)
+        .map(|e| &e.path)
+        .collect();
+    if !unmerged.is_empty() {
+        let mut out = Vec::new();
+        for path in unmerged {
+            out.extend_from_slice(format!("U\t{}\n", quote_path(path)).as_bytes());
+        }
+        emit(&out);
+        return Err(unresolved(&repo, "Committing")?);
+    }
     let tree = puregit::tree_builder::write_tree_from_index(repo.objects(), &index)?;
     let parent = repo.head_id().ok();
     let parent_tree = match &parent {
         Some(p) => Some(read_commit(&repo, p)?.tree),
         None => None,
     };
-    if !allow_empty && (parent_tree == Some(tree) || (parent.is_none() && index.entries.is_empty()))
+    if !merging
+        && !allow_empty
+        && (parent_tree == Some(tree) || (parent.is_none() && index.entries.is_empty()))
     {
         // The long `status`, which says why.
         let config = StatusConfig::load(&repo);
@@ -3230,7 +3263,18 @@ fn cmd_commit(args: &[String]) -> CmdResult {
         return Err(Fail::Code(1, String::new()));
     }
 
-    let message = clean_message(&messages);
+    let message = match prepared {
+        // There is no editor to show the comments in, so unless told that the
+        // message is final, they are dropped as if it had been closed again.
+        Some(m) => clean_prepared(&m, !no_edit),
+        None => clean_message(&messages),
+    };
+    if message.is_empty() {
+        return Err(Fail::Code(
+            1,
+            "Aborting commit due to empty commit message.".into(),
+        ));
+    }
     let author = ident(&repo, "AUTHOR")?;
     let committer = ident(&repo, "COMMITTER")?;
     let id = repo.commit(&message, author, committer)?;
@@ -3246,89 +3290,330 @@ fn cmd_commit(args: &[String]) -> CmdResult {
         };
         let subject = subject_of(&message);
         let mut out = format!("[{label}{root} {}] {subject}\n", abbrev(&repo, &id));
-        out.push_str(&diffstat_summary(&repo, parent_tree.as_ref(), &tree)?);
+        if !merging {
+            out.push_str(&diffstat_summary(&repo, parent_tree.as_ref(), &tree)?);
+        }
         emit(out.as_bytes());
     }
     Ok(())
 }
 
-/// The ` N files changed, X insertions(+), Y deletions(-)` line (plus
-/// create/delete mode lines) that `git commit` prints.
-fn diffstat_summary(
+/// A prepared commit message with its lines tidied up as by [`clean_message`],
+/// and without comment lines if `comments` are to go.
+fn clean_prepared(message: &[u8], comments: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut blank = false;
+    for line in message.split(|&b| b == b'\n') {
+        if comments && line.starts_with(b"#") {
+            continue;
+        }
+        let line = line.trim_ascii_end();
+        if line.is_empty() {
+            blank = !out.is_empty();
+            continue;
+        }
+        if std::mem::take(&mut blank) {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
+/// The refusal to go on (`doing` something) with unresolved conflicts.
+fn unresolved(repo: &Repository, doing: &str) -> Result<Fail, Fail> {
+    let hints = match advice(repo, "resolveConflict")? {
+        true => {
+            "hint: Fix them up in the work tree, and then use 'git add/rm <file>'\n\
+             hint: as appropriate to mark resolution and make a commit.\n"
+        }
+        false => "",
+    };
+    Ok(Fail::Code(
+        128,
+        format!(
+            "error: {doing} is not possible because you have unmerged files.\n{hints}\
+             fatal: Exiting because of an unresolved conflict."
+        ),
+    ))
+}
+
+/// A file that differs between two trees.
+struct StatFile {
+    /// Its path in the old tree, if that is another one (a rename), and how
+    /// alike the two versions are.
+    renamed: Option<(Vec<u8>, u32)>,
+    path: Vec<u8>,
+    modes: [Option<FileMode>; 2],
+    /// Lines added and removed.
+    lines: (usize, usize),
+    /// The sizes, if it is a binary file.
+    binary: Option<(usize, usize)>,
+}
+
+impl StatFile {
+    /// The path, or for a rename both, with what they have in common written
+    /// once: `dir/{old => new}/file`.
+    fn name(&self) -> String {
+        let new = quote_path(&self.path);
+        let Some((old, _)) = &self.renamed else {
+            return new;
+        };
+        let old = quote_path(old);
+        if old.starts_with('"') || new.starts_with('"') {
+            return format!("{old} => {new}");
+        }
+        let common = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b);
+        let prefix = old[..common.count()].rfind('/').map_or(0, |at| at + 1);
+        // The slash that ends the prefix may also start the suffix.
+        let overlap = usize::from(prefix > 0);
+        let room = old.len().min(new.len()) - (prefix - overlap);
+        let mut suffix = 0;
+        let ends = old.bytes().rev().zip(new.bytes().rev());
+        for (n, (a, b)) in ends.take(room).enumerate() {
+            if a != b {
+                break;
+            }
+            if a == b'/' {
+                suffix = n + 1;
+            }
+        }
+        if prefix == 0 && suffix == 0 {
+            return format!("{old} => {new}");
+        }
+        let middle = |s: &str| s[prefix..(s.len() - suffix).max(prefix)].to_string();
+        format!(
+            "{}{{{} => {}}}{}",
+            &old[..prefix],
+            middle(&old),
+            middle(&new),
+            &old[old.len() - suffix..]
+        )
+    }
+}
+
+/// The files that differ between two trees, ordered by path, with renames
+/// paired up unless `diff.renames` is off.
+fn stat_files(
     repo: &Repository,
     old: Option<&ObjectId>,
     new: &ObjectId,
-) -> Result<String, Fail> {
+) -> Result<Vec<StatFile>, Fail> {
+    use puregit::rename::{self, Candidate, RenameOptions};
     let old_map = match old {
         Some(t) => puregit::walk::flatten_tree(repo.objects(), t)?,
         None => BTreeMap::new(),
     };
     let new_map = puregit::walk::flatten_tree(repo.objects(), new)?;
-    let (mut files, mut ins, mut del) = (0usize, 0usize, 0usize);
-    let mut modes = String::new();
+    let only = |x: &FlatTree, y: &FlatTree| -> Vec<(Vec<u8>, FileMode, ObjectId)> {
+        x.iter()
+            .filter(|(p, _)| !y.contains_key(*p))
+            .map(|(p, (m, id))| (p.clone(), *m, *id))
+            .collect()
+    };
+    let (gone, added) = (only(&old_map, &new_map), only(&new_map, &old_map));
+    let mut sources: BTreeMap<Vec<u8>, (Vec<u8>, u32)> = BTreeMap::new();
+    let config = repo.effective_config()?;
+    if config
+        .get("diff", None, "renames")
+        .is_none_or(|v| !is_false(v))
+    {
+        fn list(l: &[(Vec<u8>, FileMode, ObjectId)]) -> Vec<Candidate<'_>> {
+            l.iter()
+                .map(|(p, m, id)| Candidate::new(p, *m, *id))
+                .collect()
+        }
+        let found = rename::detect(
+            &list(&gone),
+            &list(&added),
+            &RenameOptions::new(),
+            |_, c| Ok(read_raw(repo, &c.id)?.1),
+        )?;
+        for pair in found.pairs {
+            let from = gone[pair.deleted].0.clone();
+            sources.insert(
+                added[pair.added].0.clone(),
+                (from, pair.similarity.percent()),
+            );
+        }
+    }
+    let moved: BTreeSet<&Vec<u8>> = sources.values().map(|(from, _)| from).collect();
+    let mut out = Vec::new();
     let paths: BTreeSet<&Vec<u8>> = old_map.keys().chain(new_map.keys()).collect();
-    for p in paths {
-        let (o, n) = (old_map.get(p), new_map.get(p));
-        if o == n {
+    for path in paths {
+        let renamed = sources.get(path);
+        let n = new_map.get(path);
+        let o = old_map.get(renamed.map_or(path, |(from, _)| from));
+        if o == n && renamed.is_none() || (n.is_none() && moved.contains(path)) {
             continue;
         }
-        files += 1;
-        let read = |e: Option<&(FileMode, ObjectId)>| -> Vec<u8> {
-            e.and_then(|(_, id)| read_raw(repo, id).ok())
-                .map(|(_, b)| b)
-                .unwrap_or_default()
+        let read = |e: Option<&(FileMode, ObjectId)>| -> Result<Vec<u8>, Fail> {
+            side_content(repo, e.map(|e| side_of(*e)))
         };
-        let (ob, nb) = (read(o), read(n));
-        if !is_binary(&ob) && !is_binary(&nb) {
-            let (a, d) = line_counts(&ob, &nb);
-            ins += a;
-            del += d;
-        }
-        match (o, n) {
-            (None, Some((m, _))) => modes.push_str(&format!(
-                " create mode {:o} {}\n",
-                mode_num(*m),
-                quote_path(p)
-            )),
-            (Some((m, _)), None) => modes.push_str(&format!(
-                " delete mode {:o} {}\n",
-                mode_num(*m),
-                quote_path(p)
-            )),
-            _ => {}
-        }
+        let (ob, nb) = (read(o)?, read(n)?);
+        let same = o.map(|o| o.1) == n.map(|n| n.1);
+        let binary = is_binary(&ob) || is_binary(&nb);
+        out.push(StatFile {
+            renamed: renamed.cloned(),
+            path: path.clone(),
+            modes: [o.map(|o| o.0), n.map(|n| n.0)],
+            lines: match binary || same {
+                true => (0, 0),
+                false => line_counts(&ob, &nb),
+            },
+            binary: (binary && !same).then_some((ob.len(), nb.len())),
+        });
     }
-    let mut s = format!(" {files} file{} changed", if files == 1 { "" } else { "s" });
-    if ins > 0 || (ins == 0 && del == 0) {
-        s.push_str(&format!(
-            ", {ins} insertion{}(+)",
-            if ins == 1 { "" } else { "s" }
-        ));
-    }
-    if del > 0 {
-        s.push_str(&format!(
-            ", {del} deletion{}(-)",
-            if del == 1 { "" } else { "s" }
-        ));
-    }
-    s.push('\n');
-    s.push_str(&modes);
-    Ok(s)
+    Ok(out)
 }
 
-/// (insertions, deletions) between two texts, from the unified diff.
-fn line_counts(old: &[u8], new: &[u8]) -> (usize, usize) {
-    let d = puregit::diff::unified(old, new, "a", "b", 0);
-    let mut ins = 0;
-    let mut del = 0;
-    for l in d.lines().skip(2) {
-        if l.starts_with('+') {
-            ins += 1;
-        } else if l.starts_with('-') {
-            del += 1;
+/// The ` N files changed, X insertions(+), Y deletions(-)` line, followed by one
+/// for each file created, deleted, renamed or changed in mode, that `git commit`
+/// prints.
+fn diffstat_summary(
+    repo: &Repository,
+    old: Option<&ObjectId>,
+    new: &ObjectId,
+) -> Result<String, Fail> {
+    Ok(stat_summary(&stat_files(repo, old, new)?))
+}
+
+/// See [`diffstat_summary`].
+fn stat_summary(stat: &[StatFile]) -> String {
+    let files = stat.len();
+    let ins: usize = stat.iter().map(|f| f.lines.0).sum();
+    let del: usize = stat.iter().map(|f| f.lines.1).sum();
+    if files == 0 {
+        return String::new();
+    }
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let mut s = format!(" {files} file{} changed", plural(files));
+    if ins > 0 || del == 0 {
+        s.push_str(&format!(", {ins} insertion{}(+)", plural(ins)));
+    }
+    if del > 0 || ins == 0 {
+        s.push_str(&format!(", {del} deletion{}(-)", plural(del)));
+    }
+    s.push('\n');
+    for f in stat {
+        let name = f.name();
+        match f.modes.map(|m| m.map(mode_num)) {
+            [None, Some(m)] => s.push_str(&format!(" create mode {m:06o} {name}\n")),
+            [Some(m), None] => s.push_str(&format!(" delete mode {m:06o} {name}\n")),
+            [Some(a), Some(b)] => {
+                if let Some((_, percent)) = f.renamed {
+                    s.push_str(&format!(" rename {name} ({percent}%)\n"));
+                }
+                if a != b {
+                    s.push_str(&format!(" mode change {a:06o} => {b:06o}"));
+                    if f.renamed.is_none() {
+                        s.push_str(&format!(" {name}"));
+                    }
+                    s.push('\n');
+                }
+            }
+            [None, None] => {}
         }
     }
-    (ins, del)
+    s
+}
+
+/// The diffstat between two trees as `git merge` prints it: a line per file with
+/// a graph of its changes, then the [`stat_summary`].
+fn diffstat(repo: &Repository, old: &ObjectId, new: &ObjectId) -> Result<String, Fail> {
+    let stat = stat_files(repo, Some(old), new)?;
+    let columns = std::env::var("COLUMNS").ok().and_then(|v| v.parse().ok());
+    let width: usize = columns.filter(|n| *n > 0).unwrap_or(80);
+
+    let names: Vec<String> = stat.iter().map(StatFile::name).collect();
+    let longest = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let most = stat
+        .iter()
+        .map(|f| f.lines.0 + f.lines.1)
+        .max()
+        .unwrap_or(0);
+    let mut digits = most.to_string().len();
+    // What a binary file's line says takes the place of the graph.
+    let mut sizes = 0;
+    for (old, new) in stat.iter().filter_map(|f| f.binary) {
+        digits = digits.max(3);
+        sizes = sizes.max(format!("Bin {old} -> {new} bytes").len());
+    }
+    // ` name | count graph`: the graph gets what it needs if there is room, or
+    // else at least three eighths of the line, names being cut short.
+    let width = width.max(22 + digits);
+    let mut graph = match most + 4 > sizes {
+        true => most,
+        false => sizes - 4,
+    };
+    let mut name_width = longest;
+    if name_width + digits + 6 + graph > width {
+        graph = graph.min((width * 3 / 8).saturating_sub(digits + 6).max(6));
+        if name_width > width - digits - 6 - graph {
+            name_width = width - digits - 6 - graph;
+        } else {
+            graph = width - digits - 6 - name_width;
+        }
+    }
+
+    let mut out = String::new();
+    for (f, name) in stat.iter().zip(&names) {
+        let len = name.chars().count();
+        let shown = if len > name_width {
+            let tail: String = name
+                .chars()
+                .skip(len - name_width.saturating_sub(3))
+                .collect();
+            let tail = tail.find('/').map_or(&tail[..], |at| &tail[at..]);
+            format!("...{tail}")
+        } else {
+            name.clone()
+        };
+        out.push_str(&format!(" {shown:<name_width$} | "));
+        if let Some((old, new)) = f.binary {
+            out.push_str(&format!("{:>digits$}", "Bin"));
+            if (old, new) != (0, 0) {
+                out.push_str(&format!(" {old} -> {new} bytes"));
+            }
+            out.push('\n');
+            continue;
+        }
+        let (ins, del) = f.lines;
+        let (mut plus, mut minus) = (ins, del);
+        if graph <= most && ins + del > 0 {
+            // Never invisible, and never longer than the graph is wide.
+            let scale = |n: usize| match n {
+                0 => 0,
+                n => 1 + n * (graph - 1) / most,
+            };
+            let mut total = scale(ins + del);
+            if total < 2 && ins > 0 && del > 0 {
+                total = 2;
+            }
+            if ins < del {
+                plus = scale(ins);
+                minus = total - plus;
+            } else {
+                minus = scale(del);
+                plus = total - minus;
+            }
+        }
+        out.push_str(&format!("{:>digits$}", ins + del));
+        if ins + del > 0 {
+            out.push(' ');
+        }
+        out.push_str(&"+".repeat(plus));
+        out.push_str(&"-".repeat(minus));
+        out.push('\n');
+    }
+    out.push_str(&stat_summary(&stat));
+    Ok(out)
+}
+
+/// (insertions, deletions) between two texts.
+fn line_counts(old: &[u8], new: &[u8]) -> (usize, usize) {
+    puregit::diff::count_changes(old, new)
 }
 
 // ---------------------------------------------------------------------------
@@ -5571,6 +5856,7 @@ fn switch_head(
         commit_id,
         &format!("checkout: moving from {from} to {to_label}"),
     )?;
+    repo.clear_merge_state()?;
     show_carried(repo, opts)
 }
 
@@ -5602,6 +5888,7 @@ fn checkout_in_place(repo: &Repository, opts: SwitchOpts) -> CmdResult {
         .head_id()
         .map_err(|_| Fail::Fatal("You are on a branch yet to be born".into()))?;
     plan_switch(repo, &id, opts.mode)?.apply(repo)?;
+    repo.clear_merge_state()?;
     show_carried(repo, opts)
 }
 
@@ -5639,6 +5926,10 @@ fn switch_refused(repo: &Repository, o: &Overwrites, mode: CheckoutMode) -> Fail
         );
     }
     if mode != CheckoutMode::Safe {
+        if let Some(p) = o.local_changes.first() {
+            emit_err(&not_up_to_date(p));
+            return Fail::Code(128, String::new());
+        }
         // Discarding changes, git stops at the first untracked path.
         let file = o.untracked_overwritten.first();
         let dir = o.directories.first();
@@ -5660,6 +5951,12 @@ fn switch_refused(repo: &Repository, o: &Overwrites, mode: CheckoutMode) -> Fail
     }
     emit_err(&overwrite_report(repo, o, "checkout", "switch branches"));
     Fail::Code(1, String::new())
+}
+
+/// What git says about a tracked file it may not replace, where it only names the
+/// first one.
+fn not_up_to_date(path: &[u8]) -> Vec<u8> {
+    [b"error: Entry '", path, b"' not uptodate. Cannot merge.\n"].concat()
 }
 
 /// The message git prints when `what` ("checkout" or "merge") would overwrite
@@ -5833,6 +6130,7 @@ fn switch_new(repo: &Repository, name: &str, start: Option<&str>, opts: SwitchOp
         repo.refs().update("HEAD", &head)?;
         let msg = format!("checkout: moving from {from} to {name}");
         append_head_log(repo, &id, &id, &msg)?;
+        repo.clear_merge_state()?;
     }
     if !opts.quiet {
         eprintln!("Switched to a new branch '{name}'");
@@ -5918,6 +6216,20 @@ fn cmd_switch(args: &[String]) -> CmdResult {
         i += 1;
     }
     let repo = open_here()?;
+    // Unlike `checkout`, this never abandons an operation in progress.
+    for (file, doing, command) in [
+        ("MERGE_HEAD", "merging", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-picking", "cherry-pick"),
+        ("REVERT_HEAD", "reverting", "revert"),
+    ] {
+        if repo.git_dir().join(file).exists() {
+            return Err(format!(
+                "cannot switch branch while {doing}\n\
+                 Consider \"git {command} --quit\" or \"git worktree add\"."
+            )
+            .into());
+        }
+    }
     let opts = SwitchOpts { quiet, mode };
     if let Some(nb) = create {
         let opts = match positional.is_empty() {
@@ -5971,7 +6283,17 @@ fn cmd_reset(args: &[String]) -> CmdResult {
 
     let repo = open_here()?;
     let commit = resolve_commit(&repo, &target)?;
-    repo.reset(mode, &commit)?;
+    if mode == ResetMode::Soft
+        && (repo.merge_state()?.is_some() || repo.index()?.entries.iter().any(|e| e.stage != 0))
+    {
+        return Err("Cannot do a soft reset in the middle of a merge.".into());
+    }
+    if let Err(e) = repo.reset_to(mode, &commit, &target) {
+        return Err(match e {
+            puregit::Error::WouldOverwrite(o) => reset_refused(&o, &target),
+            e => e.into(),
+        });
+    }
     if quiet {
         return Ok(());
     }
@@ -5994,6 +6316,37 @@ fn cmd_reset(args: &[String]) -> CmdResult {
         ResetMode::Soft => {}
     }
     Ok(())
+}
+
+/// Reports a refused `reset` to `target` (or an aborted merge) in git's words.
+fn reset_refused(o: &Overwrites, target: &str) -> Fail {
+    let dir = o.directories.first();
+    let file = o.untracked_overwritten.first();
+    let msg = match (o.local_changes.first(), dir, file) {
+        (Some(p), _, _) => not_up_to_date(p),
+        (_, Some(p), _) => [
+            b"error: Updating '",
+            &p[..],
+            b"' would lose untracked files in it\n",
+        ]
+        .concat(),
+        (_, _, p) => untracked_in_the_way(p.map_or(b"", |p| p)),
+    };
+    emit_err(&msg);
+    Fail::Fatal(format!(
+        "Could not reset index file to revision '{target}'."
+    ))
+}
+
+/// What git says about an untracked file it may not overwrite, where it only
+/// names the first one.
+fn untracked_in_the_way(path: &[u8]) -> Vec<u8> {
+    [
+        b"error: Untracked working tree file '",
+        path,
+        b"' would be overwritten by merge.\n",
+    ]
+    .concat()
 }
 
 fn cmd_tag(args: &[String]) -> CmdResult {
@@ -6430,60 +6783,530 @@ fn cmd_reflog_expire(args: &[String]) -> CmdResult {
     Ok(())
 }
 
-fn cmd_merge(args: &[String]) -> CmdResult {
-    use puregit::merge::MergeOutcome;
-    let branch = args.first().ok_or_else(|| usage("merge", "<branch>"))?;
-    let repo = open_here()?;
-    let their = resolve_commit(&repo, branch)?;
+const MERGE_SYN: &str =
+    "merge [<options>] [<commit>]\n   or: git merge --abort\n   or: git merge --continue";
 
-    let msg = format!("Merge branch '{branch}'\n");
-    let outcome = repo.merge(
+/// The options of `merge`.
+struct MergeArgs {
+    messages: Vec<String>,
+    file: Option<String>,
+    into_name: Option<String>,
+    fast_forward: Option<puregit::merge::FastForward>,
+    commit: bool,
+    quiet: bool,
+    stat: Option<bool>,
+    /// How many commits to list in the message.
+    log: Option<usize>,
+    allow_unrelated: bool,
+    commits: Vec<String>,
+}
+
+/// The number of commits `--log` lists unless told otherwise.
+const MERGE_LOG: usize = 20;
+
+fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
+    use puregit::merge::FastForward;
+    let mut m = MergeArgs {
+        messages: Vec::new(),
+        file: None,
+        into_name: None,
+        fast_forward: None,
+        commit: true,
+        quiet: false,
+        stat: None,
+        log: None,
+        allow_unrelated: false,
+        commits: Vec::new(),
+    };
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        // The value of an option, either in the same argument or the next.
+        let mut value = |attached: Option<&str>| match attached {
+            Some(v) => Ok(v.to_string()),
+            None => rest.next().cloned().ok_or_else(|| {
+                let what = match arg.strip_prefix("--") {
+                    Some(name) => format!("option `{name}'"),
+                    None => format!("switch `{}'", arg.trim_start_matches('-')),
+                };
+                Fail::Code(129, format!("error: {what} requires a value"))
+            }),
+        };
+        let (name, attached) = match arg.split_once('=') {
+            Some((name, v)) if name.starts_with("--") => (name, Some(v)),
+            _ if !arg.starts_with("--") && arg.starts_with('-') && arg.len() > 2 => {
+                // `-mtext`; other letters can be combined, but are few.
+                match arg.get(..2) {
+                    Some(name @ ("-m" | "-F" | "-s")) => (name, Some(&arg[2..])),
+                    _ => (&arg[..], None),
+                }
+            }
+            _ => (&arg[..], None),
+        };
+        match (name, attached) {
+            ("-m" | "--message", v) => m.messages.push(value(v)?),
+            ("-F" | "--file", v) => m.file = Some(value(v)?),
+            ("--into-name", v) => m.into_name = Some(value(v)?),
+            ("--log", Some(v)) => {
+                m.log = Some(v.parse().map_err(|_| {
+                    Fail::Code(129, "error: option `log' expects a numerical value".into())
+                })?);
+            }
+            ("-s" | "--strategy", v) => {
+                let strategy = value(v)?;
+                if !["ort", "recursive"].contains(&&strategy[..]) {
+                    return Err(Fail::Code(
+                        1,
+                        format!(
+                            "Could not find merge strategy '{strategy}'.\n\
+                             Available strategies are: ort."
+                        ),
+                    ));
+                }
+            }
+            (_, Some(_)) => return Err(unknown_option("merge", arg, MERGE_SYN)),
+            ("--no-message", _) => m.messages.clear(),
+            ("--log", _) => m.log = Some(MERGE_LOG),
+            ("--no-log", _) => m.log = Some(0),
+            ("--ff", _) => m.fast_forward = Some(FastForward::Allowed),
+            ("--no-ff", _) => m.fast_forward = Some(FastForward::Never),
+            ("--ff-only", _) => m.fast_forward = Some(FastForward::Only),
+            ("--commit", _) => m.commit = true,
+            ("--no-commit", _) => m.commit = false,
+            ("--stat" | "--summary", _) => m.stat = Some(true),
+            ("-n" | "--no-stat" | "--no-summary", _) => m.stat = Some(false),
+            ("-q" | "--quiet", _) => m.quiet = true,
+            ("--no-quiet" | "-v" | "--verbose", _) => m.quiet = false,
+            ("--allow-unrelated-histories", _) => m.allow_unrelated = true,
+            ("--no-allow-unrelated-histories", _) => m.allow_unrelated = false,
+            // What happens anyway: there is no editor, hook, signing,
+            // squashing or progress display here.
+            (
+                "--no-edit" | "--no-verify" | "--no-gpg-sign" | "--no-squash" | "--no-progress",
+                _,
+            ) => {}
+            ("--", _) => {
+                m.commits.extend(rest.cloned());
+                break;
+            }
+            (s, _) if s.starts_with('-') && s.len() > 1 => {
+                return Err(unknown_option("merge", arg, MERGE_SYN));
+            }
+            (s, _) => m.commits.push(s.to_string()),
+        }
+    }
+    Ok(m)
+}
+
+/// Ends or concludes a merge in progress: `--abort`, `--quit`, `--continue`.
+fn merge_in_progress(action: &str) -> CmdResult {
+    let repo = open_here()?;
+    work_tree(&repo, "merge")?;
+    let merging = repo.merge_state()?.is_some();
+    match action {
+        "--quit" => Ok(repo.clear_merge_state()?),
+        "--abort" => {
+            if !merging {
+                return Err("There is no merge to abort (MERGE_HEAD missing).".into());
+            }
+            repo.abort_merge().map_err(|e| match e {
+                puregit::Error::WouldOverwrite(o) => reset_refused(&o, "HEAD"),
+                e => e.into(),
+            })
+        }
+        _ if !merging => Err("There is no merge in progress (MERGE_HEAD missing).".into()),
+        _ => cmd_commit(&[]),
+    }
+}
+
+/// `merge [<options>] [<commit>]`, and `--abort`, `--quit` and `--continue`.
+fn cmd_merge(args: &[String]) -> CmdResult {
+    use puregit::merge::{FastForward, MergeOptions, MergeStatus};
+    if let Some(action) = args
+        .iter()
+        .find(|a| ["--abort", "--quit", "--continue"].contains(&&a[..]))
+    {
+        if args.len() > 1 {
+            return Err(Fail::Usage(format!(
+                "fatal: {action} expects no arguments\n\nusage: git {MERGE_SYN}"
+            )));
+        }
+        return merge_in_progress(action);
+    }
+    let mut opts = parse_merge(args)?;
+    let repo = open_here()?;
+    if repo.work_tree().is_none() {
+        return Err("this operation must be run in a work tree".into());
+    }
+    if repo.index()?.entries.iter().any(|e| e.stage != 0) {
+        return Err(unresolved(&repo, "Merging")?);
+    }
+    for (file, what) in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick")] {
+        if repo.git_dir().join(file).exists() {
+            let hint = match advice(&repo, "resolveConflict")? {
+                true => "\nPlease, commit your changes before you merge.",
+                false => "",
+            };
+            return Err(
+                format!("You have not concluded your {what} ({file} exists).{hint}").into(),
+            );
+        }
+    }
+
+    let config = repo.effective_config()?;
+    let fast_forward = opts
+        .fast_forward
+        .unwrap_or_else(|| match config.get("merge", None, "ff") {
+            Some("only") => FastForward::Only,
+            Some(v) if is_false(v) => FastForward::Never,
+            _ => FastForward::Allowed,
+        });
+    let head = repo.head_id().ok();
+    let branch = head_branch(&repo);
+
+    if opts.commits.is_empty() {
+        // Whatever the branch follows.
+        let branch = branch.as_deref().ok_or("No current branch.")?;
+        let upstream = upstream_ref(&repo, branch).ok_or("No remote for the current branch.")?;
+        opts.commits.push(upstream);
+    }
+    if head.is_none() {
+        if fast_forward == FastForward::Never {
+            return Err("Non-fast-forward commit does not make sense into an empty head".into());
+        }
+        if opts.commits.len() > 1 {
+            return Err("Can merge only exactly one commit into empty head".into());
+        }
+    }
+    let mut ids = Vec::new();
+    for name in &opts.commits {
+        let not_mergeable = |before: String| {
+            Fail::Code(
+                1,
+                format!("{before}merge: {name} - not something we can merge"),
+            )
+        };
+        let id = resolve(&repo, name).map_err(|_| not_mergeable(String::new()))?;
+        ids.push(peel_to(&repo, id, ObjectType::Commit).map_err(|_| {
+            let found = peel_tags(&repo, id)
+                .ok()
+                .and_then(|id| read_raw(&repo, &id).ok())
+                .map(|(t, _)| {
+                    format!(
+                        "error: {name}: expected commit type, but the object dereferences to \
+                         {t} type\n"
+                    )
+                });
+            not_mergeable(found.unwrap_or_default())
+        })?);
+    }
+    let [their] = ids[..] else {
+        return Err(
+            "merging more than one commit at a time (an octopus merge) is not \
+                    supported by puregit"
+                .into(),
+        );
+    };
+    let name = &opts.commits[0];
+
+    let given = match &opts.file {
+        Some(file) => {
+            let text = std::fs::read(file)
+                .map_err(|_| Fail::Code(129, format!("error: could not read file '{file}'")))?;
+            Some(clean_prepared(&text, false))
+        }
+        None if opts.messages.is_empty() => None,
+        None => Some(clean_message(&opts.messages)),
+    };
+    let have_message = given.is_some();
+    let mut message = match given {
+        Some(m) => m,
+        None => {
+            let dest = match (&opts.into_name, &branch) {
+                (Some(name), _) => name.clone(),
+                (_, Some(b)) => b.strip_prefix("refs/heads/").unwrap_or(b).to_string(),
+                _ => "HEAD".to_string(),
+            };
+            merge_message(&repo, name, &dest)?
+        }
+    };
+    let log = opts
+        .log
+        .unwrap_or_else(|| match config.get("merge", None, "log") {
+            None => 0,
+            Some(v) => v.parse().unwrap_or(if is_false(v) { 0 } else { MERGE_LOG }),
+        });
+    if log > 0
+        && let Some(head) = &head
+    {
+        message.extend_from_slice(&merge_log(&repo, name, head, &their, log)?);
+    }
+
+    // Only needed where conflicts show the ancestor.
+    let ancestor = match (&head, config.get("merge", None, "conflictstyle")) {
+        (Some(head), Some(style)) if style != "merge" => {
+            puregit::walk::merge_base(repo.objects(), head, &their)?.map(|id| abbrev(&repo, &id))
+        }
+        _ => None,
+    };
+    let options = MergeOptions::new(name.as_bytes())
+        .with_fast_forward(fast_forward)
+        .with_commit(opts.commit && !message.is_empty())
+        .with_allow_unrelated(opts.allow_unrelated)
+        .with_explicit_message(have_message)
+        .with_ancestor_name(ancestor.as_deref().map(str::as_bytes));
+    let report = repo.start_merge(
         &their,
         ident(&repo, "AUTHOR")?,
         ident(&repo, "COMMITTER")?,
-        msg.as_bytes(),
+        &message,
+        &options,
     );
-    let outcome = match outcome {
-        Err(puregit::Error::WouldOverwrite(o)) => return Err(merge_refused(&repo, &their, &o)),
+    let report = match report {
+        Err(puregit::Error::WouldOverwrite(o)) => {
+            return Err(merge_refused(&repo, &their, &o, opts.quiet)?);
+        }
         other => other?,
     };
-    match outcome {
-        MergeOutcome::AlreadyUpToDate => println!("Already up to date."),
-        MergeOutcome::FastForward(id) => println!("Fast-forward to {}", abbrev(&repo, &id)),
-        MergeOutcome::Merged(id) => println!(
-            "Merge made by the 'three-way' strategy: {}",
-            abbrev(&repo, &id)
-        ),
-        MergeOutcome::Conflicts(paths) => {
-            let mut out = String::new();
-            for p in paths {
-                out.push_str(&format!(
-                    "CONFLICT (content): Merge conflict in {}\n",
-                    quote_path(&p)
+
+    let mut out = Vec::new();
+    for line in &report.messages {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    let new = match report.status {
+        MergeStatus::AlreadyUpToDate => {
+            if !opts.quiet {
+                println!("Already up to date.");
+            }
+            return Ok(());
+        }
+        MergeStatus::NotFastForward => {
+            if advice(&repo, "diverging")? {
+                emit_err(
+                    b"hint: Diverging branches can't be fast-forwarded, you need to either:\n\
+                      hint:\n\
+                      hint: \tgit merge --no-ff\n\
+                      hint:\n\
+                      hint: or:\n\
+                      hint:\n\
+                      hint: \tgit rebase\n\
+                      hint:\n\
+                      hint: Disable this message with \"git config set advice.diverging false\"\n",
+                );
+            }
+            return Err("Not possible to fast-forward, aborting.".into());
+        }
+        MergeStatus::Unrelated => return Err("refusing to merge unrelated histories".into()),
+        MergeStatus::Uncommitted => {
+            if opts.commit {
+                emit(&out);
+                return Err(Fail::Code(
+                    1,
+                    "error: Empty commit message.\n\
+                     Not committing merge; use 'git commit' to complete the merge."
+                        .into(),
                 ));
             }
-            out.push_str("Automatic merge failed; fix conflicts and then commit the result.\n");
-            emit(out.as_bytes());
+            emit(&out);
+            eprintln!("Automatic merge went well; stopped before committing as requested");
+            return Ok(());
+        }
+        MergeStatus::FastForward(id) => {
+            if let Some(head) = head.as_ref().filter(|_| !opts.quiet) {
+                out.extend_from_slice(
+                    format!("Updating {}..{}\n", abbrev(&repo, head), abbrev(&repo, &id))
+                        .as_bytes(),
+                );
+                out.extend_from_slice(match have_message {
+                    true => b"Fast-forward (no commit created; -m option ignored)\n",
+                    false => b"Fast-forward\n",
+                });
+            }
+            id
+        }
+        MergeStatus::Merged(id) => {
+            if !opts.quiet {
+                out.extend_from_slice(b"Merge made by the 'ort' strategy.\n");
+            }
+            id
+        }
+        _ => {
+            out.extend_from_slice(
+                b"Automatic merge failed; fix conflicts and then commit the result.\n",
+            );
+            emit(&out);
             return Err(Fail::Code(1, String::new()));
         }
+    };
+    let Some(head) = head.filter(|_| !opts.quiet) else {
+        emit(&out);
+        return Ok(());
+    };
+    let stat = opts.stat.unwrap_or_else(|| {
+        let configured = config.get("merge", None, "stat");
+        let configured = configured.or_else(|| config.get("merge", None, "diffstat"));
+        configured.is_none_or(|v| !is_false(v))
+    });
+    if stat {
+        let trees = [
+            read_commit(&repo, &head)?.tree,
+            read_commit(&repo, &new)?.tree,
+        ];
+        out.extend_from_slice(diffstat(&repo, &trees[0], &trees[1])?.as_bytes());
     }
+    emit(&out);
     Ok(())
+}
+
+/// What the argument `name` of a merge refers to, as git words it.
+enum MergeSource<'a> {
+    /// A branch, and whether some of its latest commits are left out
+    /// (`branch~2`).
+    Branch(&'a str, bool),
+    Tag,
+    Remote,
+    Commit,
+}
+
+fn merge_source<'a>(repo: &Repository, name: &'a str) -> MergeSource<'a> {
+    let kind = |name: &str| dwim_ref_name(repo, name);
+    match kind(name) {
+        Some(full) if full.starts_with("refs/heads/") => return MergeSource::Branch(name, false),
+        Some(full) if full.starts_with("refs/tags/") => return MergeSource::Tag,
+        Some(full) if full.starts_with("refs/remotes/") => return MergeSource::Remote,
+        _ => {}
+    }
+    // `branch^^` and `branch~<n>` are still that branch.
+    let plain = name.trim_end_matches('^');
+    let (plain, early) = match name.rsplit_once('~') {
+        _ if plain != name => (plain, true),
+        Some((plain, n)) if n.bytes().all(|b| b.is_ascii_digit()) => {
+            (plain, n.is_empty() || n.bytes().any(|b| b != b'0'))
+        }
+        _ => return MergeSource::Commit,
+    };
+    match dwim_ref_name(repo, plain) {
+        Some(full) if full.starts_with("refs/heads/") => MergeSource::Branch(plain, early),
+        _ => MergeSource::Commit,
+    }
+}
+
+/// The message git writes for merging `name` into the branch `dest`.
+fn merge_message(repo: &Repository, name: &str, dest: &str) -> Result<Vec<u8>, Fail> {
+    let mut tag_message = None;
+    let mut message = match merge_source(repo, name) {
+        MergeSource::Branch(name, false) => format!("Merge branch '{name}'"),
+        MergeSource::Branch(name, true) => format!("Merge branch '{name}' (early part)"),
+        MergeSource::Remote => format!("Merge remote-tracking branch '{name}'"),
+        MergeSource::Commit => format!("Merge commit '{name}'"),
+        MergeSource::Tag => {
+            // An annotated tag's own message is worth keeping.
+            if let Some((_, id)) = dwim_ref(repo, name)
+                && let Object::Tag(tag) = repo.read_object(&id)?
+            {
+                tag_message = Some(clean_prepared(&tag.message, false));
+            }
+            format!("Merge tag '{name}'")
+        }
+    };
+    if !merges_silently_into(repo, dest)? {
+        message.push_str(&format!(" into {dest}"));
+    }
+    message.push('\n');
+    let mut message = message.into_bytes();
+    if let Some(text) = tag_message.filter(|t| !t.is_empty()) {
+        message.push(b'\n');
+        message.extend_from_slice(&text);
+    }
+    Ok(message)
+}
+
+/// Whether merges into `dest` go without saying so: that is so for the branches
+/// `merge.suppressDest` matches, or without it the usual main branches.
+fn merges_silently_into(repo: &Repository, dest: &str) -> Result<bool, Fail> {
+    use puregit::pathspec::Pathspec;
+    let config = repo.effective_config()?;
+    let set = config.get_all("merge", None, "suppressdest");
+    if set.is_empty() {
+        return Ok(["main", "master"].contains(&dest));
+    }
+    // An empty value discards those before it.
+    let from = set
+        .iter()
+        .rposition(|v| v.is_empty())
+        .map_or(0, |at| at + 1);
+    Ok(set[from..].iter().any(|pattern| {
+        *pattern == dest
+            || (pattern.contains(['*', '?', '['])
+                && Pathspec::parse(b"", [pattern.as_bytes()])
+                    .is_ok_and(|p| p.matches(dest.as_bytes())))
+    }))
+}
+
+/// The list of commits being merged that `--log` adds to the message: the
+/// subjects of up to `limit`, newest first, merges left out.
+fn merge_log(
+    repo: &Repository,
+    name: &str,
+    head: &ObjectId,
+    their: &ObjectId,
+    limit: usize,
+) -> Result<Vec<u8>, Fail> {
+    let known: BTreeSet<ObjectId> = walk_by_date(repo, &[*head])?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let subjects: Vec<String> = walk_by_date(repo, &[*their])?
+        .into_iter()
+        .filter(|(id, c)| c.parents.len() < 2 && !known.contains(id))
+        .map(|(_, c)| subject_of(&c.message))
+        .collect();
+    if subjects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let what = match merge_source(repo, name) {
+        MergeSource::Branch(name, true) => format!("'{name}' (early part)"),
+        MergeSource::Branch(..) | MergeSource::Remote => name.to_string(),
+        MergeSource::Tag => format!("tag '{name}'"),
+        MergeSource::Commit => format!("commit '{name}'"),
+    };
+    let mut out = format!("\n* {what}:");
+    if subjects.len() > limit {
+        out.push_str(&format!(" ({} commits)", subjects.len()));
+    }
+    out.push('\n');
+    for s in subjects.iter().take(limit) {
+        out.push_str(&format!("  {s}\n"));
+    }
+    if subjects.len() > limit {
+        out.push_str("  ...\n");
+    }
+    Ok(out.into_bytes())
 }
 
 /// Reports a refused merge in git's words. A fast-forward fails like a checkout
 /// (exit 1); a true merge fails as a failed merge strategy (exit 2).
-fn merge_refused(repo: &Repository, their: &ObjectId, o: &Overwrites) -> Fail {
+fn merge_refused(
+    repo: &Repository,
+    their: &ObjectId,
+    o: &Overwrites,
+    quiet: bool,
+) -> Result<Fail, Fail> {
     const FAILED: &str = "Merge with strategy ort failed.";
-    if !o.unmerged.is_empty() {
-        return Fail::Code(
-            128,
-            "error: Merging is not possible because you have unmerged files.\n\
-             hint: Fix them up in the work tree, and then use 'git add/rm <file>'\n\
-             hint: as appropriate to mark resolution and make a commit.\n\
-             fatal: Exiting because of an unresolved conflict."
-                .into(),
-        );
-    }
+    let Ok(ours) = repo.head_id() else {
+        // Into an unborn branch: git stops at the first path.
+        let staged = o.local_changes.first().map(|p| {
+            [
+                b"error: Entry '",
+                &p[..],
+                b"' would be overwritten by merge. Cannot merge.\n",
+            ]
+            .concat()
+        });
+        let untracked = o.paths().next().unwrap_or_default();
+        emit_err(&staged.unwrap_or_else(|| untracked_in_the_way(untracked)));
+        return Ok(Fail::Fatal("read-tree failed".into()));
+    };
     if !o.staged.is_empty() {
         // Before a true merge git saves the state as a stash, which it cannot
         // do with an intent-to-add entry.
@@ -6500,7 +7323,7 @@ fn merge_refused(repo: &Repository, their: &ObjectId, o: &Overwrites) -> Fail {
                 b"' not uptodate. Cannot merge.\nCannot save the current worktree state\n",
             );
             emit_err(&msg);
-            return Fail::Fatal("stash failed".into());
+            return Ok(Fail::Fatal("stash failed".into()));
         }
         msg.extend_from_slice(
             b"Your local changes to the following files would be overwritten by merge:\n ",
@@ -6511,19 +7334,18 @@ fn merge_refused(repo: &Repository, their: &ObjectId, o: &Overwrites) -> Fail {
         }
         msg.push(b'\n');
         emit_err(&msg);
-        return Fail::Code(2, FAILED.into());
+        return Ok(Fail::Code(2, FAILED.into()));
     }
     let report = overwrite_report(repo, o, "merge", "merge");
-    let ours = repo.head_id().ok();
-    let forward =
-        ours.filter(|id| puregit::walk::is_ancestor(repo.objects(), id, their).unwrap_or(false));
-    if let Some(ours) = forward {
-        println!("Updating {}..{}", abbrev(repo, &ours), abbrev(repo, their));
+    if puregit::walk::is_ancestor(repo.objects(), &ours, their)? {
+        if !quiet {
+            println!("Updating {}..{}", abbrev(repo, &ours), abbrev(repo, their));
+        }
         emit_err(&report);
-        return Fail::Code(1, String::new());
+        return Ok(Fail::Code(1, String::new()));
     }
     emit_err(&report);
-    Fail::Code(2, FAILED.into())
+    Ok(Fail::Code(2, FAILED.into()))
 }
 
 fn cmd_merge_base(args: &[String]) -> CmdResult {
