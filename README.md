@@ -76,6 +76,10 @@ matches git's HEAD, history, and checkout exactly).
 - **Ignore rules and attributes** — nested `.gitignore` and `.gitattributes`,
   `info/exclude`, `core.excludesFile`, `core.ignoreCase`; configuration from the
   system, user and repository files with includes.
+- **Line endings and encodings** — `core.autocrlf`, `core.eol`, `core.safecrlf` and
+  the `text`, `eol`, `ident` and `working-tree-encoding` (UTF-16 in its variants)
+  attributes, wherever a file meets a blob; `merge.renormalize` and
+  `add --renormalize`.
 - **Linked worktrees, submodules' work trees and separate git directories** — opened
   as git does; `worktree add`/`list`/`remove`/`prune`/`lock`.
 - **Networking** — smart-HTTP(S) over `rsurl` (clones GitHub) and SSH over
@@ -106,7 +110,11 @@ matches git's HEAD, history, and checkout exactly).
 - **Formats** — a split index (`core.splitIndex`) and version 1 pack indexes are
   refused with an error.
 - **Hooks and external programs** — on-disk hooks, clean/smudge filters other than
-  LFS, textconv and external merge or diff drivers are not run.
+  LFS, textconv and external merge or diff drivers are not run. A filter that the
+  configuration says is required (`filter.<driver>.required`) is an error.
+- **Encodings other than UTF-8 and UTF-16** — a file with such a
+  `working-tree-encoding` cannot be staged, and is checked out as UTF-8 with an error
+  message, as git does for encodings it does not know.
 
 ## Usage
 
