@@ -924,13 +924,19 @@ fn read_http_request(
 // git daemon / git http-backend (real git servers)
 // ---------------------------------------------------------------------------
 
-/// Picks a free loopback port (bind `:0`, read it, release it).
+/// A free loopback port that no other test of this process has been given: the
+/// system may well name the same one twice before either is in use.
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut given = GIVEN.lock().unwrap();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 /// A running `git daemon` serving `base_path`; killed on drop.
@@ -945,12 +951,15 @@ impl GitDaemon {
     /// loopback port. Returns `None` (with a SKIP message) if the platform's
     /// git cannot run a daemon.
     pub fn start(env: &GitEnv, base_path: &Path) -> Option<GitDaemon> {
+        // The program itself: `git daemon` runs it as a child, which would live
+        // on when `git` is killed.
+        let exec_path = env.git(base_path, &["--exec-path"]);
+        let program = Path::new(exec_path.trim()).join("git-daemon");
         for _attempt in 0..2 {
             let port = free_port();
-            let mut cmd = Command::new("git");
+            let mut cmd = Command::new(&program);
             env.apply(&mut cmd);
             cmd.current_dir(base_path)
-                .arg("daemon")
                 .arg("--export-all")
                 .arg("--reuseaddr")
                 .arg("--informative-errors")
@@ -961,7 +970,8 @@ impl GitDaemon {
                 .arg(base_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                // Shown if it fails: it says why.
+                .stderr(Stdio::inherit());
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
@@ -981,7 +991,13 @@ impl GitDaemon {
                 )
                 .is_ok()
                 {
-                    return Some(GitDaemon { child, port });
+                    // Someone answers. If it is another process, ours cannot
+                    // have the port and is about to exit.
+                    std::thread::sleep(Duration::from_millis(50));
+                    if let Ok(None) = child.try_wait() {
+                        return Some(GitDaemon { child, port });
+                    }
+                    continue;
                 }
                 if Instant::now() >= deadline {
                     let _ = child.kill();

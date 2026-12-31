@@ -194,7 +194,7 @@ const CONTENTS: &[(&str, &[u8])] = &[
     ("mix", b"one\r\ntwo\nthree"),
     ("lone", b"one\rtwo\r\n"),
     ("lonelf", b"one\rtwo\n"),
-    ("nul", b"one\0\r\ntwo\n"),
+    ("zero", b"one\0\r\ntwo\n"),
     ("ctl", b"\x01\x02\r\nshort\n"),
     ("eof", b"one\r\n\x1a"),
     ("double", b"one\r\r\ntwo\n"),
