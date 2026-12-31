@@ -466,7 +466,7 @@ fn write_combined_hunk(
 
 mod three_way;
 
-pub use three_way::{ConflictStyle, Merge3, Merge3Options, merge3, merge3_with};
+pub use three_way::{ConflictStyle, Merge3, Merge3Options, count_changes, merge3, merge3_with};
 
 #[cfg(test)]
 mod tests {

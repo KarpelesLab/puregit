@@ -1,130 +1,48 @@
-//! Three-way merge of trees and commits.
+//! Merging one line of history into another.
 //!
-//! [`merge_trees`] combines two trees against their common-ancestor tree,
-//! resolving each path: a side that did not change from the base yields to the
-//! side that did; identical changes on both sides are kept once; regular files
-//! changed on both sides are merged line-by-line via [`crate::diff::merge3`];
-//! anything else that changed on both sides (mode/type change, or a content
-//! merge that still conflicts) is reported as a conflict. [`Repository::merge`]
-//! drives this for a `git merge`: fast-forward when possible, otherwise a real
-//! three-way merge that produces a merge commit (or reports conflicts).
+//! [`Repository::start_merge`] is `git merge`: fast-forward when possible,
+//! otherwise a three-way merge of the trees ([`merge_trees_with`]) that ends in a
+//! merge commit or, if there are conflicts, in a **merge in progress**: what
+//! merged cleanly is in the work tree and staged, conflicted files have
+//! conflict markers and index entries for each version (stages 1 to 3), and the
+//! state files git uses are in place (`MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`,
+//! `ORIG_HEAD`), so that either tool can finish it. From there,
+//!
+//! - staging a path resolves it, and [`Repository::commit`] concludes the merge
+//!   with a commit of both parents,
+//! - [`Repository::abort_merge`] goes back to where it started, and
+//! - [`Repository::merge_state`] says what is going on.
+//!
+//! [`Repository::merge`] is the all-or-nothing variant: it does not leave a merge
+//! in progress, but reports the conflicting paths with nothing changed.
+//!
+//! # Safety
+//!
+//! Before anything is touched, every file the merge would write to is checked
+//! for local work, by the same rules as a branch switch (see
+//! [`crate::checkout`]). In one respect this is stricter than git, which starts a
+//! merge when a conflicted file that keeps our version (a binary file, say) has
+//! uncommitted changes: aborting that merge would then discard them.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::checkout::{self, CheckoutMode};
-use crate::diff;
+use crate::diff::ConflictStyle;
 use crate::error::{Error, Result};
-use crate::object::tree::FileMode;
-use crate::object::{Object, ObjectType, Signature};
+use crate::object::{ObjectType, Signature};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
+use crate::refs::Reference;
 use crate::repository::Repository;
-use crate::tree_builder::write_tree_from_entries;
 use crate::walk;
 
-/// The outcome of merging two trees.
-pub struct TreeMergeResult {
-    /// The id of the merged tree (conflicted files contain conflict markers).
-    pub tree: ObjectId,
-    /// Paths that could not be merged cleanly.
-    pub conflicts: Vec<Vec<u8>>,
-}
+mod tree;
 
-/// Three-way merges `ours` and `theirs` against their `base` tree (`None` for
-/// an empty base), writing the merged tree and returning it plus any conflicted
-/// paths.
-pub fn merge_trees<D: ObjectDatabase>(
-    odb: &D,
-    base: Option<&ObjectId>,
-    ours: &ObjectId,
-    theirs: &ObjectId,
-) -> Result<TreeMergeResult> {
-    use alloc::collections::{BTreeMap, BTreeSet};
-
-    let base_map = match base {
-        Some(id) => walk::flatten_tree(odb, id)?,
-        None => BTreeMap::new(),
-    };
-    let ours_map = walk::flatten_tree(odb, ours)?;
-    let theirs_map = walk::flatten_tree(odb, theirs)?;
-
-    let mut paths: BTreeSet<&Vec<u8>> = BTreeSet::new();
-    paths.extend(base_map.keys());
-    paths.extend(ours_map.keys());
-    paths.extend(theirs_map.keys());
-
-    let mut entries: Vec<(Vec<u8>, FileMode, ObjectId)> = Vec::new();
-    let mut conflicts: Vec<Vec<u8>> = Vec::new();
-
-    for path in paths {
-        let b = base_map.get(path).copied();
-        let o = ours_map.get(path).copied();
-        let t = theirs_map.get(path).copied();
-
-        if o == t {
-            // Same on both sides (including both absent).
-            if let Some((mode, id)) = o {
-                entries.push((path.clone(), mode, id));
-            }
-        } else if o == b {
-            // Ours unchanged from base → take theirs (or accept its deletion).
-            if let Some((mode, id)) = t {
-                entries.push((path.clone(), mode, id));
-            }
-        } else if t == b {
-            // Theirs unchanged → take ours.
-            if let Some((mode, id)) = o {
-                entries.push((path.clone(), mode, id));
-            }
-        } else {
-            // Both sides changed differently — attempt a content merge for
-            // regular files with a common base blob.
-            match (b, o, t) {
-                (Some((bm, bid)), Some((om, oid)), Some((tm, tid)))
-                    if is_file(bm) && is_file(om) && is_file(tm) && om == tm =>
-                {
-                    let base_bytes = read_blob(odb, &bid)?;
-                    let ours_bytes = read_blob(odb, &oid)?;
-                    let theirs_bytes = read_blob(odb, &tid)?;
-                    let m = diff::merge3(&base_bytes, &ours_bytes, &theirs_bytes);
-                    let merged_id = odb.write(ObjectType::Blob, &m.merged)?;
-                    entries.push((path.clone(), om, merged_id));
-                    if m.conflicted {
-                        conflicts.push(path.clone());
-                    }
-                }
-                _ => {
-                    // Unmergeable (add/add, mode/type change, delete/modify):
-                    // keep ours in the tree and flag the conflict.
-                    conflicts.push(path.clone());
-                    if let Some((mode, id)) = o {
-                        entries.push((path.clone(), mode, id));
-                    } else if let Some((mode, id)) = t {
-                        entries.push((path.clone(), mode, id));
-                    }
-                }
-            }
-        }
-    }
-
-    let tree = write_tree_from_entries(odb, entries)?;
-    Ok(TreeMergeResult { tree, conflicts })
-}
-
-fn is_file(mode: FileMode) -> bool {
-    matches!(mode, FileMode::Regular | FileMode::Executable)
-}
-
-fn read_blob<D: ObjectDatabase>(odb: &D, id: &ObjectId) -> Result<Vec<u8>> {
-    match Object::parse(
-        odb.algo(),
-        ObjectType::Blob,
-        &odb.read_typed(id, ObjectType::Blob)?,
-    )? {
-        Object::Blob(b) => Ok(b),
-        _ => Err(Error::Parse("merge: expected a blob".into())),
-    }
-}
+pub use tree::{
+    Conflict, ConflictKind, SubmoduleDecider, SubmoduleMerge, TreeMerge, TreeMergeOptions,
+    TreeMergeResult, default_merge_renames, merge_trees, merge_trees_with,
+};
 
 /// The outcome of [`Repository::merge`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,25 +53,181 @@ pub enum MergeOutcome {
     FastForward(ObjectId),
     /// A merge commit was created with the given id.
     Merged(ObjectId),
-    /// The merge conflicted on these paths; no commit was made.
+    /// The merge conflicted on these paths; no commit was made, and the work
+    /// tree, index and refs are as they were.
     Conflicts(Vec<Vec<u8>>),
 }
 
+/// When a merge may just move the branch forward (`git merge --ff`, `--no-ff`,
+/// `--ff-only`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum FastForward {
+    /// If `HEAD` has nothing the other side lacks.
+    #[default]
+    Allowed,
+    /// Never: always create a merge commit.
+    Never,
+    /// Only that: if it is not possible, the merge fails
+    /// ([`MergeStatus::NotFastForward`]).
+    Only,
+}
+
+/// Settings for [`Repository::start_merge`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct MergeOptions<'a> {
+    /// What the commit merged is called, as in `git merge <name>`: in conflict
+    /// markers, messages and the reflog.
+    pub name: &'a [u8],
+    /// Whether to fast-forward.
+    pub fast_forward: FastForward,
+    /// Create the merge commit if there are no conflicts. Otherwise stop with
+    /// the merge in progress (`--no-commit`).
+    pub commit: bool,
+    /// Merge histories without a common ancestor.
+    pub allow_unrelated: bool,
+    /// What conflicts show; `None` goes by `merge.conflictStyle`.
+    pub style: Option<ConflictStyle>,
+    /// What the ancestor is called in the conflict styles that show it; `None`
+    /// for an abbreviated commit id.
+    pub ancestor_name: Option<&'a [u8]>,
+    /// The user wrote the message. Fast-forwarding makes no use of it, which
+    /// the reflog then mentions, as git's does.
+    pub explicit_message: bool,
+}
+
+impl<'a> MergeOptions<'a> {
+    /// git's defaults, for a commit known as `name`.
+    pub fn new(name: &'a [u8]) -> Self {
+        MergeOptions {
+            name,
+            fast_forward: FastForward::Allowed,
+            commit: true,
+            allow_unrelated: false,
+            style: None,
+            ancestor_name: None,
+            explicit_message: false,
+        }
+    }
+
+    /// Sets [`fast_forward`](Self::fast_forward).
+    pub fn with_fast_forward(mut self, fast_forward: FastForward) -> Self {
+        self.fast_forward = fast_forward;
+        self
+    }
+
+    /// Sets [`commit`](Self::commit).
+    pub fn with_commit(mut self, commit: bool) -> Self {
+        self.commit = commit;
+        self
+    }
+
+    /// Sets [`allow_unrelated`](Self::allow_unrelated).
+    pub fn with_allow_unrelated(mut self, allow: bool) -> Self {
+        self.allow_unrelated = allow;
+        self
+    }
+
+    /// Sets [`style`](Self::style).
+    pub fn with_style(mut self, style: Option<ConflictStyle>) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// Sets [`ancestor_name`](Self::ancestor_name).
+    pub fn with_ancestor_name(mut self, name: Option<&'a [u8]>) -> Self {
+        self.ancestor_name = name;
+        self
+    }
+
+    /// Sets [`explicit_message`](Self::explicit_message).
+    pub fn with_explicit_message(mut self, explicit: bool) -> Self {
+        self.explicit_message = explicit;
+        self
+    }
+}
+
+/// How far [`Repository::start_merge`] got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MergeStatus {
+    /// `HEAD` already contained the commit; nothing to do.
+    AlreadyUpToDate,
+    /// The branch was moved forward to this commit.
+    FastForward(ObjectId),
+    /// This merge commit was created.
+    Merged(ObjectId),
+    /// There were no conflicts, and the merge is in progress, waiting for
+    /// [`Repository::commit`] as requested.
+    Uncommitted,
+    /// The merge is in progress, with conflicts to resolve.
+    Conflicted,
+    /// [`FastForward::Only`] was asked for, but is not possible. Nothing was
+    /// changed.
+    NotFastForward,
+    /// The histories have no common ancestor. Nothing was changed.
+    Unrelated,
+}
+
+/// The outcome of [`Repository::start_merge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MergeReport {
+    /// How far it got.
+    pub status: MergeStatus,
+    /// The conflicts, ordered by path.
+    pub conflicts: Vec<Conflict>,
+    /// What `git merge` prints about the individual files, one line each
+    /// without the line end.
+    pub messages: Vec<Vec<u8>>,
+}
+
+/// A merge in progress: see [`Repository::merge_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MergeState {
+    /// The commits being merged into `HEAD` (more than one for an octopus
+    /// merge started by git).
+    pub heads: Vec<ObjectId>,
+    /// The prepared commit message, with comment lines (`#`) listing the
+    /// conflicts.
+    pub message: Vec<u8>,
+    /// The merge was started with [`FastForward::Never`].
+    pub no_fast_forward: bool,
+}
+
+/// The files in the git directory that describe an operation in progress and
+/// become meaningless when `HEAD` moves on by other means.
+const STATE_FILES: [&str; 8] = [
+    "MERGE_HEAD",
+    "MERGE_MSG",
+    "MERGE_MODE",
+    "MERGE_RR",
+    "AUTO_MERGE",
+    "SQUASH_MSG",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+];
+
 impl Repository {
-    /// Merges the commit `theirs` into the current branch.
+    /// Merges the commit `theirs` into the current branch, or changes nothing.
     ///
     /// Fast-forwards when `HEAD` is an ancestor of `theirs`; otherwise performs
     /// a three-way merge against the merge base and, if it is conflict-free,
     /// writes a two-parent merge commit and advances the branch (and updates the
-    /// work tree). On conflicts, no commit is made and the conflicted paths are
-    /// returned for the caller to resolve.
+    /// work tree). On conflicts, no commit is made, nothing is written to the
+    /// work tree or index, and the conflicted paths are returned. To have the
+    /// conflicts to resolve, as after `git merge`, use
+    /// [`start_merge`](Self::start_merge).
     ///
     /// Uncommitted work is never lost: like `git merge`, this fails with
     /// [`Error::WouldOverwrite`], before moving any ref or touching any file, if
     /// the index has unresolved conflicts, if the merge changes a file that has
     /// local changes or is untracked, or — unless fast-forwarding — if anything
     /// is staged. Other local changes are kept. Use
-    /// [`merge_with`](Self::merge_with) to overwrite them deliberately.
+    /// [`merge_with`](Self::merge_with) to overwrite them deliberately. It also
+    /// fails while another merge is in progress.
     pub fn merge(
         &self,
         theirs: &ObjectId,
@@ -166,7 +240,8 @@ impl Repository {
 
     /// [`merge`](Self::merge), choosing what happens to local work that is in
     /// the way: any other mode than [`CheckoutMode::Safe`] resets the index and
-    /// tracked files to the merge result, whatever was staged or modified.
+    /// tracked files to the merge result, whatever was staged or modified, and
+    /// abandons a merge in progress.
     pub fn merge_with(
         &self,
         theirs: &ObjectId,
@@ -175,79 +250,411 @@ impl Repository {
         message: &[u8],
         mode: CheckoutMode,
     ) -> Result<MergeOutcome> {
+        let name = theirs.to_hex();
+        let options = MergeOptions::new(name.as_bytes()).with_allow_unrelated(true);
+        let run = MergeRun {
+            theirs,
+            author,
+            committer,
+            message,
+            mode,
+            leave_in_progress: false,
+        };
+        let report = self.run_merge(run, &options)?;
+        Ok(match report.status {
+            MergeStatus::AlreadyUpToDate => MergeOutcome::AlreadyUpToDate,
+            MergeStatus::FastForward(id) => MergeOutcome::FastForward(id),
+            MergeStatus::Merged(id) => MergeOutcome::Merged(id),
+            _ => MergeOutcome::Conflicts(report.conflicts.into_iter().map(|c| c.path).collect()),
+        })
+    }
+
+    /// Merges the commit `theirs` into the current branch the way `git merge`
+    /// does, leaving a merge in progress if there are conflicts (or if told not
+    /// to commit): see the [module docs](crate::merge). `message` is for the
+    /// merge commit.
+    ///
+    /// On a branch without commits, the branch simply starts at `theirs`.
+    ///
+    /// Uncommitted work is protected as by [`merge`](Self::merge), with the same
+    /// errors, before anything is changed. (`ORIG_HEAD` is set in any case.)
+    /// Requires a work tree.
+    pub fn start_merge(
+        &self,
+        theirs: &ObjectId,
+        author: Signature,
+        committer: Signature,
+        message: &[u8],
+        options: &MergeOptions<'_>,
+    ) -> Result<MergeReport> {
+        if self.work_tree().is_none() {
+            return Err(Error::Io("merge: bare repository has no work tree".into()));
+        }
+        let run = MergeRun {
+            theirs,
+            author,
+            committer,
+            message,
+            mode: CheckoutMode::Safe,
+            leave_in_progress: true,
+        };
+        self.run_merge(run, options)
+    }
+
+    /// What both ways of merging have in common.
+    fn run_merge(&self, run: MergeRun<'_>, options: &MergeOptions<'_>) -> Result<MergeReport> {
+        let theirs = run.theirs;
         // A bare repository has no local work, and no index to speak of.
         let has_work = self.work_tree().is_some();
-        let guarded = has_work && mode == CheckoutMode::Safe;
+        let guarded = has_work && run.mode == CheckoutMode::Safe;
         if guarded {
             checkout::refuse_unmerged(&self.index()?)?;
+            if self.merge_state()?.is_some() {
+                return Err(Error::Reference("a merge is in progress already".into()));
+            }
         }
-        let plan = |ours: &ObjectId, tree: &ObjectId| {
-            has_work
-                .then(|| self.plan_trees(Some(ours), tree, mode, false))
-                .transpose()
+        let report = |status| MergeReport {
+            status,
+            conflicts: Vec::new(),
+            messages: Vec::new(),
         };
+        let action =
+            |what: &str| alloc::format!("merge {}: {what}", String::from_utf8_lossy(options.name));
 
-        let ours = self.head_id()?;
-        if ours == *theirs {
-            return Ok(MergeOutcome::AlreadyUpToDate);
+        let ours = match self.head_id() {
+            Ok(id) => id,
+            Err(Error::NotFound(_)) if run.leave_in_progress => {
+                let tree = self.commit_tree(theirs)?;
+                self.plan_trees(None, &tree, run.mode, false)?.apply(self)?;
+                self.move_head(None, theirs, "initial pull")?;
+                return Ok(report(MergeStatus::FastForward(*theirs)));
+            }
+            Err(e) => return Err(e),
+        };
+        if run.leave_in_progress {
+            self.write_state_file("ORIG_HEAD", alloc::format!("{ours}\n").as_bytes())?;
         }
         // If theirs is already an ancestor of ours, we're up to date.
-        if walk::is_ancestor(self.objects(), theirs, &ours)? {
-            return Ok(MergeOutcome::AlreadyUpToDate);
+        if ours == *theirs || walk::is_ancestor(self.objects(), theirs, &ours)? {
+            return Ok(report(MergeStatus::AlreadyUpToDate));
         }
-        // If ours is an ancestor of theirs, fast-forward.
-        if walk::is_ancestor(self.objects(), &ours, theirs)? {
-            let plan = plan(&self.commit_tree(&ours)?, &self.commit_tree(theirs)?)?;
-            if let Some(plan) = plan {
-                plan.apply(self)?;
-            }
-            self.update_current_branch(theirs)?;
-            return Ok(MergeOutcome::FastForward(*theirs));
-        }
-
-        let base = walk::merge_base(self.objects(), &ours, theirs)?;
-        let base_tree = match base {
-            Some(id) => Some(self.commit_tree(&id)?),
-            None => None,
-        };
         let ours_tree = self.commit_tree(&ours)?;
         let theirs_tree = self.commit_tree(theirs)?;
+        // If ours is an ancestor of theirs, fast-forward.
+        if options.fast_forward != FastForward::Never
+            && walk::is_ancestor(self.objects(), &ours, theirs)?
+        {
+            if has_work {
+                self.plan_trees(Some(&ours_tree), &theirs_tree, run.mode, false)?
+                    .apply(self)?;
+            }
+            let what = match options.explicit_message {
+                true => "Fast-forward (no commit created; -m option ignored)",
+                false => "Fast-forward",
+            };
+            self.move_head(Some(&ours), theirs, &action(what))?;
+            if !guarded {
+                self.clear_merge_state()?;
+            }
+            return Ok(report(MergeStatus::FastForward(*theirs)));
+        }
+        if options.fast_forward == FastForward::Only {
+            return Ok(report(MergeStatus::NotFastForward));
+        }
+
+        let bases = walk::merge_bases(self.objects(), &ours, theirs)?;
+        if bases.is_empty() && !options.allow_unrelated {
+            return Ok(report(MergeStatus::Unrelated));
+        }
         if guarded {
             checkout::refuse_staged(self, &self.index()?, &ours_tree)?;
         }
+        let merged = self.merge_histories(&bases, &ours_tree, &theirs_tree, options)?;
 
-        let result = merge_trees(self.objects(), base_tree.as_ref(), &ours_tree, &theirs_tree)?;
-
+        let clean = merged.conflicts.is_empty();
         // Checked before conflicts are reported, as git does: resolving them
         // would have to write to these same files.
-        let plan = plan(&ours_tree, &result.tree)?;
-
-        if !result.conflicts.is_empty() {
-            return Ok(MergeOutcome::Conflicts(result.conflicts));
+        let mut plan = match has_work {
+            true => Some(self.plan_trees(Some(&ours_tree), &merged.tree, run.mode, false)?),
+            false => None,
+        };
+        let mut result = MergeReport {
+            status: MergeStatus::Conflicted,
+            conflicts: merged.conflicts,
+            messages: merged.messages,
+        };
+        if !clean && !run.leave_in_progress {
+            return Ok(result);
+        }
+        if clean && options.commit {
+            let commit = crate::object::Commit {
+                tree: merged.tree,
+                parents: alloc::vec![ours, *theirs],
+                author: run.author,
+                committer: run.committer,
+                extra_headers: Vec::new(),
+                message: run.message.to_vec(),
+            };
+            let id = self
+                .objects()
+                .write(ObjectType::Commit, &commit.serialize())?;
+            if let Some(plan) = plan {
+                plan.apply(self)?;
+            }
+            let what = action("Merge made by the 'ort' strategy.");
+            self.move_head(Some(&ours), &id, &what)?;
+            if !guarded {
+                self.clear_merge_state()?;
+            }
+            result.status = MergeStatus::Merged(id);
+            return Ok(result);
         }
 
-        let commit = crate::object::Commit {
-            tree: result.tree,
-            parents: alloc::vec![ours, *theirs],
-            author,
-            committer,
-            extra_headers: Vec::new(),
-            message: message.to_vec(),
+        if let Some(plan) = &mut plan {
+            plan.add_conflicts(self, &result.conflicts)?;
+        }
+        // The state comes first: should writing the files fail half way, it is
+        // at least clear what was going on.
+        let mut message = run.message.to_vec();
+        if !message.ends_with(b"\n") {
+            message.push(b'\n');
+        }
+        if !clean {
+            message.extend_from_slice(b"\n# Conflicts:\n");
+            for c in &result.conflicts {
+                message.extend_from_slice(b"#\t");
+                message.extend_from_slice(&c.path);
+                message.push(b'\n');
+            }
+        }
+        let mode: &[u8] = match options.fast_forward {
+            FastForward::Never => b"no-ff",
+            _ => b"",
         };
-        let id = self
-            .objects()
-            .write(ObjectType::Commit, &commit.serialize())?;
+        self.write_state_file("MERGE_MSG", &message)?;
+        self.write_state_file("MERGE_MODE", mode)?;
+        let tree = alloc::format!("{}\n", merged.tree);
+        self.write_state_file("AUTO_MERGE", tree.as_bytes())?;
+        self.write_state_file("MERGE_HEAD", alloc::format!("{theirs}\n").as_bytes())?;
         if let Some(plan) = plan {
             plan.apply(self)?;
         }
-        self.update_current_branch(&id)?;
-        Ok(MergeOutcome::Merged(id))
+        if clean {
+            result.status = MergeStatus::Uncommitted;
+        }
+        Ok(result)
     }
+
+    /// The tree-level merge with the repository's settings and attributes.
+    fn merge_histories(
+        &self,
+        bases: &[ObjectId],
+        ours: &ObjectId,
+        theirs: &ObjectId,
+        options: &MergeOptions<'_>,
+    ) -> Result<TreeMerge> {
+        let config = self.effective_config()?;
+        let style = match options.style {
+            Some(style) => style,
+            None => match config.get("merge", None, "conflictstyle") {
+                None | Some("merge") => ConflictStyle::Merge,
+                Some("diff3") => ConflictStyle::Diff3,
+                Some("zdiff3") => ConflictStyle::ZDiff3,
+                Some(other) => {
+                    return Err(Error::Config(alloc::format!(
+                        "unknown style '{other}' given for 'merge.conflictstyle'"
+                    )));
+                }
+            },
+        };
+        let setting = |name| {
+            let merge = config.get("merge", None, name);
+            merge.or_else(|| config.get("diff", None, name))
+        };
+        let mut renames = default_merge_renames();
+        if let Some(limit) = setting("renamelimit").and_then(|v| v.parse().ok()) {
+            renames = renames.with_limit(limit);
+        }
+        let wanted = setting("renames").is_none_or(|v| {
+            !["false", "no", "off", "0", ""]
+                .iter()
+                .any(|f| v.eq_ignore_ascii_case(f))
+        });
+
+        // The attributes of the files that differ; as git does, those of the
+        // work tree, before the merge changes any.
+        let ours_flat = walk::flatten_tree(self.objects(), ours)?;
+        let theirs_flat = walk::flatten_tree(self.objects(), theirs)?;
+        let differing = ours_flat
+            .iter()
+            .filter(|(p, v)| theirs_flat.get(*p) != Some(v))
+            .chain(
+                theirs_flat
+                    .iter()
+                    .filter(|(p, _)| !ours_flat.contains_key(*p)),
+            )
+            .map(|(p, _)| &p[..]);
+        let attributes = crate::lfs::attribute_files::for_paths(self, differing)?;
+
+        let label = tree::ancestor_label(bases);
+        let ancestor = match options.ancestor_name {
+            Some(name) if bases.len() == 1 => name,
+            _ => &label,
+        };
+        let submodules = |path: &[u8], commits| self.merge_submodule(path, commits);
+        let options = TreeMergeOptions::new()
+            .with_labels(ancestor, b"HEAD", options.name)
+            .with_style(style)
+            .with_renames(wanted.then_some(&renames))
+            .with_attributes(Some(&attributes))
+            .with_submodules(&submodules);
+        let base = tree::ancestor_tree(self.objects(), bases, &options)?;
+        merge_trees_with(self.objects(), base.as_ref(), ours, theirs, &options)
+    }
+
+    /// Whether, of two commits of the submodule at `path`, one contains the
+    /// other, as far as the checked-out submodule can tell. Both must build on
+    /// the ancestor's.
+    fn merge_submodule(&self, path: &[u8], commits: [Option<ObjectId>; 3]) -> SubmoduleMerge {
+        let name = String::from_utf8_lossy(path);
+        let failed = |why: &str| {
+            SubmoduleMerge::Conflict(alloc::format!("Failed to merge submodule {name}{why}"))
+        };
+        let [base, Some(ours), Some(theirs)] = commits else {
+            return failed(" (no merge base)");
+        };
+        let Some(base) = base else {
+            return failed(" (no merge base)");
+        };
+        let Some(sub) = checkout::open_submodule(self, path) else {
+            return failed(" (not checked out)");
+        };
+        if [base, ours, theirs]
+            .iter()
+            .any(|c| sub.read_object(c).is_err())
+        {
+            return failed(" (commits not present)");
+        }
+        let contains = |new: &ObjectId, old: &ObjectId| {
+            walk::is_ancestor(sub.objects(), old, new).unwrap_or(false)
+        };
+        if !contains(&ours, &base) || !contains(&theirs, &base) {
+            return failed(" (commits don't follow merge-base)");
+        }
+        if contains(&theirs, &ours) {
+            SubmoduleMerge::FastForward(theirs)
+        } else if contains(&ours, &theirs) {
+            SubmoduleMerge::FastForward(ours)
+        } else {
+            failed("")
+        }
+    }
+
+    // ---- a merge in progress ---------------------------------------------
+
+    /// The merge in progress, if there is one: `git merge` or
+    /// [`start_merge`](Self::start_merge) stopped for conflicts (or was told not
+    /// to commit), and neither a commit nor an abort has ended it.
+    pub fn merge_state(&self) -> Result<Option<MergeState>> {
+        let Some(heads) = self.read_state_file("MERGE_HEAD")? else {
+            return Ok(None);
+        };
+        let heads = String::from_utf8_lossy(&heads)
+            .lines()
+            .map(|l| ObjectId::from_hex(self.algo(), l.trim()))
+            .collect::<Result<Vec<_>>>()?;
+        let mode = self.read_state_file("MERGE_MODE")?.unwrap_or_default();
+        Ok(Some(MergeState {
+            heads,
+            message: self.read_state_file("MERGE_MSG")?.unwrap_or_default(),
+            no_fast_forward: mode.trim_ascii() == b"no-ff",
+        }))
+    }
+
+    /// Forgets the merge in progress, if any, without touching the index or
+    /// the work tree (`git merge --quit`). A prepared cherry-pick or revert is
+    /// forgotten likewise.
+    pub fn clear_merge_state(&self) -> Result<()> {
+        for name in STATE_FILES {
+            match std::fs::remove_file(self.git_dir().join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the merge in progress and restores the index and the files the merge
+    /// changed to `HEAD` (`git merge --abort`). Fails with [`Error::NotFound`] if
+    /// there is none.
+    ///
+    /// Changes to files the merge did not touch are kept. A conflicted file is
+    /// restored whatever was done to it, but one that merged cleanly or has been
+    /// resolved and staged, and was then changed again, is not: the abort fails
+    /// with [`Error::WouldOverwrite`], having changed nothing.
+    pub fn abort_merge(&self) -> Result<()> {
+        if self.merge_state()?.is_none() {
+            return Err(Error::NotFound(crate::error::ObjectKindHint::Reference(
+                "MERGE_HEAD".into(),
+            )));
+        }
+        let head = self.head_id()?;
+        let plan = self.plan_reset_merge(&self.commit_tree(&head)?)?;
+        self.write_state_file("ORIG_HEAD", alloc::format!("{head}\n").as_bytes())?;
+        plan.apply(self)?;
+        self.move_head(Some(&head), &head, "reset: moving to HEAD")?;
+        self.clear_merge_state()
+    }
+
+    /// Reads a file of the git directory; `None` if it does not exist.
+    pub(crate) fn read_state_file(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(self.git_dir().join(name)) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn write_state_file(&self, name: &str, content: &[u8]) -> Result<()> {
+        Ok(std::fs::write(self.git_dir().join(name), content)?)
+    }
+
+    /// Points the current branch (or a detached `HEAD`) at `new` and records
+    /// that in the reflog. `old` is `None` on a branch without commits.
+    pub(crate) fn move_head(
+        &self,
+        old: Option<&ObjectId>,
+        new: &ObjectId,
+        message: &str,
+    ) -> Result<()> {
+        self.update_current_branch(new)?;
+        let name = match self.head()? {
+            // Staying put is news for `HEAD` only.
+            Reference::Symbolic(branch) if old != Some(new) => branch,
+            _ => "HEAD".into(),
+        };
+        let zero = ObjectId::zero(self.algo());
+        self.write_reflog(&name, old.unwrap_or(&zero), new, message);
+        Ok(())
+    }
+}
+
+/// The parts of a merge that are not a matter of settings.
+struct MergeRun<'a> {
+    theirs: &'a ObjectId,
+    author: Signature,
+    committer: Signature,
+    message: &'a [u8],
+    mode: CheckoutMode,
+    /// Record conflicts for the user to resolve, rather than just report them.
+    leave_in_progress: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object::Object;
 
     fn sig() -> Signature {
         Signature {
@@ -336,6 +743,93 @@ mod tests {
             other => panic!("expected a conflict, got {other:?}"),
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `main` (checked out) and `feature` change the same line of `f.txt`;
+    /// `feature` also changes `other`. Returns the tip of `feature`.
+    fn conflicting(tag: &str) -> (std::path::PathBuf, Repository, ObjectId) {
+        let dir = scratch(tag);
+        let repo = Repository::init(&dir).unwrap();
+        let commit = |files: &[(&str, &str)]| {
+            for (path, content) in files {
+                std::fs::write(dir.join(path), content).unwrap();
+                repo.add_path(path).unwrap();
+            }
+            repo.commit(b"c\n", sig(), sig()).unwrap()
+        };
+        commit(&[("f.txt", "1\nx\n3\n"), ("other", "o\n")]);
+        repo.create_branch("feature", None).unwrap();
+        repo.checkout("feature").unwrap();
+        let theirs = commit(&[("f.txt", "1\nT\n3\n"), ("other", "t\n")]);
+        repo.checkout("main").unwrap();
+        commit(&[("f.txt", "1\nO\n3\n")]);
+        (dir, repo, theirs)
+    }
+
+    #[test]
+    fn plain_merge_leaves_nothing_behind() {
+        let (dir, repo, theirs) = conflicting("nothing");
+        let index = std::fs::read(repo.git_dir().join("index")).unwrap();
+        let done = repo.merge(&theirs, sig(), sig(), b"m\n").unwrap();
+        assert_eq!(
+            done,
+            MergeOutcome::Conflicts(alloc::vec![b"f.txt".to_vec()])
+        );
+        assert_eq!(repo.merge_state().unwrap(), None);
+        assert_eq!(std::fs::read(repo.git_dir().join("index")).unwrap(), index);
+        assert_eq!(std::fs::read(dir.join("f.txt")).unwrap(), b"1\nO\n3\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_started_merge_can_be_concluded_or_aborted() {
+        let (dir, repo, theirs) = conflicting("start");
+        let ours = repo.head_id().unwrap();
+        let options = MergeOptions::new(b"feature");
+        let start = || repo.start_merge(&theirs, sig(), sig(), b"m\n", &options);
+
+        let report = start().unwrap();
+        assert_eq!(report.status, MergeStatus::Conflicted);
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.conflicts[0].kind, ConflictKind::Content);
+        assert!(report.conflicts[0].stages.iter().all(Option::is_some));
+        assert_eq!(
+            std::fs::read(dir.join("f.txt")).unwrap(),
+            b"1\n<<<<<<< HEAD\nO\n=======\nT\n>>>>>>> feature\n3\n"
+        );
+        assert_eq!(std::fs::read(dir.join("other")).unwrap(), b"t\n");
+        let stages = |repo: &Repository| -> Vec<u8> {
+            let index = repo.index().unwrap();
+            index.entries.iter().map(|e| e.stage).collect()
+        };
+        assert_eq!(stages(&repo), [1, 2, 3, 0]);
+        let state = repo.merge_state().unwrap().unwrap();
+        assert_eq!(state.heads, [theirs]);
+        assert_eq!(state.message, b"m\n\n# Conflicts:\n#\tf.txt\n");
+
+        // Neither another merge nor a commit gets past it.
+        assert!(matches!(start(), Err(Error::WouldOverwrite(_))));
+        assert!(repo.commit(b"m\n", sig(), sig()).is_err());
+
+        repo.abort_merge().unwrap();
+        assert_eq!(stages(&repo), [0, 0]);
+        assert_eq!(std::fs::read(dir.join("f.txt")).unwrap(), b"1\nO\n3\n");
+        assert_eq!(std::fs::read(dir.join("other")).unwrap(), b"o\n");
+        assert!(matches!(repo.abort_merge(), Err(Error::NotFound(_))));
+
+        start().unwrap();
+        std::fs::write(dir.join("f.txt"), b"both\n").unwrap();
+        repo.add_path("f.txt").unwrap();
+        // Resolved, but the merge is still not over.
+        assert!(matches!(start(), Err(Error::Reference(_))));
+        let id = repo.commit(b"m\n", sig(), sig()).unwrap();
+        let Object::Commit(commit) = repo.read_object(&id).unwrap() else {
+            panic!("not a commit");
+        };
+        assert_eq!(commit.parents, [ours, theirs]);
+        assert_eq!(repo.merge_state().unwrap(), None);
+        assert!(crate::status::status(&repo).unwrap().is_clean());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

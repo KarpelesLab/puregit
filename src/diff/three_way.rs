@@ -177,6 +177,27 @@ pub fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], options: &Merge3Opti
     }
 }
 
+/// How many lines have to be added and removed to turn `old` into `new`: the
+/// numbers of a diffstat. They are the smallest possible, except for large
+/// files with little in common, where finding that takes too long.
+pub fn count_changes(old: &[u8], new: &[u8]) -> (usize, usize) {
+    let mut ids = BTreeMap::new();
+    let old = intern(&mut ids, &split_lines(old));
+    let new = intern(&mut ids, &split_lines(new));
+    let mut gone = vec![false; old.len()];
+    let mut added = vec![false; new.len()];
+    shortest_edit(
+        &old,
+        &new,
+        0..old.len(),
+        0..new.len(),
+        &mut gone,
+        &mut added,
+    );
+    let count = |marks: Vec<bool>| marks.into_iter().filter(|m| *m).count();
+    (count(added), count(gone))
+}
+
 /// Replaces each line by a number, equal lines by the same one.
 fn intern<'a>(ids: &mut BTreeMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> {
     let mut number = |line| {

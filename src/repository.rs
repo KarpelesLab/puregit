@@ -617,6 +617,10 @@ impl Repository {
     /// [`Error::WouldOverwrite`] — which lists every path in the way — having
     /// changed nothing. Use [`checkout_with`](Self::checkout_with) to overwrite
     /// local work deliberately.
+    ///
+    /// A merge in progress is refused while it has unresolved conflicts; once
+    /// they are resolved, switching abandons it, keeping its result as local
+    /// changes (as `git checkout` does).
     pub fn checkout(&self, name: &str) -> Result<()> {
         self.checkout_with(name, crate::checkout::CheckoutMode::Safe)
     }
@@ -646,7 +650,7 @@ impl Repository {
             &commit_id,
             &alloc::format!("checkout: moving from {from} to {name}"),
         );
-        Ok(())
+        self.clear_merge_state()
     }
 
     /// Adds a linked worktree at `path` checked out at `commit` (detached),
@@ -739,7 +743,17 @@ impl Repository {
     /// - [`ResetMode::Hard`] additionally makes the working tree match
     ///   `target`, discarding local modifications and anything untracked in the
     ///   way of a tracked file. Requires a non-bare repo.
+    ///
+    /// [`ResetMode::Mixed`] and [`ResetMode::Hard`] end a merge in progress;
+    /// [`ResetMode::Soft`] is refused during one. The previous `HEAD` is recorded
+    /// as `ORIG_HEAD`.
     pub fn reset(&self, mode: ResetMode, target: &ObjectId) -> Result<()> {
+        self.reset_to(mode, target, &target.to_hex())
+    }
+
+    /// [`reset`](Self::reset), recording in the reflog that `target` was given
+    /// as `name` (`reset: moving to HEAD~1`).
+    pub fn reset_to(&self, mode: ResetMode, target: &ObjectId, name: &str) -> Result<()> {
         let commit = match self.read_object(target)? {
             Object::Commit(c) => c,
             other => {
@@ -749,6 +763,14 @@ impl Repository {
                 });
             }
         };
+
+        if mode == ResetMode::Soft
+            && (self.merge_state()?.is_some() || self.index()?.entries.iter().any(|e| e.stage != 0))
+        {
+            return Err(Error::Reference(
+                "cannot do a soft reset in the middle of a merge".into(),
+            ));
+        }
 
         // Everything that can be checked is, before the branch moves.
         let plan = if mode == ResetMode::Hard {
@@ -763,24 +785,24 @@ impl Repository {
             None
         };
 
-        let old = self.head_id().unwrap_or_else(|_| ObjectId::zero(self.algo));
-        self.update_current_branch(target)?;
-        if let Ok(Reference::Symbolic(branch)) = self.head() {
-            self.write_reflog(
-                &branch,
-                &old,
-                target,
-                &alloc::format!("reset: moving to {}", target.to_hex()),
-            );
+        let old = self.head_id().ok();
+        if let Some(old) = &old {
+            self.write_state_file("ORIG_HEAD", alloc::format!("{old}\n").as_bytes())?;
         }
+        self.move_head(
+            old.as_ref(),
+            target,
+            &alloc::format!("reset: moving to {name}"),
+        )?;
         if mode == ResetMode::Soft {
             return Ok(());
         }
-        if let Some(plan) = plan {
-            return plan.apply(self);
+        match plan {
+            Some(plan) => plan.apply(self)?,
+            // Mixed resets the index (only) to the target tree.
+            None => self.read_tree(&commit.tree)?,
         }
-        // Mixed resets the index (only) to the target tree.
-        self.read_tree(&commit.tree)
+        self.clear_merge_state()
     }
 
     /// Opens the work tree for race-free access (see
@@ -1210,9 +1232,13 @@ impl Repository {
     /// Creates a commit from the current index and advances the current branch.
     ///
     /// Builds the tree from the staged index, uses the resolved `HEAD` (if any)
-    /// as the sole parent, writes the commit object, and updates the ref that
+    /// as the parent, writes the commit object, and updates the ref that
     /// `HEAD` points at (creating it for an unborn branch). Returns the new
     /// commit id.
+    ///
+    /// If a merge is in progress ([`merge_state`](Self::merge_state)), this
+    /// concludes it: the merged commits become further parents, and the state is
+    /// cleared. That fails while there are unresolved conflicts.
     pub fn commit(
         &self,
         message: &[u8],
@@ -1221,9 +1247,30 @@ impl Repository {
     ) -> Result<ObjectId> {
         let tree = crate::tree_builder::write_tree_from_index(&self.odb, &self.index()?)?;
 
-        let mut parents = alloc::vec::Vec::new();
-        if let Ok(parent) = self.head_id() {
-            parents.push(parent);
+        let old = self.head_id().ok();
+        let mut parents: alloc::vec::Vec<ObjectId> = old.into_iter().collect();
+        let merging = self.merge_state()?;
+        if let Some(state) = &merging {
+            for head in &state.heads {
+                if !parents.contains(head) {
+                    parents.push(*head);
+                }
+            }
+            // A parent the others contain adds nothing, unless it was asked
+            // for.
+            if !state.no_fast_forward {
+                let mut needed = alloc::vec::Vec::new();
+                for (i, p) in parents.iter().enumerate() {
+                    let mut contained = false;
+                    for (j, other) in parents.iter().enumerate() {
+                        contained |= i != j && crate::walk::is_ancestor(&self.odb, p, other)?;
+                    }
+                    if !contained {
+                        needed.push(*p);
+                    }
+                }
+                parents = needed;
+            }
         }
 
         let commit = crate::object::Commit {
@@ -1234,14 +1281,20 @@ impl Repository {
             extra_headers: alloc::vec::Vec::new(),
             message: message.to_vec(),
         };
-        let old = self.head_id().unwrap_or_else(|_| ObjectId::zero(self.algo));
         let id = self.odb.write(ObjectType::Commit, &commit.serialize())?;
-        self.update_current_branch(&id)?;
         // Reflog: "commit: <summary>" on the branch (mirrored to HEAD).
+        let kind = match (&old, &merging) {
+            (None, _) => " (initial)",
+            (_, Some(_)) => " (merge)",
+            _ => "",
+        };
         let summary = String::from_utf8_lossy(commit_summary(message));
-        if let Ok(Reference::Symbolic(branch)) = self.head() {
-            self.write_reflog(&branch, &old, &id, &alloc::format!("commit: {summary}"));
-        }
+        self.move_head(
+            old.as_ref(),
+            &id,
+            &alloc::format!("commit{kind}: {summary}"),
+        )?;
+        self.clear_merge_state()?;
         Ok(id)
     }
 
@@ -1975,7 +2028,7 @@ mod tests {
         let head_log = std::fs::read_to_string(dir.join(".git/logs/HEAD")).unwrap();
         let lines: Vec<&str> = head_log.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains("commit: first"));
+        assert!(lines[0].contains("commit (initial): first"));
         assert!(lines[0].starts_with(&alloc::format!(
             "{} {}",
             ObjectId::zero(HashAlgo::Sha1).to_hex(),

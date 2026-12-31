@@ -108,6 +108,50 @@ pub struct SwitchPlan {
 }
 
 impl SwitchPlan {
+    /// Makes the index record `conflicts` at the paths concerned, instead of
+    /// the target tree's version (which has conflict markers in it, or is one
+    /// side's). Fails if our version of such a path has uncommitted changes:
+    /// the plan may not overwrite them, but aborting the merge would.
+    pub(crate) fn add_conflicts(
+        &mut self,
+        repo: &Repository,
+        conflicts: &[crate::merge::Conflict],
+    ) -> Result<()> {
+        let paths: BTreeSet<&[u8]> = conflicts.iter().map(|c| &c.path[..]).collect();
+        let wd = open_work_dir(repo)?;
+        let compare = WorkCompare::new(repo)?;
+        let mut changed = Vec::new();
+        for e in &repo.index()?.entries {
+            if !paths.contains(&e.path[..]) || is_gitlink(e) {
+                continue;
+            }
+            if let Some(file) = wd.read(&e.path)? {
+                let mode = FileMode::from_mode_bits(e.mode)?;
+                if !compare.matches(&e.path, &file, mode, &e.id)? {
+                    changed.push(e.path.clone());
+                }
+            }
+        }
+        if !changed.is_empty() {
+            return Err(Error::WouldOverwrite(alloc::boxed::Box::new(Overwrites {
+                local_changes: changed,
+                ..Overwrites::default()
+            })));
+        }
+        self.index.entries.retain(|e| !paths.contains(&e.path[..]));
+        for c in conflicts {
+            for (stage, version) in (1..).zip(c.stages) {
+                if let Some((mode, id)) = version {
+                    self.index.entries.push(IndexEntry {
+                        stage,
+                        ..fresh_entry(&c.path, mode, id)
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Updates the work tree, then the index. No ref is touched.
     pub fn apply(self, repo: &Repository) -> Result<()> {
         let wd = open_work_dir(repo)?;
@@ -217,6 +261,17 @@ impl Repository {
         planner.finish(index, to)
     }
 
+    /// The plan that undoes a merge in progress (`git reset --merge`): what
+    /// differs between the index and `to`, the tree merged into, goes back to
+    /// the latter, and everything else stays as it is.
+    pub(crate) fn plan_reset_merge(&self, to: &ObjectId) -> Result<SwitchPlan> {
+        let target = crate::walk::flatten_tree(self.objects(), to)?;
+        let index = self.index()?;
+        let mut planner = Planner::new(self, FlatTree::new(), target, &index)?;
+        planner.undo_merge(&index)?;
+        planner.finish(index, to)
+    }
+
     /// The tracked paths whose index entry or work-tree file differs from
     /// `HEAD`, sorted by path: what `git checkout` lists (`M\tfile`) as carried
     /// over. An intent-to-add entry counts as added.
@@ -237,8 +292,19 @@ impl Repository {
         for e in index.entries.iter().filter(|e| e.stage == 0) {
             let staged = (FileMode::from_mode_bits(e.mode)?, e.id);
             let base = head.get(&e.path);
+            if is_gitlink(e) && !e.assume_valid && base == Some(&staged) {
+                let change = match wd.kind(&e.path)? {
+                    None => Some(LocalChange::Deleted),
+                    Some(FileType::Directory) => {
+                        submodule_changed(self, e).then_some(LocalChange::Modified)
+                    }
+                    Some(_) => Some(LocalChange::TypeChanged),
+                };
+                out.extend(change.map(|c| (e.path.clone(), c)));
+                continue;
+            }
             // The user asked for the work tree not to be consulted for these
-            // two; a gitlink's content is its own repository's business.
+            // two; a staged gitlink is a change whatever its directory holds.
             let unchecked = e.assume_valid
                 || e.extended_flags & EXT_SKIP_WORKTREE != 0
                 || staged.0 == FileMode::Gitlink;
@@ -510,6 +576,15 @@ impl<'a> Planner<'a> {
         let mut entries: BTreeMap<&[u8], &IndexEntry> = BTreeMap::new();
         for e in &index.entries {
             let first = entries.insert(&e.path, e).is_none();
+            // The user declared the file unchanged, so git does not notice
+            // that it was, until it has to replace it; then it stops even
+            // when forced.
+            if e.assume_valid
+                && e.stage == 0
+                && entry_value(e)? != self.target.get(&e.path).copied()
+            {
+                self.check_unmodified(e, !self.target.contains_key(&e.path))?;
+            }
             if first && !self.target.contains_key(&e.path) {
                 if protect && !is_gitlink(e) && self.has_untracked(&e.path)? {
                     self.directories.insert(e.path.clone());
@@ -537,6 +612,36 @@ impl<'a> Planner<'a> {
                 None => fresh_entry(&path, mode, id),
             });
             self.write.push((path, mode, id));
+        }
+        Ok(())
+    }
+
+    /// Back to the target after an unfinished merge: an unmerged path is
+    /// restored whatever its file contains, a merged or resolved one only if its
+    /// file still is what was staged, and the rest is not looked at.
+    fn undo_merge(&mut self, index: &Index) -> Result<()> {
+        let mut settled = BTreeSet::new();
+        for e in &index.entries {
+            let target = self.target.get(&e.path).copied();
+            if e.stage == 0 && entry_value(e)? == target {
+                self.entries.push(e.clone());
+                settled.insert(e.path.clone());
+                continue;
+            }
+            let first = settled.insert(e.path.clone());
+            if !first || (e.stage == 0 && !self.check_unmodified(e, target.is_none())?) {
+                continue;
+            }
+            match target {
+                Some((mode, id)) => self.write(&e.path, mode, id),
+                None => self.remove.push((e.path.clone(), is_gitlink(e))),
+            }
+        }
+        for (path, (mode, id)) in self.target.clone() {
+            if !settled.contains(&path) {
+                self.check_untracked(&path, mode)?;
+                self.write(&path, mode, id);
+            }
         }
         Ok(())
     }
@@ -755,6 +860,30 @@ fn open_work_dir(repo: &Repository) -> Result<WorkDir> {
         std::fs::create_dir_all(work)?;
     }
     WorkDir::open(work)
+}
+
+/// The repository checked out at the submodule path `path`, if there is one.
+pub(crate) fn open_submodule(repo: &Repository, path: &[u8]) -> Option<Repository> {
+    let work = repo.work_tree()?;
+    let wd = WorkDir::open(work).ok()?;
+    let mut inner = path.to_vec();
+    inner.extend_from_slice(b"/.git");
+    // Without a `.git` of its own, opening it would find the repository
+    // around it.
+    wd.kind(&inner).ok()??;
+    Repository::open(work.join(std::str::from_utf8(path).ok()?)).ok()
+}
+
+/// Whether the submodule recorded by `e` is at another commit than that, or has
+/// uncommitted changes. One that is not checked out is unchanged.
+fn submodule_changed(repo: &Repository, e: &IndexEntry) -> bool {
+    let Some(sub) = open_submodule(repo, &e.path) else {
+        return false;
+    };
+    let Ok(head) = sub.head_id() else {
+        return false;
+    };
+    head != e.id || crate::status::status(&sub).is_ok_and(|s| !s.is_clean())
 }
 
 /// A boolean `core.<key>` setting of the repository.
