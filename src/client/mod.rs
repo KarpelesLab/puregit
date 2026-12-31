@@ -679,6 +679,20 @@ pub fn push(
     parse_push_report(&packets, remote_ref)
 }
 
+/// Fails with the message of an `ERR` line, by which a server says that it will
+/// not do what it was asked.
+fn refuse_error_line(packet: &pktline::Packet) -> Result<()> {
+    if let pktline::Packet::Data(line) = packet
+        && let Some(message) = line.strip_prefix(b"ERR ")
+    {
+        return Err(Error::Protocol(alloc::format!(
+            "remote error: {}",
+            alloc::string::String::from_utf8_lossy(message).trim_end()
+        )));
+    }
+    Ok(())
+}
+
 /// Parses the answer to a push of `remote_ref`, and makes sure that there is an
 /// outcome for it: silence is not success.
 fn parse_push_report(
@@ -687,14 +701,7 @@ fn parse_push_report(
 ) -> Result<crate::protocol::ReportStatus> {
     use crate::protocol::{RefStatus, ReportStatus};
 
-    if let Some(pktline::Packet::Data(line)) = packets.first()
-        && let Some(message) = line.strip_prefix(b"ERR ")
-    {
-        return Err(Error::Protocol(alloc::format!(
-            "remote error: {}",
-            alloc::string::String::from_utf8_lossy(message).trim_end()
-        )));
-    }
+    packets.first().map_or(Ok(()), refuse_error_line)?;
     // The format without options is a subset of the one with them.
     let mut report = ReportStatus::parse_v2(packets)?;
     if !report.refs.iter().any(|r| r.name == remote_ref) {
@@ -731,7 +738,10 @@ fn strip_to_pack(response: &[u8]) -> Result<&[u8]> {
             ));
         }
         match pktline::decode(&response[off..])? {
-            Some((_, n)) => off += n,
+            Some((packet, n)) => {
+                refuse_error_line(&packet)?;
+                off += n;
+            }
             None => break,
         }
         scanned += 1;
@@ -764,6 +774,7 @@ fn demux_sideband_pack(response: &[u8]) -> Result<Vec<u8>> {
             break; // defensive: never spin on a zero-length advance
         }
         off += n;
+        refuse_error_line(&packet)?;
         match packet {
             Packet::Data(payload) => match payload.first() {
                 Some(1) => pack.extend_from_slice(&payload[1..]),
