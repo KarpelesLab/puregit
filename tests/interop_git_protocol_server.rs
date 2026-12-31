@@ -462,7 +462,14 @@ fn scenario_push(kind: Kind) {
         );
         let push = |args: &[&str]| -> std::process::Output {
             let pvs = pv(v);
-            let mut full = vec!["-c", pvs.as_str(), "push", "--porcelain", "origin"];
+            let mut full = vec!["-c", pvs.as_str()];
+            // Git for Windows can hang when it pushes over git:// with a side
+            // band. This setting, which only that version of git has, is what
+            // its manual gives as the way around it.
+            if cfg!(windows) && kind == Kind::Daemon {
+                full.extend(["-c", "sendpack.sideband=false"]);
+            }
+            full.extend(["push", "--porcelain", "origin"]);
             full.extend_from_slice(args);
             env.try_git(&clone, &full)
         };
