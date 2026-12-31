@@ -152,6 +152,10 @@ const REWORDED: &[(&str, &str)] = &[
         "renaming 'a' failed: No such file or directory",
         "destination directory does not exist, source=a, destination=nope/x",
     ),
+    (
+        "renaming 'a' failed: Not a directory",
+        "destination is not a directory, source=a, destination=c/x",
+    ),
 ];
 
 const PLAIN: &[&str] = &[

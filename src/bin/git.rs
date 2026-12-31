@@ -3213,20 +3213,21 @@ fn cmd_mv(args: &[Vec<u8>]) -> CmdResult {
     // Nothing makes the missing directories on the way to the destination, and
     // a symbolic link among them is not a way.
     const MISSING: &str = "destination directory does not exist";
+    const NOT_DIR: &str = "destination is not a directory";
     let mut failed = None;
     let mut doable = Vec::new();
     for (src, to) in listed {
         let parent = parents(&to).last().unwrap_or(b"");
         let problem = match spec_kind(&wd, parent) {
             Some(FileType::Directory) => None,
-            Some(_) => Some("Not a directory"),
+            Some(_) => Some(NOT_DIR),
             None if check_beyond_symlink(&wd, "", &to).is_err() => {
                 Some("the destination is beyond a symbolic link")
             }
             None if parents(&to)
                 .any(|p| spec_kind(&wd, p).is_some_and(|k| k != FileType::Directory)) =>
             {
-                Some("Not a directory")
+                Some(NOT_DIR)
             }
             None => Some(MISSING),
         };
@@ -3234,7 +3235,7 @@ fn cmd_mv(args: &[Vec<u8>]) -> CmdResult {
             // Only the attempt itself fails in git, which `-n` does not make.
             Some(why) if !dry_run => {
                 if !skip {
-                    failed = Some(if why == MISSING {
+                    failed = Some(if why == MISSING || why == NOT_DIR {
                         format!("{why}, source={}, destination={}", text(&src), text(&to))
                     } else {
                         format!("renaming '{}' failed: {why}", text(&src))
