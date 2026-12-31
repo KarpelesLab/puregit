@@ -17,6 +17,10 @@
 //! [`ServerConfig`] with an explicit request-body size cap and per-service
 //! enable flags, so a deployment that forgets an external wrapper still fails
 //! safe rather than accepting unbounded pushes.
+//!
+//! A push is subject to the rules and settings described in the
+//! [`server`](crate::server) module docs. That it was refused is part of a `200`
+//! response, as the client expects.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

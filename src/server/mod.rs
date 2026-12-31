@@ -11,10 +11,38 @@
 //! or over an SSH `exec` channel: the ref advertisement, `upload-pack` (pack
 //! generation, including protocol v2) and `receive-pack` (ref-update
 //! application) are all implemented here.
+//!
+//! # What a push may do
+//!
+//! The functions taking a [`Repository`] apply git's rules and settings:
+//!
+//! | Setting | Without it |
+//! |---|---|
+//! | `receive.denyCurrentBranch` | A branch checked out in any worktree is not updated. `updateInstead` updates its files too, provided there are no local changes. |
+//! | `receive.denyDeleteCurrent` | The branch `HEAD` names is not deleted. |
+//! | `receive.denyDeletes` | Branches may be deleted. |
+//! | `receive.denyNonFastForwards` | **Differs from git:** a branch is only ever fast-forwarded. Set it to `false` to permit forced pushes. |
+//! | `receive.fsckObjects`, `transfer.fsckObjects` | Objects are not checked for their form. |
+//! | `receive.maxInputSize` | A pack may be of any size the transport lets through. |
+//! | `receive.hideRefs`, `transfer.hideRefs` | No ref is hidden. (These are not applied to fetches.) |
+//! | `receive.advertiseAtomic` | Atomic pushes are offered. |
+//! | `core.logAllRefUpdates` | Updates are logged, unless the repository is bare. |
+//!
+//! Whatever the settings, an update is refused unless every object it leads to
+//! is there or came with it, its name is one `git check-ref-format` accepts with
+//! two or more parts below `refs/`, and it is not in the way of another ref.
+//! Refs that each worktree has for itself, such as `refs/bisect/*`, are refused
+//! too, which git does not do. A push that is refused leaves nothing behind.
+//!
+//! Hook programs in the repository are not run; [`UpdateHook`] and
+//! [`PostReceiveHook`] take their place. Neither are the `receive.fsck.*`
+//! settings known, which relax single checks, nor `receive.shallowUpdate`: a
+//! push that would need it is refused.
 
 pub mod daemon;
 pub mod http;
 pub mod lfs;
+mod receive;
 mod upload;
 
 pub use upload::UPLOAD_PACK_CAPABILITIES;
@@ -49,12 +77,30 @@ const AGENT: &str = concat!("puregit/", env!("CARGO_PKG_VERSION"));
 /// For `upload-pack`, annotated tags are followed by their peeled value
 /// (`<oid> <name>^{}`) and the capabilities carry `symref=HEAD:<branch>`, as
 /// git's own server does; both services announce an `agent`.
+///
+/// For `receive-pack`, `HEAD` is left out, as nobody can push to it, and so are
+/// the refs hidden by `receive.hideRefs` or `transfer.hideRefs`. `atomic` is
+/// taken off the capabilities if `receive.advertiseAtomic` is false.
 pub fn advertise_refs(
     repo: &Repository,
     service: Service,
     capabilities: &[&str],
 ) -> Result<Vec<u8>> {
-    advertise_refs_over(repo.objects(), repo.refs(), service, capabilities)
+    if service != Service::ReceivePack {
+        return advertise_refs_over(repo.objects(), repo.refs(), service, capabilities);
+    }
+    let policy = receive::Policy::of(repo)?;
+    let capabilities: Vec<&str> = (capabilities.iter().copied())
+        .filter(|&c| c != "atomic" || policy.advertises_atomic())
+        .collect();
+    let visible = |name: &str| !policy.hides(name);
+    advertise_visible(
+        repo.objects(),
+        repo.refs(),
+        service,
+        &capabilities,
+        &visible,
+    )
 }
 
 /// The storage-generic form of [`advertise_refs`]: builds the advertisement from
@@ -71,7 +117,23 @@ where
     D: ObjectDatabase,
     V: Vfs,
 {
-    let listed = refs.list()?;
+    advertise_visible(odb, refs, service, capabilities, &|_| true)
+}
+
+/// [`advertise_refs_over`] for the refs accepted by `visible`.
+fn advertise_visible<D, V>(
+    odb: &D,
+    refs: &RefStore<V>,
+    service: Service,
+    capabilities: &[&str],
+    visible: &dyn Fn(&str) -> bool,
+) -> Result<Vec<u8>>
+where
+    D: ObjectDatabase,
+    V: Vfs,
+{
+    let mut listed = refs.list()?;
+    listed.retain(|name, _| visible(name));
     let mut out = Vec::new();
     let mut caps: Vec<alloc::string::String> = capabilities
         .iter()
@@ -99,7 +161,9 @@ where
     let mut first = true;
 
     // HEAD is advertised first when it resolves.
-    if let Ok(head) = refs.resolve("HEAD") {
+    if service == Service::UploadPack
+        && let Ok(head) = refs.resolve("HEAD")
+    {
         emit_ref(&mut out, &mut first, &head, "HEAD", &caps)?;
     }
     for (name, id) in &listed {
@@ -479,7 +543,8 @@ where
         .flush()
         .map_err(|e| crate::error::Error::Io(e.to_string()))?;
 
-    let request = read_receive_request(&mut stream, repo.algo())?;
+    let limit = receive::Policy::of(&repo)?.max_input();
+    let request = read_receive_request(&mut stream, repo.algo(), limit)?;
     if request.is_empty() {
         return Ok(()); // client sent a flush with no commands — nothing to do
     }
@@ -505,9 +570,13 @@ const MAX_RECEIVE_PACK_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// not, so [`read_full_pack`] delimits it by walking its frames. A delete-only
 /// push carries no pack, and reading one would block forever waiting for bytes
 /// the client will never send — so the commands are parsed first to decide.
+///
+/// A pack larger than `limit` (`receive.maxInputSize`) is not read to its end:
+/// what is returned then is too large as well, and gets refused.
 fn read_receive_request<S: std::io::Read>(
     stream: &mut S,
     algo: crate::oid::HashAlgo,
+    limit: Option<u64>,
 ) -> Result<Vec<u8>> {
     use crate::protocol::PushRequest;
 
@@ -538,7 +607,7 @@ fn read_receive_request<S: std::io::Read>(
     let req = PushRequest::parse(algo, &pktline::decode_all(command_bytes)?)?;
     let expects_pack = req.commands.iter().any(|c| !c.new.is_zero());
     if expects_pack {
-        read_full_pack(stream, algo, &mut buf)?;
+        read_full_pack(stream, algo, limit, &mut buf)?;
     }
     Ok(buf)
 }
@@ -551,6 +620,7 @@ fn read_receive_request<S: std::io::Read>(
 fn read_full_pack<S: std::io::Read>(
     stream: &mut S,
     algo: crate::oid::HashAlgo,
+    limit: Option<u64>,
     buf: &mut Vec<u8>,
 ) -> Result<()> {
     let start = buf.len();
@@ -573,6 +643,9 @@ fn read_full_pack<S: std::io::Read>(
     let mut off = 12usize; // relative to `start`
     let mut parsed = 0u32;
     while parsed < count {
+        if limit.is_some_and(|max| (buf.len() - start) as u64 > max) {
+            return Ok(());
+        }
         match crate::pack::pack_frame_end(&buf[start..], off, algo) {
             Ok(end) => {
                 off = end;
@@ -667,16 +740,21 @@ fn unquote_posix(s: &str) -> alloc::string::String {
 }
 
 /// Serves a `git-receive-pack` request (accepts a push): parses the ref-update
-/// command list, ingests the received pack, applies the updates after checking
-/// each command's precondition, and returns the report-status pkt-lines.
+/// command list, decodes the received pack, applies the updates that may be
+/// made, and returns the report-status pkt-lines.
 ///
-/// Preconditions enforced: a create (`old` = zero) requires the ref to be
-/// absent; an update requires the ref to equal `old` and (for branches) to be a
-/// fast-forward; a deletion (`new` = zero) requires the ref to equal `old`.
+/// A create (`old` = zero) requires the ref to be absent; an update requires the
+/// ref to equal `old` and (for branches, unless `receive.denyNonFastForwards` is
+/// `false`) to be a fast-forward; a deletion (`new` = zero) requires the ref to
+/// equal `old`. This is checked again with the ref locked. What else is required
+/// and can be configured is described in the [module docs](self).
 ///
-/// This applies every well-formed update; use [`receive_pack_with`] to install
-/// an access-policy hook (the server-side equivalent of a `pre-receive`/`update`
-/// hook) that can reject individual updates.
+/// Refusals are part of the report. An error means that the request could not be
+/// understood, or that a setting makes no sense.
+///
+/// Use [`receive_pack_with`] to install an access-policy hook (the server-side
+/// equivalent of a `pre-receive`/`update` hook) that can reject individual
+/// updates.
 pub fn receive_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
     receive_pack_with(repo, request, &|_| Ok(()))
 }
@@ -684,6 +762,10 @@ pub fn receive_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
 /// A pre-receive/update access-policy hook: given a proposed ref-update command,
 /// returns `Ok(())` to allow it or `Err(reason)` to reject it. A rejected update
 /// is not applied and is reported to the client as `ng <ref> <reason>`.
+///
+/// It is asked last, about updates that nothing else speaks against, and once
+/// the objects are stored, so that it can read the commits in question. If it
+/// refuses, these stay behind without any ref to them, until the next `prune`.
 pub type UpdateHook<'a> =
     dyn Fn(&crate::protocol::RefUpdateCommand) -> core::result::Result<(), String> + 'a;
 
@@ -713,14 +795,36 @@ pub fn receive_pack_with_hooks(
     hook: &UpdateHook<'_>,
     post: &PostReceiveHook<'_>,
 ) -> Result<Vec<u8>> {
-    receive_pack_over(repo.objects(), repo.refs(), request, hook, post)
+    let policy = receive::Policy::of(repo)?;
+    receive::receive(
+        repo.objects(),
+        repo.refs(),
+        Some(repo),
+        &policy,
+        request,
+        hook,
+        post,
+    )
 }
 
 /// The storage-generic form of [`receive_pack_with_hooks`]: accepts a push into
 /// any [`ObjectDatabase`] + [`RefStore`], so a custom / in-memory backend can be
-/// served. Ingests the pack into `odb`, applies the ref updates to `refs` (with
+/// served. Stores the objects in `odb`, applies the ref updates to `refs` (with
 /// the same preconditions and access-policy `hook`), and returns report-status.
-/// The concrete handlers delegate here.
+///
+/// The rules are those the [module docs](self) give for a repository without any
+/// settings, as far as they can be checked with these two alone. For an on-disk
+/// repository, use the functions that take a [`Repository`]: this one
+///
+/// - does not know any configuration. Forced pushes are always refused, and
+///   there is no limit on the size of a pack;
+/// - cannot tell whether a branch is **checked out** somewhere, and updates it
+///   regardless. It only refuses to delete the branch `HEAD` names;
+/// - cannot hold a lock on a ref while comparing its value with the one the
+///   client expects. It does so right before writing, but an update by somebody
+///   else at that very moment may be lost;
+/// - does not write reflogs, nor know about a shallow boundary: the whole
+///   history must be there.
 pub fn receive_pack_over<D, V>(
     odb: &D,
     refs: &RefStore<V>,
@@ -732,147 +836,8 @@ where
     D: ObjectDatabase,
     V: Vfs,
 {
-    use crate::protocol::{PushRequest, RefStatus, ReportStatus};
-
-    // Split the command section (pkt-lines up to the first flush) from the pack.
-    let (command_bytes, pack_start) = split_at_flush(request)?;
-    let packets = pktline::decode_all(command_bytes)?;
-    let req = PushRequest::parse(odb.algo(), &packets)?;
-
-    // Ingest the packfile if one was sent (a delete-only push has none).
-    let pack = &request[pack_start..];
-    let unpack = if pack.starts_with(b"PACK") {
-        match ingest_into(odb, pack) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(alloc::format!("{e}")),
-        }
-    } else {
-        Ok(())
-    };
-
-    // Apply each command, recording its outcome. The hook runs first and can
-    // veto an update before any precondition check or ref write.
-    let mut statuses = Vec::new();
-    if req.capabilities.has("atomic") && unpack.is_ok() {
-        // `atomic`: vet every update first; if any is refused, apply none and
-        // report the others as collateral failures (as git does).
-        let checks: Vec<core::result::Result<(), String>> = req
-            .commands
-            .iter()
-            .map(|cmd| hook(cmd).and_then(|()| check_command(odb, refs, cmd)))
-            .collect();
-        let all_ok = checks.iter().all(|c| c.is_ok());
-        for (cmd, check) in req.commands.iter().zip(checks) {
-            let result = match check {
-                Err(reason) => Err(reason),
-                Ok(()) if !all_ok => Err("atomic push failure".to_string()),
-                Ok(()) => write_command(refs, cmd),
-            };
-            statuses.push(RefStatus::new(cmd.name.clone(), result));
-        }
-    } else {
-        for cmd in &req.commands {
-            let result = if unpack.is_err() {
-                Err("unpacker error".to_string())
-            } else if let Err(reason) = hook(cmd) {
-                Err(reason)
-            } else {
-                check_command(odb, refs, cmd).and_then(|()| write_command(refs, cmd))
-            };
-            statuses.push(RefStatus::new(cmd.name.clone(), result));
-        }
-    }
-
-    // Post-receive: notify of the applied outcomes (only if the pack unpacked).
-    if unpack.is_ok() {
-        let outcomes: Vec<(alloc::string::String, core::result::Result<(), String>)> = statuses
-            .iter()
-            .map(|s| (s.name.clone(), s.result.clone()))
-            .collect();
-        post(&outcomes);
-    }
-
-    ReportStatus {
-        unpack,
-        refs: statuses,
-    }
-    .encode()
-}
-
-/// Explodes a received packfile and writes every object into `odb`, returning
-/// their ids — the storage-generic core of `Repository::ingest_pack`. `REF_DELTA`
-/// bases are resolved against `odb` itself (so a thin pack whose bases the
-/// receiver already holds resolves).
-fn ingest_into<D: ObjectDatabase>(odb: &D, pack: &[u8]) -> Result<Vec<ObjectId>> {
-    let resolver = |id: &ObjectId| odb.read(id);
-    let objects = crate::pack::explode_pack(pack, odb.algo(), &resolver)?;
-    let mut written = Vec::with_capacity(objects.len());
-    for (_, ty, payload) in &objects {
-        written.push(odb.write(*ty, payload)?);
-    }
-    Ok(written)
-}
-
-/// Checks one ref-update command's precondition against `refs` and `odb`
-/// (current value, object presence, fast-forward ancestry) without applying
-/// it.
-fn check_command<D, V>(
-    odb: &D,
-    refs: &RefStore<V>,
-    cmd: &crate::protocol::RefUpdateCommand,
-) -> core::result::Result<(), String>
-where
-    D: ObjectDatabase,
-    V: Vfs,
-{
-    if cmd.new.is_zero() {
-        // Deletion: require the ref to currently match `old` (zero ⇒ no check).
-        if !cmd.old.is_zero() {
-            match refs.resolve(&cmd.name).ok() {
-                Some(cur) if cur == cmd.old => {}
-                Some(_) => return Err("stale info".to_string()),
-                None => return Err("ref does not exist".to_string()),
-            }
-        }
-        return Ok(());
-    }
-    // The new object must have arrived in the pack (or already exist).
-    if !odb.contains(&cmd.new) {
-        return Err("missing necessary objects".to_string());
-    }
-
-    let current = refs.resolve(&cmd.name).ok();
-    match (cmd.old.is_zero(), current) {
-        (true, Some(_)) => return Err("ref already exists".to_string()),
-        (true, None) => {}
-        (false, Some(cur)) if cur == cmd.old => {
-            // The update must be a fast-forward: new must descend from old.
-            // (Branch refs only; tag/other refs are not ancestry-checked here.)
-            if cmd.name.starts_with("refs/heads/") {
-                let ff = crate::walk::is_ancestor(odb, &cmd.old, &cmd.new)
-                    .map_err(|e| alloc::format!("{e}"))?;
-                if !ff {
-                    return Err("non-fast-forward".to_string());
-                }
-            }
-        }
-        (false, Some(_)) => return Err("stale info".to_string()),
-        (false, None) => return Err("stale info".to_string()),
-    }
-    Ok(())
-}
-
-/// Writes one (already checked) ref-update command to `refs`.
-fn write_command<V: Vfs>(
-    refs: &RefStore<V>,
-    cmd: &crate::protocol::RefUpdateCommand,
-) -> core::result::Result<(), String> {
-    let result = if cmd.new.is_zero() {
-        refs.delete(&cmd.name)
-    } else {
-        refs.update(&cmd.name, &crate::refs::Reference::Direct(cmd.new))
-    };
-    result.map_err(|e| alloc::format!("{e}"))
+    let policy = receive::Policy::default();
+    receive::receive(odb, refs, None, &policy, request, hook, post)
 }
 
 /// Splits a receive-pack request into `(command_section_bytes, pack_offset)` at
@@ -961,6 +926,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A repository that accepts a push to any branch.
+    fn init_bare(dir: &std::path::Path) -> Repository {
+        Repository::init_at(dir, None, HashAlgo::Sha1).unwrap()
     }
 
     #[test]
@@ -1622,7 +1592,7 @@ mod tests {
         let tip = local.commit(b"only\n", sig(), sig()).unwrap();
 
         let remote_dir = scratch("sshpush-remote");
-        Repository::init(&remote_dir).unwrap();
+        init_bare(&remote_dir);
 
         // The client bytes for `create refs/heads/main -> tip`, with the pack.
         let request = encode_push_request(
@@ -1683,7 +1653,7 @@ mod tests {
         let tip = local.commit(b"bulk two\n", sig(), sig()).unwrap();
 
         let remote_dir = scratch("sshfrag-remote");
-        Repository::init(&remote_dir).unwrap();
+        init_bare(&remote_dir);
 
         let request = encode_push_request(
             &local,
@@ -1771,9 +1741,9 @@ mod tests {
         local.add_path("f.txt").unwrap();
         let tip = local.commit(b"only\n", sig(), sig()).unwrap();
 
-        // An empty bare-ish remote to receive the push.
+        // An empty bare remote to receive the push.
         let remote_dir = scratch("pushremote");
-        let remote = Repository::init(&remote_dir).unwrap();
+        let remote = init_bare(&remote_dir);
 
         // Push local main -> remote refs/heads/main.
         let mut transport = LocalTransport::new(&remote);
@@ -1987,7 +1957,7 @@ mod tests {
         let tip = src.commit(b"c\n", sig(), sig()).unwrap();
 
         let dst_dir = scratch("hookdst");
-        let dst = Repository::init(&dst_dir).unwrap();
+        let dst = init_bare(&dst_dir);
 
         // Build a receive-pack request: create refs/heads/main = tip, with a pack
         // of everything reachable from it.
@@ -2012,8 +1982,12 @@ mod tests {
 
         // A hook that rejects everything: the update is reported `ng` and the ref
         // is not created.
-        let response =
-            receive_pack_with(&dst, &bytes, &|_| Err("blocked by policy".to_string())).unwrap();
+        let response = receive_pack_with(&dst, &bytes, &|cmd| {
+            // The hook can look at what it is to decide on.
+            assert!(dst.read_object(&cmd.new).is_ok());
+            Err("blocked by policy".to_string())
+        })
+        .unwrap();
         let report = ReportStatus::parse(&pktline::decode_all(&response).unwrap()).unwrap();
         assert!(!report.is_ok());
         assert!(
@@ -2051,6 +2025,10 @@ mod tests {
         std::fs::write(remote_dir.join("a.txt"), b"remote\n").unwrap();
         remote.add_path("a.txt").unwrap();
         remote.commit(b"remote work\n", sig(), sig()).unwrap();
+        // Its branch is checked out, which would be reason enough.
+        let mut config = remote.config().unwrap();
+        config.set("receive", None, "denyCurrentBranch", "ignore");
+        remote.write_config(&config).unwrap();
 
         // Local has a divergent commit on main (different root, not a descendant).
         let local_dir = scratch("fflocal");
