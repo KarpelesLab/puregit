@@ -896,6 +896,17 @@ impl Repository {
         crate::lfs::attribute_files::for_repository(self)
     }
 
+    /// Loads the attribute rules for the given repository-relative `paths`
+    /// alone, from the same files as [`lfs_attributes`](Self::lfs_attributes)
+    /// but without walking the work tree. The result must not be asked about
+    /// any other path.
+    pub fn attributes_for<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<crate::lfs::attributes::Attributes> {
+        crate::lfs::attribute_files::for_paths(self, paths)
+    }
+
     /// Loads the attribute rules that govern checking out `tree` into the
     /// directory `dest`, which must exist. As git does, they come from the
     /// `.gitattributes` files of the tree being checked out rather than from

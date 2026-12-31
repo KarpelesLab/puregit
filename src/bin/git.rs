@@ -206,10 +206,11 @@ commands:
     commit-tree <tree> [-p <parent>]... [-m <msg>]
                                 create a commit object, print its id
     commit -m <msg>             commit the staged index
-    log [<rev>] [-n <n>] [--oneline] [--format=<fmt>] [-p|--cc|-c]
+    log [<rev>] [-n <n>] [--oneline] [--format=<fmt>] [-p|--cc|-c] [--] [<path>...]
                                 show commit history
     reflog [<ref>]              show the update log of a ref (default HEAD)
-    show [--cc|-c] [<object>]   show a commit (with patch), tag, tree, or blob
+    show [--cc|-c] [<object>] [--] [<path>...]
+                                show a commit (with patch), tag, tree, or blob
     status [--porcelain] [--] [<pathspec>...]
                                 show working-tree status
     check-ignore <path>...      print the paths the ignore rules exclude
@@ -238,7 +239,7 @@ commands:
                                 create, delete, or list tags
     ls-tree [-r] [-t] [-d] [--name-only] <tree-ish> [<path>...]
                                 list the entries of a tree
-    diff-tree [-r] [--name-only|--name-status] <a> <b>
+    diff-tree [-r] [-M] [--name-only|--name-status|-p] <a> <b> [--] [<path>...]
                                 compare two trees
     diff [--cached] [<commit> [<commit>]] [--] [<path>...]
                                 unified diff of the work tree, index, or commits
@@ -499,11 +500,28 @@ fn quote_path(p: &[u8]) -> String {
     s
 }
 
-/// `quote_path` for `<prefix><path>` (diff headers quote the whole label).
-fn quote_prefixed(prefix: &str, p: &[u8]) -> String {
-    let mut full = prefix.as_bytes().to_vec();
-    full.extend_from_slice(p);
-    quote_path(&full)
+/// [`quote_path`], but with `quote_high` off (`core.quotePath=false`) bytes
+/// from 0x80 up stay as they are and only the rest is escaped as usual.
+fn quote_path_bytes(path: &[u8], quote_high: bool) -> Vec<u8> {
+    if quote_high || path.is_ascii() {
+        return quote_path(path).into_bytes();
+    }
+    let mut out = Vec::new();
+    let mut quoted = false;
+    for run in path.chunk_by(|a, b| a.is_ascii() == b.is_ascii()) {
+        let escaped = quote_path(run).into_bytes();
+        if run.is_ascii() && escaped != run {
+            quoted = true;
+            out.extend_from_slice(&escaped[1..escaped.len() - 1]);
+        } else {
+            out.extend_from_slice(run);
+        }
+    }
+    if quoted {
+        out.insert(0, b'"');
+        out.push(b'"');
+    }
+    out
 }
 
 /// A tree entry's numeric git mode.
@@ -3289,11 +3307,16 @@ fn cmd_commit(args: &[String]) -> CmdResult {
             ""
         };
         let subject = subject_of(&message);
-        let mut out = format!("[{label}{root} {}] {subject}\n", abbrev(&repo, &id));
+        let mut out = format!("[{label}{root} {}] {subject}\n", abbrev(&repo, &id)).into_bytes();
         if !merging {
-            out.push_str(&diffstat_summary(&repo, parent_tree.as_ref(), &tree)?);
+            let formats = Formats {
+                shortstat: true,
+                summary: true,
+                ..Formats::NONE
+            };
+            out.extend(tree_stat(&repo, parent_tree.as_ref(), &tree, formats)?);
         }
-        emit(out.as_bytes());
+        emit(&out);
     }
     Ok(())
 }
@@ -3339,281 +3362,20 @@ fn unresolved(repo: &Repository, doing: &str) -> Result<Fail, Fail> {
     ))
 }
 
-/// A file that differs between two trees.
-struct StatFile {
-    /// Its path in the old tree, if that is another one (a rename), and how
-    /// alike the two versions are.
-    renamed: Option<(Vec<u8>, u32)>,
-    path: Vec<u8>,
-    modes: [Option<FileMode>; 2],
-    /// Lines added and removed.
-    lines: (usize, usize),
-    /// The sizes, if it is a binary file.
-    binary: Option<(usize, usize)>,
-}
-
-impl StatFile {
-    /// The path, or for a rename both, with what they have in common written
-    /// once: `dir/{old => new}/file`.
-    fn name(&self) -> String {
-        let new = quote_path(&self.path);
-        let Some((old, _)) = &self.renamed else {
-            return new;
-        };
-        let old = quote_path(old);
-        if old.starts_with('"') || new.starts_with('"') {
-            return format!("{old} => {new}");
-        }
-        let common = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b);
-        let prefix = old[..common.count()].rfind('/').map_or(0, |at| at + 1);
-        // The slash that ends the prefix may also start the suffix.
-        let overlap = usize::from(prefix > 0);
-        let room = old.len().min(new.len()) - (prefix - overlap);
-        let mut suffix = 0;
-        let ends = old.bytes().rev().zip(new.bytes().rev());
-        for (n, (a, b)) in ends.take(room).enumerate() {
-            if a != b {
-                break;
-            }
-            if a == b'/' {
-                suffix = n + 1;
-            }
-        }
-        if prefix == 0 && suffix == 0 {
-            return format!("{old} => {new}");
-        }
-        let middle = |s: &str| s[prefix..(s.len() - suffix).max(prefix)].to_string();
-        format!(
-            "{}{{{} => {}}}{}",
-            &old[..prefix],
-            middle(&old),
-            middle(&new),
-            &old[old.len() - suffix..]
-        )
-    }
-}
-
-/// The files that differ between two trees, ordered by path, with renames
-/// paired up unless `diff.renames` is off.
-fn stat_files(
+/// What `git commit` and `git merge` print about the changes between two trees
+/// (`None` is the empty one): the given formats, with renames paired up unless
+/// `diff.renames` is off.
+fn tree_stat(
     repo: &Repository,
     old: Option<&ObjectId>,
     new: &ObjectId,
-) -> Result<Vec<StatFile>, Fail> {
-    use puregit::rename::{self, Candidate, RenameOptions};
-    let old_map = match old {
-        Some(t) => puregit::walk::flatten_tree(repo.objects(), t)?,
-        None => BTreeMap::new(),
-    };
-    let new_map = puregit::walk::flatten_tree(repo.objects(), new)?;
-    let only = |x: &FlatTree, y: &FlatTree| -> Vec<(Vec<u8>, FileMode, ObjectId)> {
-        x.iter()
-            .filter(|(p, _)| !y.contains_key(*p))
-            .map(|(p, (m, id))| (p.clone(), *m, *id))
-            .collect()
-    };
-    let (gone, added) = (only(&old_map, &new_map), only(&new_map, &old_map));
-    let mut sources: BTreeMap<Vec<u8>, (Vec<u8>, u32)> = BTreeMap::new();
-    let config = repo.effective_config()?;
-    if config
-        .get("diff", None, "renames")
-        .is_none_or(|v| !is_false(v))
-    {
-        fn list(l: &[(Vec<u8>, FileMode, ObjectId)]) -> Vec<Candidate<'_>> {
-            l.iter()
-                .map(|(p, m, id)| Candidate::new(p, *m, *id))
-                .collect()
-        }
-        let found = rename::detect(
-            &list(&gone),
-            &list(&added),
-            &RenameOptions::new(),
-            |_, c| Ok(read_raw(repo, &c.id)?.1),
-        )?;
-        for pair in found.pairs {
-            let from = gone[pair.deleted].0.clone();
-            sources.insert(
-                added[pair.added].0.clone(),
-                (from, pair.similarity.percent()),
-            );
-        }
-    }
-    let moved: BTreeSet<&Vec<u8>> = sources.values().map(|(from, _)| from).collect();
+    formats: Formats,
+) -> Result<Vec<u8>, Fail> {
+    let differ = Differ::new(repo, DiffOpts::porcelain(repo)?);
+    let changes = differ.trees(old.copied(), Some(*new), &Pathspec::default())?;
     let mut out = Vec::new();
-    let paths: BTreeSet<&Vec<u8>> = old_map.keys().chain(new_map.keys()).collect();
-    for path in paths {
-        let renamed = sources.get(path);
-        let n = new_map.get(path);
-        let o = old_map.get(renamed.map_or(path, |(from, _)| from));
-        if o == n && renamed.is_none() || (n.is_none() && moved.contains(path)) {
-            continue;
-        }
-        let read = |e: Option<&(FileMode, ObjectId)>| -> Result<Vec<u8>, Fail> {
-            side_content(repo, e.map(|e| side_of(*e)))
-        };
-        let (ob, nb) = (read(o)?, read(n)?);
-        let same = o.map(|o| o.1) == n.map(|n| n.1);
-        let binary = is_binary(&ob) || is_binary(&nb);
-        out.push(StatFile {
-            renamed: renamed.cloned(),
-            path: path.clone(),
-            modes: [o.map(|o| o.0), n.map(|n| n.0)],
-            lines: match binary || same {
-                true => (0, 0),
-                false => line_counts(&ob, &nb),
-            },
-            binary: (binary && !same).then_some((ob.len(), nb.len())),
-        });
-    }
+    differ.lists(&changes, formats, &mut out)?;
     Ok(out)
-}
-
-/// The ` N files changed, X insertions(+), Y deletions(-)` line, followed by one
-/// for each file created, deleted, renamed or changed in mode, that `git commit`
-/// prints.
-fn diffstat_summary(
-    repo: &Repository,
-    old: Option<&ObjectId>,
-    new: &ObjectId,
-) -> Result<String, Fail> {
-    Ok(stat_summary(&stat_files(repo, old, new)?))
-}
-
-/// See [`diffstat_summary`].
-fn stat_summary(stat: &[StatFile]) -> String {
-    let files = stat.len();
-    let ins: usize = stat.iter().map(|f| f.lines.0).sum();
-    let del: usize = stat.iter().map(|f| f.lines.1).sum();
-    if files == 0 {
-        return String::new();
-    }
-    let plural = |n: usize| if n == 1 { "" } else { "s" };
-    let mut s = format!(" {files} file{} changed", plural(files));
-    if ins > 0 || del == 0 {
-        s.push_str(&format!(", {ins} insertion{}(+)", plural(ins)));
-    }
-    if del > 0 || ins == 0 {
-        s.push_str(&format!(", {del} deletion{}(-)", plural(del)));
-    }
-    s.push('\n');
-    for f in stat {
-        let name = f.name();
-        match f.modes.map(|m| m.map(mode_num)) {
-            [None, Some(m)] => s.push_str(&format!(" create mode {m:06o} {name}\n")),
-            [Some(m), None] => s.push_str(&format!(" delete mode {m:06o} {name}\n")),
-            [Some(a), Some(b)] => {
-                if let Some((_, percent)) = f.renamed {
-                    s.push_str(&format!(" rename {name} ({percent}%)\n"));
-                }
-                if a != b {
-                    s.push_str(&format!(" mode change {a:06o} => {b:06o}"));
-                    if f.renamed.is_none() {
-                        s.push_str(&format!(" {name}"));
-                    }
-                    s.push('\n');
-                }
-            }
-            [None, None] => {}
-        }
-    }
-    s
-}
-
-/// The diffstat between two trees as `git merge` prints it: a line per file with
-/// a graph of its changes, then the [`stat_summary`].
-fn diffstat(repo: &Repository, old: &ObjectId, new: &ObjectId) -> Result<String, Fail> {
-    let stat = stat_files(repo, Some(old), new)?;
-    let columns = std::env::var("COLUMNS").ok().and_then(|v| v.parse().ok());
-    let width: usize = columns.filter(|n| *n > 0).unwrap_or(80);
-
-    let names: Vec<String> = stat.iter().map(StatFile::name).collect();
-    let longest = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
-    let most = stat
-        .iter()
-        .map(|f| f.lines.0 + f.lines.1)
-        .max()
-        .unwrap_or(0);
-    let mut digits = most.to_string().len();
-    // What a binary file's line says takes the place of the graph.
-    let mut sizes = 0;
-    for (old, new) in stat.iter().filter_map(|f| f.binary) {
-        digits = digits.max(3);
-        sizes = sizes.max(format!("Bin {old} -> {new} bytes").len());
-    }
-    // ` name | count graph`: the graph gets what it needs if there is room, or
-    // else at least three eighths of the line, names being cut short.
-    let width = width.max(22 + digits);
-    let mut graph = match most + 4 > sizes {
-        true => most,
-        false => sizes - 4,
-    };
-    let mut name_width = longest;
-    if name_width + digits + 6 + graph > width {
-        graph = graph.min((width * 3 / 8).saturating_sub(digits + 6).max(6));
-        if name_width > width - digits - 6 - graph {
-            name_width = width - digits - 6 - graph;
-        } else {
-            graph = width - digits - 6 - name_width;
-        }
-    }
-
-    let mut out = String::new();
-    for (f, name) in stat.iter().zip(&names) {
-        let len = name.chars().count();
-        let shown = if len > name_width {
-            let tail: String = name
-                .chars()
-                .skip(len - name_width.saturating_sub(3))
-                .collect();
-            let tail = tail.find('/').map_or(&tail[..], |at| &tail[at..]);
-            format!("...{tail}")
-        } else {
-            name.clone()
-        };
-        out.push_str(&format!(" {shown:<name_width$} | "));
-        if let Some((old, new)) = f.binary {
-            out.push_str(&format!("{:>digits$}", "Bin"));
-            if (old, new) != (0, 0) {
-                out.push_str(&format!(" {old} -> {new} bytes"));
-            }
-            out.push('\n');
-            continue;
-        }
-        let (ins, del) = f.lines;
-        let (mut plus, mut minus) = (ins, del);
-        if graph <= most && ins + del > 0 {
-            // Never invisible, and never longer than the graph is wide.
-            let scale = |n: usize| match n {
-                0 => 0,
-                n => 1 + n * (graph - 1) / most,
-            };
-            let mut total = scale(ins + del);
-            if total < 2 && ins > 0 && del > 0 {
-                total = 2;
-            }
-            if ins < del {
-                plus = scale(ins);
-                minus = total - plus;
-            } else {
-                minus = scale(del);
-                plus = total - minus;
-            }
-        }
-        out.push_str(&format!("{:>digits$}", ins + del));
-        if ins + del > 0 {
-            out.push(' ');
-        }
-        out.push_str(&"+".repeat(plus));
-        out.push_str(&"-".repeat(minus));
-        out.push('\n');
-    }
-    out.push_str(&stat_summary(&stat));
-    Ok(out)
-}
-
-/// (insertions, deletions) between two texts.
-fn line_counts(old: &[u8], new: &[u8]) -> (usize, usize) {
-    puregit::diff::count_changes(old, new)
 }
 
 // ---------------------------------------------------------------------------
@@ -3621,32 +3383,38 @@ fn line_counts(old: &[u8], new: &[u8]) -> (usize, usize) {
 // ---------------------------------------------------------------------------
 
 /// The subject (`%s`): the first paragraph of a message, lines joined by a space.
+fn subject_bytes(msg: &[u8]) -> Vec<u8> {
+    let blank = |l: &&[u8]| l.trim_ascii().is_empty();
+    msg.split(|&b| b == b'\n')
+        .skip_while(blank)
+        .take_while(|l| !blank(l))
+        .map(<[u8]>::trim_ascii_end)
+        .collect::<Vec<_>>()
+        .join(&b' ')
+}
+
+/// [`subject_bytes`] as text.
 fn subject_of(msg: &[u8]) -> String {
-    let text = String::from_utf8_lossy(msg);
-    let mut parts = Vec::new();
-    for l in text.lines().skip_while(|l| l.trim().is_empty()) {
-        if l.trim().is_empty() {
-            break;
-        }
-        parts.push(l.trim_end().to_string());
-    }
-    parts.join(" ")
+    String::from_utf8_lossy(&subject_bytes(msg)).into_owned()
 }
 
 /// The body (`%b`): everything after the subject paragraph.
-fn body_of(msg: &[u8]) -> String {
-    let text = String::from_utf8_lossy(msg);
-    let mut lines = text.lines().skip_while(|l| l.trim().is_empty());
-    for l in lines.by_ref() {
-        if l.trim().is_empty() {
-            break;
+fn body_of(msg: &[u8]) -> Vec<u8> {
+    let blank = |l: &&[u8]| l.trim_ascii().is_empty();
+    let mut lines = msg
+        .strip_suffix(b"\n")
+        .unwrap_or(msg)
+        .split(|&b| b == b'\n')
+        .skip_while(blank)
+        .skip_while(|l| !blank(l))
+        .skip_while(blank)
+        .peekable();
+    let mut s = Vec::new();
+    while let Some(l) = lines.next() {
+        s.extend(l);
+        if lines.peek().is_some() || msg.ends_with(b"\n") || !l.is_empty() {
+            s.push(b'\n');
         }
-    }
-    let rest: Vec<&str> = lines.skip_while(|l| l.trim().is_empty()).collect();
-    let mut s = String::new();
-    for l in rest {
-        s.push_str(l);
-        s.push('\n');
     }
     s
 }
@@ -3724,167 +3492,194 @@ fn expand_format(
     c: &Commit,
     template: &str,
     decor: &Decorations,
-) -> String {
-    let mut out = String::new();
-    let mut chars = template.char_indices().peekable();
-    let rest_from = |i: usize| &template[i..];
-    while let Some((i, ch)) = chars.next() {
-        if ch != '%' {
-            out.push(ch);
-            continue;
-        }
-        let r = rest_from(i + 1);
-        let (rep, len): (String, usize) = if r.starts_with('%') {
-            ("%".into(), 1)
-        } else if r.starts_with('n') {
-            ("\n".into(), 1)
-        } else if r.starts_with('H') {
-            (id.to_hex(), 1)
-        } else if r.starts_with('h') {
-            (abbrev(repo, id), 1)
-        } else if r.starts_with('T') {
-            (c.tree.to_hex(), 1)
-        } else if r.starts_with('t') {
-            (abbrev(repo, &c.tree), 1)
-        } else if r.starts_with('P') {
-            (
-                c.parents
-                    .iter()
-                    .map(|p| p.to_hex())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                1,
-            )
-        } else if r.starts_with('p') {
-            (
-                c.parents
-                    .iter()
-                    .map(|p| abbrev(repo, p))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                1,
-            )
-        } else if r.starts_with('s') {
-            (subject_of(&c.message), 1)
-        } else if r.starts_with('b') {
-            (body_of(&c.message), 1)
-        } else if r.starts_with('B') {
-            (String::from_utf8_lossy(&c.message).into_owned(), 1)
-        } else if r.starts_with('d') {
-            (
-                decor.get(id).map(|d| format!(" ({d})")).unwrap_or_default(),
-                1,
-            )
-        } else if r.starts_with('D') {
-            (decor.get(id).unwrap_or_default(), 1)
-        } else if let Some(who) = r
-            .strip_prefix('a')
-            .map(|_| &c.author)
-            .or_else(|| r.strip_prefix('c').map(|_| &c.committer))
-        {
-            let rest = &r[1..];
-            match rest.chars().next() {
-                Some('n') => (String::from_utf8_lossy(&who.name).into_owned(), 2),
-                Some('e') => (String::from_utf8_lossy(&who.email).into_owned(), 2),
-                Some('t') => (who.time.to_string(), 2),
-                Some('d') => (fmt_date(who), 2),
-                Some('i') => (fmt_date_iso(who), 2),
-                _ => (format!("%{}", &r[..1]), 1),
-            }
-        } else {
-            ("%".into(), 0)
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let ids = |ids: &[ObjectId], show: &dyn Fn(&ObjectId) -> String| {
+        ids.iter().map(show).collect::<Vec<_>>().join(" ")
+    };
+    let mut rest = template;
+    while let Some(at) = rest.find('%') {
+        out.extend(rest[..at].bytes());
+        rest = &rest[at + 1..];
+        let who = match rest.as_bytes().first() {
+            Some(b'a') => Some(&c.author),
+            Some(b'c') => Some(&c.committer),
+            _ => None,
         };
-        out.push_str(&rep);
-        for _ in 0..len {
-            chars.next();
+        let letter = rest.as_bytes().get(usize::from(who.is_some()));
+        let value: Option<Vec<u8>> = match (who, letter) {
+            (Some(who), Some(b'n')) => Some(who.name.clone()),
+            (Some(who), Some(b'e')) => Some(who.email.clone()),
+            (Some(who), Some(b't')) => Some(who.time.to_string().into()),
+            (Some(who), Some(b'd')) => Some(fmt_date(who).into()),
+            (Some(who), Some(b'i')) => Some(fmt_date_iso(who).into()),
+            (None, Some(b'%')) => Some(b"%".to_vec()),
+            (None, Some(b'n')) => Some(b"\n".to_vec()),
+            (None, Some(b'H')) => Some(id.to_hex().into()),
+            (None, Some(b'h')) => Some(abbrev(repo, id).into()),
+            (None, Some(b'T')) => Some(c.tree.to_hex().into()),
+            (None, Some(b't')) => Some(abbrev(repo, &c.tree).into()),
+            (None, Some(b'P')) => Some(ids(&c.parents, &|p| p.to_hex()).into()),
+            (None, Some(b'p')) => Some(ids(&c.parents, &|p| abbrev(repo, p)).into()),
+            (None, Some(b's')) => Some(subject_bytes(&c.message)),
+            (None, Some(b'b')) => Some(body_of(&c.message)),
+            (None, Some(b'B')) => Some(c.message.clone()),
+            (None, Some(b'd')) => {
+                let names = decor.get(id).map(|d| format!(" ({d})"));
+                Some(names.unwrap_or_default().into())
+            }
+            (None, Some(b'D')) => Some(decor.get(id).unwrap_or_default().into()),
+            _ => None,
+        };
+        match value {
+            Some(value) => {
+                out.extend(value);
+                rest = &rest[1 + usize::from(who.is_some())..];
+            }
+            // An unknown placeholder stays as it is.
+            None => out.push(b'%'),
         }
     }
+    out.extend(rest.bytes());
     out
 }
 
-/// Renders one commit in the given format (without the inter-commit separator).
-fn render_commit(
-    repo: &Repository,
-    id: &ObjectId,
-    c: &Commit,
-    pretty: &Pretty,
-    decor: &Decorations,
-) -> String {
-    match pretty {
-        Pretty::Oneline => format!("{} {}\n", abbrev(repo, id), subject_of(&c.message)),
-        Pretty::FullOneline => format!("{id} {}\n", subject_of(&c.message)),
-        Pretty::Format { template, .. } => expand_format(repo, id, c, template, decor),
-        Pretty::Medium => {
-            let mut s = format!("commit {id}\n");
-            if c.parents.len() > 1 {
-                let ps: Vec<String> = c.parents.iter().map(|p| abbrev(repo, p)).collect();
-                s.push_str(&format!("Merge: {}\n", ps.join(" ")));
-            }
-            s.push_str(&format!(
-                "Author: {} <{}>\nDate:   {}\n\n",
-                String::from_utf8_lossy(&c.author.name),
-                String::from_utf8_lossy(&c.author.email),
-                fmt_date(&c.author)
-            ));
-            s.push_str(&indent_message(&c.message));
-            s
+/// A commit with its texts in UTF-8. git records in an `encoding` header what
+/// else they are written in; of those, only Latin-1 is known here. Any other
+/// text is shown as the bytes it is.
+fn commit_in_utf8(mut c: Commit) -> Commit {
+    let encoding = (c.extra_headers.split(|&b| b == b'\n'))
+        .find_map(|l| l.strip_prefix(b"encoding "))
+        .map(|e| String::from_utf8_lossy(e).to_ascii_lowercase());
+    if matches!(
+        encoding.as_deref(),
+        Some("iso-8859-1" | "iso8859-1" | "latin1" | "latin-1")
+    ) {
+        for text in [
+            &mut c.message,
+            &mut c.author.name,
+            &mut c.author.email,
+            &mut c.committer.name,
+            &mut c.committer.email,
+        ] {
+            *text = text
+                .iter()
+                .map(|&b| char::from(b))
+                .collect::<String>()
+                .into();
         }
     }
+    c
 }
 
 /// A commit message indented by four spaces (git's medium format), with
 /// leading and trailing blank lines dropped.
-fn indent_message(msg: &[u8]) -> String {
-    let text = String::from_utf8_lossy(msg);
-    let lines: Vec<&str> = text.lines().skip_while(|l| l.trim().is_empty()).collect();
-    let end = lines
-        .iter()
-        .rposition(|l| !l.trim().is_empty())
-        .map_or(0, |i| i + 1);
-    let mut s = String::new();
+fn indent_message(msg: &[u8]) -> Vec<u8> {
+    let blank = |l: &&[u8]| l.trim_ascii().is_empty();
+    let lines: Vec<&[u8]> = msg.split(|&b| b == b'\n').skip_while(blank).collect();
+    let end = lines.iter().rposition(|l| !blank(l)).map_or(0, |i| i + 1);
+    let mut s = Vec::new();
     for l in &lines[..end] {
-        s.push_str("    ");
-        s.push_str(l);
-        s.push('\n');
+        s.extend(b"    ");
+        s.extend(*l);
+        s.push(b'\n');
     }
     s
 }
 
-/// Commits reachable from `tips`, newest first by committer date (git's
-/// default order: a date-ordered queue with first-seen tie-breaking).
-fn walk_by_date(repo: &Repository, tips: &[ObjectId]) -> Result<Vec<(ObjectId, Commit)>, Fail> {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
-    let mut heap = BinaryHeap::new();
-    let mut pending: BTreeMap<ObjectId, Commit> = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    let mut seq = 0u64;
-    for t in tips {
-        if seen.insert(*t) {
-            let c = read_commit(repo, t)?;
-            heap.push((c.committer.time, Reverse(seq), *t));
-            pending.insert(*t, c);
-            seq += 1;
+/// The commits reachable from some tips, newest first by committer date (git's
+/// default order: a date-ordered queue with first-seen tie-breaking), limited
+/// to the ones that matter for a set of paths.
+///
+/// With a pathspec this is git's default "history simplification" (see
+/// git-log(1)): a commit that has the selected paths just as one of its parents
+/// does explains nothing about them, so it is left out, and only that parent
+/// is followed. A whole branch whose changes to the paths a merge did not take
+/// is left out this way. Commits are read as they are needed.
+struct LogWalk<'r> {
+    repo: &'r Repository,
+    spec: &'r Pathspec,
+    queue: std::collections::BinaryHeap<(i64, std::cmp::Reverse<u64>, ObjectId)>,
+    /// The commits in `queue`.
+    pending: BTreeMap<ObjectId, Commit>,
+    seen: BTreeSet<ObjectId>,
+}
+
+impl<'r> LogWalk<'r> {
+    fn new(repo: &'r Repository, tips: &[ObjectId], spec: &'r Pathspec) -> Result<Self, Fail> {
+        let mut walk = LogWalk {
+            repo,
+            spec,
+            queue: Default::default(),
+            pending: BTreeMap::new(),
+            seen: BTreeSet::new(),
+        };
+        for tip in tips {
+            walk.push(*tip, read_commit(repo, tip)?);
+        }
+        Ok(walk)
+    }
+
+    fn push(&mut self, id: ObjectId, c: Commit) {
+        if self.seen.insert(id) {
+            let order = std::cmp::Reverse(self.seen.len() as u64);
+            self.queue.push((c.committer.time, order, id));
+            self.pending.insert(id, c);
         }
     }
-    let mut out = Vec::new();
-    while let Some((_, _, id)) = heap.pop() {
-        let Some(c) = pending.remove(&id) else {
-            continue;
-        };
-        for p in &c.parents {
-            if seen.insert(*p) {
-                // A missing parent (e.g. a shallow boundary) ends that line.
-                if let Ok(Object::Commit(pc)) = repo.read_object(p) {
-                    heap.push((pc.committer.time, Reverse(seq), *p));
-                    pending.insert(*p, pc);
-                    seq += 1;
+
+    /// The next commit to show, if any.
+    fn next(&mut self) -> Result<Option<(ObjectId, Commit)>, Fail> {
+        while let Some((_, _, id)) = self.queue.pop() {
+            let Some(c) = self.pending.remove(&id) else {
+                continue;
+            };
+            // A missing parent (at the boundary of a shallow clone) ends that
+            // line of history.
+            let mut parents = Vec::new();
+            for p in &c.parents {
+                match self.pending.get(p) {
+                    Some(pc) => parents.push((*p, pc.clone())),
+                    None => {
+                        if let Ok(Object::Commit(pc)) = self.repo.read_object(p) {
+                            parents.push((*p, pc));
+                        }
+                    }
                 }
             }
+            let mut show = true;
+            if !self.spec.is_empty() {
+                let same = |old: Option<ObjectId>| -> Result<bool, Fail> {
+                    let new = Some(c.tree);
+                    Ok(tree_changes(self.repo, old, new, self.spec, Depth::First)?.is_empty())
+                };
+                if parents.is_empty() {
+                    show = !same(None)?;
+                }
+                for n in 0..parents.len() {
+                    if same(Some(parents[n].1.tree))? {
+                        show = false;
+                        parents = vec![parents.swap_remove(n)];
+                        break;
+                    }
+                }
+            }
+            for (p, pc) in parents {
+                self.push(p, pc);
+            }
+            if show {
+                return Ok(Some((id, c)));
+            }
         }
-        out.push((id, c));
+        Ok(None)
     }
-    Ok(out)
+}
+
+/// All commits reachable from `tips`, in the order of [`LogWalk`].
+fn walk_by_date(repo: &Repository, tips: &[ObjectId]) -> Result<Vec<(ObjectId, Commit)>, Fail> {
+    let everything = Pathspec::default();
+    let mut walk = LogWalk::new(repo, tips, &everything)?;
+    std::iter::from_fn(|| walk.next().transpose()).collect()
 }
 
 /// Parses a `--pretty=`/`--format=` value.
@@ -3904,7 +3699,7 @@ fn parse_pretty(v: &str, is_format_flag: bool) -> Result<Pretty, Fail> {
     match v {
         "medium" => Ok(Pretty::Medium),
         "oneline" => Ok(Pretty::FullOneline),
-        _ if is_format_flag || v.contains('%') => Ok(Pretty::Format {
+        _ if v.contains('%') || (is_format_flag && v.is_empty()) => Ok(Pretty::Format {
             template: v.to_string(),
             terminator: true,
         }),
@@ -3912,60 +3707,279 @@ fn parse_pretty(v: &str, is_format_flag: bool) -> Result<Pretty, Fail> {
     }
 }
 
-/// `log [<options>] [<rev>...]`. `-p` adds each commit's patch; a merge has
-/// none unless `--cc` or `-c` asks for its combined diff, as in git.
-fn cmd_log(args: &[String]) -> CmdResult {
-    let mut pretty = Pretty::Medium;
-    let mut patch: Option<MergeDiff> = None;
-    let mut max: Option<usize> = None;
-    let mut revs = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--oneline" => pretty = Pretty::Oneline,
-            "-p" | "-u" | "--patch" => patch = patch.or(Some(MergeDiff::Omit)),
-            "--cc" => patch = Some(MergeDiff::Dense),
-            "-c" => patch = Some(MergeDiff::Full),
-            "-s" | "--no-patch" => patch = None,
-            "-n" | "--max-count" => {
-                i += 1;
-                let v = args.get(i).ok_or("switch `n' requires a value")?;
-                max = Some(
-                    v.parse()
-                        .map_err(|_| Fail::Fatal(format!("'{v}': not an integer")))?,
-                );
+/// How to show the changes of a merge commit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeDiff {
+    /// Not at all (`log -p`).
+    Omit,
+    /// git's dense combined diff (`--cc`, and `show`).
+    Dense,
+    /// The combined diff with every hunk (`-c`).
+    Full,
+}
+
+/// Prints commits, for `log` and `show`.
+struct CommitPrinter<'r> {
+    differ: Differ<'r>,
+    pretty: Pretty,
+    merges: MergeDiff,
+    /// What to print of each commit's changes.
+    formats: Formats,
+    /// The paths whose changes to print.
+    spec: Pathspec,
+    decor: Decorations,
+    /// Whether something was printed that the next commit is set off from.
+    shown: bool,
+}
+
+impl<'r> CommitPrinter<'r> {
+    /// Takes the option `arg` of `log` or `show`, if it is one they share.
+    fn take(
+        arg: &str,
+        opts: &mut DiffOpts,
+        pretty: &mut Pretty,
+        merges: &mut MergeDiff,
+    ) -> Result<bool, Fail> {
+        match arg {
+            "--oneline" => *pretty = Pretty::Oneline,
+            "--cc" => *merges = MergeDiff::Dense,
+            "-c" => *merges = MergeDiff::Full,
+            _ => {
+                if let Some(v) = arg.strip_prefix("--pretty=") {
+                    *pretty = parse_pretty(v, false)?;
+                } else if let Some(v) = arg.strip_prefix("--format=") {
+                    *pretty = parse_pretty(v, true)?;
+                } else {
+                    return opts.take(arg);
+                }
             }
-            "--" => break,
-            _ if a.starts_with("--max-count=") => {
-                max = Some(
-                    a[12..]
-                        .parse()
-                        .map_err(|_| Fail::Fatal(format!("'{a}': not an integer")))?,
-                );
-            }
-            _ if a.starts_with("--pretty=") => pretty = parse_pretty(&a[9..], false)?,
-            _ if a.starts_with("--format=") => pretty = parse_pretty(&a[9..], true)?,
-            _ if a.starts_with('-')
-                && a.len() > 1
-                && a[1..].bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                max = Some(a[1..].parse().unwrap_or(0));
-            }
-            _ if a.starts_with("-n")
-                && a[2..].bytes().all(|b| b.is_ascii_digit())
-                && a.len() > 2 =>
-            {
-                max = Some(a[2..].parse().unwrap_or(0));
-            }
-            _ if a.starts_with('-') => {
-                return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
-            }
-            _ => revs.push(a.to_string()),
         }
-        i += 1;
+        Ok(true)
     }
+
+    fn new(
+        repo: &'r Repository,
+        opts: DiffOpts,
+        pretty: Pretty,
+        merges: MergeDiff,
+        default: Formats,
+        spec: Pathspec,
+    ) -> Result<Self, Fail> {
+        Ok(CommitPrinter {
+            formats: opts.formats(default)?,
+            differ: Differ::new(repo, opts),
+            decor: match pretty {
+                Pretty::Format { .. } => Decorations::load(repo),
+                _ => Decorations {
+                    by_id: BTreeMap::new(),
+                },
+            },
+            pretty,
+            merges,
+            spec,
+            shown: false,
+        })
+    }
+
+    /// The commit without its changes, in the chosen format.
+    fn header(&self, id: &ObjectId, c: &Commit) -> Vec<u8> {
+        let repo = self.differ.repo;
+        match &self.pretty {
+            Pretty::Oneline => {
+                let mut s = format!("{} ", abbrev(repo, id)).into_bytes();
+                s.extend(subject_bytes(&c.message));
+                s.push(b'\n');
+                s
+            }
+            Pretty::FullOneline => {
+                let mut s = format!("{id} ").into_bytes();
+                s.extend(subject_bytes(&c.message));
+                s.push(b'\n');
+                s
+            }
+            Pretty::Format { template, .. } => expand_format(repo, id, c, template, &self.decor),
+            Pretty::Medium => {
+                let mut s = format!("commit {id}\n").into_bytes();
+                if c.parents.len() > 1 {
+                    let ps: Vec<String> = c.parents.iter().map(|p| abbrev(repo, p)).collect();
+                    s.extend(format!("Merge: {}\n", ps.join(" ")).bytes());
+                }
+                s.extend(b"Author: ");
+                s.extend(person(&c.author));
+                s.extend(format!("\nDate:   {}\n\n", fmt_date(&c.author)).bytes());
+                s.extend(indent_message(&c.message));
+                s
+            }
+        }
+    }
+
+    /// The commit's changes: against its parent (or the empty tree for a
+    /// root), or for a merge against all of its parents combined.
+    ///
+    /// Returns whether they are to be set off from the header: there are any,
+    /// even if the format has nothing to say about them, or it is a combined
+    /// diff.
+    fn changes(&self, c: &Commit, out: &mut Vec<u8>) -> Result<bool, Fail> {
+        let repo = self.differ.repo;
+        let combined = c.parents.len() > 1;
+        if self.formats == Formats::NONE || (combined && self.merges == MergeDiff::Omit) {
+            return Ok(false);
+        }
+        let mut against = Vec::new();
+        for p in &c.parents {
+            // As in the walk: beyond the boundary of a shallow clone there is
+            // nothing.
+            let parent = match repo.read_object(p) {
+                Ok(Object::Commit(p)) => Some(p.tree),
+                Err(puregit::Error::NotFound(_)) if !combined => None,
+                Ok(_) => return Err(format!("object {p} is not a commit").into()),
+                Err(e) => return Err(e.into()),
+            };
+            against.push(self.differ.trees(parent, Some(c.tree), &self.spec)?);
+        }
+        if !combined {
+            let changes = match against.pop() {
+                Some(changes) => changes,
+                None => self.differ.trees(None, Some(c.tree), &self.spec)?,
+            };
+            self.differ.print(&changes, self.formats, out)?;
+            return Ok(!changes.is_empty());
+        }
+        let first = against[0].clone();
+        self.differ.print_combined(
+            &combined_changes(against),
+            &first,
+            self.formats,
+            self.merges == MergeDiff::Dense,
+            out,
+        )?;
+        Ok(true)
+    }
+
+    /// Prints a commit and what it changed.
+    fn commit(&mut self, id: &ObjectId, c: Commit, out: &mut Vec<u8>) -> CmdResult {
+        let c = commit_in_utf8(c);
+        // An empty format prints nothing at all for the commit itself.
+        let silent = matches!(&self.pretty, Pretty::Format { template, .. } if template.is_empty());
+        let one_line = matches!(self.pretty, Pretty::Oneline | Pretty::FullOneline);
+        let terminated = matches!(
+            self.pretty,
+            Pretty::Format {
+                terminator: true,
+                ..
+            }
+        );
+        if self.shown && !one_line && !terminated {
+            out.push(b'\n');
+        }
+        self.shown = true;
+        out.extend(self.header(id, &c));
+        if terminated && !silent {
+            out.push(b'\n');
+        }
+        let mut changes = Vec::new();
+        let set_off = self.changes(&c, &mut changes)?;
+        let combined = c.parents.len() > 1;
+        if set_off && !silent && (combined || !one_line) {
+            if self.formats.stat && self.formats.patch && !one_line && !combined {
+                out.extend(b"---");
+            }
+            out.push(b'\n');
+        }
+        out.extend(changes);
+        Ok(())
+    }
+
+    /// Renders one object for `show`, going on from a tag to its target.
+    fn object(&mut self, spec: &str, id: &ObjectId, out: &mut Vec<u8>) -> CmdResult {
+        match self.differ.repo.read_object(id)? {
+            Object::Commit(c) => self.commit(id, c, out),
+            Object::Tag(t) => {
+                if std::mem::replace(&mut self.shown, true) {
+                    out.push(b'\n');
+                }
+                out.extend(b"tag ");
+                out.extend(&t.name);
+                out.push(b'\n');
+                if let Some(tagger) = &t.tagger {
+                    out.extend(b"Tagger: ");
+                    out.extend(person(tagger));
+                    out.extend(format!("\nDate:   {}\n", fmt_date(tagger)).bytes());
+                }
+                out.push(b'\n');
+                out.extend(&t.message);
+                self.object(spec, &t.object, out)
+            }
+            Object::Tree(t) => {
+                if std::mem::replace(&mut self.shown, true) {
+                    out.push(b'\n');
+                }
+                out.extend(format!("tree {spec}\n\n").bytes());
+                for e in &t.entries {
+                    out.extend(&e.name);
+                    if e.mode == FileMode::Tree {
+                        out.push(b'/');
+                    }
+                    out.push(b'\n');
+                }
+                Ok(())
+            }
+            Object::Blob(bytes) => {
+                out.extend(bytes);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// `Name <email>`.
+fn person(who: &Signature) -> Vec<u8> {
+    [&who.name[..], b" <", &who.email, b">"].concat()
+}
+
+/// `log [<options>] [<rev>...] [--] [<path>...]`. `-p` and the other diff
+/// options add each commit's changes; a merge has none unless `--cc` or `-c`
+/// asks for its combined diff, as in git. Paths limit both the changes and the
+/// commits (see [`LogWalk`]).
+fn cmd_log(args: &[String]) -> CmdResult {
     let repo = open_here()?;
+    let mut opts = DiffOpts::porcelain(&repo)?;
+    let mut pretty = Pretty::Medium;
+    let mut merges = MergeDiff::Omit;
+    let mut max: Option<usize> = None;
+    let mut before = Vec::new();
+    // A negative number is no limit.
+    let count = |v: &str| -> Result<Option<usize>, Fail> {
+        match v.parse::<i64>() {
+            Ok(n) => Ok(usize::try_from(n).ok()),
+            Err(_) => Err(Fail::Fatal(format!("'{v}': not an integer"))),
+        }
+    };
+    let dashes = args.iter().position(|a| a == "--");
+    let mut given = args[..dashes.unwrap_or(args.len())].iter();
+    while let Some(a) = given.next() {
+        let a = a.as_str();
+        let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+        if a == "-n" || a == "--max-count" {
+            let v = given
+                .next()
+                .ok_or_else(|| Fail::Code(128, format!("error: {a} requires an argument")))?;
+            max = count(v)?;
+        } else if let Some(v) = a.strip_prefix("--max-count=") {
+            max = count(v)?;
+        } else if let Some(v) = a.strip_prefix('-').filter(|v| digits(v)) {
+            max = count(v)?;
+        } else if let Some(v) = a.strip_prefix("-n") {
+            max = count(v)?;
+        } else if !a.starts_with('-') {
+            before.push(a.to_string());
+        } else if !CommitPrinter::take(a, &mut opts, &mut pretty, &mut merges)? {
+            return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
+        }
+    }
+    let cwd = Cwd::of(&repo)?;
+    let (revs, spec) =
+        split_revs_and_paths(&repo, &cwd, &before, dashes.map(|at| &args[at + 1..]))?;
     let mut tips = Vec::new();
     if revs.is_empty() {
         match repo.head_id() {
@@ -3983,191 +3997,61 @@ fn cmd_log(args: &[String]) -> CmdResult {
     for r in &revs {
         tips.push(resolve_commit(&repo, r)?);
     }
-    let decor = Decorations::load(&repo);
-    let commits = walk_by_date(&repo, &tips)?;
-    let limit = max.unwrap_or(usize::MAX);
-    let mut out = String::new();
-    for (n, (id, c)) in commits.iter().take(limit).enumerate() {
-        let body = render_commit(&repo, id, c, &pretty, &decor);
-        match &pretty {
-            Pretty::Medium if n > 0 => out.push('\n'),
-            Pretty::Format {
-                terminator: false, ..
-            } if n > 0 => out.push('\n'),
-            _ => {}
-        }
-        out.push_str(&body);
-        // An empty format prints nothing at all for the commit itself.
-        let silent = matches!(&pretty, Pretty::Format { template, .. } if template.is_empty());
-        if let Pretty::Format {
-            terminator: true, ..
-        } = pretty
-            && !silent
-        {
-            out.push('\n');
-        }
-        if let Some(merges) = patch {
-            let text = commit_patch(&repo, c, merges)?;
-            // A combined diff is set off from the header even when empty.
-            let combined = c.parents.len() > 1 && merges != MergeDiff::Omit;
-            let one_line = matches!(pretty, Pretty::Oneline | Pretty::FullOneline);
-            if !silent && (combined || (!text.is_empty() && !one_line)) {
-                out.push('\n');
-            }
-            out.push_str(&text);
-        }
+    // `--cc` and `-c` ask for patches unless something else is asked for.
+    let default = Formats {
+        patch: merges != MergeDiff::Omit,
+        ..Formats::NONE
+    };
+    let mut walk = LogWalk::new(&repo, &tips, &spec)?;
+    let mut printer = CommitPrinter::new(&repo, opts, pretty, merges, default, spec.clone())?;
+    let mut left = max.unwrap_or(usize::MAX);
+    while left > 0
+        && let Some((id, c)) = walk.next()?
+    {
+        left -= 1;
+        let mut out = Vec::new();
+        printer.commit(&id, c, &mut out)?;
+        emit(&out);
     }
-    emit(out.as_bytes());
     Ok(())
 }
 
-/// `show [<object>...]` (default `HEAD`) — display objects. A commit prints its
-/// header and message followed by a patch against its parent (for a merge, the
-/// dense combined diff, or with `-c` the full one); a tag prints its
-/// header and then the object it points at; a tree lists its entry names; a
-/// blob prints its raw contents.
+/// `show [<options>] [<object>...] [--] [<path>...]` (default `HEAD`) — display
+/// objects. A commit prints its header and message followed by its changes (for
+/// a merge, the dense combined diff, or with `-c` the full one), which paths
+/// limit; a tag prints its header and then the object it points at; a tree
+/// lists its entry names; a blob prints its raw contents.
 fn cmd_show(args: &[String]) -> CmdResult {
-    let mut specs: Vec<String> = Vec::new();
-    let mut patch = Some(MergeDiff::Dense);
-    for a in args {
-        match a.as_str() {
-            "-p" | "-u" | "--patch" => patch = patch.or(Some(MergeDiff::Dense)),
-            "--cc" => patch = Some(MergeDiff::Dense),
-            "-c" => patch = Some(MergeDiff::Full),
-            "-s" | "--no-patch" => patch = None,
-            s if s.starts_with('-') => {
-                return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
-            }
-            _ => specs.push(a.clone()),
+    let repo = open_here()?;
+    let mut opts = DiffOpts::porcelain(&repo)?;
+    let mut pretty = Pretty::Medium;
+    let mut merges = MergeDiff::Dense;
+    let mut before = Vec::new();
+    let dashes = args.iter().position(|a| a == "--");
+    for a in &args[..dashes.unwrap_or(args.len())] {
+        if !a.starts_with('-') {
+            before.push(a.clone());
+        } else if !CommitPrinter::take(a, &mut opts, &mut pretty, &mut merges)? {
+            return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
         }
     }
+    let cwd = Cwd::of(&repo)?;
+    let (mut specs, paths) =
+        split_revs_and_paths(&repo, &cwd, &before, dashes.map(|at| &args[at + 1..]))?;
     if specs.is_empty() {
         specs.push("HEAD".into());
     }
-    let repo = open_here()?;
-    let mut out = String::new();
-    for (n, spec) in specs.iter().enumerate() {
-        let id = resolve_rev(&repo, spec)?;
-        if n > 0 {
-            out.push('\n');
-        }
-        show_object(&repo, spec, &id, patch, &mut out)?;
+    let ids = specs
+        .iter()
+        .map(|spec| resolve_rev(&repo, spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut printer = CommitPrinter::new(&repo, opts, pretty, merges, Formats::PATCH, paths)?;
+    for (spec, id) in specs.iter().zip(&ids) {
+        let mut out = Vec::new();
+        printer.object(spec, id, &mut out)?;
+        emit(&out);
     }
-    emit(out.as_bytes());
     Ok(())
-}
-
-/// Renders one object for `show`, recursing through a tag to its target.
-/// `patch` says how to diff a merge commit, or not to print patches at all.
-fn show_object(
-    repo: &Repository,
-    spec: &str,
-    id: &ObjectId,
-    patch: Option<MergeDiff>,
-    out: &mut String,
-) -> CmdResult {
-    match repo.read_object(id)? {
-        Object::Commit(c) => {
-            let decor = Decorations {
-                by_id: BTreeMap::new(),
-            };
-            out.push_str(&render_commit(repo, id, &c, &Pretty::Medium, &decor));
-            let Some(merges) = patch else {
-                return Ok(());
-            };
-            let patch = commit_patch(repo, &c, merges)?;
-            // git separates a merge's header from its combined diff with a
-            // blank line even when there is nothing to show.
-            if !patch.is_empty() || c.parents.len() > 1 {
-                out.push('\n');
-                out.push_str(&patch);
-            }
-            Ok(())
-        }
-        Object::Tag(t) => {
-            out.push_str(&format!("tag {}\n", String::from_utf8_lossy(&t.name)));
-            if let Some(tagger) = &t.tagger {
-                out.push_str(&format!(
-                    "Tagger: {} <{}>\nDate:   {}\n",
-                    String::from_utf8_lossy(&tagger.name),
-                    String::from_utf8_lossy(&tagger.email),
-                    fmt_date(tagger)
-                ));
-            }
-            out.push('\n');
-            out.push_str(&String::from_utf8_lossy(&t.message));
-            out.push('\n');
-            show_object(repo, spec, &t.object, patch, out)
-        }
-        Object::Tree(t) => {
-            out.push_str(&format!("tree {spec}\n\n"));
-            for e in &t.entries {
-                out.push_str(&String::from_utf8_lossy(&e.name));
-                if e.mode == FileMode::Tree {
-                    out.push('/');
-                }
-                out.push('\n');
-            }
-            Ok(())
-        }
-        Object::Blob(bytes) => {
-            out.push_str(&String::from_utf8_lossy(&bytes));
-            Ok(())
-        }
-    }
-}
-
-/// How to show the changes of a merge commit.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MergeDiff {
-    /// Not at all (`log -p`).
-    Omit,
-    /// git's dense combined diff (`--cc`, and `show`).
-    Dense,
-    /// The combined diff with every hunk (`-c`).
-    Full,
-}
-
-/// A tree flattened to path → entry (see [`puregit::walk::flatten_tree`]).
-type FlatTree = BTreeMap<Vec<u8>, (FileMode, ObjectId)>;
-
-/// The patch `show` and `log -p` print for a commit: against its parent (or
-/// the empty tree for a root), or for a merge the combined diff against all of
-/// its parents.
-fn commit_patch(repo: &Repository, c: &Commit, merges: MergeDiff) -> Result<String, Fail> {
-    if c.parents.len() > 1 && merges == MergeDiff::Omit {
-        return Ok(String::new());
-    }
-    let new_map = puregit::walk::flatten_tree(repo.objects(), &c.tree)?;
-    let mut old_maps = Vec::new();
-    for p in &c.parents {
-        let tree = read_commit(repo, p)?.tree;
-        old_maps.push(puregit::walk::flatten_tree(repo.objects(), &tree)?);
-    }
-    let mut out = String::new();
-    if old_maps.len() > 1 {
-        for (path, olds, new) in combined_changes(&old_maps, &new_map) {
-            out.push_str(&combined_patch(
-                repo,
-                &path,
-                &olds,
-                &Merged::Tree(new),
-                merges == MergeDiff::Dense,
-            )?);
-        }
-        return Ok(out);
-    }
-    let old_map = old_maps.pop().unwrap_or_default();
-    for (path, o, n) in map_diff(&old_map, &new_map) {
-        out.push_str(&file_patch(
-            repo,
-            &path,
-            o.map(side_of),
-            n.map(side_of),
-            None,
-        )?);
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4177,7 +4061,8 @@ fn commit_patch(repo: &Repository, c: &Commit, merges: MergeDiff) -> Result<Stri
 /// One side of a file diff: its mode and blob id.
 type Side = (u32, ObjectId);
 
-/// A changed path for `diff`.
+/// A changed path.
+#[derive(Clone)]
 struct Change {
     path: Vec<u8>,
     old: Option<Side>,
@@ -4185,9 +4070,24 @@ struct Change {
     /// The new side's content when it is in the work tree rather than in the
     /// object store.
     content: Option<Vec<u8>>,
-    /// Not a change but the record that the path has unresolved conflicts
-    /// (both sides are then empty).
+    /// Whether the raw format shows the new side's id although it is in the
+    /// work tree. git does not compute ids for the sake of printing them, but
+    /// it does to find renames.
+    hashed: bool,
+    /// Not a change but the record that the path has unresolved conflicts. The
+    /// sides then matter to the raw format only.
     unmerged: bool,
+    /// Where the old side is from, if it had another path.
+    from: Option<Origin>,
+}
+
+/// The old path of a renamed or copied file.
+#[derive(Clone)]
+struct Origin {
+    path: Vec<u8>,
+    similarity: puregit::rename::Similarity,
+    /// Whether the old path is still there, or has another new path already.
+    copy: bool,
 }
 
 impl Change {
@@ -4197,66 +4097,157 @@ impl Change {
             old,
             new,
             content: None,
+            hashed: false,
             unmerged: false,
+            from: None,
         }
     }
 
-    fn unmerged(path: &[u8]) -> Change {
+    fn unmerged(path: &[u8], old: Option<Side>, new: Option<Side>) -> Change {
         Change {
             unmerged: true,
-            ..Change::new(path, None, None)
+            ..Change::new(path, old, new)
+        }
+    }
+
+    /// The path of the old side.
+    fn old_path(&self) -> &[u8] {
+        self.from.as_ref().map_or(&self.path, |f| &f.path)
+    }
+
+    /// The modes of both sides.
+    fn modes(&self) -> (Option<u32>, Option<u32>) {
+        (self.old.map(|s| s.0), self.new.map(|s| s.0))
+    }
+
+    /// The letter for the kind of change (`--name-status`, `--raw`).
+    fn letter(&self) -> char {
+        match (&self.from, self.modes()) {
+            _ if self.unmerged => 'U',
+            (Some(from), _) if from.copy => 'C',
+            (Some(_), _) => 'R',
+            (None, (None, Some(_))) => 'A',
+            (None, (Some(_), None)) => 'D',
+            (None, (old, new)) if type_changed(old, new) => 'T',
+            _ => 'M',
         }
     }
 }
 
-fn side_of(e: (FileMode, ObjectId)) -> Side {
+/// The mode and id of a tree entry.
+type Entry = (FileMode, ObjectId);
+
+fn side_of(e: Entry) -> Side {
     (mode_num(e.0), e.1)
 }
 
-/// The changed paths between two flattened trees, with each side's entry.
-#[allow(clippy::type_complexity)]
-fn map_diff(
-    old: &FlatTree,
-    new: &FlatTree,
-) -> Vec<(
-    Vec<u8>,
-    Option<(FileMode, ObjectId)>,
-    Option<(FileMode, ObjectId)>,
-)> {
-    let paths: BTreeSet<&Vec<u8>> = old.keys().chain(new.keys()).collect();
-    let mut out = Vec::new();
-    for p in paths {
-        let (o, n) = (old.get(p).copied(), new.get(p).copied());
-        if o != n {
-            out.push((p.clone(), o, n));
-        }
-    }
-    out
+/// How far [`tree_changes`] goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    /// Every changed file.
+    Files,
+    /// The entries of the trees themselves; a changed directory is one change.
+    Entries,
+    /// Until the first change, which tells whether there is any.
+    First,
 }
 
-/// The paths a combined diff covers: those whose entry in `new` differs from
-/// the one in every tree of `olds` (being absent counts as an entry). Yields
-/// each path with its side in every old tree and in the new one.
-#[allow(clippy::type_complexity)]
-fn combined_changes(
-    olds: &[FlatTree],
-    new: &FlatTree,
-) -> Vec<(Vec<u8>, Vec<Option<Side>>, Option<Side>)> {
-    let paths: BTreeSet<&Vec<u8>> = olds
-        .iter()
-        .flat_map(|m| m.keys())
-        .chain(new.keys())
-        .collect();
+/// The changes between two trees (`None` is the empty tree) to the paths that
+/// `spec` selects, in path order. Directories that are the same on both sides,
+/// or cannot hold a selected path, are not even read.
+fn tree_changes(
+    repo: &Repository,
+    old: Option<ObjectId>,
+    new: Option<ObjectId>,
+    spec: &Pathspec,
+    depth: Depth,
+) -> Result<Vec<Change>, Fail> {
+    let read = |id: Option<ObjectId>| -> Result<Tree, Fail> {
+        match id.map(|id| repo.read_object(&id)).transpose()? {
+            None => Ok(Tree {
+                entries: Vec::new(),
+            }),
+            Some(Object::Tree(t)) => Ok(t),
+            Some(_) => Err("not a tree".into()),
+        }
+    };
     let mut out = Vec::new();
-    for p in paths {
-        let side = |m: &FlatTree| m.get(p).copied().map(side_of);
-        let n = side(new);
-        let sides: Vec<Option<Side>> = olds.iter().map(side).collect();
-        if !sides.contains(&n) {
-            out.push((p.clone(), sides, n));
+    // Directories left to compare, as `(path with trailing slash, old, new)`.
+    let mut todo = vec![(Vec::new(), old, new)];
+    while let Some((dir, old, new)) = todo.pop() {
+        if old == new {
+            continue;
+        }
+        let (old, new) = (read(old)?, read(new)?);
+        let mut sides: BTreeMap<&[u8], [Option<Entry>; 2]> = BTreeMap::new();
+        for (n, tree) in [&old, &new].into_iter().enumerate() {
+            for e in &tree.entries {
+                sides.entry(&e.name).or_default()[n] = Some((e.mode, e.id));
+            }
+        }
+        for (name, sides) in sides {
+            if sides[0] == sides[1] {
+                continue;
+            }
+            let path = [&dir, name].concat();
+            let is_dir = |e: &Entry| e.0 == FileMode::Tree;
+            let dirs = sides.map(|s| s.filter(|e| is_dir(e)).map(|e| e.1));
+            let has_dir = dirs != [None, None];
+            if depth == Depth::Entries {
+                if spec.matches(&path) || (has_dir && names_directory(spec, &path)) {
+                    let [old, new] = sides.map(|s| s.map(side_of));
+                    // A file in place of a directory is two changes.
+                    if dirs[0].is_some() == dirs[1].is_some() || old.is_none() || new.is_none() {
+                        out.push(Change::new(&path, old, new));
+                    } else {
+                        out.push(Change::new(&path, old, None));
+                        out.push(Change::new(&path, None, new));
+                    }
+                }
+                continue;
+            }
+            let [old, new] = sides.map(|s| s.filter(|e| !is_dir(e)).map(side_of));
+            if (old.is_some() || new.is_some()) && old != new && spec.matches(&path) {
+                out.push(Change::new(&path, old, new));
+            }
+            if has_dir && spec.may_match_beneath(&path) {
+                todo.push(([&path[..], b"/"].concat(), dirs[0], dirs[1]));
+            }
+        }
+        if depth == Depth::First && !out.is_empty() {
+            break;
         }
     }
-    out
+    // Directories sort as if they ended in a slash.
+    out.sort_by_cached_key(|c| {
+        let (old, new) = c.modes();
+        let dir = new.or(old) == Some(mode_num(FileMode::Tree));
+        [&c.path[..], if dir { b"/" } else { b"" }].concat()
+    });
+    Ok(out)
+}
+
+/// Whether git shows the directory `dir` for a pathspec when it does not look
+/// into directories: if the pathspec matches it, or names something beneath it
+/// in plain letters, before any wildcard. (`*/f` could be anywhere, and shows no
+/// directory.) What is to be excluded makes no difference.
+fn names_directory(spec: &Pathspec, dir: &[u8]) -> bool {
+    let inside = [dir, b"/"].concat();
+    spec.included().next().is_none()
+        || spec.included().any(|item| {
+            let magic = item.magic();
+            let plain = item
+                .path()
+                .iter()
+                .take_while(|b| magic.literal || !b"*?[\\".contains(b))
+                .count();
+            item.matches(dir).is_some()
+                || item.path()[..plain]
+                    .get(..inside.len())
+                    .is_some_and(|start| {
+                        start == inside || (magic.icase && start.eq_ignore_ascii_case(&inside))
+                    })
+        })
 }
 
 /// The text a diff compares for one side of a file: a blob's content, nothing
@@ -4270,72 +4261,267 @@ fn side_content(repo: &Repository, side: Option<Side>) -> Result<Vec<u8>, Fail> 
     }
 }
 
-/// Whether a buffer looks binary (a NUL in the first 8000 bytes, as git checks).
+/// Whether a file is shown as binary: by its content (see
+/// [`puregit::diff::is_binary`]), or because it is too large to compare (git's
+/// default `core.bigFileThreshold`, 512 MiB).
 fn is_binary(b: &[u8]) -> bool {
-    b.iter().take(8000).any(|&c| c == 0)
+    b.len() > 512 << 20 || puregit::diff::is_binary(b)
 }
 
-/// git's default "function name" for a hunk header: the nearest line above the
-/// hunk that starts with a letter, `_` or `$` (trailing space trimmed, at most
-/// 80 bytes).
-fn func_context(old_lines: &[&[u8]], before: usize) -> Option<String> {
-    for l in old_lines[..before.min(old_lines.len())].iter().rev() {
-        if let Some(&c) = l.first()
-            && (c.is_ascii_alphabetic() || c == b'_' || c == b'$')
+/// Whether both sides exist but are different kinds of entry (regular file,
+/// symbolic link, submodule); the executable bit does not matter.
+fn type_changed(old: Option<u32>, new: Option<u32>) -> bool {
+    const KIND: u32 = 0o170000;
+    matches!((old, new), (Some(o), Some(n)) if o & KIND != n & KIND)
+}
+
+/// The ways to print a set of changes, of which several can be asked for at
+/// once. They appear in the order of the fields.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Formats {
+    /// `--name-status`. Like `--name-only`, it is alone or not at all.
+    name_status: bool,
+    names: bool,
+    raw: bool,
+    numstat: bool,
+    stat: bool,
+    shortstat: bool,
+    summary: bool,
+    patch: bool,
+}
+
+impl Formats {
+    const PATCH: Formats = Formats {
+        patch: true,
+        ..Formats::NONE
+    };
+    const RAW: Formats = Formats {
+        raw: true,
+        ..Formats::NONE
+    };
+    const NONE: Formats = Formats {
+        name_status: false,
+        names: false,
+        raw: false,
+        numstat: false,
+        stat: false,
+        shortstat: false,
+        summary: false,
+        patch: false,
+    };
+}
+
+/// The options common to `diff`, `show`, `log` and `diff-tree`, preset from the
+/// configuration.
+struct DiffOpts {
+    /// What was asked for; `None` is `-s`, nothing.
+    formats: Option<Formats>,
+    hunks: puregit::diff::HunkOptions,
+    /// `-a`: whether to compare binary files as text.
+    text: bool,
+    /// Whether to look for renames.
+    renames: bool,
+    /// How to, if so.
+    detect: puregit::rename::RenameOptions,
+    /// `--find-copies-harder`: whether unchanged files count as sources of
+    /// copies.
+    harder: bool,
+    /// What goes before the old and the new path in a patch.
+    prefixes: [String; 2],
+    /// Whether the prefixes are to say what is compared
+    /// (`diff.mnemonicPrefix`).
+    mnemonic: bool,
+    /// `core.quotePath`.
+    quote_high: bool,
+    /// Whether `--raw` shows object ids in full (`diff-tree`).
+    full_ids: bool,
+    /// The `<width>`, `<name-width>` and `<count>` of `--stat`.
+    stat: [Option<usize>; 3],
+}
+
+impl DiffOpts {
+    /// The settings that count for every command (git calls them "basic").
+    fn plumbing(repo: &Repository) -> Result<DiffOpts, Fail> {
+        let config = StatusConfig(repo.effective_config()?);
+        let on = |section, name| Ok::<_, Fail>(config.bool(section, name)? != Some(false));
+        let mut hunks =
+            puregit::diff::HunkOptions::new().with_indent_heuristic(on("diff", "indentHeuristic")?);
+        hunks.minimal = config.get("diff", None, "algorithm") == Some("minimal");
+        let mut detect = puregit::rename::RenameOptions::new();
+        // Zero and negative values lift the limit.
+        if let Some(limit) =
+            (config.get("diff", None, "renameLimit")).and_then(|v| v.trim().parse::<i64>().ok())
         {
-            let mut t: &[u8] = l;
-            if t.len() > 80 {
-                t = &t[..80];
+            detect.limit = usize::try_from(limit).unwrap_or(0);
+        }
+        Ok(DiffOpts {
+            formats: Some(Formats::NONE),
+            hunks,
+            text: false,
+            renames: false,
+            detect,
+            harder: false,
+            prefixes: ["a/".into(), "b/".into()],
+            mnemonic: false,
+            quote_high: on("core", "quotePath")?,
+            full_ids: true,
+            stat: [None; 3],
+        })
+    }
+
+    /// The settings for commands whose output is for people: these also detect
+    /// renames unless `diff.renames` says otherwise.
+    fn porcelain(repo: &Repository) -> Result<DiffOpts, Fail> {
+        let config = StatusConfig(repo.effective_config()?);
+        let mut opts = DiffOpts::plumbing(repo)?;
+        opts.full_ids = false;
+        if let Some(v) = config.get("diff", None, "context") {
+            opts.hunks.context = v
+                .trim()
+                .parse()
+                .map_err(|_| Fail::Fatal(format!("bad config variable 'diff.context': '{v}'")))?;
+        }
+        opts.detect.copies = matches!(config.get("diff", None, "renames"), Some("copies" | "copy"));
+        opts.renames = opts.detect.copies || config.bool("diff", "renames")? != Some(false);
+        if config.bool("diff", "noprefix")? == Some(true) {
+            opts.prefixes = Default::default();
+        } else {
+            opts.mnemonic = config.bool("diff", "mnemonicPrefix")? == Some(true);
+        }
+        Ok(opts)
+    }
+
+    /// Takes the option `arg` if it is a diff option.
+    fn take(&mut self, arg: &str) -> Result<bool, Fail> {
+        let formats = |opts: &mut DiffOpts, set: &dyn Fn(&mut Formats)| {
+            set(opts.formats.get_or_insert_default());
+        };
+        let number = |v: &str, message: &str| {
+            v.parse::<usize>()
+                .map_err(|_| Fail::Usage(format!("error: {message}")))
+        };
+        let find = |opts: &mut DiffOpts, v: &str, copies: bool| {
+            if !v.bytes().all(|b| b.is_ascii_digit() || b".%".contains(&b)) {
+                let what = if copies { "copies" } else { "renames" };
+                return Err(Fail::Usage(format!(
+                    "error: invalid argument to find-{what}"
+                )));
             }
-            while let Some((last, rest)) = t.split_last() {
-                if last.is_ascii_whitespace() {
-                    t = rest;
+            opts.detect.min_similarity =
+                rename_threshold(v).unwrap_or(puregit::rename::RenameOptions::new().min_similarity);
+            opts.detect.copies = copies;
+            opts.renames = true;
+            Ok(())
+        };
+        match arg {
+            "-p" | "-u" | "--patch" => formats(self, &|f| f.patch = true),
+            "-s" | "--no-patch" => self.formats = None,
+            "--raw" => formats(self, &|f| f.raw = true),
+            "--numstat" => formats(self, &|f| f.numstat = true),
+            "--stat" => formats(self, &|f| f.stat = true),
+            "--shortstat" => formats(self, &|f| f.shortstat = true),
+            "--summary" => formats(self, &|f| f.summary = true),
+            "--name-only" => formats(self, &|f| f.names = true),
+            "--name-status" => formats(self, &|f| f.name_status = true),
+            "--patch-with-stat" => formats(self, &|f| (f.patch, f.stat) = (true, true)),
+            "--patch-with-raw" => formats(self, &|f| (f.patch, f.raw) = (true, true)),
+            "-a" | "--text" => self.text = true,
+            "--no-renames" => self.renames = false,
+            "--find-copies-harder" => {
+                find(self, "", true)?;
+                self.harder = true;
+            }
+            "--minimal" => self.hunks.minimal = true,
+            "--no-minimal" => self.hunks.minimal = false,
+            "--indent-heuristic" => self.hunks.indent_heuristic = true,
+            "--no-indent-heuristic" => self.hunks.indent_heuristic = false,
+            "--no-prefix" => (self.prefixes, self.mnemonic) = (Default::default(), false),
+            "--default-prefix" => {
+                (self.prefixes, self.mnemonic) = (["a/".into(), "b/".into()], false);
+            }
+            _ => {
+                if let Some(v) = arg.strip_prefix("--stat=") {
+                    self.stat = [None; 3];
+                    for (n, v) in v.split(',').enumerate() {
+                        let slot = self.stat.get_mut(n).ok_or_else(|| {
+                            Fail::Usage(format!("error: invalid --stat value: {v}"))
+                        })?;
+                        *slot = Some(number(v, &format!("invalid --stat value: {v}"))?);
+                    }
+                    formats(self, &|f| f.stat = true);
+                } else if let Some(v) =
+                    (arg.strip_prefix("-U")).or_else(|| arg.strip_prefix("--unified="))
+                {
+                    if !v.is_empty() {
+                        self.hunks.context = number(v, "--unified expects a numerical value")?;
+                    }
+                    formats(self, &|f| f.patch = true);
+                } else if let Some(v) = arg.strip_prefix("--diff-algorithm=") {
+                    self.hunks.minimal = match v {
+                        "minimal" => true,
+                        "myers" | "default" => false,
+                        _ => {
+                            return Err(Fail::Usage(format!(
+                                "error: diff algorithm '{v}' is not supported"
+                            )));
+                        }
+                    };
+                } else if arg == "--find-renames" {
+                    find(self, "", false)?;
+                } else if arg == "--find-copies" {
+                    find(self, "", true)?;
+                } else if let Some(v) =
+                    (arg.strip_prefix("-M")).or_else(|| arg.strip_prefix("--find-renames="))
+                {
+                    find(self, v, false)?;
+                } else if let Some(v) =
+                    (arg.strip_prefix("-C")).or_else(|| arg.strip_prefix("--find-copies="))
+                {
+                    // If copies are looked for already, be it by the configuration,
+                    // this asks for the harder search.
+                    self.harder |= self.renames && self.detect.copies;
+                    find(self, v, true)?;
+                } else if let Some(v) = arg.strip_prefix("-l") {
+                    self.detect.limit = number(v, "-l expects a numerical value")?;
                 } else {
-                    break;
+                    return Ok(false);
                 }
             }
-            return Some(String::from_utf8_lossy(t).into_owned());
+        }
+        Ok(true)
+    }
+
+    /// The formats to print, given what the command prints by default.
+    fn formats(&self, default: Formats) -> Result<Formats, Fail> {
+        match self.formats {
+            None => Ok(Formats::NONE),
+            Some(f) if f == Formats::NONE => Ok(default),
+            Some(f) if f.names && f.name_status => Err("options '--name-only', '--name-status', \
+                 '--check', and '-s' cannot be used together"
+                .into()),
+            Some(f) if f.names || f.name_status => Ok(Formats {
+                names: f.names,
+                name_status: f.name_status,
+                ..Formats::NONE
+            }),
+            Some(f) => Ok(f),
         }
     }
-    None
 }
 
-/// The hunks of a unified diff (everything after the `---`/`+++` lines), with
-/// git's function-context suffix added to each `@@` header.
-fn hunks(old: &[u8], new: &[u8]) -> String {
-    let d = puregit::diff::unified(old, new, "a", "b", 3);
-    let old_lines: Vec<&[u8]> = old.split_inclusive(|&b| b == b'\n').collect();
-    let mut out = String::new();
-    for line in d.split_inclusive('\n').skip(2) {
-        if let Some(rest) = line.strip_prefix("@@ -")
-            && let Some(end) = rest.find(" @@")
-        {
-            let range = rest.split(' ').next().unwrap_or("");
-            let (start, count) = match range.split_once(',') {
-                Some((s, c)) => (
-                    s.parse::<usize>().unwrap_or(0),
-                    c.parse::<usize>().unwrap_or(0),
-                ),
-                None => (range.parse::<usize>().unwrap_or(0), 1),
-            };
-            // 0-based index of the first old line in the hunk.
-            let s1 = if count == 0 {
-                start
-            } else {
-                start.saturating_sub(1)
-            };
-            out.push_str("@@ -");
-            out.push_str(&rest[..end + 3]);
-            if let Some(f) = func_context(&old_lines, s1) {
-                out.push(' ');
-                out.push_str(&f);
-            }
-            out.push('\n');
-            continue;
-        }
-        out.push_str(line);
-    }
-    out
+/// What `--stat` and the like say about one file.
+struct FileStat {
+    /// The path, or for a rename both in short, quoted.
+    name: Vec<u8>,
+    counts: Counts,
+}
+
+enum Counts {
+    /// Lines added and removed.
+    Lines(usize, usize),
+    /// Sizes before and after of a binary file.
+    Binary(usize, usize),
+    Unmerged,
 }
 
 /// The result side of a combined diff.
@@ -4347,221 +4533,830 @@ enum Merged {
     Work(Option<(u32, Vec<u8>)>),
 }
 
-/// The combined diff of one path against several older sides, as git prints it
-/// for a merge. `dense` selects `--cc` over `-c` (see
-/// [`puregit::diff::combined`]). Empty when a dense diff has nothing to show.
-fn combined_patch(
-    repo: &Repository,
-    path: &[u8],
-    olds: &[Option<Side>],
-    merged: &Merged,
-    dense: bool,
-) -> Result<String, Fail> {
-    let (new_mode, new_id, new_bytes, in_work) = match merged {
-        Merged::Tree(side) => (
-            side.map(|s| s.0),
-            side.map(|s| s.1),
-            side_content(repo, *side)?,
-            false,
-        ),
-        Merged::Work(Some((mode, content))) => (Some(*mode), None, content.clone(), true),
-        Merged::Work(None) => (None, None, Vec::new(), true),
-    };
-    let old_bytes = olds
-        .iter()
-        .map(|o| side_content(repo, *o))
-        .collect::<Result<Vec<_>, Fail>>()?;
-    let binary = is_binary(&new_bytes) || old_bytes.iter().any(|b| is_binary(b));
-    let hunks = if binary || (in_work && new_mode.is_none()) {
-        Vec::new()
-    } else {
-        let olds: Vec<&[u8]> = old_bytes.iter().map(|b| &b[..]).collect();
-        puregit::diff::combined(&olds, &new_bytes, 3, dense)
-    };
-    let mode_differs = olds.iter().any(|o| o.map(|o| o.0) != new_mode);
-    if !in_work && !binary && !mode_differs && hunks.is_empty() {
-        return Ok(String::new());
-    }
+/// A path that a merge result has unlike any of its parents: the change
+/// against each of them.
+type CombinedChange = Vec<Change>;
 
-    let short = |id: Option<ObjectId>| id.map_or("0".repeat(7), |id| abbrev(repo, &id));
-    let list = |f: &dyn Fn(&Option<Side>) -> String| -> String {
-        olds.iter().map(f).collect::<Vec<_>>().join(",")
-    };
-    let mut s = format!(
-        "diff --{} {}\nindex {}..{}\n",
-        if dense { "cc" } else { "combined" },
-        quote_path(path),
-        list(&|o| short(o.map(|o| o.1))),
-        short(new_id)
-    );
-    let added = olds.iter().all(Option::is_none);
-    let modes = list(&|o| format!("{:06o}", o.map_or(0, |o| o.0)));
-    match new_mode {
-        Some(m) if added => s.push_str(&format!("new file mode {m:06o}\n")),
-        Some(m) if mode_differs => s.push_str(&format!("mode {modes}..{m:06o}\n")),
-        Some(_) => {}
-        None => s.push_str(&format!("deleted file mode {modes}\n")),
+/// The paths a combined diff covers: those in every one of `lists`, which are
+/// the changes against each parent.
+fn combined_changes(lists: Vec<Vec<Change>>) -> Vec<CombinedChange> {
+    let parents = lists.len();
+    let mut by_path: BTreeMap<Vec<u8>, CombinedChange> = BTreeMap::new();
+    for change in lists.into_iter().flatten() {
+        by_path.entry(change.path.clone()).or_default().push(change);
     }
-    if binary {
-        s.push_str("Binary files differ\n");
-        return Ok(s);
-    }
-    let label = |present: bool, prefix: &str| {
-        if present {
-            quote_prefixed(prefix, path)
-        } else {
-            "/dev/null".into()
-        }
-    };
-    s.push_str(&format!(
-        "--- {}\n+++ {}\n",
-        label(!added, "a/"),
-        label(new_mode.is_some(), "b/")
-    ));
-    s.push_str(&String::from_utf8_lossy(&hunks));
-    Ok(s)
+    by_path
+        .into_values()
+        .filter(|c| c.len() == parents)
+        .collect()
 }
 
-/// A git-style patch for one path. `new_bytes` overrides reading the new side
-/// from the object store (used for work-tree content). A path that changed
-/// type (a file became a symbolic link, ...) is shown as git does: deleted as
-/// the one, then created as the other.
-fn file_patch(
-    repo: &Repository,
-    path: &[u8],
-    old: Option<Side>,
-    new: Option<Side>,
-    new_bytes: Option<&[u8]>,
-) -> Result<String, Fail> {
-    if type_changed(old.map(|o| o.0), new.map(|n| n.0)) {
-        let mut s = file_patch(repo, path, old, None, None)?;
-        s.push_str(&file_patch(repo, path, None, new, new_bytes)?);
-        return Ok(s);
+/// Prints changes, by the given options.
+struct Differ<'r> {
+    repo: &'r Repository,
+    opts: DiffOpts,
+    /// What the attributes say about the paths seen so far: binary, text, or
+    /// nothing.
+    attributes: std::cell::RefCell<BTreeMap<Vec<u8>, Option<bool>>>,
+}
+
+impl<'r> Differ<'r> {
+    fn new(repo: &'r Repository, opts: DiffOpts) -> Self {
+        Differ {
+            repo,
+            opts,
+            attributes: Default::default(),
+        }
     }
-    let ob = side_content(repo, old)?;
-    let nb = match new_bytes {
-        Some(b) => b.to_vec(),
-        None => side_content(repo, new)?,
-    };
-    let a = quote_prefixed("a/", path);
-    let b = quote_prefixed("b/", path);
-    let mut s = format!("diff --git {a} {b}\n");
-    let zero = "0".repeat(7);
-    let short = |side: Option<Side>| side.map_or(zero.clone(), |(_, id)| abbrev(repo, &id));
-    match (old, new) {
-        (None, Some((m, _))) => s.push_str(&format!(
-            "new file mode {m:o}\nindex {zero}..{}\n",
-            short(new)
-        )),
-        (Some((m, _)), None) => s.push_str(&format!(
-            "deleted file mode {m:o}\nindex {}..{zero}\n",
-            short(old)
-        )),
-        (Some((om, oid)), Some((nm, nid))) => {
-            if om != nm {
-                s.push_str(&format!("old mode {om:o}\nnew mode {nm:o}\n"));
+
+    /// Looks up the `diff` attribute of paths (see gitattributes(5)): `-diff`,
+    /// which `binary` implies, makes a file binary whatever it holds, `diff`
+    /// makes it text, and `diff=<driver>` leaves it to the setting
+    /// `diff.<driver>.binary`.
+    fn load_attributes<'a>(&self, paths: impl Iterator<Item = &'a [u8]>) -> CmdResult {
+        use puregit::lfs::attributes::AttributeValue;
+        let mut known = self.attributes.borrow_mut();
+        let new: Vec<&[u8]> = paths.filter(|p| !known.contains_key(*p)).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let attributes = self.repo.attributes_for(new.iter().copied())?;
+        for path in new {
+            let binary = match attributes.get(path, "diff") {
+                AttributeValue::Unspecified => None,
+                AttributeValue::Set => Some(false),
+                AttributeValue::Unset => Some(true),
+                AttributeValue::Value(driver) => {
+                    let driver = String::from_utf8_lossy(&driver);
+                    let config = self.repo.effective_config()?;
+                    let setting = config.get("diff", Some(&driver), "binary");
+                    setting.and_then(status_bool)
+                }
+            };
+            known.insert(path.to_vec(), binary);
+        }
+        Ok(())
+    }
+
+    /// The changes between two trees, renames included.
+    fn trees(
+        &self,
+        old: Option<ObjectId>,
+        new: Option<ObjectId>,
+        spec: &Pathspec,
+    ) -> Result<Vec<Change>, Fail> {
+        let changes = tree_changes(self.repo, old, new, spec, Depth::Files)?;
+        self.find_renames(changes, || {
+            let mut all = BTreeMap::new();
+            if let Some(old) = &old {
+                all = puregit::walk::flatten_tree(self.repo.objects(), old)?;
             }
-            if oid != nid {
-                if om == nm {
-                    s.push_str(&format!("index {}..{} {om:o}\n", short(old), short(new)));
-                } else {
-                    s.push_str(&format!("index {}..{}\n", short(old), short(new)));
+            Ok(all
+                .into_iter()
+                .filter(|(path, _)| spec.matches(path))
+                .map(|(path, e)| (path, side_of(e)))
+                .collect())
+        })
+    }
+
+    /// Turns pairs of a deletion and an addition into renames, and additions
+    /// into copies, as the options say. `all` lists the whole old side, which
+    /// only `--find-copies-harder` needs.
+    fn find_renames(
+        &self,
+        changes: Vec<Change>,
+        all: impl FnOnce() -> Result<Vec<(Vec<u8>, Side)>, Fail>,
+    ) -> Result<Vec<Change>, Fail> {
+        use puregit::rename::{self, Candidate};
+        let options = &self.opts.detect;
+        if !self.opts.renames {
+            return Ok(changes);
+        }
+        let gone = |c: &&Change| !c.unmerged && c.old.is_some() && c.new.is_none();
+        let added = |c: &&Change| !c.unmerged && c.old.is_none() && c.new.is_some();
+        // The files that new ones may come from. For copies that is everything
+        // that changed, with its old content.
+        let deleted: BTreeSet<Vec<u8>> = (changes.iter().filter(gone))
+            .map(|c| c.path.clone())
+            .collect();
+        let mut sources: Vec<(Vec<u8>, Side)> = changes
+            .iter()
+            .filter(|c| gone(c) || (options.copies && !c.unmerged))
+            .filter_map(|c| Some((c.path.clone(), c.old?)))
+            .collect();
+        let targets: Vec<&Change> = changes.iter().filter(added).collect();
+        if targets.is_empty() {
+            return Ok(changes);
+        }
+        if options.copies && self.opts.harder {
+            sources = all()?;
+        }
+        if sources.is_empty() {
+            return Ok(changes);
+        }
+        fn candidate(path: &[u8], side: Side) -> Result<Candidate<'_>, Fail> {
+            let mode = FileMode::from_mode_bits(side.0)?;
+            Ok(Candidate::new(path, mode, side.1))
+        }
+        let old = (sources.iter())
+            .map(|(path, side)| {
+                Ok::<_, Fail>(candidate(path, *side)?.with_kept(!deleted.contains(path)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let new = (targets.iter())
+            .filter_map(|c| Some(candidate(&c.path, c.new?)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let in_work: BTreeMap<&[u8], &Vec<u8>> = targets
+            .iter()
+            .filter_map(|c| Some((&c.path[..], c.content.as_ref()?)))
+            .collect();
+        let found = rename::detect(&old, &new, options, |side, c| {
+            match in_work.get(c.path).filter(|_| side == rename::Side::Added) {
+                Some(content) => Ok(content.to_vec()),
+                None => Ok(read_raw(self.repo, &c.id)?.1),
+            }
+        })?;
+        if let Some(needed) = found.limit_needed {
+            emit_err(
+                format!(
+                    "warning: exhaustive rename detection was skipped due to too many files.\n\
+                     warning: you may want to set your diff.renameLimit variable to at least \
+                     {needed} and retry the command.\n"
+                )
+                .as_bytes(),
+            );
+        }
+
+        let mut origins: BTreeMap<Vec<u8>, (Side, Origin)> = BTreeMap::new();
+        let mut renamed: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for pair in &found.pairs {
+            let (path, side) = &sources[pair.deleted];
+            if !pair.copy {
+                renamed.insert(path.clone());
+            }
+            let origin = Origin {
+                path: path.clone(),
+                similarity: pair.similarity,
+                copy: pair.copy,
+            };
+            origins.insert(targets[pair.added].path.clone(), (*side, origin));
+        }
+        let mut out = Vec::new();
+        for mut c in changes {
+            if gone(&&c) && renamed.contains(&c.path) {
+                continue;
+            }
+            if added(&&c) {
+                c.hashed = true;
+                if let Some((side, origin)) = origins.remove(&c.path) {
+                    (c.old, c.from) = (Some(side), Some(origin));
                 }
             }
+            out.push(c);
         }
-        (None, None) => return Ok(String::new()),
+        Ok(out)
     }
-    if old.map(|o| o.1) == new.map(|n| n.1) {
-        return Ok(s);
+
+    /// A path as printed.
+    fn path(&self, path: &[u8]) -> Vec<u8> {
+        quote_path_bytes(path, self.opts.quote_high)
     }
-    // git appends a TAB to a `---`/`+++` file label containing a space.
-    let tab = |l: &str| {
-        if l != "/dev/null" && path.contains(&b' ') {
-            "\t"
+
+    /// The name of a file on the old (0) or new (1) side in a patch.
+    fn label(&self, side: usize, path: &[u8]) -> Vec<u8> {
+        self.path(&[self.opts.prefixes[side].as_bytes(), path].concat())
+    }
+
+    /// Whether the content of the file `path` is not to be shown as text.
+    fn is_binary(&self, path: &[u8], content: &[u8]) -> bool {
+        let attribute = self.attributes.borrow().get(path).copied().flatten();
+        !self.opts.text && attribute.unwrap_or_else(|| is_binary(content))
+    }
+
+    /// Both contents of a changed file.
+    fn contents(&self, c: &Change) -> Result<(Vec<u8>, Vec<u8>), Fail> {
+        let new = match &c.content {
+            Some(content) if c.new.is_some() => content.clone(),
+            _ => side_content(self.repo, c.new)?,
+        };
+        Ok((side_content(self.repo, c.old)?, new))
+    }
+
+    /// Prints ordinary changes in every format but the patch.
+    fn lists(&self, changes: &[Change], formats: Formats, out: &mut Vec<u8>) -> CmdResult {
+        for c in changes {
+            if formats.names {
+                out.extend(self.path(&c.path));
+            } else if formats.name_status {
+                out.extend(self.status_and_path(c));
+            } else if formats.raw {
+                let zero = ObjectId::zero(self.repo.algo());
+                let id = |side: Option<Side>| match (self.opts.full_ids, side) {
+                    (true, side) => side.map_or(zero, |s| s.1).to_hex(),
+                    (false, Some((_, id))) if id != zero => abbrev(self.repo, &id),
+                    (false, _) => "0".repeat(7),
+                };
+                let (old, new) = c.modes();
+                // What is in the work tree has no id that git would know.
+                let in_work = c.content.is_some() && !c.hashed;
+                out.extend(
+                    format!(
+                        ":{:06o} {:06o} {} {} ",
+                        old.unwrap_or(0),
+                        new.unwrap_or(0),
+                        id(c.old),
+                        id(c.new.filter(|_| !in_work)),
+                    )
+                    .bytes(),
+                );
+                out.extend(self.status_and_path(c));
+            } else {
+                break;
+            }
+            out.push(b'\n');
+        }
+        if !(formats.numstat || formats.stat || formats.shortstat || formats.summary) {
+            return Ok(());
+        }
+        let stats = if formats.numstat || formats.stat || formats.shortstat {
+            self.stats(changes)?
         } else {
-            ""
+            Vec::new()
+        };
+        if formats.numstat {
+            for s in &stats {
+                match s.counts {
+                    Counts::Lines(ins, del) => out.extend(format!("{ins}\t{del}\t").bytes()),
+                    Counts::Binary(..) => out.extend(b"-\t-\t"),
+                    Counts::Unmerged => out.extend(b"0\t0\t"),
+                }
+                out.extend(&s.name);
+                out.push(b'\n');
+            }
         }
-    };
-    let la = if old.is_some() {
-        a.clone()
-    } else {
-        "/dev/null".into()
-    };
-    let lb = if new.is_some() {
-        b.clone()
-    } else {
-        "/dev/null".into()
-    };
-    if is_binary(&ob) || is_binary(&nb) {
-        s.push_str(&format!("Binary files {la} and {lb} differ\n"));
-        return Ok(s);
+        if formats.stat {
+            self.stat_graph(&stats, out);
+        }
+        if (formats.stat || formats.shortstat) && !stats.is_empty() {
+            let mut totals = (0, 0, 0);
+            for s in &stats {
+                match s.counts {
+                    Counts::Unmerged => continue,
+                    Counts::Lines(ins, del) => totals = (totals.0, totals.1 + ins, totals.2 + del),
+                    Counts::Binary(..) => {}
+                }
+                totals.0 += 1;
+            }
+            let line = change_totals(totals.0, totals.1, totals.2);
+            if formats.stat {
+                out.extend(line.bytes());
+            }
+            if formats.shortstat {
+                out.extend(line.bytes());
+            }
+        }
+        if formats.summary {
+            for c in changes {
+                self.summary(c, out);
+            }
+        }
+        Ok(())
     }
-    if ob.is_empty() && nb.is_empty() {
-        return Ok(s);
+
+    /// `R087<TAB>old<TAB>new`, or `M<TAB>path`.
+    fn status_and_path(&self, c: &Change) -> Vec<u8> {
+        let mut out = c.letter().to_string().into_bytes();
+        if let Some(from) = &c.from {
+            out.extend(format!("{:03}\t", from.similarity.percent()).bytes());
+            out.extend(self.path(&from.path));
+        }
+        out.push(b'\t');
+        out.extend(self.path(&c.path));
+        out
     }
-    s.push_str(&format!("--- {la}{}\n+++ {lb}{}\n", tab(&la), tab(&lb)));
-    s.push_str(&hunks(&ob, &nb));
-    Ok(s)
-}
 
-/// How `diff`/`diff-tree` print the list of changes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffOut {
-    Patch,
-    NameOnly,
-    NameStatus,
-}
+    /// The path of a change in one word: for a rename `old => new`, with the
+    /// directories (and the end) they share outside of braces, as in
+    /// `src/{old => new}/file`.
+    fn short_name(&self, c: &Change) -> Vec<u8> {
+        let (old, new) = (c.old_path(), &c.path[..]);
+        if c.from.is_none() {
+            return self.path(new);
+        }
+        let (old_quoted, new_quoted) = (self.path(old), self.path(new));
+        if old_quoted != old || new_quoted != new {
+            return [&old_quoted[..], b" => ", &new_quoted].concat();
+        }
+        let common = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let start = old[..common]
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(0, |at| at + 1);
+        // The end begins with a slash, which may be the one the start ends in.
+        let floor = start.saturating_sub(1);
+        let shared = (old[floor..].iter().rev())
+            .zip(new[floor..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let end = old[old.len() - shared..]
+            .iter()
+            .position(|&b| b == b'/')
+            .map_or(0, |at| shared - at);
+        if start + end == 0 {
+            return [old, b" => ", new].concat();
+        }
+        // What is left between them; nothing, if the slash is shared.
+        let middle = |path: &[u8]| {
+            let to = (path.len() - end).max(start);
+            path[start..to].to_vec()
+        };
+        [
+            &old[..start],
+            b"{",
+            &middle(old),
+            b" => ",
+            &middle(new),
+            b"}",
+            &old[old.len() - end..],
+        ]
+        .concat()
+    }
 
-/// Whether both sides exist but are different kinds of entry (regular file,
-/// symbolic link, submodule); the executable bit does not matter.
-fn type_changed(old: Option<u32>, new: Option<u32>) -> bool {
-    const KIND: u32 = 0o170000;
-    matches!((old, new), (Some(o), Some(n)) if o & KIND != n & KIND)
-}
+    /// Counts the lines each change adds and removes.
+    fn stats(&self, changes: &[Change]) -> Result<Vec<FileStat>, Fail> {
+        let mut out = Vec::new();
+        self.load_attributes(changes.iter().flat_map(|c| [c.old_path(), &c.path]))?;
+        for c in changes {
+            let counts = if c.unmerged {
+                Counts::Unmerged
+            } else {
+                let same = c.old.map(|s| s.1) == c.new.map(|s| s.1);
+                let (old, new) = self.contents(c)?;
+                if self.is_binary(c.old_path(), &old) || self.is_binary(&c.path, &new) {
+                    let changed = if same { (0, 0) } else { (old.len(), new.len()) };
+                    Counts::Binary(changed.0, changed.1)
+                } else {
+                    let (ins, del) =
+                        puregit::diff::count_changes_with(&old, &new, &self.opts.hunks);
+                    Counts::Lines(ins, del)
+                }
+            };
+            out.push(FileStat {
+                name: self.short_name(c),
+                counts,
+            });
+        }
+        Ok(out)
+    }
 
-/// The `--name-status` letter for a change between two modes.
-fn status_letter(old: Option<u32>, new: Option<u32>) -> char {
-    match (old, new) {
-        (None, Some(_)) => 'A',
-        (Some(_), None) => 'D',
-        _ if type_changed(old, new) => 'T',
-        _ => 'M',
+    /// The `--stat` lines: ` name | 5 +++--`.
+    ///
+    /// A line is at most as wide as the terminal (`COLUMNS`; 80 if unknown).
+    /// If names and bars do not both fit, the bars get three eighths, or what
+    /// the names leave over, and names are cut at the front.
+    fn stat_graph(&self, stats: &[FileStat], out: &mut Vec<u8>) {
+        let [width, name_limit, count] = self.opts.stat.map(|v| v.filter(|&v| v > 0));
+        let width = width.unwrap_or_else(|| {
+            let columns = std::env::var("COLUMNS").ok();
+            (columns.and_then(|v| v.parse().ok()))
+                .filter(|&v| v > 0)
+                .unwrap_or(80)
+        });
+        // Names are as wide as they look; bytes that are no text count one.
+        let columns = |name: &[u8]| String::from_utf8_lossy(name).chars().count();
+        let shown = &stats[..stats.len().min(count.unwrap_or(usize::MAX))];
+        let mut longest = shown.iter().map(|s| columns(&s.name)).max().unwrap_or(0);
+        let mut most = 0;
+        // A binary file has `Bin 1 -> 2 bytes` in place of number and bar.
+        let mut binary = 0;
+        for s in shown {
+            match s.counts {
+                Counts::Lines(ins, del) => most = most.max(ins + del),
+                Counts::Binary(old, new) => {
+                    binary = binary.max(format!("{old} -> {new} bytes").len());
+                }
+                Counts::Unmerged => binary = binary.max("Unmerged".len() - 4),
+            }
+        }
+        let mut digits = most.to_string().len();
+        if shown.iter().any(|s| matches!(s.counts, Counts::Binary(..))) {
+            digits = digits.max(3);
+        }
+        let width = width.max(16 + 6 + digits);
+        let mut bar = most.max(binary);
+        if let Some(limit) = name_limit {
+            longest = longest.min(limit);
+        }
+        if longest + digits + 6 + bar > width {
+            let share = (width * 3 / 8).saturating_sub(digits + 6);
+            if bar > share {
+                bar = share.max(6);
+            }
+            if longest > width - digits - 6 - bar {
+                longest = width - digits - 6 - bar;
+            } else {
+                bar = width - digits - 6 - longest;
+            }
+        }
+
+        for s in shown {
+            let mut name = &s.name[..];
+            let mut cut = false;
+            if columns(name) > longest {
+                cut = true;
+                let room = longest.saturating_sub(3);
+                while columns(name) > room {
+                    let step = String::from_utf8_lossy(name);
+                    let first = step.chars().next().map_or(1, char::len_utf8);
+                    name = &name[first.min(name.len())..];
+                }
+                if let Some(at) = name.iter().position(|&b| b == b'/') {
+                    name = &name[at..];
+                }
+            }
+            out.push(b' ');
+            if cut {
+                out.extend(b"...");
+            }
+            out.extend(name);
+            let padding = longest.saturating_sub(columns(name) + if cut { 3 } else { 0 });
+            out.extend(std::iter::repeat_n(b' ', padding));
+            out.extend(b" | ");
+            match s.counts {
+                Counts::Unmerged => out.extend(b"Unmerged"),
+                Counts::Binary(old, new) => {
+                    out.extend(format!("{:>digits$}", "Bin").bytes());
+                    if (old, new) != (0, 0) {
+                        out.extend(format!(" {old} -> {new} bytes").bytes());
+                    }
+                }
+                Counts::Lines(ins, del) => {
+                    let total = ins + del;
+                    out.extend(format!("{total:>digits$}").bytes());
+                    let (mut plus, mut minus) = (ins, del);
+                    if bar <= most && most > 0 {
+                        // At least one sign for anything, and the larger part
+                        // gets what the smaller leaves.
+                        let scale = |n: usize| if n == 0 { 0 } else { 1 + n * (bar - 1) / most };
+                        let mut signs = scale(total);
+                        if signs < 2 && ins > 0 && del > 0 {
+                            signs = 2;
+                        }
+                        if ins < del {
+                            plus = scale(ins);
+                            minus = signs - plus;
+                        } else {
+                            minus = scale(del);
+                            plus = signs - minus;
+                        }
+                    }
+                    if total > 0 {
+                        out.push(b' ');
+                    }
+                    out.extend(std::iter::repeat_n(b'+', plus));
+                    out.extend(std::iter::repeat_n(b'-', minus));
+                }
+            }
+            out.push(b'\n');
+        }
+        if shown.len() < stats.len() {
+            out.extend(b" ...\n");
+        }
+    }
+
+    /// The `--summary` line of a change, if it has one.
+    fn summary(&self, c: &Change, out: &mut Vec<u8>) {
+        if c.unmerged {
+            return;
+        }
+        let mode_change = match c.modes() {
+            (Some(old), Some(new)) if old != new => {
+                Some(format!(" mode change {old:06o} => {new:06o}"))
+            }
+            _ => None,
+        };
+        if let Some(from) = &c.from {
+            out.extend(if from.copy { " copy " } else { " rename " }.bytes());
+            out.extend(self.short_name(c));
+            out.extend(format!(" ({}%)\n", from.similarity.percent()).bytes());
+            if let Some(line) = mode_change {
+                out.extend(line.bytes());
+                out.push(b'\n');
+            }
+            return;
+        }
+        let line = match c.modes() {
+            (None, Some(mode)) => format!(" create mode {mode:06o}"),
+            (Some(mode), None) => format!(" delete mode {mode:06o}"),
+            _ => match mode_change {
+                Some(line) => line,
+                None => return,
+            },
+        };
+        out.extend(line.bytes());
+        out.push(b' ');
+        out.extend(self.path(&c.path));
+        out.push(b'\n');
+    }
+
+    /// Prints ordinary changes.
+    fn print(&self, changes: &[Change], formats: Formats, out: &mut Vec<u8>) -> CmdResult {
+        let start = out.len();
+        self.lists(changes, formats, out)?;
+        if formats.patch {
+            if out.len() > start {
+                out.push(b'\n');
+            }
+            self.load_attributes(changes.iter().flat_map(|c| [c.old_path(), &c.path]))?;
+            for c in changes {
+                out.extend(self.patch(c)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Prints the changes of a merge result against each of its parents at
+    /// once; `dense` as in [`Differ::combined_patch`]. What there is no combined
+    /// form of is printed for `first`, the changes against the first parent.
+    fn print_combined(
+        &self,
+        changes: &[CombinedChange],
+        first: &[Change],
+        formats: Formats,
+        dense: bool,
+        out: &mut Vec<u8>,
+    ) -> CmdResult {
+        // Unlike elsewhere, these come before the raw format.
+        let rest = Formats {
+            raw: false,
+            names: false,
+            name_status: false,
+            ..formats
+        };
+        self.lists(first, rest, out)?;
+        for c in changes {
+            let Some(one) = c.first() else { continue };
+            if formats.raw {
+                let id = |side: Option<Side>| match (self.opts.full_ids, side) {
+                    (true, Some((_, id))) => id.to_hex(),
+                    (true, None) => ObjectId::zero(self.repo.algo()).to_hex(),
+                    (false, _) => self.short_id(side.map(|s| s.1)),
+                };
+                out.extend(std::iter::repeat_n(b':', c.len()));
+                for old in c {
+                    out.extend(format!("{:06o} ", old.modes().0.unwrap_or(0)).bytes());
+                }
+                out.extend(format!("{:06o} ", one.modes().1.unwrap_or(0)).bytes());
+                for old in c {
+                    out.extend(format!("{} ", id(old.old)).bytes());
+                }
+                out.extend(format!("{} ", id(one.new)).bytes());
+            }
+            if formats.raw || formats.name_status {
+                out.extend(c.iter().map(|c| c.letter() as u8));
+                out.push(b'\t');
+            }
+            if formats.raw || formats.name_status || formats.names {
+                out.extend(self.path(&one.path));
+                out.push(b'\n');
+            }
+        }
+        if formats.patch {
+            if formats != Formats::PATCH && !changes.is_empty() {
+                out.push(b'\n');
+            }
+            for c in changes {
+                let Some(one) = c.first() else { continue };
+                let olds: Vec<Option<Side>> = c.iter().map(|c| c.old).collect();
+                out.extend(self.combined_patch(&one.path, &olds, &Merged::Tree(one.new), dense)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// An object id as patches show it; zeros for an absent side.
+    fn short_id(&self, id: Option<ObjectId>) -> String {
+        id.map_or_else(|| "0".repeat(7), |id| abbrev(self.repo, &id))
+    }
+
+    /// The combined diff of one path against several older sides, as git prints
+    /// it for a merge. `dense` selects `--cc` over `-c` (see
+    /// [`puregit::diff::combined`]). Empty when a dense diff has nothing to
+    /// show.
+    fn combined_patch(
+        &self,
+        path: &[u8],
+        olds: &[Option<Side>],
+        merged: &Merged,
+        dense: bool,
+    ) -> Result<Vec<u8>, Fail> {
+        let (new_mode, new_id, new_bytes, in_work) = match merged {
+            Merged::Tree(side) => (
+                side.map(|s| s.0),
+                side.map(|s| s.1),
+                side_content(self.repo, *side)?,
+                false,
+            ),
+            Merged::Work(Some((mode, content))) => (Some(*mode), None, content.clone(), true),
+            Merged::Work(None) => (None, None, Vec::new(), true),
+        };
+        let old_bytes = olds
+            .iter()
+            .map(|o| side_content(self.repo, *o))
+            .collect::<Result<Vec<_>, Fail>>()?;
+        self.load_attributes(std::iter::once(path))?;
+        let mut contents = old_bytes.iter().chain([&new_bytes]);
+        let binary = contents.any(|b| self.is_binary(path, b));
+        let hunks = if binary || (in_work && new_mode.is_none()) {
+            Vec::new()
+        } else {
+            let olds: Vec<&[u8]> = old_bytes.iter().map(|b| &b[..]).collect();
+            puregit::diff::combined(&olds, &new_bytes, self.opts.hunks.context, dense)
+        };
+        let mode_differs = olds.iter().any(|o| o.map(|o| o.0) != new_mode);
+        if !in_work && !binary && !mode_differs && hunks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let list = |f: &dyn Fn(&Option<Side>) -> String| -> String {
+            olds.iter().map(f).collect::<Vec<_>>().join(",")
+        };
+        let mut s: Vec<u8> = if dense {
+            b"diff --cc ".to_vec()
+        } else {
+            b"diff --combined ".to_vec()
+        };
+        s.extend(self.path(path));
+        s.extend(
+            format!(
+                "\nindex {}..{}\n",
+                list(&|o| self.short_id(o.map(|o| o.1))),
+                self.short_id(new_id)
+            )
+            .bytes(),
+        );
+        let added = olds.iter().all(Option::is_none);
+        let modes = list(&|o| format!("{:06o}", o.map_or(0, |o| o.0)));
+        match new_mode {
+            Some(m) if added => s.extend(format!("new file mode {m:06o}\n").bytes()),
+            Some(m) if mode_differs => s.extend(format!("mode {modes}..{m:06o}\n").bytes()),
+            Some(_) => {}
+            None => s.extend(format!("deleted file mode {modes}\n").bytes()),
+        }
+        if binary {
+            s.extend(b"Binary files differ\n");
+            return Ok(s);
+        }
+        let label = |present: bool, side: usize| {
+            if present {
+                self.label(side, path)
+            } else {
+                b"/dev/null".to_vec()
+            }
+        };
+        s.extend(b"--- ");
+        s.extend(label(!added, 0));
+        s.extend(b"\n+++ ");
+        s.extend(label(new_mode.is_some(), 1));
+        s.push(b'\n');
+        s.extend(hunks);
+        Ok(s)
+    }
+
+    /// A git-style patch for one change, byte for byte what the files hold. A
+    /// path that changed type (a file became a symbolic link, ...) is shown as
+    /// git does: deleted as the one, then created as the other.
+    fn patch(&self, c: &Change) -> Result<Vec<u8>, Fail> {
+        if c.unmerged {
+            return Ok([b"* Unmerged path ", &self.path(&c.path)[..], b"\n"].concat());
+        }
+        let (old_mode, new_mode) = c.modes();
+        if type_changed(old_mode, new_mode) {
+            let created = Change {
+                old: None,
+                ..c.clone()
+            };
+            let mut s = self.patch(&Change::new(&c.path, c.old, None))?;
+            s.extend(self.patch(&created)?);
+            return Ok(s);
+        }
+        let (a, b) = (self.label(0, c.old_path()), self.label(1, &c.path));
+        let mut s = [b"diff --git ", &a[..], b" ", &b, b"\n"].concat();
+        let (old_id, new_id) = (c.old.map(|o| o.1), c.new.map(|n| n.1));
+        match (old_mode, new_mode) {
+            (None, Some(m)) => s.extend(format!("new file mode {m:o}\n").bytes()),
+            (Some(m), None) => s.extend(format!("deleted file mode {m:o}\n").bytes()),
+            (Some(old), Some(new)) if old != new => {
+                s.extend(format!("old mode {old:o}\nnew mode {new:o}\n").bytes());
+            }
+            (Some(_), Some(_)) => {}
+            (None, None) => return Ok(Vec::new()),
+        }
+        if let Some(from) = &c.from {
+            let how = if from.copy { "copy" } else { "rename" };
+            s.extend(format!("similarity index {}%\n", from.similarity.percent()).bytes());
+            for (word, path) in [("from", &from.path), ("to", &c.path)] {
+                s.extend(format!("{how} {word} ").bytes());
+                s.extend(self.path(path));
+                s.push(b'\n');
+            }
+        }
+        if old_id == new_id {
+            return Ok(s);
+        }
+        s.extend(format!("index {}..{}", self.short_id(old_id), self.short_id(new_id)).bytes());
+        if let (Some(old), Some(new)) = (old_mode, new_mode)
+            && old == new
+        {
+            s.extend(format!(" {old:o}").bytes());
+        }
+        s.push(b'\n');
+
+        self.load_attributes([c.old_path(), &c.path[..]].into_iter())?;
+        let (old, new) = self.contents(c)?;
+        let label = |present: bool, label: &[u8]| {
+            if present {
+                label.to_vec()
+            } else {
+                b"/dev/null".to_vec()
+            }
+        };
+        let (from, to) = (label(c.old.is_some(), &a), label(c.new.is_some(), &b));
+        if self.is_binary(c.old_path(), &old) || self.is_binary(&c.path, &new) {
+            s.extend([b"Binary files ", &from[..], b" and ", &to, b" differ\n"].concat());
+            return Ok(s);
+        }
+        let hunks = puregit::diff::hunks(&old, &new, &self.opts.hunks);
+        if hunks.is_empty() {
+            return Ok(s);
+        }
+        for (mark, name) in [(b"--- ", &from), (b"+++ ", &to)] {
+            s.extend(mark);
+            s.extend(name);
+            // git ends a name with a space in it with a TAB, so that `patch`
+            // can tell where it stops.
+            if name.contains(&b' ') {
+                s.push(b'\t');
+            }
+            s.push(b'\n');
+        }
+        s.extend(hunks);
+        Ok(s)
     }
 }
 
-/// Splits the arguments of `diff` into revisions and paths. After `--`
-/// everything is a path. Without it, the leading arguments that resolve are
-/// revisions, and from the first that does not on they must all be existing
-/// files (git's rules and messages, so a mistyped name is never quietly taken
-/// for a path).
+/// The ` 2 files changed, 3 insertions(+), 1 deletion(-)` line.
+fn change_totals(files: usize, ins: usize, del: usize) -> String {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let mut line = format!(" {files} file{} changed", s(files));
+    if files > 0 && (ins > 0 || del == 0) {
+        line.push_str(&format!(", {ins} insertion{}(+)", s(ins)));
+    }
+    if files > 0 && (del > 0 || ins == 0) {
+        line.push_str(&format!(", {del} deletion{}(-)", s(del)));
+    }
+    line.push('\n');
+    line
+}
+
+/// Whether an argument is a pathspec by its looks: it has magic or wildcards,
+/// so there need not be a file of that name.
+fn looks_like_pathspec(arg: &str) -> bool {
+    let magic = |rest: &str| rest.starts_with(['(', '/', '!', '^']);
+    arg.strip_prefix(':').is_some_and(magic) || arg.contains(['*', '?', '['])
+}
+
+/// Splits the arguments of `diff`, `log` and `show` into revisions and paths.
+/// After `--` everything is a path. Without it, the leading arguments that
+/// resolve are revisions, and from the first that does not on they must all be
+/// existing files or patterns (git's rules and messages, so a mistyped name is
+/// never quietly taken for a path).
 fn split_revs_and_paths(
     repo: &Repository,
     cwd: &Cwd,
     before: &[String],
     after: Option<&[String]>,
-) -> Result<(Vec<String>, Vec<Vec<u8>>), Fail> {
-    let mut paths = Vec::new();
+) -> Result<(Vec<String>, Pathspec), Fail> {
     if let Some(after) = after {
-        for p in after {
-            paths.push(cwd.spec(p)?);
-        }
-        return Ok((before.to_vec(), paths));
+        return Ok((before.to_vec(), cwd.pathspec(after)?));
     }
     let wd = cwd.inside.then(|| open_work_dir(&cwd.root)).transpose()?;
     let exists = |arg: &str| match (&wd, cwd.locate(arg)) {
+        _ if looks_like_pathspec(arg) => true,
         (Some(wd), Some(spec)) => spec_kind(wd, &spec).is_some(),
         (None, Some(_)) => false,
         // Outside the work tree; only the choice of message depends on it.
         (_, None) => Path::new(arg).symlink_metadata().is_ok(),
     };
     let mut revs = Vec::new();
+    let mut paths: Vec<&String> = Vec::new();
     for arg in before {
         if arg.is_empty() {
             cwd.spec(arg)?;
         }
         if paths.is_empty() {
             match resolve(repo, arg) {
-                Ok(_) if exists(arg) => {
+                Ok(_) if !looks_like_pathspec(arg) && exists(arg) => {
                     return Err(format!(
                         "ambiguous argument '{arg}': both revision and filename\n\
                          Use '--' to separate paths from revisions, like this:\n\
@@ -4573,6 +5368,7 @@ fn split_revs_and_paths(
                     revs.push(arg.clone());
                     continue;
                 }
+                Err(e @ RevErr::BadRelativePath(_)) => return Err(e.rev_message(arg).into()),
                 Err(e) if !exists(arg) => return Err(e.rev_message(arg).into()),
                 Err(_) => {}
             }
@@ -4583,9 +5379,9 @@ fn split_revs_and_paths(
             )
             .into());
         }
-        paths.push(cwd.spec(arg)?);
+        paths.push(arg);
     }
-    Ok((revs, paths))
+    Ok((revs, cwd.pathspec(&paths)?))
 }
 
 /// `diff [<options>] [<commit>...] [--] [<path>...]`:
@@ -4603,72 +5399,78 @@ fn cmd_diff(args: &[String]) -> CmdResult {
     let mut quiet = false;
     let mut exit_code = false;
     let mut cached = false;
-    let mut mode = DiffOut::Patch;
     let mut before = Vec::new();
+    let repo = open_here()?;
+    let mut opts = DiffOpts::porcelain(&repo)?;
+    let mut merges = MergeDiff::Dense;
     let dashes = args.iter().position(|a| a == "--");
     for a in &args[..dashes.unwrap_or(args.len())] {
         match a.as_str() {
             "--quiet" => quiet = true,
             "--exit-code" => exit_code = true,
             "--cached" | "--staged" => cached = true,
-            "--name-only" => mode = DiffOut::NameOnly,
-            "--name-status" => mode = DiffOut::NameStatus,
-            "-p" | "--patch" => mode = DiffOut::Patch,
-            s if s.starts_with('-') => {
-                return Err(Fail::Usage(format!("error: invalid option: {s}")));
+            "--cc" => merges = MergeDiff::Dense,
+            "-c" => merges = MergeDiff::Full,
+            s if !s.starts_with('-') => before.push(s.to_string()),
+            s => {
+                if !opts.take(s)? {
+                    return Err(Fail::Usage(format!("error: invalid option: {s}")));
+                }
             }
-            s => before.push(s.to_string()),
         }
     }
+    let formats = opts.formats(Formats::PATCH)?;
     let exit_code = exit_code || quiet;
-    let repo = open_here()?;
+    if quiet {
+        // Nobody will see what is renamed.
+        opts.renames = false;
+    }
     let cwd = Cwd::of(&repo)?;
-    let (revs, specs) =
+    let (revs, spec) =
         split_revs_and_paths(&repo, &cwd, &before, dashes.map(|at| &args[at + 1..]))?;
+    if opts.mnemonic {
+        let (old, new) = match (revs.len(), cached) {
+            (0, false) => ("i/", "w/"),
+            (_, true) => ("c/", "i/"),
+            (1, false) => ("c/", "w/"),
+            _ => ("a/", "b/"),
+        };
+        opts.prefixes = [old.into(), new.into()];
+    }
+    let differ = Differ::new(&repo, opts);
 
     let mut changes: Vec<Change> = Vec::new();
     // Combined diffs, which git prints ahead of the ordinary ones, by path.
-    let mut combined: BTreeMap<Vec<u8>, String> = BTreeMap::new();
-    let tree_map = |id: &ObjectId| -> Result<FlatTree, Fail> {
+    let mut combined: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    // The whole old side, for `--find-copies-harder`.
+    let mut old_side: Vec<(Vec<u8>, Side)> = Vec::new();
+    let tree_map = |id: &ObjectId| -> Result<BTreeMap<Vec<u8>, Entry>, Fail> {
         let mut map = puregit::walk::flatten_tree(repo.objects(), id)?;
-        map.retain(|p, _| selected(p, &specs));
+        map.retain(|p, _| spec.matches(p));
         Ok(map)
     };
     if revs.len() > 2 {
-        let mut maps = Vec::new();
-        for r in &revs {
-            maps.push(tree_map(&resolve_tree(&repo, r)?)?);
+        let new = resolve_tree(&repo, &revs[0])?;
+        let mut lists = Vec::new();
+        for r in &revs[1..] {
+            let old = resolve_tree(&repo, r)?;
+            lists.push(differ.trees(Some(old), Some(new), &spec)?);
         }
-        let new_map = maps.remove(0);
-        let mut out = String::new();
-        let found = combined_changes(&maps, &new_map);
-        for (path, olds, new) in &found {
-            let modes = |s: &Option<Side>| s.map(|s| s.0);
-            match mode {
-                DiffOut::NameOnly => out.push_str(&format!("{}\n", quote_path(path))),
-                DiffOut::NameStatus => {
-                    out.extend(olds.iter().map(|o| status_letter(modes(o), modes(new))));
-                    out.push_str(&format!("\t{}\n", quote_path(path)));
-                }
-                DiffOut::Patch => {
-                    let new = Merged::Tree(*new);
-                    out.push_str(&combined_patch(&repo, path, olds, &new, true)?);
-                }
-            }
-        }
+        let first = lists[0].clone();
+        let found = combined_changes(lists);
         if !quiet {
-            emit(out.as_bytes());
+            let mut out = Vec::new();
+            let dense = merges == MergeDiff::Dense;
+            differ.print_combined(&found, &first, formats, dense, &mut out)?;
+            emit(&out);
         }
         if exit_code && !found.is_empty() {
             return Err(Fail::Code(1, String::new()));
         }
         return Ok(());
     } else if revs.len() == 2 {
-        let old_map = tree_map(&resolve_tree(&repo, &revs[0])?)?;
-        let new_map = tree_map(&resolve_tree(&repo, &revs[1])?)?;
-        for (p, o, n) in map_diff(&old_map, &new_map) {
-            changes.push(Change::new(&p, o.map(side_of), n.map(side_of)));
-        }
+        let [old, new] = [&revs[0], &revs[1]].map(|r| resolve_tree(&repo, r));
+        changes = differ.trees(Some(old?), Some(new?), &spec)?;
     } else {
         // Against the index or the work tree. `base` is the tree to compare
         // with, or `None` to compare the work tree with the index itself.
@@ -4685,7 +5487,7 @@ fn cmd_diff(args: &[String]) -> CmdResult {
         }
         let index = repo.index()?;
         let mut entries: BTreeMap<&[u8], Vec<&puregit::index::IndexEntry>> = BTreeMap::new();
-        for e in index.entries.iter().filter(|e| selected(&e.path, &specs)) {
+        for e in index.entries.iter().filter(|e| spec.matches(&e.path)) {
             entries.entry(&e.path).or_default().push(e);
         }
         // What the work tree has in place of the index entries; only files that
@@ -4694,7 +5496,7 @@ fn cmd_diff(args: &[String]) -> CmdResult {
         let mut edited = if cached {
             BTreeMap::new()
         } else {
-            repo.work_tree_changes(|path| selected(path, &specs))?
+            repo.work_tree_changes(|path| spec.matches(path))?
         };
         let in_base = base.iter().flat_map(|b| b.keys().map(|p| &p[..]));
         let paths: BTreeSet<&[u8]> = entries.keys().copied().chain(in_base).collect();
@@ -4708,11 +5510,10 @@ fn cmd_diff(args: &[String]) -> CmdResult {
                 let placeholder = e.extended_flags & puregit::index::EXT_INTENT_TO_ADD != 0;
                 (!placeholder).then_some((e.mode, e.id))
             };
-            if conflicted && (cached || base.is_none()) {
-                changes.push(Change::unmerged(path));
-                if cached {
-                    continue;
-                }
+            if conflicted && cached {
+                let old = base.as_ref().and_then(|b| b.get(path));
+                changes.push(Change::unmerged(path, old.copied().map(side_of), None));
+                continue;
             }
             // The entry whose work-tree file is compared; of a conflicted
             // path's, preferably our side.
@@ -4722,6 +5523,10 @@ fn cmd_diff(args: &[String]) -> CmdResult {
                 Some(Some(f)) => (Some((mode_num(f.mode), f.id)), Some(f.content)),
                 None => (entry.or(staged.first().copied()).and_then(in_index), None),
             };
+            if conflicted && base.is_none() {
+                let mode = new.map(|(mode, _)| (mode, ObjectId::zero(repo.algo())));
+                changes.push(Change::unmerged(path, None, mode));
+            }
             if base.is_none()
                 && let (Some(ours), Some(theirs)) = (stage(2), stage(3))
             {
@@ -4731,7 +5536,8 @@ fn cmd_diff(args: &[String]) -> CmdResult {
                 };
                 let work = Merged::Work(new.map(|n| (n.0, bytes)));
                 let sides = [ours, theirs].map(|e| Some((e.mode, e.id)));
-                let text = combined_patch(&repo, path, &sides, &work, true)?;
+                let dense = merges == MergeDiff::Dense;
+                let text = differ.combined_patch(path, &sides, &work, dense)?;
                 combined.insert(path.to_vec(), text);
             }
             let old = match (&base, entry) {
@@ -4740,6 +5546,9 @@ fn cmd_diff(args: &[String]) -> CmdResult {
                 // Our side deleted it: there is nothing to compare with.
                 (None, None) => continue,
             };
+            if let Some(old) = old {
+                old_side.push((path.to_vec(), old));
+            }
             if old != new {
                 changes.push(Change {
                     content,
@@ -4749,98 +5558,87 @@ fn cmd_diff(args: &[String]) -> CmdResult {
         }
     }
 
+    let differs = !changes.is_empty();
     if !quiet {
-        let mut out = String::new();
-        if mode == DiffOut::Patch {
-            out.extend(combined.values().map(String::as_str));
+        if exit_code {
+            // git then compares the files themselves, and has their ids.
+            changes.iter_mut().for_each(|c| c.hashed = true);
         }
-        for c in &changes {
-            let name = quote_path(&c.path);
-            match mode {
-                DiffOut::NameOnly => out.push_str(&format!("{name}\n")),
-                DiffOut::NameStatus => {
-                    let letter = if c.unmerged {
-                        'U'
-                    } else {
-                        status_letter(c.old.map(|o| o.0), c.new.map(|n| n.0))
-                    };
-                    out.push_str(&format!("{letter}\t{name}\n"));
-                }
-                DiffOut::Patch if combined.contains_key(&c.path) => {}
-                DiffOut::Patch if c.unmerged => {
-                    out.push_str(&format!("* Unmerged path {name}\n"));
-                }
-                DiffOut::Patch => {
-                    let content = c.content.as_deref();
-                    out.push_str(&file_patch(&repo, &c.path, c.old, c.new, content)?);
-                }
-            }
+        if revs.len() < 2 {
+            changes = differ.find_renames(changes, || Ok(old_side))?;
         }
-        emit(out.as_bytes());
+        let mut out = Vec::new();
+        if formats.patch {
+            // Paths with a combined diff are not in the rest at all.
+            out.extend(combined.values().flatten());
+            changes.retain(|c| !combined.contains_key(&c.path));
+        }
+        differ.print(&changes, formats, &mut out)?;
+        emit(&out);
     }
-    if exit_code && !changes.is_empty() {
+    if exit_code && differs {
         return Err(Fail::Code(1, String::new()));
     }
     Ok(())
 }
 
+/// `diff-tree [-r] [<options>] <tree-ish> <tree-ish> [--] [<path>...]` — the
+/// changes between two trees, in the raw format unless another is asked for.
+///
+/// This is plumbing: of the configuration only the basic settings count, and
+/// renames are detected only on request. Without `-r` a changed directory is
+/// one entry, but the formats that look into files imply it.
 fn cmd_diff_tree(args: &[String]) -> CmdResult {
-    const SYN: &str = "diff-tree [-r] [--name-only | --name-status] <tree-ish> <tree-ish>";
+    const SYN: &str = "diff-tree [-r] [<diff-options>] <tree-ish> <tree-ish> [<path>...]";
     let mut recursive = false;
-    let mut mode = DiffOut::Patch; // Patch here means the raw format.
-    let mut revs = Vec::new();
-    for a in args {
+    let mut before = Vec::new();
+    let repo = open_here()?;
+    let mut opts = DiffOpts::plumbing(&repo)?;
+    let dashes = args.iter().position(|a| a == "--");
+    for a in &args[..dashes.unwrap_or(args.len())] {
         match a.as_str() {
             "-r" => recursive = true,
-            "--name-only" => mode = DiffOut::NameOnly,
-            "--name-status" => mode = DiffOut::NameStatus,
-            s if s.starts_with('-') => return Err(unknown_option("diff-tree", s, SYN)),
-            s => revs.push(s.to_string()),
+            s if !s.starts_with('-') => before.push(s.to_string()),
+            s => {
+                if !opts.take(s)? {
+                    return Err(unknown_option("diff-tree", s, SYN));
+                }
+            }
         }
     }
+    let cwd = Cwd::of(&repo)?;
+    let (revs, spec) =
+        split_revs_and_paths(&repo, &cwd, &before, dashes.map(|at| &args[at + 1..]))?;
     if revs.len() != 2 {
         return Err(usage("diff-tree", SYN));
     }
-    let repo = open_here()?;
-    let a = resolve_tree(&repo, &revs[0])?;
-    let b = resolve_tree(&repo, &revs[1])?;
-    let (old_map, new_map) = if recursive {
-        (
-            puregit::walk::flatten_tree(repo.objects(), &a)?,
-            puregit::walk::flatten_tree(repo.objects(), &b)?,
-        )
-    } else {
-        let top = |id: &ObjectId| -> Result<BTreeMap<Vec<u8>, (FileMode, ObjectId)>, Fail> {
-            match repo.read_object(id)? {
-                Object::Tree(t) => Ok(t
-                    .entries
-                    .into_iter()
-                    .map(|e| (e.name, (e.mode, e.id)))
-                    .collect()),
-                _ => Err("not a tree".into()),
-            }
-        };
-        (top(&a)?, top(&b)?)
+    let formats = opts.formats(Formats::RAW)?;
+    let lists = Formats {
+        raw: formats.raw,
+        names: formats.names,
+        name_status: formats.name_status,
+        ..Formats::NONE
     };
-    let zero = ObjectId::zero(repo.algo());
-    let mut out = String::new();
-    for (path, o, n) in map_diff(&old_map, &new_map) {
-        let modes = |e: Option<(FileMode, ObjectId)>| e.map(|e| mode_num(e.0));
-        let letter = status_letter(modes(o), modes(n));
-        let name = quote_path(&path);
-        match mode {
-            DiffOut::NameOnly => out.push_str(&format!("{name}\n")),
-            DiffOut::NameStatus => out.push_str(&format!("{letter}\t{name}\n")),
-            DiffOut::Patch => {
-                let (om, oid) = o.map_or((0, zero), side_of);
-                let (nm, nid) = n.map_or((0, zero), side_of);
-                out.push_str(&format!(
-                    ":{om:06o} {nm:06o} {oid} {nid} {letter}\t{name}\n"
-                ));
-            }
-        }
-    }
-    emit(out.as_bytes());
+    let old = Some(resolve_tree(&repo, &revs[0])?);
+    let new = Some(resolve_tree(&repo, &revs[1])?);
+    let differ = Differ::new(&repo, opts);
+    let changes = if recursive || formats != lists {
+        differ.trees(old, new, &spec)?
+    } else {
+        let changes = tree_changes(&repo, old, new, &spec, Depth::Entries)?;
+        differ.find_renames(changes, || {
+            let Some(Object::Tree(t)) = old.map(|id| repo.read_object(&id)).transpose()? else {
+                return Ok(Vec::new());
+            };
+            Ok(t.entries
+                .into_iter()
+                .map(|e| (e.name, (mode_num(e.mode), e.id)))
+                .collect())
+        })?
+    };
+    let mut out = Vec::new();
+    differ.print(&changes, formats, &mut out)?;
+    emit(&out);
     Ok(())
 }
 
@@ -4999,27 +5797,7 @@ impl StatusView {
     /// `path` relative to the current directory, quoted for the long format.
     fn path(&self, path: &[u8]) -> Vec<u8> {
         let path = Cwd::relative_to(path, &self.prefix);
-        if self.quote_high || path.is_ascii() {
-            return quote_path(&path).into_bytes();
-        }
-        // `core.quotePath=false`: bytes from 0x80 up stay as they are, the
-        // rest is escaped as usual.
-        let mut out = Vec::new();
-        let mut quoted = false;
-        for run in path.chunk_by(|a, b| a.is_ascii() == b.is_ascii()) {
-            let escaped = quote_path(run).into_bytes();
-            if run.is_ascii() && escaped != run {
-                quoted = true;
-                out.extend_from_slice(&escaped[1..escaped.len() - 1]);
-            } else {
-                out.extend_from_slice(run);
-            }
-        }
-        if quoted {
-            out.insert(0, b'"');
-            out.push(b'"');
-        }
-        out
+        quote_path_bytes(&path, self.quote_high)
     }
 
     /// [`path`](Self::path) for the short format, which also quotes a path
@@ -7152,7 +7930,12 @@ fn cmd_merge(args: &[String]) -> CmdResult {
             read_commit(&repo, &head)?.tree,
             read_commit(&repo, &new)?.tree,
         ];
-        out.extend_from_slice(diffstat(&repo, &trees[0], &trees[1])?.as_bytes());
+        let formats = Formats {
+            stat: true,
+            summary: true,
+            ..Formats::NONE
+        };
+        out.extend(tree_stat(&repo, Some(&trees[0]), &trees[1], formats)?);
     }
     emit(&out);
     Ok(())
