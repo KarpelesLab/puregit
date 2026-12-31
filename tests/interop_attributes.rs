@@ -705,6 +705,7 @@ fn track_escapes_like_git_lfs() {
     let expected = std::fs::read(theirs.join(".gitattributes")).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&written),
-        String::from_utf8_lossy(&expected)
+        // git-lfs ends lines with CRLF on Windows; git reads both.
+        String::from_utf8_lossy(&expected).replace("\r\n", "\n")
     );
 }

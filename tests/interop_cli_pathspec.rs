@@ -82,6 +82,10 @@ impl<'a> Pair<'a> {
             err = (err.split_inclusive('\n'))
                 .filter(|l| !l.starts_with("warning: could not open directory"))
                 .collect();
+            // Messages git 2.56 reworded: accept either version's.
+            for (old, new) in REWORDED {
+                err = err.replace(old, new);
+            }
             // On Windows git may spell the path of a temporary directory in
             // another way.
             if cfg!(windows)
@@ -136,6 +140,19 @@ fn list(dir: &Path, prefix: &str, out: &mut Vec<String>) {
         }
     }
 }
+
+/// Messages that git 2.56 words differently from earlier versions, as (earlier,
+/// 2.56). puregit has the new wording; the installed git may have either.
+const REWORDED: &[(&str, &str)] = &[
+    (
+        "options '-A' and '-u' cannot be used together",
+        "options '-u/--update' and '-A/--all' cannot be used together",
+    ),
+    (
+        "renaming 'a' failed: No such file or directory",
+        "destination directory does not exist, source=a, destination=nope/x",
+    ),
+];
 
 const PLAIN: &[&str] = &[
     "a.c",

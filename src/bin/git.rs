@@ -2241,7 +2241,7 @@ fn cmd_add(args: &[String]) -> CmdResult {
         }
     }
     if all && update {
-        return Err("options '-A' and '-u' cannot be used together".into());
+        return Err("options '-u/--update' and '-A/--all' cannot be used together".into());
     }
     let repo = open_here()?;
     let cwd = Cwd::in_work_tree(&repo)?;
@@ -2916,6 +2916,7 @@ fn cmd_mv(args: &[String]) -> CmdResult {
 
     // Nothing makes the missing directories on the way to the destination, and
     // a symbolic link among them is not a way.
+    const MISSING: &str = "destination directory does not exist";
     let mut failed = None;
     let mut doable = Vec::new();
     for (src, to) in listed {
@@ -2931,13 +2932,17 @@ fn cmd_mv(args: &[String]) -> CmdResult {
             {
                 Some("Not a directory")
             }
-            None => Some("No such file or directory"),
+            None => Some(MISSING),
         };
         match problem {
             // Only the attempt itself fails in git, which `-n` does not make.
             Some(why) if !dry_run => {
                 if !skip {
-                    failed = Some(format!("renaming '{}' failed: {why}", text(&src)));
+                    failed = Some(if why == MISSING {
+                        format!("{why}, source={}, destination={}", text(&src), text(&to))
+                    } else {
+                        format!("renaming '{}' failed: {why}", text(&src))
+                    });
                     break;
                 }
                 inside.retain(|(s, _)| !parents(s).any(|p| p == src));
