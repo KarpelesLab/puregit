@@ -66,7 +66,18 @@ matches git's HEAD, history, and checkout exactly).
   commit `RevWalk`.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3 index with `write-tree`; the `.git/config` INI format.
-- **Local porcelain** — `init`, `add`, `commit`, `log`, working-tree checkout.
+- **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename
+  detection, `log`, checkout and `reset`. Checkout and merge refuse to overwrite
+  uncommitted or untracked work. Merges follow renamed files and directories,
+  leave conflicts in the index and work tree, and can be continued or aborted.
+- **Work tree safety** — every path is looked up beneath the open work tree with
+  symbolic links refused (`toctou`), so a hostile tree or a directory swapped for
+  a link cannot redirect a read or a write outside it.
+- **Ignore rules and attributes** — nested `.gitignore` and `.gitattributes`,
+  `info/exclude`, `core.excludesFile`, `core.ignoreCase`; configuration from the
+  system, user and repository files with includes.
+- **Linked worktrees, submodules' work trees and separate git directories** — opened
+  as git does; `worktree add`/`list`/`remove`/`prune`/`lock`.
 - **Networking** — smart-HTTP(S) over `rsurl` (clones GitHub) and SSH over
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP
@@ -77,8 +88,8 @@ matches git's HEAD, history, and checkout exactly).
   pointers it writes are byte-compatible with `git lfs`.
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
-  `show`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge-base`, `branch`, `tag`, `checkout`/`switch`,
-  `reset`, `config`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
+  `show`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
+  `checkout`/`switch`, `reset`, `worktree`, `config`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
   (`tests/interop_cli*.rs`).
 
@@ -88,6 +99,14 @@ matches git's HEAD, history, and checkout exactly).
   (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
+- **Commands not there yet** — `fetch`, `pull` and `push` (the library has them),
+  `rebase`, `cherry-pick`, `revert`, `stash`, `bisect`,
+  `checkout -- <path>`/`restore`, and the `submodule` command. `merge` has no
+  octopus, `--squash` or `-X`.
+- **Formats** — a split index (`core.splitIndex`) and version 1 pack indexes are
+  refused with an error.
+- **Hooks and external programs** — on-disk hooks, clean/smudge filters other than
+  LFS, textconv and external merge or diff drivers are not run.
 
 ## Usage
 
