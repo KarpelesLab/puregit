@@ -379,6 +379,36 @@ fn a_checked_out_branch() {
         .push(&["new:fresh"], &[("refs/heads/fresh", true)]);
 }
 
+/// `warn` is of use only if the one who pushes sees it.
+#[test]
+fn warnings_reach_the_client() {
+    require_git!();
+    let w = world("rp-warn");
+    let config = [
+        ("receive.denyCurrentBranch", "warn"),
+        ("receive.denyDeleteCurrent", "warn"),
+    ];
+    let pair = w.pair("w", false, &config);
+    for (what, warning) in [
+        ("new:main", Some("updating the current branch")),
+        ("new:side", None),
+        (":main", Some("deleting the current branch")),
+    ] {
+        for url in [pair.git.to_str().unwrap(), &pair.pure_url()] {
+            let out = (w.env).try_git_env(&w.client, &["push", url, what], PLAIN);
+            let text = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{text}");
+            match warning {
+                Some(warning) => assert!(
+                    text.contains(&format!("remote: warning: {warning}")),
+                    "{url}: {text}"
+                ),
+                None => assert!(!text.contains("warning:"), "{url}: {text}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn update_instead() {
     require_git!();

@@ -55,6 +55,17 @@ pub(crate) trait RefView {
     fn resolve(&self, name: &str) -> Option<ObjectId>;
     /// The ids `refs/tags/*` point at.
     fn tags(&self) -> Vec<ObjectId>;
+    /// The first of `wants` that is not to be given out in protocol v0 or v1.
+    /// Without knowing the refs, nothing speaks against any.
+    fn refused(&self, _wants: &[ObjectId], _stateless: bool) -> Result<Option<ObjectId>> {
+        Ok(None)
+    }
+}
+
+/// What a client is told that wants an object it cannot have. Like git, this
+/// does not say whether there is such an object.
+pub(crate) fn not_our_ref(id: &ObjectId) -> Result<Vec<u8>> {
+    pktline::encode_data(alloc::format!("ERR upload-pack: not our ref {id}").as_bytes())
 }
 
 /// A [`RefView`] with no refs (a bare object store being served).
@@ -708,6 +719,9 @@ pub(crate) fn serve_stateless<D: ObjectDatabase>(
     if req.wants.is_empty() {
         return Err(Error::Protocol("upload-pack: request has no wants".into()));
     }
+    if let Some(id) = refs.refused(&req.wants, true)? {
+        return not_our_ref(&id);
+    }
     let deepen = Deepen::from_request(&req);
     let mut out = Vec::new();
     let want = Want {
@@ -798,6 +812,12 @@ where
     let req = FetchRequest::parse(odb.algo(), &pktline::decode_all(&want_bytes)?)?;
     if req.wants.is_empty() {
         return Ok(()); // "nothing to fetch": a lone flush
+    }
+    if let Some(id) = refs.refused(&req.wants, false)? {
+        write_all(stream, &not_our_ref(&id)?)?;
+        return Err(Error::Protocol(alloc::format!(
+            "upload-pack: not our ref {id}"
+        )));
     }
     let deepen = Deepen::from_request(&req);
     let mut want = Want {

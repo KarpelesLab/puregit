@@ -12,6 +12,27 @@
 //! generation, including protocol v2) and `receive-pack` (ref-update
 //! application) are all implemented here.
 //!
+//! # What a fetch may get
+//!
+//! The functions taking a [`Repository`] leave refs hidden by
+//! `transfer.hideRefs` or `uploadpack.hideRefs` out of what they tell a client.
+//! A client can also ask for an object by its id. As with git:
+//!
+//! - **In protocol v0 and v1**, it gets what the advertised refs point at. Over
+//!   HTTP, where a ref may have moved since, anything reachable from them will
+//!   do. `uploadpack.allowTipSHA1InWant` adds what hidden refs point at,
+//!   `uploadpack.allowReachableSHA1InWant` all that can be reached from any ref,
+//!   and `uploadpack.allowAnySHA1InWant` everything.
+//! - **In protocol v2**, it gets any object there is, whatever the settings. This
+//!   means that hidden refs are out of sight, but **not secret**: keep what must
+//!   not be read in another repository.
+//!
+//! There is one difference: trees and blobs that can be reached from an
+//! advertised ref are given out in v0 and v1 too, where git needs one of these
+//! settings, as partial clones depend on it. An explicit
+//! `uploadpack.allowReachableSHA1InWant=false` turns that off. Those that cannot
+//! be reached are refused, where git over HTTP does not check.
+//!
 //! # What a push may do
 //!
 //! The functions taking a [`Repository`] apply git's rules and settings:
@@ -24,7 +45,7 @@
 //! | `receive.denyNonFastForwards` | **Differs from git:** a branch is only ever fast-forwarded. Set it to `false` to permit forced pushes. |
 //! | `receive.fsckObjects`, `transfer.fsckObjects` | Objects are not checked for their form. |
 //! | `receive.maxInputSize` | A pack may be of any size the transport lets through. |
-//! | `receive.hideRefs`, `transfer.hideRefs` | No ref is hidden. (These are not applied to fetches.) |
+//! | `receive.hideRefs`, `transfer.hideRefs` | No ref is hidden. |
 //! | `receive.advertiseAtomic` | Atomic pushes are offered. |
 //! | `core.logAllRefUpdates` | Updates are logged, unless the repository is bare. |
 //!
@@ -39,6 +60,7 @@
 //! settings known, which relax single checks, nor `receive.shallowUpdate`: a
 //! push that would need it is refused.
 
+mod access;
 pub mod daemon;
 pub mod http;
 pub mod lfs;
@@ -61,8 +83,13 @@ use crate::vfs::Vfs;
 /// The v0/v1 `receive-pack` capabilities every puregit server frontend
 /// advertises (`object-format` and `agent` are added by the advertisement
 /// builder).
-pub const RECEIVE_PACK_CAPABILITIES: &[&str] =
-    &["report-status", "delete-refs", "atomic", "ofs-delta"];
+pub const RECEIVE_PACK_CAPABILITIES: &[&str] = &[
+    "report-status",
+    "delete-refs",
+    "side-band-64k",
+    "atomic",
+    "ofs-delta",
+];
 
 /// The agent string advertised by the server.
 const AGENT: &str = concat!("puregit/", env!("CARGO_PKG_VERSION"));
@@ -78,6 +105,11 @@ const AGENT: &str = concat!("puregit/", env!("CARGO_PKG_VERSION"));
 /// (`<oid> <name>^{}`) and the capabilities carry `symref=HEAD:<branch>`, as
 /// git's own server does; both services announce an `agent`.
 ///
+/// For `upload-pack`, the refs hidden by `transfer.hideRefs` or
+/// `uploadpack.hideRefs` are left out, and of the capabilities, those are offered
+/// that `uploadpack.allowTipSHA1InWant` and its like permit (see the
+/// [module docs](self)).
+///
 /// For `receive-pack`, `HEAD` is left out, as nobody can push to it, and so are
 /// the refs hidden by `receive.hideRefs` or `transfer.hideRefs`. `atomic` is
 /// taken off the capabilities if `receive.advertiseAtomic` is false.
@@ -86,21 +118,50 @@ pub fn advertise_refs(
     service: Service,
     capabilities: &[&str],
 ) -> Result<Vec<u8>> {
-    if service != Service::ReceivePack {
-        return advertise_refs_over(repo.objects(), repo.refs(), service, capabilities);
+    match service {
+        Service::UploadPack => advertise_fetch(&access::Access::of(repo)?, repo, capabilities),
+        Service::ReceivePack => {
+            let policy = receive::Policy::of(repo)?;
+            let capabilities: Vec<&str> = (capabilities.iter().copied())
+                .filter(|&c| c != "atomic" || policy.advertises_atomic())
+                .collect();
+            let mut listed = repo.refs().list()?;
+            listed.retain(|name, _| !policy.hides(name));
+            let of = Listed {
+                refs: &listed,
+                head: None,
+                symref: None,
+            };
+            advertise_listed(repo.objects(), of, service, &capabilities)
+        }
     }
-    let policy = receive::Policy::of(repo)?;
+}
+
+/// The advertisement for a fetch of what `access` permits.
+fn advertise_fetch(
+    access: &access::Access<'_>,
+    repo: &Repository,
+    capabilities: &[&str],
+) -> Result<Vec<u8>> {
     let capabilities: Vec<&str> = (capabilities.iter().copied())
-        .filter(|&c| c != "atomic" || policy.advertises_atomic())
+        .filter(|c| access.offers(c))
         .collect();
-    let visible = |name: &str| !policy.hides(name);
-    advertise_visible(
-        repo.objects(),
-        repo.refs(),
-        service,
-        &capabilities,
-        &visible,
-    )
+    let of = Listed {
+        refs: &access.refs,
+        head: access.head,
+        symref: head_symref(repo.refs()),
+    };
+    advertise_listed(repo.objects(), of, Service::UploadPack, &capabilities)
+}
+
+/// The branch that `HEAD` is on, if there are any commits on it.
+fn head_symref<V: Vfs>(refs: &RefStore<V>) -> Option<alloc::string::String> {
+    match refs.lookup("HEAD") {
+        Ok(crate::refs::Reference::Symbolic(target)) if refs.resolve(&target).is_ok() => {
+            Some(target)
+        }
+        _ => None,
+    }
 }
 
 /// The storage-generic form of [`advertise_refs`]: builds the advertisement from
@@ -117,23 +178,31 @@ where
     D: ObjectDatabase,
     V: Vfs,
 {
-    advertise_visible(odb, refs, service, capabilities, &|_| true)
+    let listed = refs.list()?;
+    let fetch = service == Service::UploadPack;
+    let of = Listed {
+        refs: &listed,
+        head: refs.resolve("HEAD").ok().filter(|_| fetch),
+        symref: head_symref(refs).filter(|_| fetch),
+    };
+    advertise_listed(odb, of, service, capabilities)
 }
 
-/// [`advertise_refs_over`] for the refs accepted by `visible`.
-fn advertise_visible<D, V>(
+/// The refs that go into an advertisement.
+struct Listed<'a> {
+    refs: &'a alloc::collections::BTreeMap<alloc::string::String, ObjectId>,
+    /// What `HEAD` leads to, and the branch it is on, for a fetch.
+    head: Option<ObjectId>,
+    symref: Option<alloc::string::String>,
+}
+
+/// [`advertise_refs_over`] for these refs.
+fn advertise_listed<D: ObjectDatabase>(
     odb: &D,
-    refs: &RefStore<V>,
+    of: Listed<'_>,
     service: Service,
     capabilities: &[&str],
-    visible: &dyn Fn(&str) -> bool,
-) -> Result<Vec<u8>>
-where
-    D: ObjectDatabase,
-    V: Vfs,
-{
-    let mut listed = refs.list()?;
-    listed.retain(|name, _| visible(name));
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut caps: Vec<alloc::string::String> = capabilities
         .iter()
@@ -141,10 +210,7 @@ where
         .collect();
     // `symref=HEAD:<branch>` tells a cloning client which branch to check out
     // even when several branches share HEAD's commit.
-    if service == Service::UploadPack
-        && let Ok(crate::refs::Reference::Symbolic(target)) = refs.lookup("HEAD")
-        && listed.contains_key(&target)
-    {
+    if let (Some(target), Some(_)) = (of.symref, of.head) {
         caps.push(alloc::format!("symref=HEAD:{target}"));
     }
     // Advertise `object-format` for a SHA-256 repository so the client parses the
@@ -161,12 +227,10 @@ where
     let mut first = true;
 
     // HEAD is advertised first when it resolves.
-    if service == Service::UploadPack
-        && let Ok(head) = refs.resolve("HEAD")
-    {
+    if let Some(head) = of.head {
         emit_ref(&mut out, &mut first, &head, "HEAD", &caps)?;
     }
-    for (name, id) in &listed {
+    for (name, id) in of.refs {
         emit_ref(&mut out, &mut first, id, name, &caps)?;
         if service == Service::UploadPack
             && let Some(peeled) = peel_tag_over(odb, id)
@@ -218,14 +282,23 @@ fn emit_ref(
 /// partial clone, thin when the client allows, multiplexed over sideband when
 /// requested. Shallow requests (`deepen`, `deepen-relative`, `deepen-since`,
 /// `deepen-not`) are answered with the `shallow`/`unshallow` section first.
+///
+/// A `want` that the client may not have (see the [module docs](self)), or that
+/// does not exist, is answered with an `ERR` line, as by git.
 pub fn upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
-    upload::serve_stateless(repo.objects(), repo, request)
+    upload::serve_stateless(repo.objects(), &access::Access::of(repo)?, request)
 }
 
 /// The storage-generic form of [`upload_pack`]: serves a fetch from any
 /// [`ObjectDatabase`], so a custom / in-memory object store can be served
 /// directly. Without a ref store, `deepen-not <ref>` cannot be resolved and is
 /// rejected.
+///
+/// Nor is there a way to tell what was advertised, so **every object in `odb` is
+/// given out** to whoever asks for it by its id: those that no ref leads to any
+/// more, and those of refs that were left out of the advertisement. Serve a
+/// store with nothing else in it, check the request beforehand, or use
+/// [`upload_pack`].
 pub fn upload_pack_over<D: ObjectDatabase>(odb: &D, request: &[u8]) -> Result<Vec<u8>> {
     upload::serve_stateless(odb, &upload::NoRefs, request)
 }
@@ -275,45 +348,16 @@ where
             write(stream, &serve_v2_upload_pack(repo, &request)?)?;
         }
     }
+    // What may be asked for is what is advertised now, even if a ref moves on
+    // before the client does so.
+    let access = access::Access::of(repo)?;
     let mut advert = Vec::new();
     if version == 1 {
         advert.extend_from_slice(&pktline::encode_data(b"version 1\n")?);
     }
-    advert.extend_from_slice(&advertise_refs(
-        repo,
-        Service::UploadPack,
-        UPLOAD_PACK_CAPABILITIES,
-    )?);
+    advert.extend_from_slice(&advertise_fetch(&access, repo, UPLOAD_PACK_CAPABILITIES)?);
     write(stream, &advert)?;
-    upload::serve_session(stream, repo.objects(), repo)
-}
-
-impl upload::RefView for Repository {
-    /// Resolves a ref name the way `git upload-pack` does for `deepen-not`:
-    /// the exact name, else `refs/<name>`, `refs/tags/<name>`,
-    /// `refs/heads/<name>`.
-    fn resolve(&self, name: &str) -> Option<ObjectId> {
-        [
-            alloc::string::String::from(name),
-            alloc::format!("refs/{name}"),
-            alloc::format!("refs/tags/{name}"),
-            alloc::format!("refs/heads/{name}"),
-        ]
-        .iter()
-        .find_map(|n| self.refs().resolve(n).ok())
-    }
-
-    fn tags(&self) -> Vec<ObjectId> {
-        self.refs()
-            .list()
-            .map(|refs| {
-                refs.into_iter()
-                    .filter(|(name, _)| name.starts_with("refs/tags/"))
-                    .map(|(_, id)| id)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
+    upload::serve_session(stream, repo.objects(), &access)
 }
 
 /// Builds the protocol-v2 capability advertisement for `repo` (the greeting a v2
@@ -342,16 +386,20 @@ pub fn serve_v2_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>
 
 /// Builds the `(name, id, symref-target, peeled)` tuples `ls-refs` advertises:
 /// `HEAD` (with its symbolic target) followed by every ref, annotated tags
-/// carrying their peeled commit.
+/// carrying their peeled commit. Hidden refs are left out.
 fn v2_ref_list(repo: &Repository) -> Result<Vec<crate::protocol::v2::LsRef>> {
     use crate::refs::Reference;
+    let access = access::Access::of(repo)?;
     let mut out = Vec::new();
-    if let (Ok(Reference::Symbolic(target)), Ok(id)) =
-        (repo.refs().lookup("HEAD"), repo.refs().resolve("HEAD"))
-    {
-        out.push(("HEAD".to_string(), id, Some(target), peel_tag(repo, &id)));
+    if let Some(id) = access.head {
+        // Detached, it is a ref like any other.
+        let target = match repo.refs().lookup("HEAD") {
+            Ok(Reference::Symbolic(target)) => Some(target),
+            _ => None,
+        };
+        out.push(("HEAD".to_string(), id, target, peel_tag(repo, &id)));
     }
-    for (name, id) in repo.refs().list()? {
+    for (name, id) in access.refs {
         let peeled = peel_tag(repo, &id);
         out.push((name, id, None, peeled));
     }
@@ -385,7 +433,8 @@ fn peel_tag_over<D: ObjectDatabase>(odb: &D, id: &ObjectId) -> Option<ObjectId> 
 /// common commit does the server declare `ready` and send the pack in the same
 /// response; otherwise the response ends there and the client sends more
 /// `have`s. With `done` the pack is sent directly. Shallow requests add a
-/// `shallow-info` section; `want-ref`s a `wanted-refs` section.
+/// `shallow-info` section; `want-ref`s a `wanted-refs` section. An object that
+/// does not exist, or a ref that does not or is hidden, gets an `ERR` line.
 fn v2_fetch(repo: &Repository, command: &crate::protocol::v2::Command) -> Result<Vec<u8>> {
     use crate::protocol::v2;
 
@@ -394,17 +443,22 @@ fn v2_fetch(repo: &Repository, command: &crate::protocol::v2::Command) -> Result
     // `ref-in-want`: resolve each `want-ref <name>` to an id, echo it in a
     // `wanted-refs` section, and add it to the want set.
     let mut wanted_refs: Vec<(ObjectId, alloc::string::String)> = Vec::new();
+    let access = access::Access::of(repo)?;
     for name in &args.want_refs {
-        if let Ok(id) = repo.refs().resolve(name) {
-            wanted_refs.push((id, name.clone()));
-            args.wants.push(id);
-        }
+        let Some(id) = access.lookup(name) else {
+            return pktline::encode_data(alloc::format!("ERR unknown ref {name}").as_bytes());
+        };
+        wanted_refs.push((id, name.clone()));
+        args.wants.push(id);
     }
 
     if args.wants.is_empty() {
         return Err(crate::error::Error::Protocol(
             "v2 fetch: request has no wants".into(),
         ));
+    }
+    if let Some(id) = access.refused(&args.wants, access::Conversation::V2)? {
+        return upload::not_our_ref(&id);
     }
 
     let odb = repo.objects();
@@ -442,7 +496,7 @@ fn v2_fetch(repo: &Repository, command: &crate::protocol::v2::Command) -> Result
     };
     let mut plan = upload::plan(
         odb,
-        repo,
+        &access,
         &upload::Want {
             wants: &args.wants,
             haves: &args.haves,
@@ -451,7 +505,7 @@ fn v2_fetch(repo: &Repository, command: &crate::protocol::v2::Command) -> Result
         },
     )?;
     if command.has_arg("include-tag") {
-        upload::include_tags(odb, repo, &mut plan)?;
+        upload::include_tags(odb, &access, &mut plan)?;
     }
     let pack = upload::build_pack(
         odb,
@@ -820,11 +874,11 @@ pub fn receive_pack_with_hooks(
 ///   there is no limit on the size of a pack;
 /// - cannot tell whether a branch is **checked out** somewhere, and updates it
 ///   regardless. It only refuses to delete the branch `HEAD` names;
-/// - cannot hold a lock on a ref while comparing its value with the one the
-///   client expects. It does so right before writing, but an update by somebody
-///   else at that very moment may be lost;
 /// - does not write reflogs, nor know about a shallow boundary: the whole
 ///   history must be there.
+///
+/// Refs are compared and written under their lock, as elsewhere. How much that is
+/// worth depends on [`Vfs::create_new`] being exclusive.
 pub fn receive_pack_over<D, V>(
     odb: &D,
     refs: &RefStore<V>,

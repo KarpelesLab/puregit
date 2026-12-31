@@ -12,19 +12,20 @@
 //! 4. the caller's hook, which has the last word, can look at them;
 //! 5. the refs are written.
 //!
-//! In a [`Repository`], the last step is that of [`RefWriter`]: it locks each
-//! ref the way git does and then checks again that it still has the value the
-//! client knows of, so that of two pushes at the same time one is refused. It
-//! also moves the work tree along if so configured, and writes the reflog. With
-//! only a [`RefStore`] there is no access to any of that; see
+//! In the last step, each ref is locked the way git does, and then checked again
+//! for still having the value the client knows of, so that of two pushes at the
+//! same time one is refused. In a [`Repository`], [`Surroundings`] sees to moving
+//! the work tree along, if so configured, and to the reflog. With only a
+//! [`RefStore`] there is no access to these; see
 //! [`receive_pack_over`](super::receive_pack_over).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use core::cell::RefCell;
+use std::path::Path;
 
+use super::access::HiddenRefs;
 use super::{PostReceiveHook, UpdateHook, split_at_flush};
 use crate::checkout::CheckoutMode;
 use crate::config::Config;
@@ -54,8 +55,9 @@ const ATOMIC_FAILURE: &str = "atomic push failure";
 pub(super) enum Deny {
     /// Refuse it.
     Refuse,
-    /// Accept it. Git's `warn` is the same here: there is no channel open to
-    /// send the client a warning on.
+    /// Accept it, with a warning, if the client has a side band to send it on.
+    Warn,
+    /// Accept it.
     Accept,
     /// Update the work tree along with the branch, if it is clean.
     UpdateInstead,
@@ -81,7 +83,7 @@ pub(super) struct Policy {
     fsck: bool,
     max_input: Option<u64>,
     advertise_atomic: bool,
-    hidden: Vec<String>,
+    hidden: HiddenRefs,
 }
 
 impl Default for Policy {
@@ -94,7 +96,7 @@ impl Default for Policy {
             fsck: false,
             max_input: None,
             advertise_atomic: true,
-            hidden: Vec::new(),
+            hidden: HiddenRefs::default(),
         }
     }
 }
@@ -117,7 +119,8 @@ impl Policy {
             None => Ok(Deny::Refuse),
             Some(v) => match (v.to_ascii_lowercase().as_str(), parse_bool(v)) {
                 ("refuse", _) | (_, Some(true)) => Ok(Deny::Refuse),
-                ("warn" | "ignore", _) | (_, Some(false)) => Ok(Deny::Accept),
+                ("warn", _) => Ok(Deny::Warn),
+                ("ignore", _) | (_, Some(false)) => Ok(Deny::Accept),
                 ("updateinstead", _) => Ok(Deny::UpdateInstead),
                 _ => Err(bad_setting("receive", name, v)),
             },
@@ -146,7 +149,7 @@ impl Policy {
             fsck,
             max_input,
             advertise_atomic: flag("advertiseAtomic", default.advertise_atomic)?,
-            hidden: hide_patterns(config),
+            hidden: HiddenRefs::from_config(config, "receive"),
         })
     }
 
@@ -160,34 +163,18 @@ impl Policy {
         self.max_input
     }
 
-    /// Whether `receive.hideRefs` or `transfer.hideRefs` hides the ref `name`:
-    /// the last pattern that fits decides.
+    /// Whether `receive.hideRefs` or `transfer.hideRefs` hides the ref `name`.
     pub(super) fn hides(&self, name: &str) -> bool {
-        for pattern in self.hidden.iter().rev() {
-            let (hide, pattern) = match pattern.strip_prefix('!') {
-                Some(rest) => (false, rest),
-                None => (true, pattern.as_str()),
-            };
-            // `^` stands for the name before a namespace is taken off, which is
-            // the same without namespaces.
-            let pattern = pattern.strip_prefix('^').unwrap_or(pattern);
-            let pattern = pattern.trim_end_matches('/');
-            if let Some(rest) = name.strip_prefix(pattern)
-                && (rest.is_empty() || rest.starts_with('/'))
-            {
-                return hide;
-            }
-        }
-        false
+        self.hidden.hides(name)
     }
 }
 
-fn bad_setting(section: &str, name: &str, value: &str) -> Error {
+pub(super) fn bad_setting(section: &str, name: &str, value: &str) -> Error {
     Error::Config(alloc::format!("bad value '{value}' for '{section}.{name}'"))
 }
 
 /// A boolean as git reads one; `None` if it is not one.
-fn parse_bool(v: &str) -> Option<bool> {
+pub(super) fn parse_bool(v: &str) -> Option<bool> {
     match v.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" => Some(true),
         "false" | "no" | "off" | "" => Some(false),
@@ -205,28 +192,6 @@ fn parse_size(v: &str) -> Option<u64> {
         _ => (v, 1),
     };
     digits.parse::<u64>().ok()?.checked_mul(unit)
-}
-
-/// The values of `transfer.hideRefs` and `receive.hideRefs` in the order they
-/// come in, which matters where one takes back what another says.
-fn hide_patterns(config: &Config) -> Vec<String> {
-    let mut out = Vec::new();
-    // A `Config` tells the order within one key only, but its text form keeps
-    // that of the sections; a line break in a value is escaped there.
-    let text = config.serialize();
-    let mut starts: Vec<usize> = (text.match_indices("\n[")).map(|(at, _)| at + 1).collect();
-    starts.insert(0, 0);
-    starts.push(text.len());
-    for part in starts.windows(2) {
-        let Ok(part) = Config::parse(&text[part[0]..part[1]]) else {
-            continue;
-        };
-        for section in ["transfer", "receive"] {
-            let values = part.get_all(section, None, "hideRefs");
-            out.extend(values.into_iter().map(str::to_string));
-        }
-    }
-    out
 }
 
 // ---- the received objects --------------------------------------------------
@@ -595,19 +560,6 @@ impl Current {
             Ok(Reference::Symbolic(_)) | Err(_) => Current::Broken,
         }
     }
-
-    /// The same in a repository, where a directory of that name, which refs
-    /// `name/…` have left behind, can be told from a broken ref.
-    fn in_repository(repo: &Repository, name: &str) -> Current {
-        if !repo.common_dir().join(name).is_dir() {
-            return Current::of(repo.refs(), name);
-        }
-        match repo.refs().packed() {
-            Ok(packed) => (packed.iter().find(|r| r.name == name))
-                .map_or(Current::Missing, |r| Current::Is(r.id)),
-            Err(_) => Current::Broken,
-        }
-    }
 }
 
 /// Whether a push may write a ref called `name`: something with at least two
@@ -618,18 +570,6 @@ fn is_pushable(name: &str, delete: bool) -> bool {
         return false;
     };
     is_valid_ref_name(name) && !is_per_worktree_ref(name) && (delete || rest.contains('/'))
-}
-
-/// The ref that `name` leads to: itself, unless it is a symbolic ref.
-fn follow<V: Vfs>(refs: &RefStore<V>, name: &str) -> Option<String> {
-    let mut name = name.to_string();
-    for _ in 0..5 {
-        match refs.lookup(&name) {
-            Ok(Reference::Symbolic(next)) => name = next,
-            _ => return Some(name),
-        }
-    }
-    None
 }
 
 /// Where the outcome of each command is noted down.
@@ -656,7 +596,7 @@ struct Push<'a, D, V: Vfs> {
     objects: &'a Quarantine<'a, D>,
     refs: &'a RefStore<V>,
     policy: &'a Policy,
-    writer: Option<RefWriter<'a>>,
+    around: Option<Surroundings<'a>>,
     hook: &'a UpdateHook<'a>,
     commands: &'a [RefUpdateCommand],
     /// Where the history of the repository ends.
@@ -664,6 +604,8 @@ struct Push<'a, D, V: Vfs> {
     /// Whether the client says that its own history is cut short.
     client_is_shallow: bool,
     atomic: bool,
+    /// What to tell the client about updates that were made regardless.
+    warnings: RefCell<Vec<&'static str>>,
 }
 
 /// Handles a push: see the [module docs](self). `repo` is the repository that
@@ -689,6 +631,7 @@ where
     let quarantine = Quarantine::unpack(odb, &request[pack_start..], policy);
 
     let mut outcomes = Outcomes(alloc::vec![None; req.commands.len()]);
+    let mut warnings = Vec::new();
     let unpack = match quarantine {
         Err(reason) => {
             for i in 0..req.commands.len() {
@@ -701,7 +644,7 @@ where
                 objects: &objects,
                 refs,
                 policy,
-                writer: repo.map(|repo| RefWriter { repo, policy }),
+                around: repo.map(|repo| Surroundings { repo, policy }),
                 hook,
                 commands: &req.commands,
                 shallow: match repo {
@@ -712,8 +655,10 @@ where
                     .iter()
                     .any(|p| matches!(p, Packet::Data(d) if d.starts_with(b"shallow "))),
                 atomic: req.capabilities.has("atomic"),
+                warnings: RefCell::new(Vec::new()),
             };
             push.run(&mut outcomes)?;
+            warnings = push.warnings.take();
             Ok(())
         }
     };
@@ -727,13 +672,25 @@ where
     if unpack.is_ok() {
         post(&results);
     }
-    ReportStatus {
+    let report = ReportStatus {
         unpack,
         refs: (results.into_iter())
             .map(|(name, result)| RefStatus::new(name, result))
             .collect(),
     }
-    .encode()
+    .encode()?;
+    if !req.capabilities.has("side-band-64k") {
+        return Ok(report);
+    }
+    // The report goes through the side band as it is, its flush included; what
+    // is on the second channel, the client shows to the user.
+    let mut out = Vec::new();
+    for warning in warnings {
+        let line = alloc::format!("\x02warning: {warning}\n");
+        out.extend_from_slice(&pktline::encode_data(line.as_bytes())?);
+    }
+    super::upload::encode_pack_stream(&mut out, &req.capabilities, &report)?;
+    Ok(out)
 }
 
 impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
@@ -780,7 +737,7 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
                 outcomes.refuse(i, reason);
                 continue;
             }
-            let Some(target) = follow(self.refs, &command.name) else {
+            let Ok(target) = self.refs.follow(&command.name) else {
                 outcomes.refuse(i, "symbolic ref leads nowhere");
                 continue;
             };
@@ -908,11 +865,7 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
 
         let groups = if self.atomic { good.len().max(1) } else { 1 };
         for group in good.chunks(groups) {
-            let written = match &self.writer {
-                Some(writer) => writer.write(group, self.commands),
-                None => self.write_plainly(group),
-            };
-            for (update, outcome) in group.iter().zip(written) {
+            for (update, outcome) in group.iter().zip(self.write(group)) {
                 outcomes.set(update, &outcome);
             }
         }
@@ -932,20 +885,17 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
 
     /// Checks everything that takes no look at the objects.
     fn vet(&self, update: &Update) -> Outcome {
-        update.check_old(&match &self.writer {
-            Some(writer) => Current::in_repository(writer.repo, &update.target),
-            None => Current::of(self.refs, &update.target),
-        })?;
+        update.check_old(&Current::of(self.refs, &update.target))?;
         if update.new.is_zero() && self.policy.deletes && update.target.starts_with("refs/heads/") {
             return Err("deletion prohibited".to_string());
         }
-        match &self.writer {
-            Some(writer) => writer.worktrees_to_move(update).map(|_| ()),
+        match &self.around {
+            Some(around) => around.checked_out(update).map(|_| ()),
             // Nothing tells whether it is checked out, but it will be in a
             // clone.
             None if update.new.is_zero()
                 && self.policy.delete_current != Deny::Accept
-                && follow(self.refs, "HEAD").as_ref() == Some(&update.target) =>
+                && (self.refs.follow("HEAD")).is_ok_and(|head| head == update.target) =>
             {
                 Err(DELETES_CURRENT.to_string())
             }
@@ -991,19 +941,65 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
         }
     }
 
-    /// Writes refs with what a [`RefStore`] offers. Each is looked at again right
-    /// before, but there is no way to keep others from writing it in between.
-    fn write_plainly(&self, group: &[&Update]) -> Vec<Outcome> {
-        let check = |u: &&Update| u.check_old(&Current::of(self.refs, &u.target));
-        if let Some((at, reason)) = first_error(group.iter().map(check)) {
-            return all_failed(group.len(), at, reason);
+    /// Carries out all of `group`, or nothing if one of the refs has changed or
+    /// cannot be locked, or a work tree is in the way.
+    fn write(&self, group: &[&Update]) -> Vec<Outcome> {
+        let fail = |at, reason| all_failed(group.len(), at, reason);
+        // Until the locks are released, nobody who keeps to the protocol
+        // changes these refs.
+        let mut locks = Vec::new();
+        for (i, update) in group.iter().enumerate() {
+            let value = Reference::Direct(update.new);
+            let value = (!update.new.is_zero()).then_some(&value);
+            let Ok(lock) = self.refs.lock(&update.target, value) else {
+                return fail(i, "failed to lock ref".to_string());
+            };
+            if let Err(reason) = update.check_old(&Current::of(self.refs, &update.target)) {
+                return fail(i, reason);
+            }
+            locks.push(Some(lock));
+        }
+        let mut moved: Vec<(Vec<Moved>, Option<&str>)> = Vec::new();
+        for (i, update) in group.iter().enumerate() {
+            let mut here = Vec::new();
+            // This asks again: a branch may have been checked out since.
+            let outcome = match &self.around {
+                Some(around) => around.checked_out(update).and_then(|found| {
+                    for worktree in &found.to_move {
+                        here.push(around.move_work_tree(worktree, update)?);
+                    }
+                    Ok(found.warning)
+                }),
+                None => Ok(None),
+            };
+            moved.push((here, outcome.as_ref().ok().copied().flatten()));
+            if let Err(reason) = outcome {
+                moved.iter().flat_map(|m| &m.0).for_each(Moved::undo);
+                return fail(i, reason);
+            }
         }
         let mut written = alloc::vec![Ok(()); group.len()];
         for (i, update) in deletions_first(group) {
-            let result = match update.new.is_zero() {
-                true => self.refs.delete(&update.target),
-                false => (self.refs).update(&update.target, &Reference::Direct(update.new)),
+            let Some(lock) = locks[i].take() else {
+                continue;
             };
+            let delete = update.new.is_zero();
+            if let Some(around) = self.around.as_ref().filter(|_| !delete) {
+                around.log(update, self.commands);
+            }
+            let result = match delete {
+                true => lock.delete(),
+                false => lock.commit(),
+            };
+            let (work_trees, warning) = &moved[i];
+            match (&result, &self.around) {
+                (Err(_), _) => work_trees.iter().for_each(Moved::undo),
+                (Ok(()), Some(around)) if delete => around.delete_logs(update, self.commands),
+                _ => {}
+            }
+            if result.is_ok() {
+                self.warnings.borrow_mut().extend(*warning);
+            }
             written[i] = result.map_err(|_| "failed to update ref".to_string());
         }
         written
@@ -1032,12 +1028,6 @@ fn deletions_first<'a>(group: &'a [&'a Update]) -> impl Iterator<Item = (usize, 
     of(true).chain(of(false))
 }
 
-fn first_error(outcomes: impl Iterator<Item = Outcome>) -> Option<(usize, String)> {
-    outcomes
-        .enumerate()
-        .find_map(|(i, o)| o.err().map(|reason| (i, reason)))
-}
-
 /// The outcomes for a group of `len` in which that at `at` spoiled it for all.
 fn all_failed(len: usize, at: usize, reason: String) -> Vec<Outcome> {
     let mut out = alloc::vec![Err(ATOMIC_FAILURE.to_string()); len];
@@ -1045,19 +1035,23 @@ fn all_failed(len: usize, at: usize, reason: String) -> Vec<Outcome> {
     out
 }
 
-// ---- writing refs in a repository ------------------------------------------
+// ---- the rest of the repository --------------------------------------------
 
 const DELETES_CURRENT: &str = "deletion of the current branch prohibited";
 
-/// How long to wait for another process that is writing the same ref, and for
-/// one writing `packed-refs`. These are git's defaults.
-const REF_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
-const PACKED_REFS_TIMEOUT: Duration = Duration::from_millis(1000);
-
-/// Writes the refs of a repository.
-struct RefWriter<'a> {
+/// What an update has to do with besides the ref: the worktrees and reflogs.
+struct Surroundings<'a> {
     repo: &'a Repository,
     policy: &'a Policy,
+}
+
+/// What [`Surroundings::checked_out`] has found.
+#[derive(Default)]
+struct CheckedOut {
+    /// The worktrees whose files are to be updated with the branch.
+    to_move: Vec<Worktree>,
+    /// Something to tell the client.
+    warning: Option<&'static str>,
 }
 
 /// A work tree that was moved along with its branch.
@@ -1079,76 +1073,16 @@ impl Moved {
     }
 }
 
-impl RefWriter<'_> {
-    /// Carries out all of `group`, or nothing if one of the refs has changed or
-    /// cannot be locked, or a work tree is in the way.
-    fn write(&self, group: &[&Update], commands: &[RefUpdateCommand]) -> Vec<Outcome> {
-        let fail = |at, reason| all_failed(group.len(), at, reason);
-        // What the locks protect starts here: until they are released, nobody
-        // who keeps to the protocol changes these refs.
-        let mut locks = Vec::new();
-        for (i, update) in group.iter().enumerate() {
-            match self.lock(update) {
-                Ok(lock) => locks.push(Some(lock)),
-                Err(reason) => return fail(i, reason),
-            }
-        }
-        let mut moved: Vec<Vec<Moved>> = Vec::new();
-        for (i, update) in group.iter().enumerate() {
-            let mut here = Vec::new();
-            // This asks again: a branch may have been checked out since.
-            let outcome = self.worktrees_to_move(update).and_then(|worktrees| {
-                worktrees.iter().try_for_each(|w| {
-                    here.push(self.move_work_tree(w, update)?);
-                    Ok(())
-                })
-            });
-            moved.push(here);
-            if let Err(reason) = outcome {
-                moved.iter().flatten().for_each(Moved::undo);
-                return fail(i, reason);
-            }
-        }
-        let mut written = alloc::vec![Ok(()); group.len()];
-        for (i, update) in deletions_first(group) {
-            let Some(lock) = locks[i].take() else {
-                continue;
-            };
-            let result = match update.new.is_zero() {
-                true => self.delete(update, commands, lock),
-                false => {
-                    self.log(update, commands);
-                    lock.commit()
-                }
-            };
-            if result.is_err() {
-                moved[i].iter().for_each(Moved::undo);
-            }
-            written[i] = result.map_err(|_| "failed to update ref".to_string());
-        }
-        written
-    }
-
-    /// Locks the ref of `update` and checks that it has the value expected.
-    fn lock(&self, update: &Update) -> core::result::Result<Lock, String> {
-        let contents = Reference::Direct(update.new).to_file_contents();
-        let common = self.repo.common_dir();
-        let lock = Lock::take(common, &update.target, &contents, REF_LOCK_TIMEOUT)
-            .map_err(|_| "failed to lock ref".to_string())?;
-        update.check_old(&Current::in_repository(self.repo, &update.target))?;
-        Ok(lock)
-    }
-
-    /// Checks whether `update` may be made in view of what is checked out, and
-    /// returns the worktrees whose files are to be updated with it.
-    fn worktrees_to_move(&self, update: &Update) -> core::result::Result<Vec<Worktree>, String> {
+impl Surroundings<'_> {
+    /// Checks whether `update` may be made in view of what is checked out.
+    fn checked_out(&self, update: &Update) -> core::result::Result<CheckedOut, String> {
         let target = update.target.as_str();
         let unreadable = |_| "cannot tell whether the branch is checked out".to_string();
         let config = self.repo.effective_config().map_err(unreadable)?;
         // Where `MAIN` and `main` are the same file, they are the same branch.
         let fold = config.get_bool("core", None, "ignorecase") == Some(true);
         let is_target = |name: &str| {
-            follow(self.repo.refs(), name).is_some_and(|name| match fold {
+            (self.repo.refs().follow(name)).is_ok_and(|name| match fold {
                 true => name.eq_ignore_ascii_case(target),
                 false => name == target,
             })
@@ -1160,20 +1094,30 @@ impl RefWriter<'_> {
                 names.any(|name| is_target(name))
             })
             .collect();
-        let move_them = !users.is_empty() && self.policy.current_branch == Deny::UpdateInstead;
-        if !users.is_empty() && self.policy.current_branch == Deny::Refuse {
-            return Err("branch is currently checked out".to_string());
+        let mut found = CheckedOut::default();
+        if !users.is_empty() {
+            match self.policy.current_branch {
+                Deny::Refuse => return Err("branch is currently checked out".to_string()),
+                Deny::Warn => found.warning = Some("updating the current branch"),
+                Deny::Accept => {}
+                Deny::UpdateInstead if update.new.is_zero() => {
+                    return Err(DELETES_CURRENT.to_string());
+                }
+                Deny::UpdateInstead => found.to_move = users.clone(),
+            }
         }
         // For a bare repository, `HEAD` says which branch to check out in a
         // clone.
         if update.new.is_zero()
-            && (move_them
-                || self.policy.delete_current != Deny::Accept
-                    && (!users.is_empty() || is_target("HEAD") || is_target("main-worktree/HEAD")))
+            && (!users.is_empty() || is_target("HEAD") || is_target("main-worktree/HEAD"))
         {
-            return Err(DELETES_CURRENT.to_string());
+            match self.policy.delete_current {
+                Deny::Accept => {}
+                Deny::Warn => found.warning = Some("deleting the current branch"),
+                _ => return Err(DELETES_CURRENT.to_string()),
+            }
         }
-        Ok(if move_them { users } else { Vec::new() })
+        Ok(found)
     }
 
     /// `receive.denyCurrentBranch=updateInstead`: updates the files and index of
@@ -1221,34 +1165,13 @@ impl RefWriter<'_> {
         }
     }
 
-    /// Deletes a ref with its reflog.
-    fn delete(&self, update: &Update, commands: &[RefUpdateCommand], lock: Lock) -> Result<()> {
-        let common = self.repo.common_dir();
-        let name = update.target.as_str();
-        // From `packed-refs` first, or an old value would show up for a moment.
-        // The lock on it is taken even if the ref is not in there: somebody may
-        // be about to add it.
-        let packed = Lock::take(common, "packed-refs", b"", PACKED_REFS_TIMEOUT)?;
-        match std::fs::read(common.join("packed-refs")) {
-            Ok(old) => {
-                if let Some(new) = without_ref(&old, name) {
-                    std::fs::write(&packed.file, new)?;
-                    packed.commit()?;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        match std::fs::remove_file(common.join(name)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+    /// Deletes the reflogs of a ref that is gone.
+    fn delete_logs(&self, update: &Update, commands: &[RefUpdateCommand]) {
+        let common = StdFs::new(self.repo.common_dir());
         for log in log_names(update, commands) {
             let _ = std::fs::remove_file(self.repo.reflog_path(log));
-            prune_empty_parents(&common.join("logs"), log);
+            crate::refs::prune_empty_parents(&common, &alloc::format!("logs/{log}"));
         }
-        drop(lock);
-        Ok(())
     }
 
     /// Writes the reflogs that `core.logAllRefUpdates` asks for, and those that
@@ -1281,6 +1204,11 @@ impl RefWriter<'_> {
                 NewLogs::Usual => name == "HEAD" || usual.iter().any(|u| name.starts_with(u)),
                 NewLogs::All => true,
             };
+            if create {
+                // Left over from the logs of `name/…`.
+                let common = StdFs::new(self.repo.common_dir());
+                crate::refs::remove_empty_dirs(&common, &alloc::format!("logs/{name}"));
+            }
             let _ = append(&self.repo.reflog_path(name), &line, create);
         }
     }
@@ -1296,115 +1224,12 @@ fn log_names<'a>(update: &'a Update, commands: &'a [RefUpdateCommand]) -> BTreeS
 /// Appends `line` to `file`, creating it only if so told.
 fn append(file: &Path, line: &[u8], create: bool) -> std::io::Result<()> {
     use std::io::Write;
-    if create {
-        if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Left over from the logs of `name/…`.
-        remove_empty_dirs(file);
+    if let Some(parent) = file.parent().filter(|_| create) {
+        std::fs::create_dir_all(parent)?;
     }
     let mut options = std::fs::OpenOptions::new();
     let mut file = options.append(true).create(create).open(file)?;
     file.write_all(line)
-}
-
-/// `packed`, the contents of a `packed-refs` file, without the ref `name`;
-/// `None` if it is not in there.
-fn without_ref(packed: &[u8], name: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(packed.len());
-    let mut dropping = false;
-    let mut found = false;
-    for line in packed.split_inclusive(|&b| b == b'\n') {
-        // A line with a peeled tag belongs to the one before.
-        if !line.starts_with(b"^") {
-            let text = line.trim_ascii_end();
-            dropping = !text.starts_with(b"#")
-                && (text.iter().position(|&b| b == b' '))
-                    .is_some_and(|at| &text[at + 1..] == name.as_bytes());
-            found |= dropping;
-        }
-        if !dropping {
-            out.extend_from_slice(line);
-        }
-    }
-    found.then_some(out)
-}
-
-/// A lock on a file `<name>`, in the form of a file `<name>.lock` with what is to
-/// take its place. Unless [committed](Self::commit), it is removed again.
-struct Lock {
-    root: PathBuf,
-    name: String,
-    /// The lock file.
-    file: PathBuf,
-    held: bool,
-}
-
-impl Lock {
-    /// Locks the file `name` in `root`, waiting for up to `timeout` for whoever
-    /// has it locked.
-    fn take(root: &Path, name: &str, contents: &[u8], timeout: Duration) -> Result<Lock> {
-        let path = alloc::format!("{name}.lock");
-        let start = Instant::now();
-        let mut pause = Duration::from_millis(1);
-        while let Err(e) = StdFs::new(root).create_new(&path, contents) {
-            if start.elapsed() >= timeout {
-                return Err(e);
-            }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(Duration::from_millis(50));
-        }
-        Ok(Lock {
-            root: root.to_path_buf(),
-            name: name.to_string(),
-            file: root.join(path),
-            held: true,
-        })
-    }
-
-    /// Puts the lock file in the place of the one it locks.
-    fn commit(mut self) -> Result<()> {
-        let place = self.root.join(&self.name);
-        remove_empty_dirs(&place);
-        std::fs::rename(&self.file, place)?;
-        self.held = false;
-        Ok(())
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        if self.held {
-            let _ = std::fs::remove_file(&self.file);
-            prune_empty_parents(&self.root, &self.name);
-        }
-    }
-}
-
-/// Removes the directories that the ref `name` was in, below `root`, as long as
-/// they are empty; but not `refs/heads` and its like.
-fn prune_empty_parents(root: &Path, name: &str) {
-    for (at, _) in name.rmatch_indices('/') {
-        let dir = &name[..at];
-        if !(dir.strip_prefix("refs/")).is_some_and(|rest| rest.contains('/'))
-            || std::fs::remove_dir(root.join(dir)).is_err()
-        {
-            return;
-        }
-    }
-}
-
-/// Removes `dir` if it is a directory without any files in it, only further
-/// directories: what refs `dir/…` leave behind.
-fn remove_empty_dirs(dir: &Path) {
-    // Not followed if it is a symbolic link.
-    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return;
-    }
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        remove_empty_dirs(&entry.path());
-    }
-    let _ = std::fs::remove_dir(dir);
 }
 
 #[cfg(test)]
@@ -1412,6 +1237,7 @@ mod tests {
     use super::*;
     use crate::object::{Commit, Signature};
     use crate::odb::MemoryOdb;
+    use std::path::PathBuf;
 
     fn policy(text: &str) -> Result<Policy> {
         Policy::from_config(&Config::parse(text).unwrap())
@@ -1432,7 +1258,7 @@ mod tests {
         for (value, deny) in [
             ("refuse", Deny::Refuse),
             ("true", Deny::Refuse),
-            ("Warn", Deny::Accept),
+            ("Warn", Deny::Warn),
             ("ignore", Deny::Accept),
             ("no", Deny::Accept),
             ("updateInstead", Deny::UpdateInstead),
@@ -1524,17 +1350,6 @@ mod tests {
         for fine in ["refs/heads/ab", "refs/heads/b/d", "refs/heads/a"] {
             assert!(check_conflict(&names, fine).is_ok(), "{fine}");
         }
-    }
-
-    #[test]
-    fn packed_refs_lines_are_removed_with_their_peeled_tag() {
-        let packed = b"# pack-refs with: x \n1 refs/heads/a\n2 refs/tags/t\n^3\n4 refs/tags/tt\n";
-        assert_eq!(
-            without_ref(packed, "refs/tags/t").unwrap(),
-            b"# pack-refs with: x \n1 refs/heads/a\n4 refs/tags/tt\n"
-        );
-        assert_eq!(without_ref(packed, "refs/tags"), None);
-        assert_eq!(without_ref(packed, "pack-refs with: x"), None);
     }
 
     #[test]
