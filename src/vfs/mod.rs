@@ -70,6 +70,18 @@ pub trait Vfs {
     /// Removes a file (not a directory).
     fn remove_file(&self, path: &str) -> Result<()>;
 
+    /// Removes a directory, provided that it is empty.
+    ///
+    /// Refs use this to tidy up. The default errors, which leaves an empty
+    /// directory where a ref `a/b` was, in the way of a new ref `a`; backends
+    /// without directories have nothing to do.
+    fn remove_empty_dir(&self, path: &str) -> Result<()> {
+        let _ = path;
+        Err(Error::Unsupported(
+            "vfs: this backend cannot remove directories".into(),
+        ))
+    }
+
     /// Renames/moves a path, replacing the destination if it exists. Used for
     /// the write-temp-then-rename pattern that makes ref and object updates
     /// crash-safe.

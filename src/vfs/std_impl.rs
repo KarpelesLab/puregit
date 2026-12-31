@@ -112,6 +112,10 @@ impl Vfs for StdFs {
         Ok(fs::remove_file(self.resolve(path)?)?)
     }
 
+    fn remove_empty_dir(&self, path: &str) -> Result<()> {
+        Ok(fs::remove_dir(self.resolve(path)?)?)
+    }
+
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         Ok(fs::rename(self.resolve(from)?, self.resolve(to)?)?)
     }

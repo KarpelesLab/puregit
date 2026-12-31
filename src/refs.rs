@@ -12,6 +12,19 @@
 //!   loose ref file's contents.
 //! - [`parse_packed_refs`] — the `packed-refs` file format (incl. peeled tags).
 //! - [`RefStore`] — a [`crate::vfs::Vfs`]-backed store that resolves and updates refs.
+//!
+//! # Several writers
+//!
+//! Refs are written the way git does it, so that both can work on a repository
+//! at the same time. Whoever creates `<ref>.lock` may write the ref: the new value
+//! goes into that file, which is then renamed. Deleting a ref takes
+//! `packed-refs.lock` as well. A lock held by somebody else is waited for, for a
+//! moment.
+//!
+//! That alone keeps the files intact, but not the work of others: a value that
+//! was read, thought about and written back may have been replaced in the
+//! meantime. [`RefStore::update_if`] and [`RefStore::delete_if`] take the value
+//! the ref is supposed to have, and check it with the lock held.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -109,19 +122,27 @@ pub struct PackedRef {
     pub peeled: Option<ObjectId>,
 }
 
-/// Serializes `packed-refs` entries back to the file format: the standard
-/// header line, then one `"<oid> <name>"` line per ref with a `"^<oid>"` peel
-/// line for annotated tags. Used to rewrite the file when a packed ref is
-/// deleted.
-fn serialize_packed_refs<'a>(entries: impl Iterator<Item = &'a PackedRef>) -> Vec<u8> {
-    let mut out = String::from("# pack-refs with: peeled fully-peeled sorted \n");
-    for e in entries {
-        out.push_str(&format!("{} {}\n", e.id.to_hex(), e.name));
-        if let Some(peeled) = e.peeled {
-            out.push_str(&format!("^{}\n", peeled.to_hex()));
+/// `packed`, the contents of a `packed-refs` file, without the ref `name`, or
+/// `None` if it is not in there. Everything else stays as it is, whether it is
+/// understood here or not.
+fn without_packed_ref(packed: &[u8], name: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(packed.len());
+    let mut dropping = false;
+    let mut found = false;
+    for line in packed.split_inclusive(|&b| b == b'\n') {
+        // A line with a peeled tag belongs to the one before.
+        if !line.starts_with(b"^") {
+            let text = line.trim_ascii_end();
+            dropping = !text.starts_with(b"#")
+                && (text.iter().position(|&b| b == b' '))
+                    .is_some_and(|at| &text[at + 1..] == name.as_bytes());
+            found |= dropping;
+        }
+        if !dropping {
+            out.extend_from_slice(line);
         }
     }
-    out.into_bytes()
+    found.then_some(out)
 }
 
 /// Parses a `packed-refs` file into its entries.
@@ -211,6 +232,184 @@ pub struct RefStore<V: Vfs> {
 
 const MAX_SYMREF_DEPTH: usize = 5;
 
+/// What a ref must be like for [`RefStore::update_if`] or
+/// [`RefStore::delete_if`] to go ahead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expected {
+    /// Whatever it is.
+    Any,
+    /// It must not exist, so that nobody else's is replaced.
+    Missing,
+    /// It must have this value.
+    Value(Reference),
+}
+
+impl From<ObjectId> for Expected {
+    /// The ref must point directly at `id`.
+    fn from(id: ObjectId) -> Self {
+        Expected::Value(Reference::Direct(id))
+    }
+}
+
+/// For how many milliseconds to wait for the lock of a ref, and for that of
+/// `packed-refs`. These are git's defaults.
+const REF_LOCK_TIMEOUT: u64 = 100;
+const PACKED_REFS_TIMEOUT: u64 = 1000;
+
+/// Creates the lock file `lock` with `contents`, waiting for up to `timeout`
+/// milliseconds if there is one.
+fn take_lock<V: Vfs>(vfs: &V, lock: &str, contents: &[u8], timeout: u64) -> Result<()> {
+    let mut waited = 0;
+    let mut pause = 1;
+    loop {
+        let Err(e) = vfs.create_new(lock, contents) else {
+            return Ok(());
+        };
+        // Without a lock in the way, something else is wrong. It may pass, such
+        // as an empty directory being removed at the wrong moment.
+        let limit = if vfs.exists(lock) {
+            timeout
+        } else {
+            timeout.min(30)
+        };
+        // There is no clock to wait by without `std`.
+        if cfg!(not(feature = "std")) || waited >= limit {
+            return Err(e);
+        }
+        #[cfg(feature = "std")]
+        std::thread::sleep(core::time::Duration::from_millis(pause));
+        waited += pause;
+        pause = (pause * 2).min(20);
+    }
+}
+
+/// The lock on a ref: until it is dropped, nobody else writes this ref. See
+/// [`RefStore::lock`].
+pub(crate) struct RefLock<'a, V: Vfs> {
+    store: &'a RefStore<V>,
+    name: String,
+    /// The directory the ref is in, its path there, and that of the lock file.
+    vfs: &'a V,
+    path: String,
+    lock: String,
+    held: bool,
+}
+
+impl<V: Vfs> RefLock<'_, V> {
+    /// Fails unless the ref is as `expected`.
+    pub(crate) fn check(&self, expected: &Expected) -> Result<()> {
+        let wrong = |is: String| {
+            Err(Error::Reference(format!(
+                "cannot lock ref {:?}: {is}",
+                self.name
+            )))
+        };
+        let show = |value: &Reference| match value {
+            Reference::Direct(id) => id.to_hex(),
+            Reference::Symbolic(target) => target.clone(),
+        };
+        if *expected == Expected::Any {
+            return Ok(());
+        }
+        match (self.store.lookup(&self.name), expected) {
+            (Err(Error::NotFound(_)), Expected::Missing) => Ok(()),
+            (Err(Error::NotFound(_)), _) => wrong("it does not exist".to_string()),
+            (Err(e), _) => wrong(format!("{e}")),
+            (Ok(_), Expected::Missing) => wrong("reference already exists".to_string()),
+            (Ok(is), Expected::Value(value)) if is != *value => {
+                wrong(format!("is at {} but expected {}", show(&is), show(value)))
+            }
+            (Ok(_), _) => Ok(()),
+        }
+    }
+
+    /// Gives the ref the value it was locked for.
+    pub(crate) fn commit(mut self) -> Result<()> {
+        // Refs `<name>/…` that are gone may have left directories behind.
+        remove_empty_dirs(self.vfs, &self.path);
+        self.vfs.rename(&self.lock, &self.path)?;
+        self.held = false;
+        Ok(())
+    }
+
+    /// Deletes the ref.
+    pub(crate) fn delete(self) -> Result<()> {
+        const PACKED: &str = "packed-refs";
+        const LOCK: &str = "packed-refs.lock";
+        // `packed-refs` has no refs that a linked worktree has for itself.
+        let common = self.store.common();
+        if !core::ptr::eq(self.vfs, common) {
+            return self.delete_loose();
+        }
+        // The lock is needed even if the ref is not in there: somebody may be
+        // about to move it there. For the same reason it is held to the end.
+        take_lock(common, LOCK, b"", PACKED_REFS_TIMEOUT).map_err(|_| locked_by_others(PACKED))?;
+        let result = self
+            .delete_packed(common, PACKED)
+            .and_then(|()| self.delete_loose());
+        let _ = common.remove_file(LOCK);
+        result
+    }
+
+    /// Takes the ref out of the file `packed`. This comes before deleting the
+    /// loose ref, or an old value would show up for a moment.
+    fn delete_packed(&self, common: &V, packed: &str) -> Result<()> {
+        if common.exists(packed)
+            && let Some(rest) = without_packed_ref(&common.read(packed)?, &self.path)
+        {
+            common.write(packed, &rest)?;
+        }
+        Ok(())
+    }
+
+    fn delete_loose(&self) -> Result<()> {
+        match self.vfs.metadata(&self.path) {
+            Ok(crate::vfs::FileType::Dir) => Ok(()),
+            Err(_) if !self.vfs.exists(&self.path) => Ok(()),
+            _ => self.vfs.remove_file(&self.path),
+        }
+    }
+}
+
+impl<V: Vfs> Drop for RefLock<'_, V> {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = self.vfs.remove_file(&self.lock);
+            prune_empty_parents(self.vfs, &self.path);
+        }
+    }
+}
+
+fn locked_by_others(name: &str) -> Error {
+    Error::Reference(format!(
+        "cannot lock ref {name:?}: it is already locked (another update in progress?)"
+    ))
+}
+
+/// Removes the directories that the ref at `path` was in as long as they are
+/// empty, but not `refs/heads` and its like.
+pub(crate) fn prune_empty_parents<V: Vfs>(vfs: &V, path: &str) {
+    for (at, _) in path.rmatch_indices('/') {
+        let dir = &path[..at];
+        let below = dir.split_once("refs/").map_or("", |(_, rest)| rest);
+        if !below.contains('/') || vfs.remove_empty_dir(dir).is_err() {
+            return;
+        }
+    }
+}
+
+/// Removes `dir` if it is a directory without any files in it, only further
+/// directories.
+pub(crate) fn remove_empty_dirs<V: Vfs>(vfs: &V, dir: &str) {
+    if !matches!(vfs.metadata(dir), Ok(crate::vfs::FileType::Dir)) {
+        return;
+    }
+    for entry in vfs.read_dir(dir).unwrap_or_default() {
+        remove_empty_dirs(vfs, &format!("{dir}/{}", entry.name));
+    }
+    let _ = vfs.remove_empty_dir(dir);
+}
+
 impl<V: Vfs> RefStore<V> {
     /// Creates a ref store over a VFS rooted at the git directory (so it reads
     /// `HEAD`, `refs/…`, and `packed-refs` directly).
@@ -264,9 +463,14 @@ impl<V: Vfs> RefStore<V> {
     /// has it.
     pub fn lookup(&self, name: &str) -> Result<Reference> {
         let (vfs, path) = self.place(name);
-        if vfs.exists(path) {
-            let contents = vfs.read(path)?;
-            return Reference::parse(self.algo, &contents);
+        // A directory is what refs `<name>/…` are in, or have left behind.
+        if vfs.exists(path) && !matches!(vfs.metadata(path), Ok(crate::vfs::FileType::Dir)) {
+            match vfs.read(path) {
+                Ok(contents) => return Reference::parse(self.algo, &contents),
+                Err(e) if vfs.exists(path) => return Err(e),
+                // Just moved to `packed-refs`.
+                Err(_) => {}
+            }
         }
         for entry in self.packed()? {
             if entry.name == path {
@@ -290,57 +494,78 @@ impl<V: Vfs> RefStore<V> {
         )))
     }
 
+    /// The ref that `name` leads to: itself, unless it is a symbolic ref. That
+    /// ref need not exist, as when `HEAD` is on a branch without any commits.
+    pub fn follow(&self, name: &str) -> Result<String> {
+        let mut current = name.to_string();
+        for _ in 0..=MAX_SYMREF_DEPTH {
+            match self.lookup(&current) {
+                Ok(Reference::Symbolic(target)) => current = target,
+                _ => return Ok(current),
+            }
+        }
+        Err(Error::Reference(format!(
+            "symref chain too deep starting at {name}"
+        )))
+    }
+
+    /// Locks the ref `name`, to write `value` to it or, if there is none, to
+    /// delete it. Nothing changes until the lock is told so, and dropping it
+    /// releases the ref as it was.
+    pub(crate) fn lock(&self, name: &str, value: Option<&Reference>) -> Result<RefLock<'_, V>> {
+        if value.is_some() && !is_valid_ref_name(name) {
+            return Err(Error::Reference(format!("invalid ref name {name:?}")));
+        }
+        // A ref name can never end in `.lock` (see `is_valid_ref_name`), so the
+        // lock never collides with a real ref.
+        let (vfs, path) = self.place(name);
+        let lock = format!("{path}.lock");
+        let contents = value.map(Reference::to_file_contents).unwrap_or_default();
+        take_lock(vfs, &lock, &contents, REF_LOCK_TIMEOUT).map_err(|_| locked_by_others(name))?;
+        Ok(RefLock {
+            store: self,
+            name: name.to_string(),
+            vfs,
+            path: path.to_string(),
+            lock,
+            held: true,
+        })
+    }
+
     /// Writes a ref's value as a loose ref file (creating parent dirs). This
     /// does not update `packed-refs`; a loose ref shadows any packed entry of
     /// the same name, which is exactly git's precedence.
+    ///
+    /// A symbolic ref is not followed but replaced; see [`follow`](Self::follow).
+    /// Whatever the ref was before is gone: use [`update_if`](Self::update_if)
+    /// if the new value is based on an earlier one.
     pub fn update(&self, name: &str, value: &Reference) -> Result<()> {
-        if !is_valid_ref_name(name) && name != "HEAD" {
-            return Err(Error::Reference(format!("invalid ref name {name:?}")));
-        }
-        let contents = value.to_file_contents();
-        // Lockfile update (git's `*.lock` protocol): create `<name>.lock`
-        // exclusively so a concurrent writer of the same ref is detected and
-        // rejected, write the new value into it, then atomically rename it into
-        // place. A ref name can never end in `.lock` (see `is_valid_ref_name`),
-        // so the lock path never collides with a real ref.
-        let (vfs, path) = self.place(name);
-        let lock = format!("{path}.lock");
-        vfs.create_new(&lock, &contents).map_err(|_| {
-            Error::Reference(format!(
-                "cannot lock ref {name:?}: it is already locked (another update in progress?)"
-            ))
-        })?;
-        match vfs.rename(&lock, path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = vfs.remove_file(&lock);
-                Err(e)
-            }
-        }
+        self.update_if(name, value, &Expected::Any)
     }
 
-    /// Deletes a loose ref. A packed entry of the same name is left in
-    /// `packed-refs` (rewriting that file is a separate maintenance step), which
-    /// matches git's loose-first deletion for the common case. Deleting a
-    /// nonexistent loose ref is a no-op.
+    /// [`update`](Self::update), provided that the ref is as `expected`, which is
+    /// checked with the ref locked. Otherwise it fails with
+    /// [`Error::Reference`], having changed nothing.
+    pub fn update_if(&self, name: &str, value: &Reference, expected: &Expected) -> Result<()> {
+        let lock = self.lock(name, Some(value))?;
+        lock.check(expected)?;
+        lock.commit()
+    }
+
+    /// Deletes a ref, whether it is a loose one or in `packed-refs`, or both. If
+    /// there is none, nothing happens. A symbolic ref is deleted itself, not
+    /// what it leads to.
     pub fn delete(&self, name: &str) -> Result<()> {
-        // Remove the loose ref file if present.
-        let (vfs, path) = self.place(name);
-        if vfs.exists(path) {
-            vfs.remove_file(path)?;
-        }
-        // A ref can also live only in `packed-refs`; drop it there too, rewriting
-        // the file without it (otherwise a "deleted" packed ref would reappear).
-        let common = self.common();
-        if common.exists("packed-refs") {
-            let contents = common.read("packed-refs")?;
-            let entries = parse_packed_refs(self.algo, &contents)?;
-            if entries.iter().any(|e| e.name == path) {
-                let rewritten = serialize_packed_refs(entries.iter().filter(|e| e.name != path));
-                common.write("packed-refs", &rewritten)?;
-            }
-        }
-        Ok(())
+        self.delete_if(name, &Expected::Any)
+    }
+
+    /// [`delete`](Self::delete), provided that the ref is as `expected`, which is
+    /// checked with the ref locked. Otherwise it fails with
+    /// [`Error::Reference`], having changed nothing.
+    pub fn delete_if(&self, name: &str, expected: &Expected) -> Result<()> {
+        let lock = self.lock(name, None)?;
+        lock.check(expected)?;
+        lock.delete()
     }
 
     /// Reads and parses `packed-refs` (empty if the file is absent).
@@ -382,7 +607,11 @@ impl<V: Vfs> RefStore<V> {
                 continue;
             }
             match entry.file_type {
+                // It may have been removed since, along with its last ref.
+                crate::vfs::FileType::Dir if !vfs.exists(&child) => {}
                 crate::vfs::FileType::Dir => self.collect_loose(&child, map)?,
+                // A lock, or a file about to be renamed, is not a ref.
+                _ if !is_valid_ref_name(&child) => {}
                 _ => {
                     if let Ok(id) = self.resolve(&child) {
                         map.insert(child, id);
@@ -444,32 +673,150 @@ mod tests {
     }
 
     #[test]
-    fn serialize_packed_refs_roundtrips_and_filters() {
-        let oid =
-            |b: u8| ObjectId::from_hex(HashAlgo::Sha1, &format!("{:02x}", b).repeat(20)).unwrap();
-        let entries = alloc::vec![
-            PackedRef {
-                name: "refs/heads/main".into(),
-                id: oid(0x11),
-                peeled: None,
-            },
-            PackedRef {
-                name: "refs/tags/v1".into(),
-                id: oid(0x22),
-                peeled: Some(oid(0x33)),
-            },
-        ];
-        // Round-trip: serialize then re-parse yields the same entries.
-        let back =
-            parse_packed_refs(HashAlgo::Sha1, &serialize_packed_refs(entries.iter())).unwrap();
-        assert_eq!(back, entries);
-        // Filtering one out (what delete does) drops exactly that ref.
-        let filtered =
-            serialize_packed_refs(entries.iter().filter(|e| e.name != "refs/heads/main"));
-        let kept = parse_packed_refs(HashAlgo::Sha1, &filtered).unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].name, "refs/tags/v1");
-        assert_eq!(kept[0].peeled, Some(oid(0x33)));
+    fn packed_refs_lines_are_removed_with_their_peeled_tag() {
+        let packed = b"# pack-refs with: x \n1 refs/heads/a\n2 refs/tags/t\n^3\n4 refs/tags/tt\n";
+        assert_eq!(
+            without_packed_ref(packed, "refs/tags/t").unwrap(),
+            b"# pack-refs with: x \n1 refs/heads/a\n4 refs/tags/tt\n"
+        );
+        assert_eq!(without_packed_ref(packed, "refs/tags"), None);
+        assert_eq!(without_packed_ref(packed, "pack-refs with: x"), None);
+    }
+
+    #[cfg(feature = "std")]
+    mod on_disk {
+        use super::*;
+        use crate::vfs::StdFs;
+        use std::path::PathBuf;
+
+        fn scratch(name: &str) -> PathBuf {
+            let name = format!("puregit-refs-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("refs/heads")).unwrap();
+            dir
+        }
+
+        fn id(n: u32) -> ObjectId {
+            ObjectId::from_hex(HashAlgo::Sha1, &format!("{n:040x}")).unwrap()
+        }
+
+        fn store(dir: &std::path::Path) -> RefStore<StdFs> {
+            RefStore::new(StdFs::new(dir), HashAlgo::Sha1)
+        }
+
+        #[test]
+        fn compare_and_swap() {
+            let dir = scratch("cas");
+            let refs = store(&dir);
+            let name = "refs/heads/a/b";
+            let set =
+                |n, expected: Expected| refs.update_if(name, &Reference::Direct(id(n)), &expected);
+            assert!(set(1, id(9).into()).is_err());
+            assert!(!dir.join("refs/heads/a").exists(), "left a directory");
+            set(1, Expected::Missing).unwrap();
+            assert!(set(2, Expected::Missing).is_err());
+            assert!(set(2, id(3).into()).is_err());
+            set(2, id(1).into()).unwrap();
+
+            // It counts the same if it is a packed one.
+            std::fs::remove_file(dir.join(name)).unwrap();
+            let packed = format!("# x\n{} {name}\n{} refs/heads/z\n", id(2), id(5));
+            std::fs::write(dir.join("packed-refs"), packed).unwrap();
+            assert!(set(3, Expected::Missing).is_err());
+            set(3, id(2).into()).unwrap();
+            assert!(refs.delete_if(name, &id(2).into()).is_err());
+            refs.delete_if(name, &id(3).into()).unwrap();
+            assert!(matches!(refs.lookup(name), Err(Error::NotFound(_))));
+            assert_eq!(refs.resolve("refs/heads/z").unwrap(), id(5));
+            assert!(refs.delete_if(name, &id(3).into()).is_err());
+            refs.delete(name).unwrap();
+
+            // `a` can now take the place of `a/b`, even if the directory stays.
+            std::fs::create_dir_all(dir.join("refs/heads/a/b/c")).unwrap();
+            assert!(matches!(
+                refs.lookup("refs/heads/a"),
+                Err(Error::NotFound(_))
+            ));
+            let value = Reference::Direct(id(4));
+            refs.update_if("refs/heads/a", &value, &Expected::Missing)
+                .unwrap();
+
+            // A symbolic ref is a value of its own.
+            let head = Reference::Symbolic("refs/heads/a".into());
+            refs.update("HEAD", &head).unwrap();
+            assert!(refs.update_if("HEAD", &value, &id(4).into()).is_err());
+            assert_eq!(refs.follow("HEAD").unwrap(), "refs/heads/a");
+            refs.update_if("HEAD", &value, &Expected::Value(head))
+                .unwrap();
+
+            // Nobody writes what somebody else has locked, and a lock is not
+            // taken for a ref.
+            std::fs::write(dir.join("refs/heads/a.lock"), format!("{}\n", id(7))).unwrap();
+            assert!(refs.update("refs/heads/a", &value).is_err());
+            assert!(refs.delete("refs/heads/a").is_err());
+            assert_eq!(refs.list().unwrap().len(), 2);
+            std::fs::remove_file(dir.join("refs/heads/a.lock")).unwrap();
+            std::fs::write(dir.join("packed-refs.lock"), "").unwrap();
+            assert!(refs.delete("refs/heads/a").is_err());
+            assert_eq!(refs.resolve("refs/heads/a").unwrap(), id(4));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_linked_worktree_locks_in_the_right_place() {
+            let dir = scratch("linked");
+            let own = dir.join("worktrees/w");
+            std::fs::create_dir_all(&own).unwrap();
+            let (own_fs, common) = (StdFs::new(&own), StdFs::new(&dir));
+            let refs = RefStore::with_common(own_fs, common, HashAlgo::Sha1);
+            let value = Reference::Direct(id(1));
+            // The lock of the main worktree's `HEAD` is not in the way, that of
+            // a branch is.
+            std::fs::write(dir.join("HEAD.lock"), "").unwrap();
+            refs.update("HEAD", &value).unwrap();
+            assert!(own.join("HEAD").exists() && !dir.join("HEAD").exists());
+            std::fs::write(dir.join("refs/heads/a.lock"), "").unwrap();
+            assert!(refs.update("refs/heads/a", &value).is_err());
+            // Its own refs are deleted without regard to `packed-refs`.
+            std::fs::write(dir.join("packed-refs.lock"), "").unwrap();
+            refs.update("refs/bisect/bad", &value).unwrap();
+            refs.delete("refs/bisect/bad").unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// Threads that each count a ref up. If one overwrote the step of
+        /// another, the result would fall short.
+        #[test]
+        fn no_update_is_lost() {
+            let dir = scratch("count");
+            let name = "refs/heads/dir/count";
+            store(&dir).update(name, &Reference::Direct(id(1))).unwrap();
+            let steps: u32 = std::thread::scope(|scope| {
+                let count = |n: u32| {
+                    let refs = store(&dir);
+                    move || {
+                        let mut steps = 0;
+                        for _ in 0..50 {
+                            let old = refs.resolve(name).unwrap();
+                            let next = u32::from_str_radix(&old.to_hex()[32..], 16).unwrap() + 1;
+                            let new = Reference::Direct(id(next));
+                            steps += refs.update_if(name, &new, &old.into()).is_ok() as u32;
+                            // Others come and go next to it.
+                            let other = format!("refs/heads/dir/{n}/x");
+                            let _ = refs.update(&other, &new);
+                            let _ = refs.delete(&other);
+                        }
+                        steps
+                    }
+                };
+                let threads: Vec<_> = (0..4).map(|n| scope.spawn(count(n))).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).sum()
+            });
+            assert!(steps > 0);
+            assert_eq!(store(&dir).resolve(name).unwrap(), id(1 + steps));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

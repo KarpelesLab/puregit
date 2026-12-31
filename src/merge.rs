@@ -33,7 +33,7 @@ use crate::error::{Error, Result};
 use crate::object::{ObjectType, Signature};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
-use crate::refs::Reference;
+use crate::refs::{Expected, Reference};
 use crate::repository::Repository;
 use crate::walk;
 
@@ -622,13 +622,25 @@ impl Repository {
 
     /// Points the current branch (or a detached `HEAD`) at `new` and records
     /// that in the reflog. `old` is `None` on a branch without commits.
+    ///
+    /// Fails if it is no longer at `old`: somebody else has moved it, and `new`
+    /// does not take that into account.
     pub(crate) fn move_head(
         &self,
         old: Option<&ObjectId>,
         new: &ObjectId,
         message: &str,
     ) -> Result<()> {
-        self.update_current_branch(new)?;
+        // `HEAD` itself, if it is detached.
+        let target = self.refs().follow("HEAD")?;
+        let expected = match (old, self.refs().lookup(&target)) {
+            (Some(old), _) => (*old).into(),
+            // There is no telling what a damaged ref was, only replacing it.
+            (None, Err(e)) if !matches!(e, Error::NotFound(_)) => Expected::Any,
+            (None, _) => Expected::Missing,
+        };
+        self.refs()
+            .update_if(&target, &Reference::Direct(*new), &expected)?;
         let name = match self.head()? {
             // Staying put is news for `HEAD` only.
             Reference::Symbolic(branch) if old != Some(new) => branch,

@@ -24,7 +24,7 @@ use crate::index::Index;
 use crate::object::{Object, ObjectType};
 use crate::odb::{CombinedOdb, ObjectDatabase};
 use crate::oid::{HashAlgo, ObjectId};
-use crate::refs::{RefStore, Reference};
+use crate::refs::{Expected, RefStore, Reference};
 use crate::vfs::{StdFs, Vfs};
 
 /// How far [`Repository::reset`] resets — matching `git reset`'s three modes.
@@ -768,7 +768,8 @@ impl Repository {
             Some(id) => id,
             None => self.head_id()?,
         };
-        self.refs.update(&full, &Reference::Direct(id))?;
+        self.refs
+            .update_if(&full, &Reference::Direct(id), &Expected::Missing)?;
         self.write_reflog(
             &full,
             &ObjectId::zero(self.algo),
@@ -1436,6 +1437,9 @@ impl Repository {
 
     /// Points the branch that `HEAD` references at `id`. If `HEAD` is detached
     /// (a direct ref), updates `HEAD` itself.
+    ///
+    /// It is not checked what the branch was before; for that, there is
+    /// [`RefStore::update_if`].
     pub fn update_current_branch(&self, id: &ObjectId) -> Result<()> {
         match self.head()? {
             Reference::Symbolic(branch) => self.refs.update(&branch, &Reference::Direct(*id)),
@@ -2146,6 +2150,51 @@ mod tests {
         assert_eq!(repo.refs().resolve("refs/heads/clean").unwrap(), tip);
         assert!(!dir.join(".git/refs/heads/clean.lock").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Several writers commit to one branch at the same time. A commit may fail,
+    /// but one that was reported as made has to be in the history.
+    #[test]
+    fn simultaneous_commits_are_not_lost() {
+        let dir = scratch("commitrace");
+        Repository::init(&dir).unwrap();
+        let made: Vec<ObjectId> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|n| {
+                    let dir = &dir;
+                    scope.spawn(move || {
+                        let repo = Repository::open(dir).unwrap();
+                        let commit = |i| {
+                            let message = alloc::format!("{n}.{i}\n");
+                            repo.commit(message.as_bytes(), sig(), sig()).ok()
+                        };
+                        (0..20).filter_map(commit).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            (threads.into_iter())
+                .flat_map(|t| t.join().unwrap())
+                .collect()
+        });
+        let repo = Repository::open(&dir).unwrap();
+        let tip = repo.head_id().unwrap();
+        assert!(!made.is_empty());
+        for id in &made {
+            assert!(crate::walk::is_ancestor(repo.objects(), id, &tip).unwrap());
+        }
+        // Nor does it replace what came in between, on a branch or detached.
+        for detach in [false, true] {
+            if detach {
+                let head = Reference::Direct(repo.head_id().unwrap());
+                repo.refs().update("HEAD", &head).unwrap();
+            }
+            let old = repo.head_id().unwrap();
+            let new = repo.commit(b"next\n", sig(), sig()).unwrap();
+            assert!(repo.move_head(Some(&old), &old, "stale").is_err());
+            assert!(repo.move_head(None, &old, "stale").is_err());
+            assert_eq!(repo.head_id().unwrap(), new);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
