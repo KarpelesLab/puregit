@@ -411,7 +411,8 @@ impl Repository {
 
         let location = Location::at(&path)?
             .ok_or_else(|| Error::Io(alloc::format!("no worktree at {}", path.display())))?;
-        let made = Repository::open_at(location)?;
+        let mut made = Repository::open_at(location)?;
+        made.notices = self.notices.clone();
         made.write_reflog("HEAD", &ObjectId::zero(self.algo()), commit, "");
         if new.checkout {
             made.reset_to(ResetMode::Hard, commit, "HEAD")?;

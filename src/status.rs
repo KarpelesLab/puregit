@@ -10,8 +10,9 @@
 //! filtered through the repository's ignore rules (`core.excludesFile`,
 //! `.git/info/exclude`, and every `.gitignore` in the work tree, nested ones
 //! included; see [`crate::ignore`] and [`load_ignore`]). Excluded directories
-//! are not descended into. A file under Git LFS counts as modified when the
-//! pointer for its content is not the one in the index.
+//! are not descended into. A file counts as modified when staging it would change
+//! the index: what is compared is the pointer of a file under Git LFS, and the
+//! content after converting line endings and the like (see [`crate::convert`]).
 //!
 //! Two functions report that comparison:
 //!
@@ -306,7 +307,7 @@ pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusR
         Side::Deleted => repo.objects().read_typed(&f.id, ObjectType::Blob),
         // Gone since it was compared: nothing to be similar to.
         Side::Added => match wd.read(f.path)? {
-            Some(entry) => c.cleaner.cleaned(f.path, entry),
+            Some(entry) => c.cleaner.cleaned(f.path, entry, None),
             None => Ok(Vec::new()),
         },
     })?;
@@ -647,10 +648,10 @@ fn compare(
             let id = hash_object(
                 repo.algo(),
                 ObjectType::Blob,
-                &compare.cleaned(path, entry)?,
+                &compare.cleaned(path, entry, None)?,
             );
             change(ChangeKind::Added, None, Some((mode, id)));
-        } else if !compare.matches(path, &entry, index_mode, &e.id)? {
+        } else if !compare.entry_matches(index.read_from, e, &entry)? {
             // Without symbolic links, a link is checked out as a plain file:
             // that is not a change of type.
             let kind = if same_type(index_mode, entry.mode)

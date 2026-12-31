@@ -36,14 +36,16 @@ use crate::oid::ObjectId;
 use crate::refs::{Expected, Reference};
 use crate::rename::RenameOptions;
 use crate::repository::Repository;
+use crate::repository::conversion::Converter;
 use crate::walk;
 
 mod directories;
 mod tree;
 
 pub use tree::{
-    Conflict, ConflictKind, DirectoryRenames, SubmoduleDecider, SubmoduleMerge, TreeMerge,
-    TreeMergeOptions, TreeMergeResult, default_merge_renames, merge_trees, merge_trees_with,
+    Conflict, ConflictKind, DirectoryRenames, Renormalizer, SubmoduleDecider, SubmoduleMerge,
+    TreeMerge, TreeMergeOptions, TreeMergeResult, default_merge_renames, merge_trees,
+    merge_trees_with,
 };
 
 /// The outcome of [`Repository::merge`].
@@ -502,7 +504,19 @@ impl Repository {
                     .filter(|(p, _)| !ours_flat.contains_key(*p)),
             )
             .map(|(p, _)| &p[..]);
-        let attributes = crate::lfs::attribute_files::for_paths(self, differing)?;
+        let converter = Converter::for_paths(self, config.clone(), None, differing)?;
+        let renormalize = |path: &[u8], blob| converter.renormalize(path, blob);
+        let renormalizer: Option<&tree::Renormalizer<'_>> =
+            match config.get("merge", None, "renormalize").map(boolean) {
+                Some(Some(true)) => Some(&renormalize),
+                Some(None) => {
+                    let v = config.get("merge", None, "renormalize").unwrap_or_default();
+                    return Err(Error::Config(alloc::format!(
+                        "bad boolean config value '{v}' for 'merge.renormalize'"
+                    )));
+                }
+                _ => None,
+            };
 
         let label = tree::ancestor_label(bases);
         let ancestor = match options.ancestor_name {
@@ -515,7 +529,8 @@ impl Repository {
             .with_style(style)
             .with_renames(renames.as_ref())
             .with_directory_renames(directory_renames)
-            .with_attributes(Some(&attributes))
+            .with_attributes(Some(&converter.attributes))
+            .with_renormalize(renormalizer)
             .with_submodules(&submodules);
         let base = tree::ancestor_tree(self.objects(), bases, &options)?;
         merge_trees_with(self.objects(), base.as_ref(), ours, theirs, &options)

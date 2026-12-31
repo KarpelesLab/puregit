@@ -35,12 +35,12 @@ use alloc::vec::Vec;
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::lfs::attributes::Attributes;
 use crate::object::tree::FileMode;
 use crate::object::tree::is_safe_path_component;
 use crate::object::{Object, Tree};
 use crate::oid::ObjectId;
 use crate::repository::Repository;
+use crate::repository::conversion::Converter;
 use crate::worktree_fs::WorkDir;
 
 /// The status of a path relative to the index / `HEAD` (for `git status`).
@@ -60,12 +60,13 @@ pub enum FileStatus {
 
 /// Recursively writes the contents of the tree `tree_id` into `dest`.
 ///
-/// Regular and executable files are created with their blob contents (after
-/// the LFS smudge filter, where the tree's `.gitattributes` apply it); subtrees become subdirectories; symlink entries
-/// become symlinks (a regular file with the target text on platforms without
-/// symlink support); and gitlink (submodule) entries create an empty
-/// mount-point directory (the submodule is not recursed into). Existing files
-/// at the destination are overwritten.
+/// Regular and executable files are created with their blob contents (after the
+/// LFS smudge filter and the conversion of line endings and the like, where the
+/// tree's `.gitattributes` or the settings apply them; see [`crate::convert`]);
+/// subtrees become subdirectories; symlink entries become symlinks (a regular
+/// file with the target text on platforms without symlink support); and gitlink
+/// (submodule) entries create an empty mount-point directory (the submodule is
+/// not recursed into). Existing files at the destination are overwritten.
 ///
 /// `dest` is created if it does not exist yet; the `dest` path itself is
 /// trusted (as any path the caller names is). Everything *beneath* it is
@@ -88,9 +89,9 @@ pub fn checkout_tree(repo: &Repository, tree_id: &ObjectId, dest: &Path) -> Resu
     std::fs::create_dir_all(dest)?;
     let wd = WorkDir::open(dest)?;
     let mut prefix = Vec::new();
-    // The tree's own `.gitattributes` say which files go through LFS.
-    let attrs = crate::lfs::attribute_files::for_checkout(repo, tree_id, &wd)?;
-    write_tree(repo, &wd, &attrs, &tree, &mut prefix)
+    // The tree's own `.gitattributes` say how files are converted.
+    let converter = Converter::for_checkout(repo, tree_id, &wd)?;
+    write_tree(repo, &wd, &converter, &tree, &mut prefix)
 }
 
 /// Writes `tree`'s entries beneath the repository-relative directory
@@ -102,7 +103,7 @@ pub fn checkout_tree(repo: &Repository, tree_id: &ObjectId, dest: &Path) -> Resu
 fn write_tree(
     repo: &Repository,
     wd: &WorkDir,
-    attrs: &Attributes,
+    converter: &Converter<'_>,
     tree: &Tree,
     prefix: &mut Vec<u8>,
 ) -> Result<()> {
@@ -123,9 +124,9 @@ fn write_tree(
         }
         prefix.extend_from_slice(&entry.name);
         let result = if entry.mode == FileMode::Tree {
-            write_subtree(repo, wd, attrs, &entry.id, prefix)
+            write_subtree(repo, wd, converter, &entry.id, prefix)
         } else {
-            write_path(repo, wd, attrs, entry.mode, &entry.id, prefix)
+            write_path(repo, wd, converter, entry.mode, &entry.id, prefix)
         };
         prefix.truncate(base);
         result?;
@@ -137,7 +138,7 @@ fn write_tree(
 fn write_subtree(
     repo: &Repository,
     wd: &WorkDir,
-    attrs: &Attributes,
+    converter: &Converter<'_>,
     id: &ObjectId,
     rel: &mut Vec<u8>,
 ) -> Result<()> {
@@ -148,7 +149,7 @@ fn write_subtree(
     // Create the directory first so that an empty subtree still appears, and
     // so that a link in the way fails here, up front.
     wd.create_dir_all(rel)?;
-    write_tree(repo, wd, attrs, &sub, rel)
+    write_tree(repo, wd, converter, &sub, rel)
 }
 
 /// Materializes one non-tree entry at the repository-relative path `rel`.
@@ -160,7 +161,7 @@ fn write_subtree(
 pub(crate) fn write_path(
     repo: &Repository,
     wd: &WorkDir,
-    attrs: &Attributes,
+    converter: &Converter<'_>,
     mode: FileMode,
     id: &ObjectId,
     rel: &[u8],
@@ -171,14 +172,10 @@ pub(crate) fn write_path(
         )),
         FileMode::Regular | FileMode::Executable => {
             let blob = read_blob(repo, id)?;
-            // Apply the LFS smudge filter where the attributes ask for it: a
+            // Convert, and apply the LFS smudge filter where the attributes ask for it: a
             // pointer whose object is in the local store is materialized to
             // its real content. Elsewhere, a pointer is an ordinary file.
-            let content = if attrs.is_lfs(rel) {
-                repo.lfs_smudge(&blob)?
-            } else {
-                blob
-            };
+            let content = converter.smudge(&converter.at(rel)?, rel, blob, id, true)?;
             wd.write_file(rel, &content, mode == FileMode::Executable)
         }
         FileMode::Symlink => {

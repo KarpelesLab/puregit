@@ -44,15 +44,17 @@ use alloc::vec::Vec;
 
 use toctou::oscall::fs::FileType;
 
+use crate::config::Config;
+use crate::convert::SafeCrlf;
 use crate::error::{Error, ObjectKindHint, Overwrites, Result};
 use crate::ignore::Ignore;
 use crate::index::{EXT_INTENT_TO_ADD, EXT_SKIP_WORKTREE, Index, IndexEntry, is_safe_index_path};
 use crate::lfs::Pointer;
-use crate::lfs::attributes::Attributes;
 use crate::object::tree::FileMode;
 use crate::object::{Object, ObjectType};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
+use crate::repository::conversion::{AtPath, Clean, Converter};
 use crate::repository::submodule::{IgnoreSubmodules, SubmoduleRules};
 use crate::repository::{Repository, mode_bits};
 use crate::worktree_fs::{WorkDir, WorkEntry};
@@ -122,15 +124,15 @@ impl SwitchPlan {
         let wd = open_work_dir(repo)?;
         let compare = WorkCompare::new(repo)?;
         let mut changed = Vec::new();
-        for e in &repo.index()?.entries {
+        let index = repo.index()?;
+        for e in &index.entries {
             if !paths.contains(&e.path[..]) || is_gitlink(e) {
                 continue;
             }
-            if let Some(file) = wd.read(&e.path)? {
-                let mode = FileMode::from_mode_bits(e.mode)?;
-                if !compare.matches(&e.path, &file, mode, &e.id)? {
-                    changed.push(e.path.clone());
-                }
+            if let Some(file) = wd.read(&e.path)?
+                && !compare.entry_matches(index.read_from, e, &file)?
+            {
+                changed.push(e.path.clone());
             }
         }
         if !changed.is_empty() {
@@ -175,14 +177,19 @@ impl SwitchPlan {
             }
         }
         // Loaded now that the old tree's `.gitattributes` are out of the way.
-        let attrs = if self.write.is_empty() {
-            Attributes::default()
-        } else {
-            crate::lfs::attribute_files::for_checkout(repo, &self.tree, &wd)?
-        };
+        if self.write.is_empty() {
+            return repo.write_index(&self.index);
+        }
+        let converter = Converter::for_checkout(repo, &self.tree, &wd)?;
         let filemode = core_bool(repo, "filemode", cfg!(unix))?;
+        // The entries kept from before with something to say about their file.
+        let kept: BTreeMap<&[u8], &IndexEntry> = (self.index.entries.iter())
+            .filter(|e| e.stage == 0 && e.mtime.0 != 0)
+            .map(|e| (&e.path[..], e))
+            .collect();
         for (path, mode, id) in &self.write {
-            if is_checked_out(repo, &wd, &attrs, path, *mode, id, filemode)? {
+            let entry = kept.get(&path[..]).map(|e| (self.index.read_from, *e));
+            if is_checked_out(&converter, &wd, path, *mode, id, filemode, entry)? {
                 continue;
             }
             // Whatever still occupies the path was cleared for removal when
@@ -198,7 +205,7 @@ impl SwitchPlan {
                 }
                 _ => {}
             }
-            crate::worktree::write_path(repo, &wd, &attrs, *mode, id, path)?;
+            crate::worktree::write_path(repo, &wd, &converter, *mode, id, path)?;
         }
         repo.write_index(&self.index)
     }
@@ -325,7 +332,7 @@ impl Repository {
                 match wd.read(&e.path)? {
                     Some(file) => {
                         let clean = !is_intent_to_add(e)
-                            && compare.matches(&e.path, &file, staged.0, &e.id)?;
+                            && compare.entry_matches(index.read_from, e, &file)?;
                         // Where the file system cannot express the mode, the
                         // recorded one stands.
                         let mode = if compare.modes_agree(staged.0, file.mode) {
@@ -362,9 +369,12 @@ impl Repository {
     /// Files are read the way git stages them, and race-free: a symbolic link
     /// is its target text, content goes through the Git LFS clean filter (a
     /// correctly expanded LFS file is therefore unchanged, and a modified one
-    /// yields its new pointer), and a path that is not a file, or lies behind
+    /// yields its new pointer) and has its line endings and encoding converted
+    /// (see [`crate::convert`]), and a path that is not a file, or lies behind
     /// a symlinked directory, is gone. Nothing is written, not even to the LFS
-    /// store. Modes count as far as `core.filemode` and the platform allow.
+    /// store. Line endings that would not survive are reported to the [notice
+    /// handler](Self::set_notice_handler), even with `core.safecrlf=true`.
+    /// Modes count as far as `core.filemode` and the platform allow.
     ///
     /// - An intent-to-add entry (`git add -N`) is always reported, since the
     ///   index holds no content for it.
@@ -406,7 +416,7 @@ impl Repository {
                 continue;
             };
             let recorded = FileMode::from_mode_bits(e.mode)?;
-            if !is_intent_to_add(e) && compare.matches(path, &file, recorded, &e.id)? {
+            if !is_intent_to_add(e) && compare.entry_matches(index.read_from, e, &file)? {
                 continue;
             }
             let mode = if compare.modes_agree(recorded, file.mode) {
@@ -414,7 +424,7 @@ impl Repository {
             } else {
                 file.mode
             };
-            let content = compare.cleaned(path, file)?;
+            let content = compare.cleaned(path, file, Some(e))?;
             let id = crate::hash::hash_object(self.algo(), ObjectType::Blob, &content);
             out.insert(path.to_vec(), Some(WorkFile { mode, id, content }));
         }
@@ -486,6 +496,8 @@ struct Planner<'a> {
     /// `F`, which is not an untracked file in the way.
     aliases: Option<BTreeSet<Vec<u8>>>,
     compare: WorkCompare<'a>,
+    /// When the index was written ([`Index::read_from`]).
+    written: Option<u32>,
     /// The ignore rules, loaded only once something untracked turns up.
     ignore: Option<Ignore>,
 
@@ -517,6 +529,7 @@ impl<'a> Planner<'a> {
             tracked,
             aliases,
             compare: WorkCompare::new(repo)?,
+            written: index.read_from,
             ignore: None,
             local: BTreeSet::new(),
             directories: BTreeSet::new(),
@@ -752,10 +765,7 @@ impl<'a> Planner<'a> {
                     false
                 }
                 Some(_) => match self.wd.read(path)? {
-                    Some(file) => {
-                        let mode = FileMode::from_mode_bits(entry.mode)?;
-                        self.compare.matches(path, &file, mode, &entry.id)?
-                    }
+                    Some(file) => self.compare.entry_matches(self.written, entry, &file)?,
                     None => false,
                 },
             },
@@ -880,12 +890,16 @@ pub(crate) fn open_submodule(repo: &Repository, path: &[u8]) -> Option<Repositor
 
 /// A boolean `core.<key>` setting of the repository.
 fn core_bool(repo: &Repository, key: &str, default: bool) -> Result<bool> {
-    Ok(match repo.effective_config()?.get("core", None, key) {
+    Ok(config_bool(&repo.effective_config()?, key, default))
+}
+
+fn config_bool(config: &Config, key: &str, default: bool) -> bool {
+    match config.get("core", None, key) {
         Some(v) => !["false", "no", "off", "0", ""]
             .iter()
             .any(|f| v.eq_ignore_ascii_case(f)),
         None => default,
-    })
+    }
 }
 
 /// The directories leading to `path`, outermost first.
@@ -908,16 +922,19 @@ fn blocking_parent<'p>(wd: &WorkDir, path: &'p [u8]) -> Result<Option<(&'p [u8],
     Ok(None)
 }
 
-/// Whether the file at `path` is already exactly what checking out `id` with
-/// `mode` would write, so that rewriting it can be spared.
+/// Whether the file at `path` needs no writing when `id` is checked out with
+/// `mode`: because it is already what that would write or, given the index
+/// `entry` for it (with the time the index was written), because it is known to
+/// be unmodified. It may then differ in its line endings, which git leaves alone
+/// as well.
 fn is_checked_out(
-    repo: &Repository,
+    converter: &Converter<'_>,
     wd: &WorkDir,
-    attrs: &Attributes,
     path: &[u8],
     mode: FileMode,
     id: &ObjectId,
     filemode: bool,
+    entry: Option<(Option<u32>, &IndexEntry)>,
 ) -> Result<bool> {
     if mode == FileMode::Gitlink {
         return Ok(wd.kind(path)? == Some(FileType::Directory));
@@ -928,19 +945,29 @@ fn is_checked_out(
     if !modes_agree(mode, file.mode, filemode) {
         return Ok(false);
     }
-    if crate::hash::hash_object(repo.algo(), ObjectType::Blob, &file.content) == *id {
-        // Unless it is a pointer that can be replaced by its content.
-        return Ok(mode == FileMode::Symlink
-            || !attrs.is_lfs(path)
-            || repo.lfs_smudge(&file.content)? == file.content);
+    let repo = converter.repo();
+    let same = crate::hash::hash_object(repo.algo(), ObjectType::Blob, &file.content) == *id;
+    if mode == FileMode::Symlink {
+        return Ok(same);
     }
-    if mode == FileMode::Symlink || !attrs.is_lfs(path) {
-        return Ok(false);
+    let at = converter.at(path)?;
+    if at.is_noop() {
+        return Ok(same);
     }
-    Ok(match repo.read_object(id) {
-        Ok(Object::Blob(blob)) => repo.lfs_smudge(&blob)? == file.content,
-        _ => false,
-    })
+    if let Some((written, e)) = entry
+        && converter.vouched(&at, written, e, &file)
+    {
+        return Ok(true);
+    }
+    let blob = if same {
+        file.content.clone()
+    } else {
+        match repo.read_object(id) {
+            Ok(Object::Blob(blob)) => blob,
+            _ => return Ok(false),
+        }
+    };
+    Ok(converter.smudge(&at, path, blob, id, false)? == file.content)
 }
 
 /// A tracked file as staging it now would record it (see
@@ -959,21 +986,24 @@ pub struct WorkFile {
 
 /// Compares work-tree files with what the index records for them, as git does:
 /// by the content that staging the file would store, i.e. after the Git LFS
-/// clean filter. The settings are read once and the attribute rules only when a
-/// file's raw content differs.
+/// clean filter and the conversion of line endings and the like. The settings
+/// are read once, and the attribute rules when the first file is compared.
 pub(crate) struct WorkCompare<'r> {
     repo: &'r Repository,
     /// `core.filemode`: whether the executable bit means anything here.
     filemode: bool,
-    attrs: core::cell::OnceCell<Attributes>,
+    config: Config,
+    converter: core::cell::OnceCell<Converter<'r>>,
 }
 
 impl<'r> WorkCompare<'r> {
     pub(crate) fn new(repo: &'r Repository) -> Result<Self> {
+        let config = repo.effective_config()?;
         Ok(WorkCompare {
             repo,
-            filemode: core_bool(repo, "filemode", cfg!(unix))?,
-            attrs: core::cell::OnceCell::new(),
+            filemode: config_bool(&config, "filemode", cfg!(unix)),
+            config,
+            converter: core::cell::OnceCell::new(),
         })
     }
 
@@ -987,38 +1017,104 @@ impl<'r> WorkCompare<'r> {
         mode: FileMode,
         id: &ObjectId,
     ) -> Result<bool> {
+        self.compare(path, file, mode, id, |_, _| None)
+    }
+
+    /// Whether `file` is unmodified with respect to the index entry `e`, from an
+    /// index written at the time `written` ([`Index::read_from`]).
+    ///
+    /// Unlike for [`matches`](Self::matches), a file that would be stored with
+    /// other line endings now, because the settings or attributes are not what
+    /// they were, passes as unmodified if git would not look at it.
+    pub(crate) fn entry_matches(
+        &self,
+        written: Option<u32>,
+        e: &IndexEntry,
+        file: &WorkEntry,
+    ) -> Result<bool> {
+        let mode = FileMode::from_mode_bits(e.mode)?;
+        self.compare(&e.path, file, mode, &e.id, |converter, at| {
+            if converter.vouched(at, written, e, file) {
+                return Some(true);
+            }
+            // Spares a file whose filter is not available, and which could
+            // therefore not be compared, from being an error.
+            let resized = e.size != 0 && u64::from(e.size) != file.metadata.len();
+            (at.needs_filter() && resized).then_some(false)
+        })
+    }
+
+    fn compare(
+        &self,
+        path: &[u8],
+        file: &WorkEntry,
+        mode: FileMode,
+        id: &ObjectId,
+        verdict: impl Fn(&Converter<'_>, &AtPath) -> Option<bool>,
+    ) -> Result<bool> {
         if !self.modes_agree(mode, file.mode) {
             return Ok(false);
         }
         let is = |content: &[u8]| {
             crate::hash::hash_object(self.repo.algo(), ObjectType::Blob, content) == *id
         };
-        if is(&file.content) {
-            return Ok(true);
+        // Without symbolic links, the file in place of one is not converted
+        // either.
+        if [mode, file.mode].contains(&FileMode::Symlink) {
+            return Ok(is(&file.content));
         }
-        if file.mode == FileMode::Symlink || !self.attrs()?.is_lfs(path) {
-            return Ok(false);
+        let converter = self.converter()?;
+        let at = converter.at(path)?;
+        if at.is_noop() {
+            return Ok(is(&file.content) || verdict(converter, &at) == Some(true));
         }
         // An empty file is staged as it is, but is also what a pointer to
         // empty content is checked out as: not a change either.
-        if file.content.is_empty() {
-            return Ok(is(&Pointer::for_content(b"").serialize()));
+        if at.is_lfs() && file.content.is_empty() {
+            return Ok(is(b"") || is(&Pointer::for_content(b"").serialize()));
         }
-        Ok(Pointer::for_clean(&file.content).is_some_and(|p| is(&p.serialize())))
+        if let Some(unmodified) = verdict(converter, &at) {
+            return Ok(unmodified);
+        }
+        let how = Clean::compare(Some(id));
+        Ok(is(&converter.clean(
+            &at,
+            path,
+            (&file.content[..]).into(),
+            how,
+        )?))
     }
 
     /// The content staging `file` would store: the LFS pointer for a file the
-    /// attributes route through Git LFS, else the file as it is. A file that
-    /// still holds a pointer (its object was never fetched) stays that pointer.
-    /// `path` must be in the index.
-    pub(crate) fn cleaned(&self, path: &[u8], file: WorkEntry) -> Result<Vec<u8>> {
-        if file.mode == FileMode::Symlink || !self.attrs()?.is_lfs(path) {
+    /// attributes route through Git LFS, else the file with its line endings and
+    /// the like converted. A file that still holds a pointer (its object was
+    /// never fetched) stays that pointer. `path` must be in the index.
+    ///
+    /// If the file has been compared with an index entry `e`, that is to be
+    /// given; what the user should know of its line endings is reported then.
+    pub(crate) fn cleaned(
+        &self,
+        path: &[u8],
+        file: WorkEntry,
+        e: Option<&IndexEntry>,
+    ) -> Result<Vec<u8>> {
+        let link = e.is_some_and(|e| e.mode & 0o170000 == 0o120000);
+        if link || file.mode == FileMode::Symlink {
             return Ok(file.content);
         }
-        Ok(match Pointer::for_clean(&file.content) {
-            Some(pointer) => pointer.serialize(),
-            None => file.content,
-        })
+        let converter = self.converter()?;
+        let safe_crlf = match (e, converter.settings.safe_crlf) {
+            (None, _) | (_, SafeCrlf::Off) => SafeCrlf::Off,
+            _ => SafeCrlf::Warn,
+        };
+        let how = Clean {
+            safe_crlf,
+            // The comparison has reported it.
+            quiet: e.is_some_and(|e| !is_intent_to_add(e)),
+            ..Clean::compare(e.map(|e| &e.id))
+        };
+        let content = converter.clean(&converter.at(path)?, path, file.content.into(), how)?;
+        Ok(content.into_owned())
     }
 
     /// Whether a file's mode is the recorded one, as far as the platform and
@@ -1027,14 +1123,14 @@ impl<'r> WorkCompare<'r> {
         modes_agree(recorded, file, self.filemode)
     }
 
-    fn attrs(&self) -> Result<&Attributes> {
-        if let Some(attrs) = self.attrs.get() {
-            return Ok(attrs);
+    fn converter(&self) -> Result<&Converter<'r>> {
+        if let Some(converter) = self.converter.get() {
+            return Ok(converter);
         }
         let index = self.repo.index()?;
         let paths = index.entries.iter().map(|e| &e.path[..]);
-        let attrs = crate::lfs::attribute_files::for_paths(self.repo, paths)?;
-        Ok(self.attrs.get_or_init(|| attrs))
+        let converter = Converter::for_paths(self.repo, self.config.clone(), Some(&index), paths)?;
+        Ok(self.converter.get_or_init(|| converter))
     }
 }
 
@@ -1322,6 +1418,47 @@ mod tests {
         let tree = repo.commit_tree(&tip).unwrap();
         crate::worktree::checkout_tree(&repo, &tree, &out).unwrap();
         check(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_lfs_filter_works_on_the_side_of_the_work_tree() {
+        // Line endings are converted in the pointer, never in the content.
+        let (dir, repo, _, _) = setup("lfs-eol");
+        let mut config = repo.config().unwrap();
+        config.set("core", None, "autocrlf", "true");
+        repo.write_config(&config).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        let content = b"a\r\nb\nc\r\n";
+        std::fs::write(dir.join("a.bin"), content).unwrap();
+        repo.add_path(".gitattributes").unwrap();
+        let id = repo.add_path("a.bin").unwrap();
+        let pointer = Pointer::for_content(content);
+        let blob = pointer.serialize();
+        assert_eq!(repo.read_object(&id).unwrap(), Object::Blob(blob.clone()));
+        let tip = repo.commit(b"lfs\n", sig(), sig()).unwrap();
+        let clean = || repo.local_changes().unwrap().is_empty();
+        assert!(clean());
+
+        std::fs::remove_file(dir.join("a.bin")).unwrap();
+        repo.reset(ResetMode::Hard, &tip).unwrap();
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), content);
+        // Without the object, the pointer is a text file like any other.
+        std::fs::remove_dir_all(repo.common_dir().join("lfs")).unwrap();
+        std::fs::remove_file(dir.join("a.bin")).unwrap();
+        repo.reset(ResetMode::Hard, &tip).unwrap();
+        let text = String::from_utf8(blob).unwrap().replace('\n', "\r\n");
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), text.as_bytes());
+        assert!(clean());
+        assert_eq!(repo.add_path("a.bin").unwrap(), id);
+        // Once it can be fetched, the content takes its place.
+        let count = repo.lfs_smudge_worktree(|p| {
+            assert_eq!(*p, pointer);
+            Ok(content.to_vec())
+        });
+        assert_eq!(count.unwrap(), 1);
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), content);
+        assert!(clean());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

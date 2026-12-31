@@ -143,6 +143,10 @@ pub enum SubmoduleMerge {
 /// the ancestor's, our and their commit.
 pub type SubmoduleDecider<'a> = dyn Fn(&[u8], [Option<ObjectId>; 3]) -> SubmoduleMerge + 'a;
 
+/// Brings the content of a blob at a path into the form it would be stored in
+/// today: see [`TreeMergeOptions::renormalize`].
+pub type Renormalizer<'a> = dyn Fn(&[u8], Vec<u8>) -> Result<Vec<u8>> + 'a;
+
 /// Settings for [`merge_trees_with`].
 #[derive(Clone, Copy)]
 #[non_exhaustive]
@@ -163,6 +167,10 @@ pub struct TreeMergeOptions<'a> {
     /// Decides on submodules both sides moved. Without it, that is always a
     /// conflict.
     pub submodules: Option<&'a SubmoduleDecider<'a>>,
+    /// Applied to all versions of a file before they are merged or compared, so
+    /// that a side that has just changed the line endings does not conflict with
+    /// everything (git's `merge.renormalize`).
+    pub renormalize: Option<&'a Renormalizer<'a>>,
 }
 
 impl core::fmt::Debug for TreeMergeOptions<'_> {
@@ -173,6 +181,7 @@ impl core::fmt::Debug for TreeMergeOptions<'_> {
             .field("renames", &self.renames)
             .field("directory_renames", &self.directory_renames)
             .field("submodules", &self.submodules.is_some())
+            .field("renormalize", &self.renormalize.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -190,6 +199,7 @@ impl Default for TreeMergeOptions<'_> {
             directory_renames: DirectoryRenames::default(),
             attributes: None,
             submodules: None,
+            renormalize: None,
         }
     }
 }
@@ -234,6 +244,12 @@ impl<'a> TreeMergeOptions<'a> {
     /// Sets [`submodules`](Self::submodules).
     pub fn with_submodules(mut self, decide: &'a SubmoduleDecider<'a>) -> Self {
         self.submodules = Some(decide);
+        self
+    }
+
+    /// Sets [`renormalize`](Self::renormalize).
+    pub fn with_renormalize(mut self, renormalize: Option<&'a Renormalizer<'a>>) -> Self {
+        self.renormalize = renormalize;
         self
     }
 }
@@ -1186,6 +1202,9 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             (None, None) => Ok(done(None, slot.conflict)),
             (one, other) => {
                 let survivor = one.or(other);
+                if slot.conflict.is_none() && self.only_renormalized(path, base, survivor)? {
+                    return Ok(done(None, None));
+                }
                 // Of a rename, only a change to the content is worth a word.
                 let modify_delete = base.is_some()
                     && (survivor != base || slot.conflict == Some(ConflictKind::ModifyDelete));
@@ -1199,6 +1218,25 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                 Ok(out)
             }
         }
+    }
+
+    /// Whether two versions of a file differ in nothing but what
+    /// [`TreeMergeOptions::renormalize`] undoes.
+    fn only_renormalized(
+        &self,
+        path: &[u8],
+        base: Option<Version>,
+        now: Option<Version>,
+    ) -> Result<bool> {
+        let (Some(renormalize), Some(base), Some(now)) = (self.options.renormalize, base, now)
+        else {
+            return Ok(false);
+        };
+        if base.0 != now.0 || !is_file(now.0) {
+            return Ok(false);
+        }
+        let read = |id| renormalize(path, read_blob(self.odb, id)?);
+        Ok(read(&base.1)? == read(&now.1)?)
     }
 
     /// Merges the content of two entries of the same type that are not both
@@ -1272,11 +1310,18 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             _ => return done(fallback, false),
         }
 
+        let read = |id: ObjectId| {
+            let blob = read_blob(self.odb, &id)?;
+            match self.options.renormalize {
+                Some(renormalize) => renormalize(path, blob),
+                None => Ok(blob),
+            }
+        };
         let old = match ancestor {
-            Some(o) => read_blob(self.odb, &o.1)?,
+            Some(o) => read(o.1)?,
             None => Vec::new(),
         };
-        let (ours, theirs) = (read_blob(self.odb, &a.1)?, read_blob(self.odb, &b.1)?);
+        let (ours, theirs) = (read(a.1)?, read(b.1)?);
         let attribute = |name| match self.options.attributes {
             Some(attributes) => attributes.get(path, name),
             None => AttributeValue::Unspecified,

@@ -26,8 +26,10 @@ use alloc::vec::Vec;
 use toctou::oscall::fs::FileType;
 
 use super::attributes::Attributes;
+use crate::config::Config;
 use crate::config::layered::{self, Places};
 use crate::error::{Error, Result};
+use crate::index::Index;
 use crate::object::Object;
 use crate::object::tree::FileMode;
 use crate::oid::ObjectId;
@@ -46,6 +48,17 @@ type Files = BTreeMap<Vec<u8>, Vec<u8>>;
 /// so the result must not be asked about any other path.
 pub(crate) fn for_paths<'a>(
     repo: &Repository,
+    paths: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<Attributes> {
+    for_paths_with(repo, &repo.effective_config()?, None, paths)
+}
+
+/// [`for_paths`], for when the effective configuration, and perhaps the index,
+/// have been read already.
+pub(crate) fn for_paths_with<'a>(
+    repo: &Repository,
+    config: &Config,
+    index: Option<&Index>,
     paths: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<Attributes> {
     let mut files = Files::new();
@@ -74,10 +87,14 @@ pub(crate) fn for_paths<'a>(
             }
         }
         if !missing.is_empty() {
-            add_from_index(repo, &mut files, |dir| missing.contains(dir))?;
+            let wanted = |dir: &[u8]| missing.contains(dir);
+            match index {
+                Some(index) => add_from_index(repo, index, &mut files, wanted)?,
+                None => add_from_index(repo, &repo.index()?, &mut files, wanted)?,
+            }
         }
     }
-    assemble(repo, &Places::current(), files)
+    Ok(assemble_with(repo, &Places::current(), config, files))
 }
 
 /// The rules for any path of the repository, from the work tree with the index
@@ -90,7 +107,7 @@ pub(crate) fn for_repository(repo: &Repository) -> Result<Attributes> {
         walk(&wd, wd.root(), Vec::new(), &mut files);
         // Whatever the walk did not find is missing from the work tree.
         let found: BTreeSet<Vec<u8>> = files.keys().cloned().collect();
-        add_from_index(repo, &mut files, |dir| !found.contains(dir))?;
+        add_from_index(repo, &repo.index()?, &mut files, |dir| !found.contains(dir))?;
     }
     assemble(repo, &Places::current(), files)
 }
@@ -100,6 +117,16 @@ pub(crate) fn for_repository(repo: &Repository) -> Result<Attributes> {
 /// directories where the tree has none.
 pub(crate) fn for_checkout(
     repo: &Repository,
+    tree: &ObjectId,
+    dest: &WorkDir,
+) -> Result<Attributes> {
+    for_checkout_with(repo, &repo.effective_config()?, tree, dest)
+}
+
+/// [`for_checkout`], for when the effective configuration has been read already.
+pub(crate) fn for_checkout_with(
+    repo: &Repository,
+    config: &Config,
     tree: &ObjectId,
     dest: &WorkDir,
 ) -> Result<Attributes> {
@@ -128,14 +155,18 @@ pub(crate) fn for_checkout(
             files.insert(dir, data);
         }
     }
-    assemble(repo, &Places::current(), files)
+    Ok(assemble_with(repo, &Places::current(), config, files))
 }
 
 /// Puts the sources together in order of precedence.
 pub(crate) fn assemble(repo: &Repository, places: &Places, files: Files) -> Result<Attributes> {
     let config = places.config(repo)?;
+    Ok(assemble_with(repo, places, &config, files))
+}
+
+fn assemble_with(repo: &Repository, places: &Places, config: &Config, files: Files) -> Attributes {
     let mut attrs = Attributes::default();
-    attrs.set_case(layered::case(repo, &config));
+    attrs.set_case(layered::case(repo, config));
     if let Some(path) = places.system_attributes()
         && let Ok(data) = std::fs::read(path)
     {
@@ -143,7 +174,7 @@ pub(crate) fn assemble(repo: &Repository, places: &Places, files: Files) -> Resu
     }
     // A relative `core.attributesFile` is taken from the work-tree root.
     let anchor = repo.work_tree().unwrap_or(repo.git_dir());
-    if let Some(path) = places.user_file(&config, anchor, "attributesfile", "attributes")
+    if let Some(path) = places.user_file(config, anchor, "attributesfile", "attributes")
         && let Ok(data) = std::fs::read(path)
     {
         attrs.add_bytes(&data);
@@ -154,7 +185,7 @@ pub(crate) fn assemble(repo: &Repository, places: &Places, files: Files) -> Resu
     if let Ok(data) = std::fs::read(repo.git_path("info/attributes")) {
         attrs.add_bytes(&data);
     }
-    Ok(attrs)
+    attrs
 }
 
 /// Reads `dir`'s `.gitattributes` in the work tree. `None` means missing (a
@@ -171,10 +202,11 @@ fn read_work(wd: &WorkDir, dir: &[u8]) -> Option<Vec<u8>> {
 /// Adds the index's `.gitattributes` for the directories `wanted` selects.
 fn add_from_index(
     repo: &Repository,
+    index: &Index,
     files: &mut Files,
     wanted: impl Fn(&[u8]) -> bool,
 ) -> Result<()> {
-    for entry in &repo.index()?.entries {
+    for entry in &index.entries {
         let dir = parent(&entry.path);
         let name_at = if dir.is_empty() { 0 } else { dir.len() + 1 };
         if entry.stage == 0 && &entry.path[name_at..] == NAME && wanted(dir) {

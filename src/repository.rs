@@ -14,8 +14,11 @@
 use alloc::string::{String, ToString};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod conversion;
 pub mod identity;
 pub(crate) mod submodule;
+
+pub use conversion::NoticeHandler;
 
 use crate::config::Config;
 use crate::discovery::{Environment, Location};
@@ -47,6 +50,8 @@ pub struct Repository {
     algo: HashAlgo,
     odb: CombinedOdb<StdFs>,
     refs: RefStore<StdFs>,
+    /// Told about the conversion of files; see `set_notice_handler`.
+    pub(crate) notices: Option<NoticeHandler>,
 }
 
 impl Repository {
@@ -184,6 +189,7 @@ impl Repository {
             algo,
             odb,
             refs,
+            notices: None,
         })
     }
 
@@ -465,7 +471,11 @@ impl Repository {
                 continue;
             }
             let mode = crate::object::tree::FileMode::from_mode_bits(e.mode)?;
-            if !compare.matches(&e.path, &file, mode, &e.id)? {
+            // One that cannot be told is compared again next time.
+            if !compare
+                .matches(&e.path, &file, mode, &e.id)
+                .unwrap_or(false)
+            {
                 out.get_or_insert_with(|| index.clone()).entries[at].size = 0;
             }
         }
@@ -966,7 +976,25 @@ impl Repository {
 
     /// [`add_path`](Self::add_path) for a path that need not be UTF-8, as the
     /// index and status name them.
+    ///
+    /// The content is converted as the attributes and settings ask for: see
+    /// [`crate::convert`], and [`set_notice_handler`](Self::set_notice_handler)
+    /// for the warnings about it.
     pub fn add_path_bytes(&self, path: &[u8]) -> Result<ObjectId> {
+        self.stage_file(path, false)
+    }
+
+    /// [`add_path_bytes`](Self::add_path_bytes) for a tracked file whose
+    /// attributes, or the settings concerning line endings, have changed: it is
+    /// converted as if it was new (`git add --renormalize`). Otherwise, a file
+    /// that was not edited since keeps what is in the index, and one with CRLF
+    /// line endings there keeps those, unless it is declared to be text.
+    pub fn renormalize_path(&self, path: &[u8]) -> Result<ObjectId> {
+        self.stage_file(path, true)
+    }
+
+    fn stage_file(&self, path: &[u8], renormalize: bool) -> Result<ObjectId> {
+        use conversion::{Clean, Converter, staged_version};
         let wd = self.work_dir("cannot add: bare repository has no work tree")?;
         if !crate::index::is_safe_index_path(path) {
             let shown = String::from_utf8_lossy(path);
@@ -991,19 +1019,39 @@ impl Repository {
             }
         };
         let is_link = entry.mode == crate::object::tree::FileMode::Symlink;
-        // If the path is LFS-tracked, run the clean filter: store the real
-        // content in the LFS store and commit the small pointer blob instead
-        // (unless the file still is that pointer).
-        let blob_bytes =
-            if !is_link && crate::lfs::attribute_files::for_paths(self, [path])?.is_lfs(path) {
-                self.lfs_clean(&entry.content)?
-            } else {
-                entry.content
+        let mut index = self.index()?;
+        // Of a file that goes through Git LFS, the real content is put in the LFS
+        // store and the small pointer blob committed instead (unless the file
+        // still is that pointer). Line endings and the like are converted.
+        let id = if is_link {
+            self.odb.write(ObjectType::Blob, &entry.content)?
+        } else {
+            let converter =
+                Converter::for_paths(self, self.effective_config()?, Some(&index), [path])?;
+            let at = converter.at(path)?;
+            let old = staged_version(&index, path).filter(|_| !renormalize);
+            if let Some(old) = old
+                && !at.is_noop()
+                && old.mode & 0o170000 == 0o100000
+                && converter.vouched(&at, index.read_from, old, &entry)
+            {
+                // Not modified as far as git is concerned.
+                return Ok(old.id);
+            }
+            let how = Clean {
+                write: true,
+                // Changing the line endings is the purpose of renormalizing.
+                safe_crlf: match renormalize {
+                    true => crate::convert::SafeCrlf::Off,
+                    false => converter.settings.safe_crlf,
+                },
+                ..Clean::compare(old.map(|e| &e.id))
             };
-        let id = self.odb.write(ObjectType::Blob, &blob_bytes)?;
+            let blob = converter.clean(&at, path, (&entry.content[..]).into(), how)?;
+            self.odb.write(ObjectType::Blob, &blob)?
+        };
 
         let entry = build_index_entry(&entry.metadata, is_link, path, id);
-        let mut index = self.index()?;
         index.entries.retain(|e| e.path != path);
         index.entries.push(entry);
         self.write_index(&index)?;
@@ -1158,11 +1206,12 @@ impl Repository {
         let store = self.lfs_store();
         let index = self.index()?;
         let paths = index.entries.iter().map(|e| &e.path[..]);
-        let attrs = crate::lfs::attribute_files::for_paths(self, paths)?;
+        let converter =
+            conversion::Converter::for_paths(self, self.effective_config()?, Some(&index), paths)?;
         let mut count = 0;
 
         for entry in &index.entries {
-            if entry.stage != 0 || !attrs.is_lfs(&entry.path) {
+            if entry.stage != 0 || !converter.attributes.is_lfs(&entry.path) {
                 continue;
             }
             // Defense in depth (D4): `Index::parse` already rejects unsafe
@@ -1209,7 +1258,9 @@ impl Repository {
             // Vouch for the file only if staging it would record the very blob
             // in the index (a pointer in another form would be a change), and
             // only for what was just written.
-            let cleaned = Pointer::for_content(&content).serialize();
+            let how = conversion::Clean::compare(Some(&entry.id));
+            let at = converter.at(&entry.path)?;
+            let cleaned = converter.clean(&at, &entry.path, (&content[..]).into(), how)?;
             if crate::hash::hash_object(self.algo, ObjectType::Blob, &cleaned) == entry.id
                 && let Ok(Some(now)) = wd.read(&entry.path)
                 && now.content == content
@@ -1567,6 +1618,30 @@ fn build_index_entry(
         extended_flags: 0,
         path: rel.to_vec(),
     }
+}
+
+/// Whether `meta`, of the file at the path of `e`, is what this entry of an
+/// index written at the time `written` has on record, so that git would take
+/// the file for unmodified without looking at it. That is not so if it could
+/// have been edited in the second in which the index was written.
+fn describes_file(
+    written: Option<u32>,
+    e: &crate::index::IndexEntry,
+    meta: &std::fs::Metadata,
+) -> bool {
+    let known = |a: (u32, u32), b: (u32, u32)| a.0 == b.0 && (a.1 == b.1 || a.1 == 0);
+    let now = build_index_entry(meta, false, b"", e.id);
+    e.stage == 0
+        && e.size != 0
+        && e.size == now.size
+        && e.mtime.0 != 0
+        && written.is_some_and(|written| e.mtime.0 < written)
+        && modified_seconds(meta) == Some(e.mtime.0)
+        // Elsewhere, there is nothing else to go by.
+        && (!cfg!(unix)
+            || known(e.mtime, now.mtime)
+                && known(e.ctime, now.ctime)
+                && (e.ino, e.uid, e.gid) == (now.ino, now.uid, now.gid))
 }
 
 /// The modification time of a file in seconds since 1970, cut to 32 bits as the
