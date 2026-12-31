@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 use puregit::Repository;
 use puregit::checkout::{CheckoutMode, LocalChange, SwitchPlan};
+use puregit::convert::ConversionNotice;
 use puregit::discovery::{self, Environment, Location};
 use puregit::error::Overwrites;
 use puregit::object::{Commit, FileMode, Object, ObjectType, Signature, Tag, Tree};
@@ -57,6 +58,12 @@ impl From<&str> for Fail {
 
 impl From<puregit::Error> for Fail {
     fn from(e: puregit::Error) -> Self {
+        if let puregit::Error::Conversion(conversion) = &e
+            && let Some(hint) = conversion.hint()
+        {
+            // Not subject to `GIT_ADVICE`, nor to a setting.
+            return Fail::Code(128, format!("hint: {hint}\nfatal: {e}"));
+        }
         Fail::Fatal(e.to_string())
     }
 }
@@ -240,12 +247,12 @@ usage: git <command> [<args>]
 commands:
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
-    hash-object [-w] [-t <type>] [--stdin] <file>...
+    hash-object [-w] [-t <type>] [--path=<file>|--no-filters] [--stdin] <file>...
                                 compute an object id (and optionally store it)
     cat-file -t|-p|-s|-e <object>  show an object's type, contents, or size
     cat-file --batch[-check]    print type/size[/contents] for names on stdin
     rev-parse <rev>...          resolve revisions to object ids
-    add [-A|-u] [-f] [-n] [-N] <pathspec>...
+    add [-A|-u|--renormalize] [-f] [-n] [-N] <pathspec>...
                                 stage working-tree files (or deletions)
     rm [--cached] [-r] [-f] <file>...
                                 remove files from the index and work tree
@@ -503,7 +510,26 @@ fn open_here() -> Result<Repository, Fail> {
         };
         check_owner(&location, root)?;
     }
-    Repository::open_at(location).map_err(plain)
+    let mut repo = Repository::open_at(location).map_err(plain)?;
+    print_notices(&mut repo, true);
+    Ok(repo)
+}
+
+/// Has the conversion of file contents print what git says about it without
+/// stopping: problems with the encoding and, if `line_endings`, warnings about
+/// those.
+fn print_notices(repo: &mut Repository, line_endings: bool) {
+    let print = move |notice: &ConversionNotice| match notice {
+        ConversionNotice::Encoding(problem) => {
+            if let Some(hint) = problem.hint() {
+                eprintln!("hint: {hint}");
+            }
+            eprintln!("error: {problem}");
+        }
+        ConversionNotice::LineEndings { .. } if !line_endings => {}
+        _ => eprintln!("warning: {notice}"),
+    };
+    repo.set_notice_handler(Some(std::sync::Arc::new(print)));
 }
 
 /// An error whose text is git's message already, without the kind of error that
@@ -1451,7 +1477,8 @@ fn clone_local(url: &str, src: &Path, dir: &str, bare: bool, quiet: bool) -> Cmd
         dest.join(".git")
     };
     copy_tree(&source.git_path("objects"), &git_dir.join("objects"))?;
-    let repo = Repository::open(&dest)?;
+    let mut repo = Repository::open(&dest)?;
+    print_notices(&mut repo, true);
 
     let src_head = match source.refs().lookup("HEAD") {
         Ok(Reference::Symbolic(t)) => Some(t),
@@ -1625,45 +1652,86 @@ fn dir_from_url(url: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn cmd_hash_object(args: &[String]) -> CmdResult {
-    const SYN: &str = "hash-object [-t <type>] [-w] [--stdin] [--] <file>...";
+    const SYN: &str = "hash-object [-t <type>] [-w] [--path=<file> | --no-filters] [--stdin] \
+                       [--] <file>...";
     let mut write = false;
     let mut stdin = false;
+    let mut filters = true;
+    let mut as_path: Option<String> = None;
+    let mut only_files = false;
     let mut ty = ObjectType::Blob;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            s if only_files => files.push(s.to_string()),
             "-w" => write = true,
             "--stdin" => stdin = true,
-            "--literally" | "--no-filters" | "--" => {}
+            "--no-filters" => filters = false,
+            "--filters" => filters = true,
+            "--path" => {
+                i += 1;
+                as_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| usage("hash-object", SYN))?
+                        .clone(),
+                );
+            }
+            "--literally" => {}
+            "--" => only_files = true,
             "-t" => {
                 i += 1;
                 let t = args.get(i).ok_or_else(|| usage("hash-object", SYN))?;
                 ty = ObjectType::from_str(t)
                     .map_err(|_| Fail::Fatal(format!("invalid object type \"{t}\"")))?;
             }
+            s if s.starts_with("--path=") => as_path = Some(s["--path=".len()..].to_string()),
             s if s.starts_with('-') => return Err(unknown_option("hash-object", s, SYN)),
             s => files.push(s.to_string()),
         }
         i += 1;
     }
+    if as_path.is_some() && !filters {
+        return Err(Fail::Usage(format!(
+            "error: Can't use --path with --no-filters\nusage: git {SYN}"
+        )));
+    }
     let repo = open_here().ok();
     if write && repo.is_none() {
         return Err(open_here().err().unwrap());
     }
+    // Content with a path is what a file there would be staged as. (Outside a
+    // repository there are no rules to go by.)
+    let cwd = match &repo {
+        Some(repo) => Some(Cwd::of(repo)?),
+        None => None,
+    };
+    let converted = |path: &str, content: Vec<u8>| -> Result<Vec<u8>, Fail> {
+        match (&repo, &cwd) {
+            (Some(repo), Some(cwd)) if filters && ty == ObjectType::Blob => {
+                let at = cwd.locate(path).unwrap_or_else(|| path.as_bytes().to_vec());
+                Ok(repo.convert_to_repository(&at, &content, write)?)
+            }
+            _ => Ok(content),
+        }
+    };
     let algo = repo.as_ref().map(|r| r.algo()).unwrap_or(HashAlgo::Sha1);
     let mut inputs = Vec::new();
     if stdin {
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)?;
-        inputs.push(buf);
+        inputs.push(match &as_path {
+            Some(path) => converted(path, buf)?,
+            None => buf,
+        });
     }
     for f in &files {
-        inputs.push(std::fs::read(f).map_err(|_| {
+        let content = std::fs::read(f).map_err(|_| {
             Fail::Fatal(format!(
                 "could not open '{f}' for reading: No such file or directory"
             ))
-        })?);
+        })?;
+        inputs.push(converted(as_path.as_ref().unwrap_or(f), content)?);
     }
     let mut out = String::new();
     for content in inputs {
@@ -2488,11 +2556,13 @@ fn advice(repo: &Repository, name: &str) -> Result<bool, Fail> {
     Ok(on != Some(false) && StatusConfig::load(repo).bool("advice", name)? != Some(false))
 }
 
-/// `add [-A | -u] [-f] [-n] [-N] [-v] <pathspec>...` — stages files, or their
+/// `add [-A | -u | --renormalize] [-f] [-n] [-N] [-v] <pathspec>...` — stages files, or their
 /// deletion. Pathspecs are relative to the current directory; `-A` and `-u`
 /// without any stage the whole work tree, wherever they are run from.
 ///
 /// - `-u` touches tracked files only;
+/// - `--renormalize` does so as well, and stages them all as if they were new,
+///   for when the settings or attributes about line endings have changed;
 /// - `-f` also adds ignored files;
 /// - `-N` records only that new files will be added, not their content;
 /// - `-n` stages nothing and, like `-v`, prints what is (or would be) done.
@@ -2504,6 +2574,7 @@ fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
     const SYN: &str = "add [<options>] [--] <pathspec>...";
     let (mut all, mut update, mut force) = (false, false, false);
     let (mut dry_run, mut verbose, mut intent) = (false, false, false);
+    let mut renormalize = false;
     let mut only_paths = false;
     let mut paths = Vec::new();
     let args = split_flags(args, "AufnvN");
@@ -2512,6 +2583,7 @@ fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
             _ if only_paths => paths.push(&a[..]),
             "-A" | "--all" => all = true,
             "-u" | "--update" => update = true,
+            "--renormalize" => renormalize = true,
             "-f" | "--force" => force = true,
             "-n" | "--dry-run" => dry_run = true,
             "-v" | "--verbose" => verbose = true,
@@ -2524,6 +2596,7 @@ fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
     if all && update {
         return Err("options '-u/--update' and '-A/--all' cannot be used together".into());
     }
+    let update = update || renormalize;
     let repo = open_here()?;
     let cwd = Cwd::in_work_tree(&repo)?;
     let spec = cwd.pathspec(&paths)?;
@@ -2623,6 +2696,14 @@ fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
 
     // The tracked files first, then the new ones, as git goes about it.
     let mut changed = tracked_changes(&repo, &wd, status.unstaged, status.unmerged);
+    if renormalize {
+        for e in index.entries.iter().filter(|e| e.stage == 0) {
+            let kind = spec_kind(&wd, &e.path);
+            if matches!(kind, Some(FileType::File | FileType::Symlink)) {
+                changed.entry(e.path.clone()).or_insert(Tracked::File);
+            }
+        }
+    }
     changed.retain(|p, _| spec.matches(p));
     untracked.retain(|p| spec.matches(p) && !tracked.contains_key(&p[..]));
 
@@ -2642,6 +2723,9 @@ fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
             if !dry_run && (gone || !intent) {
                 match now {
                     Tracked::Submodule => add_repository(&repo, path)?,
+                    Tracked::File if renormalize => {
+                        repo.renormalize_path(path)?;
+                    }
                     _ => add_file(&repo, path)?,
                 }
             }
@@ -2683,6 +2767,10 @@ fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
         Ok(())
     };
     let result = stage();
+    if result.is_err() && !dry_run {
+        // As if nothing had been staged before the file that cannot be.
+        repo.write_index(&index)?;
+    }
     emit(&out);
     result?;
     if ignored.is_empty() {
@@ -2788,6 +2876,13 @@ fn list_untracked(
 
 /// Stages the file `path` as it is in the work tree, or its deletion.
 fn add_file(repo: &Repository, path: &[u8]) -> CmdResult {
+    check_trackable(path)?;
+    repo.add_path_bytes(path)?;
+    Ok(())
+}
+
+/// Fails, as `add` does, for a path that cannot be in the index.
+fn check_trackable(path: &[u8]) -> CmdResult {
     if !is_trackable(path) {
         let name = lossy(path);
         return Err(Fail::Code(
@@ -2799,7 +2894,6 @@ fn add_file(repo: &Repository, path: &[u8]) -> CmdResult {
             ),
         ));
     }
-    repo.add_path_bytes(path)?;
     Ok(())
 }
 
@@ -2845,16 +2939,14 @@ fn set_entry(repo: &Repository, path: &[u8], mode: u32, id: ObjectId, flags: u16
 /// Records that the new file `path` will be added later (`add -N`): an entry
 /// with its mode and the id of the empty blob, flagged as intent-to-add.
 fn add_intent(repo: &Repository, path: &[u8]) -> CmdResult {
-    // Staged and then overwritten: this has the file's mode, and the checks of
-    // the path, from where they are otherwise made.
-    add_file(repo, path)?;
-    let index = repo.index()?;
-    let Some(entry) = index.get(path) else {
+    check_trackable(path)?;
+    // Only the mode of the file matters, not whether its content can be stored.
+    let Some(file) = open_work_dir(&work_tree(repo, "add")?)?.read(path)? else {
         return Ok(());
     };
     let empty = puregit::hash::hash_object(repo.algo(), ObjectType::Blob, b"");
     let flags = puregit::index::EXT_INTENT_TO_ADD;
-    set_entry(repo, path, entry.mode, empty, flags)
+    set_entry(repo, path, mode_num(file.mode), empty, flags)
 }
 
 /// The commit checked out in the repository at the work-tree directory `path`.
@@ -2908,7 +3000,9 @@ fn cmd_rm(args: &[Vec<u8>]) -> CmdResult {
     if paths.is_empty() {
         return Err(usage("rm", SYN));
     }
-    let repo = open_here()?;
+    let mut repo = open_here()?;
+    // The files are only compared, and then gone.
+    print_notices(&mut repo, false);
     let cwd = Cwd::in_work_tree(&repo)?;
     let spec = cwd.pathspec(&paths)?.or_beneath(&cwd.prefix);
     let mut index = repo.index()?;
@@ -3526,11 +3620,17 @@ fn cmd_commit(args: &[String]) -> CmdResult {
             .with_ignore_submodules(Some(IgnoreSubmodules::Dirty));
         let status = puregit::status::status_with(&repo, &options)?;
         let wd = open_work_dir(&work_tree(&repo, "commit")?)?;
+        let before = repo.index()?;
         for (path, now) in tracked_changes(&repo, &wd, status.unstaged, status.unmerged) {
-            match now {
-                Tracked::Submodule => add_repository(&repo, &path)?,
-                _ => add_file(&repo, &path)?,
+            let staged = match now {
+                Tracked::Submodule => add_repository(&repo, &path),
+                _ => add_file(&repo, &path),
+            };
+            if staged.is_err() {
+                // As if none had been staged.
+                repo.write_index(&before)?;
             }
+            staged?;
         }
     }
     let index = repo.index()?;
