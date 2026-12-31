@@ -590,6 +590,11 @@ pub fn clone_with_depth(
 /// or fast-forwarding `remote_ref` to the tip of `local_ref`), packs every
 /// object the remote lacks, sends the command list plus the pack, and returns
 /// the parsed report-status.
+///
+/// A push that the remote refuses is not an error: the reason is in the report,
+/// for the ref or for the pack as a whole, so look at
+/// [`ReportStatus::is_ok`](crate::protocol::ReportStatus::is_ok). If the remote
+/// does not say what became of the ref, the report has it as failed.
 pub fn push(
     repo: &Repository,
     transport: &mut dyn Transport,
@@ -671,7 +676,32 @@ pub fn push(
     // The report-status comes from an untrusted server; cap the packet count so
     // a flood of tiny pkt-lines cannot force an unbounded allocation (B2).
     let packets = pktline::decode_all_bounded(&response, pktline::MAX_PACKETS)?;
-    crate::protocol::ReportStatus::parse(&packets)
+    parse_push_report(&packets, remote_ref)
+}
+
+/// Parses the answer to a push of `remote_ref`, and makes sure that there is an
+/// outcome for it: silence is not success.
+fn parse_push_report(
+    packets: &[pktline::Packet],
+    remote_ref: &str,
+) -> Result<crate::protocol::ReportStatus> {
+    use crate::protocol::{RefStatus, ReportStatus};
+
+    if let Some(pktline::Packet::Data(line)) = packets.first()
+        && let Some(message) = line.strip_prefix(b"ERR ")
+    {
+        return Err(Error::Protocol(alloc::format!(
+            "remote error: {}",
+            alloc::string::String::from_utf8_lossy(message).trim_end()
+        )));
+    }
+    // The format without options is a subset of the one with them.
+    let mut report = ReportStatus::parse_v2(packets)?;
+    if !report.refs.iter().any(|r| r.name == remote_ref) {
+        let silence = Err("remote failed to report status".into());
+        report.refs.push(RefStatus::new(remote_ref.into(), silence));
+    }
+    Ok(report)
 }
 
 /// The maximum number of pre-pack pkt-lines [`strip_to_pack`] will scan before
@@ -765,6 +795,39 @@ fn demux_sideband_pack(response: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_push_gets_an_outcome() {
+        let report = |lines: &[&str]| {
+            let packets: Vec<_> = (lines.iter())
+                .map(|l| pktline::Packet::Data(l.as_bytes().to_vec()))
+                .collect();
+            parse_push_report(&packets, "refs/heads/x")
+        };
+        let ok = report(&["unpack ok\n", "ok refs/heads/x\n", "option forced-update\n"]).unwrap();
+        assert!(ok.is_ok());
+        assert_eq!(ok.refs[0].options.len(), 1);
+
+        let refused = report(&["unpack ok\n", "ng refs/heads/x no way\n"]).unwrap();
+        assert_eq!(refused.refs[0].result, Err("no way".into()));
+
+        // Without a word about the ref, it must not pass for a success.
+        for lines in [
+            &["unpack ok\n"][..],
+            &["unpack ok\n", "ok refs/heads/y\n"],
+            &[],
+        ] {
+            let silent = report(lines).unwrap();
+            assert!(!silent.is_ok(), "{lines:?}");
+            assert!(
+                silent
+                    .refs
+                    .iter()
+                    .any(|r| r.name == "refs/heads/x" && r.result.is_err())
+            );
+        }
+        assert!(report(&["ERR access denied\n"]).is_err());
+    }
 
     #[test]
     fn strip_to_pack_finds_pack_after_acks() {

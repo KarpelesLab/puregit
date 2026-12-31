@@ -406,6 +406,9 @@ impl PushRequest {
     }
 
     /// Parses the command section from decoded packets (stops at the flush).
+    ///
+    /// The `shallow <oid>` lines that come first if the client's repository is a
+    /// shallow clone are passed over.
     pub fn parse(algo: HashAlgo, packets: &[Packet]) -> Result<Self> {
         let mut req = PushRequest::default();
         let mut first = true;
@@ -415,7 +418,10 @@ impl PushRequest {
                 Packet::Flush => break,
                 _ => continue,
             };
-            // The first line may carry "\0<caps>".
+            if first && line.starts_with(b"shallow ") {
+                continue;
+            }
+            // The first command may carry "\0<caps>".
             let (cmd_part, caps_part) = if first {
                 match line.iter().position(|&b| b == 0) {
                     Some(nul) => (&line[..nul], Some(&line[nul + 1..])),
