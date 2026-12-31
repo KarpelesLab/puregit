@@ -397,8 +397,13 @@ impl Repository {
         if !file.exists() {
             return Ok(Index::new(self.algo));
         }
+        // Its time first: should it be replaced in between, the older time only
+        // means that more entries are checked than need be.
+        let time = modified_seconds(&std::fs::metadata(&file)?);
         let bytes = std::fs::read(file)?;
-        Index::parse(self.algo, &bytes)
+        let mut index = Index::parse(self.algo, &bytes)?;
+        index.read_from = time;
+        Ok(index)
     }
 
     /// Writes the staging index back to `.git/index`.
@@ -409,8 +414,8 @@ impl Repository {
     }
 
     /// Clears the cached size of every entry whose file was edited within the
-    /// same clock tick as the index about to be replaced (git's "racily clean"
-    /// entries). Returns the corrected index, or `None` if nothing changed.
+    /// same second as the index about to be replaced was written (git's "racily
+    /// clean" entries). Returns the corrected index, or `None` if nothing changed.
     ///
     /// Git trusts an entry's stat data to tell that a file is unmodified, except
     /// when the file is not older than the index itself: it may then have been
@@ -418,6 +423,9 @@ impl Repository {
     /// index again makes it newer than that file, which would lift the doubt
     /// and hide the edit for good, from git and from anything else that trusts
     /// the stat data. A size of zero never matches, so the content is compared.
+    ///
+    /// Only whole seconds count: git ignores the fraction unless it was built to
+    /// use it, so an edit is in doubt for up to a second, not for one tick.
     fn smudge_racy_entries(&self, index: &Index) -> Result<Option<Index>> {
         use crate::checkout::WorkCompare;
 
@@ -427,12 +435,17 @@ impl Repository {
         let Ok(old) = std::fs::metadata(self.git_path("index")) else {
             return Ok(None); // the first index: nothing was staged before it
         };
-        let written = stat_fields(&old).1;
+        // What counts is the index that the entries come from. The one in place
+        // may be newer, if this operation has written it before.
+        let old = modified_seconds(&old);
+        let Some(written) = index.read_from.or(old).min(old.or(index.read_from)) else {
+            return Ok(None); // a file system without times
+        };
         let racy = |e: &crate::index::IndexEntry| {
             e.stage == 0
                 && e.size != 0
                 && e.mtime != (0, 0)
-                && e.mtime >= written
+                && e.mtime.0 >= written
                 && crate::index::is_safe_index_path(&e.path)
         };
         if !work.is_dir() || !index.entries.iter().any(racy) {
@@ -448,7 +461,7 @@ impl Repository {
             };
             // Only stat data that still describes the file can mislead.
             let size = file.metadata.len().min(u32::MAX as u64) as u32;
-            if size != e.size || stat_fields(&file.metadata).1 != e.mtime {
+            if size != e.size || modified_seconds(&file.metadata) != Some(e.mtime.0) {
                 continue;
             }
             let mode = crate::object::tree::FileMode::from_mode_bits(e.mode)?;
@@ -1556,6 +1569,14 @@ fn build_index_entry(
     }
 }
 
+/// The modification time of a file in seconds since 1970, cut to 32 bits as the
+/// index stores it. Unlike [`stat_fields`] this works on every system.
+fn modified_seconds(meta: &std::fs::Metadata) -> Option<u32> {
+    let time = meta.modified().ok()?;
+    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(since.as_secs() as u32)
+}
+
 #[cfg(unix)]
 #[allow(clippy::type_complexity)]
 fn stat_fields(meta: &std::fs::Metadata) -> ((u32, u32), (u32, u32), u32, u32, u32, u32, u32) {
@@ -2405,51 +2426,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
-    /// An edit made in the same clock tick as the index must stay visible
-    /// after the index is written again.
-    #[cfg(unix)]
+    /// An edit made in the same second as the index was written must stay
+    /// visible after the index is written again, however often.
     #[test]
     fn rewriting_the_index_does_not_hide_a_racy_edit() {
+        use std::time::{Duration, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(alloc::format!("puregit-racy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let repo = Repository::init(&dir).unwrap();
+        // Staged at `second`; the index was written 2 ms later, and another
+        // 5 ms later came an edit that kept the size.
+        let second = 1_700_000_000;
+        let write = |name: &str, data: &[u8], secs: u64, ms: u64| {
+            std::fs::write(dir.join(name), data).unwrap();
+            let file = std::fs::File::options().write(true).open(dir.join(name));
+            let time = UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_millis(ms);
+            file.unwrap().set_modified(time).unwrap();
+        };
         for name in ["edited", "kept", "old"] {
             std::fs::write(dir.join(name), b"one\n").unwrap();
             repo.add_path(name).unwrap();
         }
-        // Same size, and stat data that matches: what an edit within the
-        // tick looks like.
-        std::fs::write(dir.join("edited"), b"two\n").unwrap();
-        std::fs::write(dir.join("old"), b"two\n").unwrap();
         let mut index = repo.index().unwrap();
         for e in &mut index.entries {
-            let path = dir.join(core::str::from_utf8(&e.path).unwrap());
-            let meta = std::fs::symlink_metadata(path).unwrap();
-            *e = build_index_entry(&meta, false, &e.path.clone(), e.id);
+            e.mtime = (second as u32, 0);
         }
-        let set_time = |name: &str, time| {
-            let file = std::fs::File::options().write(true).open(dir.join(name));
-            file.unwrap().set_modified(time).unwrap();
-        };
-        let tick = std::fs::metadata(dir.join("edited")).unwrap();
-        let tick = tick.modified().unwrap();
-        // `old` is older than the index: its stat data is beyond doubt, so the
-        // file is not even read.
-        let past = tick - std::time::Duration::from_secs(10);
-        set_time("old", past);
-        let kept = std::fs::metadata(dir.join("kept")).unwrap().modified();
-        set_time(".git/index", tick.min(kept.unwrap()));
-        let old = std::fs::metadata(dir.join("old")).unwrap();
-        let entry = index.entries.iter_mut().find(|e| e.path == b"old").unwrap();
-        entry.mtime = stat_fields(&old).1;
+        // Older than the index, so beyond doubt: it is not even looked at.
+        index.entries[2].mtime.0 -= 1;
+        write("edited", b"two\n", second, 7);
+        write("kept", b"one\n", second, 0);
+        write("old", b"two\n", second - 1, 0);
+        write(".git/index", &index.serialize(), second, 2);
 
-        repo.write_index(&index).unwrap();
-        let sizes: Vec<_> = (repo.index().unwrap().entries.iter())
-            .map(|e| (String::from_utf8(e.path.clone()).unwrap(), e.size))
-            .collect();
-        let expected = [("edited", 0), ("kept", 4), ("old", 4)];
-        assert_eq!(sizes, expected.map(|(n, s)| (n.to_string(), s)));
+        // An operation that writes the index twice, as a merge does, starts from
+        // what it read both times, though the file is newer by the second.
+        let index = repo.index().unwrap();
+        for round in 1..=2 {
+            repo.write_index(&index).unwrap();
+            let written = repo.index().unwrap();
+            let sizes: Vec<_> = written.entries.iter().map(|e| e.size).collect();
+            assert_eq!(sizes, [0, 4, 4], "write {round}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

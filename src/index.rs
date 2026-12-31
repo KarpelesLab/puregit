@@ -96,6 +96,11 @@ pub struct Index {
     /// The version and serialized entry block as parsed, used to detect
     /// whether the entries changed (and the extensions went stale) on write.
     parsed: Option<(u32, Vec<u8>)>,
+    /// The modification time, in seconds, of the file this was read from. An
+    /// entry that is not older may have been edited since without its stat data telling,
+    /// however often the index has been written in the meantime.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(crate) read_from: Option<u32>,
 }
 
 impl Index {
@@ -107,6 +112,7 @@ impl Index {
             entries: Vec::new(),
             extensions: Vec::new(),
             parsed: None,
+            read_from: None,
         }
     }
 
@@ -173,6 +179,7 @@ impl Index {
             entries,
             extensions,
             parsed: Some((version, body[12..pos].to_vec())),
+            read_from: None,
         })
     }
 

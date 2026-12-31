@@ -406,8 +406,9 @@ fn checkout_refuses_to_lose_work() {
         ),
     ];
     support::check_all(cases, |(name, steps)| {
-        // Git for Windows goes ahead here and destroys the file.
-        if cfg!(windows) && name == "staged file, becoming a directory" {
+        // Git goes ahead here and destroys the file where file names are not
+        // case-sensitive.
+        if cfg!(any(windows, target_os = "macos")) && name == "staged file, becoming a directory" {
             return;
         }
         let o = case(&ctx, &b, name, steps, OTHER);
@@ -693,4 +694,45 @@ fn stricter_than_git() {
         1,
         "new",
     );
+}
+
+/// Git tells an unmodified file by its times, in whole seconds, and its size. An
+/// edit within the second in which the index was written is therefore in doubt,
+/// and writing the index again must not settle that in favour of "unmodified".
+#[test]
+fn an_edit_in_the_second_of_the_index_stays_visible() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let ctx = ctx!("safety-racy");
+    let b = base(&ctx);
+    let set = |file: &Path, ms: u64| {
+        let time = UNIX_EPOCH + Duration::from_millis(1_700_000_000_000 + ms);
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    for args in [
+        &["merge", "other"][..],
+        &["checkout", "-q", "other"],
+        &["checkout", "-q", "-b", "fresh"],
+        &["add", "extra"],
+        &["mv", "mode", "moved"],
+        &["rm", "-q", "mode"],
+        &["reset", "-q"],
+        &["commit", "-q", "--allow-empty", "-m", "c"],
+    ] {
+        let d = ctx.dir("racy");
+        copy_dir(&b, &d);
+        // The time of the inode cannot be set, so git is told not to use it.
+        ctx.git_ok(&d, &["config", "core.trustctime", "false"]);
+        std::fs::write(d.join("extra"), "e\n").unwrap();
+        let keep = d.join("keep");
+        let was = std::fs::read(&keep).unwrap();
+        set(&keep, 0);
+        ctx.git_ok(&d, &["update-index", "-q", "--really-refresh"]);
+        std::fs::write(&keep, vec![b'x'; was.len()]).unwrap();
+        set(&keep, 7);
+        set(&d.join(".git/index"), 2);
+        ctx.pure_ok(&d, args);
+        let changed = ctx.git_ok(&d, &["diff", "--name-only", "--", "keep"]);
+        assert_eq!(changed.trim_end(), "keep", "after {args:?}");
+    }
 }
