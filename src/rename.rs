@@ -109,12 +109,26 @@ pub struct Candidate<'a> {
     pub mode: FileMode,
     /// The id of the content (equal ids make an exact rename).
     pub id: ObjectId,
+    /// Of an old path: whether it was not deleted, so that it can be copied
+    /// but not renamed. Counts only with [`RenameOptions::copies`].
+    pub kept: bool,
 }
 
 impl<'a> Candidate<'a> {
-    /// A candidate from its three parts.
+    /// A candidate from its three parts, not [`kept`](Self::kept).
     pub const fn new(path: &'a [u8], mode: FileMode, id: ObjectId) -> Self {
-        Candidate { path, mode, id }
+        Candidate {
+            path,
+            mode,
+            id,
+            kept: false,
+        }
+    }
+
+    /// Sets [`kept`](Self::kept).
+    pub const fn with_kept(mut self, kept: bool) -> Self {
+        self.kept = kept;
+        self
     }
 
     /// The last component of the path.
@@ -154,6 +168,12 @@ pub struct RenameOptions {
     /// Zero means no bound. Exact and same-file-name renames are found
     /// whatever the size of the change.
     pub limit: usize,
+    /// Whether to look for copies as well (git's `-C`; off). An old path can
+    /// then be in several pairs, and the `deleted` list may include paths that
+    /// were not deleted at all ([`Candidate::kept`]): git adds those that were
+    /// *modified*, with the old content, or with `--find-copies-harder` every
+    /// path there was.
+    pub copies: bool,
 }
 
 impl Default for RenameOptions {
@@ -161,6 +181,7 @@ impl Default for RenameOptions {
         RenameOptions {
             min_similarity: Similarity::from_percent(50),
             limit: 1000,
+            copies: false,
         }
     }
 }
@@ -182,6 +203,12 @@ impl RenameOptions {
         self.limit = limit;
         self
     }
+
+    /// Sets [`copies`](Self::copies).
+    pub fn with_copies(mut self, copies: bool) -> Self {
+        self.copies = copies;
+        self
+    }
 }
 
 /// One detected rename, as positions in the lists given to [`detect`].
@@ -194,6 +221,9 @@ pub struct RenamePair {
     pub added: usize,
     /// How alike the two contents are.
     pub similarity: Similarity,
+    /// Whether this is a copy: the old path is still there, or it is in several
+    /// pairs and this is not the last one, which git regards as the rename.
+    pub copy: bool,
 }
 
 /// What [`detect`] found.
@@ -201,7 +231,8 @@ pub struct RenamePair {
 #[non_exhaustive]
 pub struct Renames {
     /// The renames, ordered by new path. Each deleted and each added path
-    /// appears in at most one.
+    /// appears in at most one (a deleted one in any number, if
+    /// [`RenameOptions::copies`] is set).
     pub pairs: Vec<RenamePair>,
     /// Set when the pairwise pass was skipped because of
     /// [`RenameOptions::limit`]: the limit that would have allowed it. (git's
@@ -223,6 +254,10 @@ const PAIRWISE_CANDIDATES: usize = 4;
 /// each, and only for regular files the exact pass could not settle; its error
 /// ends the detection. The lists may be in any order, which does not influence
 /// the result: candidates are considered in path order.
+///
+/// With [`RenameOptions::copies`] an old path that has a new one already, or is
+/// still there, is used if no other is left that is similar enough, and pass 2
+/// (see the [module docs](self)) is skipped, as in git.
 pub fn detect<F>(
     deleted: &[Candidate<'_>],
     added: &[Candidate<'_>],
@@ -241,6 +276,8 @@ where
         added,
         old: by_path(deleted),
         new: by_path(added),
+        used: (0..deleted.len()).filter(|&d| deleted[d].kept).collect(),
+        copies: options.copies,
         pairs: Vec::new(),
     };
     state.exact();
@@ -255,7 +292,9 @@ where
         contents.old.resize_with(deleted.len(), || None);
         contents.new.resize_with(added.len(), || None);
 
-        state.same_file_name(options.min_similarity, &mut contents)?;
+        if !options.copies {
+            state.same_file_name(options.min_similarity, &mut contents)?;
+        }
 
         let (n_old, n_new) = (state.old.len(), state.new.len());
         if options.limit != 0
@@ -271,6 +310,10 @@ where
     result
         .pairs
         .sort_by(|a, b| added[a.added].path.cmp(added[b.added].path));
+    let mut renamed = BTreeSet::new();
+    for pair in result.pairs.iter_mut().rev() {
+        pair.copy = deleted[pair.deleted].kept || !renamed.insert(pair.deleted);
+    }
     Ok(result)
 }
 
@@ -295,10 +338,15 @@ fn by_path(list: &[Candidate<'_>]) -> Vec<usize> {
 struct Matcher<'a> {
     deleted: &'a [Candidate<'a>],
     added: &'a [Candidate<'a>],
-    /// Deleted paths not paired yet (positions, in path order).
+    /// Deleted paths that can still be paired (positions, in path order):
+    /// those that are not yet, or with `copies` all of them.
     old: Vec<usize>,
     /// Added paths not paired yet (positions, in path order).
     new: Vec<usize>,
+    /// Old paths that are in a pair already, or still there.
+    used: BTreeSet<usize>,
+    /// Whether deleted paths can be in more than one pair.
+    copies: bool,
     /// The pairs made so far.
     pairs: Vec<RenamePair>,
 }
@@ -315,9 +363,11 @@ struct Scored {
 impl Matcher<'_> {
     /// Records pairs and drops their members from the unpaired lists.
     fn accept(&mut self, pairs: Vec<RenamePair>) {
-        let old: BTreeSet<usize> = pairs.iter().map(|p| p.deleted).collect();
+        self.used.extend(pairs.iter().map(|p| p.deleted));
         let new: BTreeSet<usize> = pairs.iter().map(|p| p.added).collect();
-        self.old.retain(|i| !old.contains(i));
+        if !self.copies {
+            self.old.retain(|i| !self.used.contains(i));
+        }
         self.new.retain(|i| !new.contains(i));
         self.pairs.extend(pairs);
     }
@@ -332,29 +382,41 @@ impl Matcher<'_> {
             same_id.entry(self.deleted[d].id).or_default().insert(rank);
         }
         let mut pairs = Vec::new();
+        // The old paths used; only with `copies` do they stay eligible.
+        let mut taken = self.used.clone();
         for &a in &self.new {
             let new = &self.added[a];
             let Some(ranks) = same_id.get_mut(&new.id) else {
                 continue;
             };
-            let mut chosen = None;
+            // The first of those with the most points: one for the same file
+            // name, one for making a rename.
+            let mut chosen: Option<(u8, usize)> = None;
             for &rank in ranks.iter().take(EXACT_CANDIDATES) {
                 let old = &self.deleted[self.old[rank]];
                 if !old.same_type(new) {
                     continue;
                 }
-                if old.file_name() == new.file_name() {
-                    chosen = Some(rank);
+                let points = u8::from(old.file_name() == new.file_name())
+                    + u8::from(!taken.contains(&self.old[rank]));
+                if chosen.is_none_or(|(most, _)| points > most) {
+                    chosen = Some((points, rank));
+                }
+                if points == 2 {
                     break;
                 }
-                chosen = chosen.or(Some(rank));
             }
-            if let Some(rank) = chosen {
-                ranks.remove(&rank);
+            if let Some((_, rank)) = chosen {
+                if self.copies {
+                    taken.insert(self.old[rank]);
+                } else {
+                    ranks.remove(&rank);
+                }
                 pairs.push(RenamePair {
                     deleted: self.old[rank],
                     added: a,
                     similarity: Similarity::MAX,
+                    copy: false,
                 });
             }
         }
@@ -394,6 +456,7 @@ impl Matcher<'_> {
                     deleted: d,
                     added: a,
                     similarity,
+                    copy: false,
                 });
             }
         }
@@ -439,20 +502,27 @@ impl Matcher<'_> {
 
         // Best first; the sort is stable, so ties go by added path, then slot.
         scored.sort_by_key(|s| core::cmp::Reverse(s.rank));
-        let mut used_old = BTreeSet::new();
+        let mut used_old = self.used.clone();
         let mut used_new = BTreeSet::new();
         let mut pairs = Vec::new();
-        for s in scored {
-            if used_old.contains(&s.deleted) || used_new.contains(&s.added) {
-                continue;
+        // Copies get what renames leave.
+        for again in [false, true] {
+            if again && !self.copies {
+                break;
             }
-            used_old.insert(s.deleted);
-            used_new.insert(s.added);
-            pairs.push(RenamePair {
-                deleted: s.deleted,
-                added: s.added,
-                similarity: s.rank.0,
-            });
+            for s in &scored {
+                if used_new.contains(&s.added) || (!again && used_old.contains(&s.deleted)) {
+                    continue;
+                }
+                used_old.insert(s.deleted);
+                used_new.insert(s.added);
+                pairs.push(RenamePair {
+                    deleted: s.deleted,
+                    added: s.added,
+                    similarity: s.rank.0,
+                    copy: false,
+                });
+            }
         }
         self.accept(pairs);
         Ok(())
@@ -821,6 +891,62 @@ mod tests {
             let (pairs, needed) = limit(n);
             assert_eq!((pairs.len(), needed), (4, None));
         }
+    }
+
+    /// Each expected value is what `git diff-tree -C` (2.55) shows.
+    #[test]
+    fn copies() {
+        fn find<'a>(
+            old: &[(&'a str, &[u8], bool)],
+            new: &[(&'a str, &[u8])],
+        ) -> Vec<(&'a str, &'a str, bool)> {
+            let options = RenameOptions::new().with_copies(true);
+            let id = |b: &[u8]| hash_object(HashAlgo::Sha1, ObjectType::Blob, b);
+            let olds: Vec<_> = old
+                .iter()
+                .map(|(p, c, kept)| {
+                    Candidate::new(p.as_bytes(), FileMode::Regular, id(c)).with_kept(*kept)
+                })
+                .collect();
+            let news: Vec<_> = new
+                .iter()
+                .map(|(p, c)| Candidate::new(p.as_bytes(), FileMode::Regular, id(c)))
+                .collect();
+            let content = |side, c: &Candidate<'_>| {
+                let found = if side == Side::Deleted {
+                    old.iter().find(|f| f.0.as_bytes() == c.path).map(|f| f.1)
+                } else {
+                    new.iter().find(|f| f.0.as_bytes() == c.path).map(|f| f.1)
+                };
+                Ok(found.unwrap().to_vec())
+            };
+            detect(&olds, &news, &options, content)
+                .unwrap()
+                .pairs
+                .iter()
+                .map(|p| (old[p.deleted].0, new[p.added].0, p.copy))
+                .collect()
+        }
+        let (x, y, z) = (&lines(0, 20)[..], &lines(0, 19)[..], &lines(1, 20)[..]);
+        // A deleted path is renamed to the last of its new paths.
+        assert_eq!(
+            find(&[("a", x, false)], &[("b", x), ("c", y), ("d", x)]),
+            [("a", "b", true), ("a", "c", true), ("a", "d", false)]
+        );
+        // One that is still there is only copied, and only if there is no
+        // deleted one that will do.
+        assert_eq!(
+            find(&[("a", x, true)], &[("b", x), ("c", y)]),
+            [("a", "b", true), ("a", "c", true)]
+        );
+        assert_eq!(
+            find(&[("a", y, true), ("b", z, false)], &[("c", x)]),
+            [("b", "c", false)]
+        );
+        assert_eq!(
+            find(&[("a", x, true), ("b", x, false)], &[("c", x)]),
+            [("b", "c", false)]
+        );
     }
 
     #[test]
