@@ -37,6 +37,8 @@ use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
 use crate::rename::{Candidate, RenameOptions, Side, Similarity};
 use crate::repository::Repository;
+use crate::repository::submodule::SubmoduleRules;
+pub use crate::repository::submodule::{IgnoreSubmodules, SubmoduleChange};
 
 /// How a path changed between two of the three states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,7 +74,8 @@ impl Status {
 /// Renames are not looked for, unmerged paths are not listed, and every
 /// untracked file is named individually. See [`status_with`] for all that.
 pub fn status(repo: &Repository) -> Result<Status> {
-    let c = compare(repo, true)?;
+    // Submodules are left out below, so there is no need to look into them.
+    let c = compare(repo, true, Some(IgnoreSubmodules::None), None)?;
     // The plain lists predate type changes and submodule checks; keep to what
     // they have always held. A staged deletion with an intent-to-add entry
     // put back in its place is not in them either.
@@ -140,6 +143,9 @@ pub struct FileChange {
     pub old_path: Option<Vec<u8>>,
     /// How alike the content is across a rename, `None` for any other change.
     pub similarity: Option<Similarity>,
+    /// For a submodule that is in place but not as recorded: in what way. Such
+    /// a change is a [`ChangeKind::Modified`] one of the work tree.
+    pub submodule: Option<SubmoduleChange>,
 }
 
 /// Which sides of a merge changed an unmerged path, and how.
@@ -193,6 +199,17 @@ pub struct StatusOptions {
     pub renames: Option<RenameOptions>,
     /// How to list untracked files.
     pub untracked: UntrackedFiles,
+    /// What to overlook in submodules, whatever is configured. With `None`,
+    /// `submodule.<name>.ignore` decides, in the configuration or else in
+    /// `.gitmodules`, and for submodules without it
+    /// [`submodule_default`](Self::submodule_default).
+    ///
+    /// Staged changes are only ever overlooked if this is
+    /// [`IgnoreSubmodules::All`].
+    pub ignore_submodules: Option<IgnoreSubmodules>,
+    /// What to overlook in submodules without a setting of their own: git's
+    /// `diff.ignoreSubmodules` (see [`IgnoreSubmodules::configured`]).
+    pub submodule_default: IgnoreSubmodules,
 }
 
 impl Default for StatusOptions {
@@ -200,6 +217,8 @@ impl Default for StatusOptions {
         StatusOptions {
             renames: Some(RenameOptions::default()),
             untracked: UntrackedFiles::default(),
+            ignore_submodules: None,
+            submodule_default: IgnoreSubmodules::None,
         }
     }
 }
@@ -219,6 +238,12 @@ impl StatusOptions {
     /// Sets [`untracked`](Self::untracked).
     pub fn with_untracked(mut self, untracked: UntrackedFiles) -> Self {
         self.untracked = untracked;
+        self
+    }
+
+    /// Sets [`ignore_submodules`](Self::ignore_submodules).
+    pub fn with_ignore_submodules(mut self, ignore: Option<IgnoreSubmodules>) -> Self {
+        self.ignore_submodules = ignore;
         self
     }
 }
@@ -255,10 +280,24 @@ impl StatusReport {
 /// repository).
 ///
 /// This reads no `status.*` or `diff.*` configuration: `options` alone decides.
-/// Of a submodule only its replacement or removal is noticed, not commits or
-/// changes made inside it.
+/// The exception are submodules, which are examined under their own.
 pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusReport> {
-    let c = compare(repo, options.untracked != UntrackedFiles::No)?;
+    let mut c = compare(
+        repo,
+        options.untracked != UntrackedFiles::No,
+        options.ignore_submodules,
+        Some(options.submodule_default),
+    )?;
+    if options.ignore_submodules == Some(IgnoreSubmodules::All) {
+        // Not even what is staged. A file in the place of a submodule is not
+        // one, though, nor is the reverse.
+        c.staged.retain(|r| {
+            let link = |side: Option<(FileMode, ObjectId)>| {
+                side.is_none_or(|(mode, _)| mode == FileMode::Gitlink)
+            };
+            !(link(r.old) && link(r.new))
+        });
+    }
     let wd = &c.work;
     let staged = with_renames(c.staged, options.renames.as_ref(), |_, f| {
         repo.objects().read_typed(&f.id, ObjectType::Blob)
@@ -289,6 +328,8 @@ struct RawChange {
     /// Mode and content id on the newer side of an addition. Other changes
     /// may leave it out: only additions are candidates for a rename.
     new: Option<(FileMode, ObjectId)>,
+    /// See [`FileChange::submodule`].
+    submodule: Option<SubmoduleChange>,
 }
 
 /// Turns raw changes into reported ones, replacing each deletion and addition
@@ -340,6 +381,7 @@ where
             kind,
             old_path,
             similarity,
+            submodule: r.submodule,
         });
     }
     Ok(out)
@@ -421,8 +463,15 @@ struct Comparison<'r> {
 }
 
 /// Compares `HEAD`, the index and the work tree of `repo`; `walk` says whether
-/// to look for files that are not in the index.
-fn compare(repo: &Repository, walk: bool) -> Result<Comparison<'_>> {
+/// to look for files that are not in the index. What is overlooked in
+/// submodules is as in [`StatusOptions`]; without a default for that, they are
+/// not looked into at all.
+fn compare(
+    repo: &Repository,
+    walk: bool,
+    ignore_submodules: Option<IgnoreSubmodules>,
+    submodule_default: Option<IgnoreSubmodules>,
+) -> Result<Comparison<'_>> {
     let work = repo
         .work_tree()
         .ok_or_else(|| Error::Io("status: bare repository has no work tree".into()))?
@@ -495,6 +544,7 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison<'_>> {
             },
             old,
             new: Some(new),
+            submodule: None,
         });
     }
     for (path, old) in &head_map {
@@ -504,6 +554,7 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison<'_>> {
                 kind: ChangeKind::Deleted,
                 old: Some(*old),
                 new: None,
+                submodule: None,
             });
         }
     }
@@ -526,6 +577,8 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison<'_>> {
     // from the index, so an ignore rule never hides a change to them.)
     let compare = crate::checkout::WorkCompare::new(repo)?;
     let mut unstaged = Vec::new();
+    // Read when the first submodule comes along.
+    let mut rules: Option<SubmoduleRules> = None;
     for (path, e) in &index_map {
         // Defense in depth (D4): `Index::parse` rejects unsafe paths, but
         // re-validate so a stray unvalidated path is skipped rather than
@@ -541,14 +594,41 @@ fn compare(repo: &Repository, walk: bool) -> Result<Comparison<'_>> {
                 kind,
                 old,
                 new,
+                submodule: None,
             });
         };
-        // A gitlink (submodule) is a directory with its own repository, whose
-        // state is not looked into; here it is either in place or not.
+        // A gitlink (submodule) is a directory with its own repository.
         if index_mode == FileMode::Gitlink {
             use toctou::oscall::fs::FileType;
+            if rules.is_none() {
+                let mut default = submodule_default.unwrap_or_default();
+                if !walk {
+                    // Nor are untracked files of interest in there, unless
+                    // something says so about submodules in particular.
+                    default = default.max(IgnoreSubmodules::Untracked);
+                }
+                rules = Some(SubmoduleRules::new(repo, &wd, ignore_submodules, default)?);
+            }
+            let ignore = rules
+                .as_ref()
+                .map_or(IgnoreSubmodules::None, |r| r.at(path));
+            if ignore == IgnoreSubmodules::All {
+                continue;
+            }
             match wd.kind(path).ok().flatten() {
-                Some(FileType::Directory) => {}
+                Some(FileType::Directory) if submodule_default.is_none() => {}
+                Some(FileType::Directory) => {
+                    let submodule = repo.submodule_change(path, &e.id, ignore)?;
+                    if submodule.is_some() {
+                        unstaged.push(RawChange {
+                            path: path.clone(),
+                            kind: ChangeKind::Modified,
+                            old: Some(old),
+                            new: None,
+                            submodule,
+                        });
+                    }
+                }
                 Some(FileType::File | FileType::Symlink) => {
                     change(ChangeKind::TypeChanged, Some(old), None);
                 }

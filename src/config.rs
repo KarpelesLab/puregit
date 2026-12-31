@@ -156,6 +156,21 @@ impl Config {
         self.entries.push((key, value.to_string()));
     }
 
+    /// The subsections of `section` there are, in order and each once.
+    #[cfg(feature = "std")]
+    pub(crate) fn subsections(&self, section: &str) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for (key, _) in &self.entries {
+            if key.section.eq_ignore_ascii_case(section)
+                && let Some(sub) = &key.subsection
+                && !out.contains(&&sub[..])
+            {
+                out.push(sub);
+            }
+        }
+        out
+    }
+
     /// Serializes back to canonical config text, grouping by section.
     pub fn serialize(&self) -> String {
         let mut out = String::new();

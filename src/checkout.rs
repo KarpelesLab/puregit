@@ -53,6 +53,7 @@ use crate::object::tree::FileMode;
 use crate::object::{Object, ObjectType};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
+use crate::repository::submodule::{IgnoreSubmodules, SubmoduleRules};
 use crate::repository::{Repository, mode_bits};
 use crate::worktree_fs::{WorkDir, WorkEntry};
 
@@ -284,6 +285,8 @@ impl Repository {
         let index = self.index()?;
         let wd = open_work_dir(self)?;
         let compare = WorkCompare::new(self)?;
+        let default = IgnoreSubmodules::configured(&self.effective_config()?)?;
+        let rules = SubmoduleRules::new(self, &wd, None, default)?;
         let mut out = Vec::new();
         let tracked: BTreeSet<&[u8]> = index.entries.iter().map(|e| &e.path[..]).collect();
         for path in head.keys().filter(|p| !tracked.contains(&p[..])) {
@@ -292,11 +295,19 @@ impl Repository {
         for e in index.entries.iter().filter(|e| e.stage == 0) {
             let staged = (FileMode::from_mode_bits(e.mode)?, e.id);
             let base = head.get(&e.path);
+            if is_gitlink(e)
+                && rules.at(&e.path) == IgnoreSubmodules::All
+                && base.is_none_or(|(mode, _)| *mode == FileMode::Gitlink)
+            {
+                continue;
+            }
             if is_gitlink(e) && !e.assume_valid && base == Some(&staged) {
                 let change = match wd.kind(&e.path)? {
                     None => Some(LocalChange::Deleted),
                     Some(FileType::Directory) => {
-                        submodule_changed(self, e).then_some(LocalChange::Modified)
+                        // One that cannot be looked into does not stop this.
+                        let change = self.submodule_change(&e.path, &e.id, rules.at(&e.path));
+                        change.ok().flatten().map(|_| LocalChange::Modified)
                     }
                     Some(_) => Some(LocalChange::TypeChanged),
                 };
@@ -864,26 +875,7 @@ fn open_work_dir(repo: &Repository) -> Result<WorkDir> {
 
 /// The repository checked out at the submodule path `path`, if there is one.
 pub(crate) fn open_submodule(repo: &Repository, path: &[u8]) -> Option<Repository> {
-    let work = repo.work_tree()?;
-    let wd = WorkDir::open(work).ok()?;
-    let mut inner = path.to_vec();
-    inner.extend_from_slice(b"/.git");
-    // Without a `.git` of its own, opening it would find the repository
-    // around it.
-    wd.kind(&inner).ok()??;
-    Repository::open(work.join(std::str::from_utf8(path).ok()?)).ok()
-}
-
-/// Whether the submodule recorded by `e` is at another commit than that, or has
-/// uncommitted changes. One that is not checked out is unchanged.
-fn submodule_changed(repo: &Repository, e: &IndexEntry) -> bool {
-    let Some(sub) = open_submodule(repo, &e.path) else {
-        return false;
-    };
-    let Ok(head) = sub.head_id() else {
-        return false;
-    };
-    head != e.id || crate::status::status(&sub).is_ok_and(|s| !s.is_clean())
+    repo.submodule(path)
 }
 
 /// A boolean `core.<key>` setting of the repository.

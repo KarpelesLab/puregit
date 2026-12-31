@@ -14,6 +14,9 @@
 use alloc::string::{String, ToString};
 use std::path::{Path, PathBuf};
 
+pub mod identity;
+pub(crate) mod submodule;
+
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::index::Index;
@@ -835,9 +838,16 @@ impl Repository {
     /// The content, mode and stat metadata all come from that one read, so
     /// the index entry describes exactly the bytes that were hashed.
     pub fn add_path(&self, rel_path: &str) -> Result<ObjectId> {
+        self.add_path_bytes(rel_path.as_bytes())
+    }
+
+    /// [`add_path`](Self::add_path) for a path that need not be UTF-8, as the
+    /// index and status name them.
+    pub fn add_path_bytes(&self, path: &[u8]) -> Result<ObjectId> {
         let wd = self.work_dir("cannot add: bare repository has no work tree")?;
-        if !crate::index::is_safe_index_path(rel_path.as_bytes()) {
-            return Err(Error::Io(alloc::format!("add: unsafe path '{rel_path}'")));
+        if !crate::index::is_safe_index_path(path) {
+            let shown = String::from_utf8_lossy(path);
+            return Err(Error::Io(alloc::format!("add: unsafe path '{shown}'")));
         }
 
         // A symlink is staged as itself — a blob holding the link target, mode
@@ -848,11 +858,11 @@ impl Repository {
         // so does a path that is not a file or link at all (a directory, or
         // one reached only through a link), and — as before — one that could
         // not be read.
-        let entry = match wd.read(rel_path.as_bytes()) {
+        let entry = match wd.read(path) {
             Ok(Some(entry)) => entry,
             Ok(None) | Err(_) => {
                 let mut index = self.index()?;
-                index.entries.retain(|e| e.path != rel_path.as_bytes());
+                index.entries.retain(|e| e.path != path);
                 self.write_index(&index)?;
                 return Ok(ObjectId::zero(self.algo));
             }
@@ -861,7 +871,6 @@ impl Repository {
         // If the path is LFS-tracked, run the clean filter: store the real
         // content in the LFS store and commit the small pointer blob instead
         // (unless the file still is that pointer).
-        let path = rel_path.as_bytes();
         let blob_bytes =
             if !is_link && crate::lfs::attribute_files::for_paths(self, [path])?.is_lfs(path) {
                 self.lfs_clean(&entry.content)?
@@ -870,9 +879,9 @@ impl Repository {
             };
         let id = self.odb.write(ObjectType::Blob, &blob_bytes)?;
 
-        let entry = build_index_entry(&entry.metadata, is_link, rel_path.as_bytes(), id);
+        let entry = build_index_entry(&entry.metadata, is_link, path, id);
         let mut index = self.index()?;
-        index.entries.retain(|e| e.path != rel_path.as_bytes());
+        index.entries.retain(|e| e.path != path);
         index.entries.push(entry);
         self.write_index(&index)?;
         Ok(id)
@@ -1123,12 +1132,18 @@ impl Repository {
     /// Removes a path from the index and the working tree (`git rm`). It is not
     /// an error for the working-tree file to be already gone.
     pub fn remove_path(&self, rel_path: &str) -> Result<()> {
+        self.remove_path_bytes(rel_path.as_bytes())
+    }
+
+    /// [`remove_path`](Self::remove_path) for a path that need not be UTF-8.
+    pub fn remove_path_bytes(&self, path: &[u8]) -> Result<()> {
         let mut index = self.index()?;
         let before = index.entries.len();
-        index.entries.retain(|e| e.path != rel_path.as_bytes());
+        index.entries.retain(|e| e.path != path);
         if index.entries.len() == before {
+            let shown = String::from_utf8_lossy(path);
             return Err(Error::Io(alloc::format!(
-                "pathspec '{rel_path}' did not match any tracked file"
+                "pathspec '{shown}' did not match any tracked file"
             )));
         }
         self.write_index(&index)?;
@@ -1139,7 +1154,7 @@ impl Repository {
         if let Some(work) = &self.work_tree
             && let Ok(wd) = crate::worktree_fs::WorkDir::open(work)
         {
-            let _ = wd.remove_file(rel_path.as_bytes());
+            let _ = wd.remove_file(path);
         }
         Ok(())
     }
@@ -1318,48 +1333,17 @@ impl Repository {
         }
     }
 
-    /// A committer signature from `user.name`/`user.email` in config (falling
-    /// back to placeholders) stamped with the current wall-clock time in UTC.
-    /// Used for reflog entries and as a default author/committer identity.
-    pub fn signature_now(&self) -> crate::object::Signature {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let cfg = self.effective_config().unwrap_or_else(|_| Config::new());
-        let name = cfg
-            .get("user", None, "name")
-            .unwrap_or("puregit")
-            .to_string();
-        let email = cfg
-            .get("user", None, "email")
-            .unwrap_or("puregit@localhost")
-            .to_string();
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        crate::object::Signature {
-            name: name.into_bytes(),
-            email: email.into_bytes(),
-            time,
-            tz: b"+0000".to_vec(),
-        }
-    }
-
     /// Appends a reflog entry for `refname` (`logs/<refname>`), and mirrors it to
     /// `logs/HEAD` when `refname` is the branch `HEAD` currently points at — so
     /// `git reflog` (which reads `logs/HEAD`) shows commits/resets on the current
     /// branch. Best-effort: a reflog write failure never fails the ref update.
     pub fn write_reflog(&self, refname: &str, old: &ObjectId, new: &ObjectId, message: &str) {
-        let sig = self.signature_now();
-        let line = alloc::format!(
-            "{} {} {} <{}> {} {}\t{}\n",
-            old.to_hex(),
-            new.to_hex(),
-            String::from_utf8_lossy(&sig.name),
-            String::from_utf8_lossy(&sig.email),
-            sig.time,
-            String::from_utf8_lossy(&sig.tz),
-            message,
-        );
+        let sig = self
+            .reflog_identity()
+            .unwrap_or_else(|_| self.signature_now());
+        let mut line = alloc::format!("{} {} ", old.to_hex(), new.to_hex()).into_bytes();
+        sig.write_to(&mut line);
+        line.extend_from_slice(alloc::format!("\t{message}\n").as_bytes());
         let _ = self.append_log_file(refname, &line);
         if refname != "HEAD"
             && let Ok(Reference::Symbolic(head_branch)) = self.head()
@@ -1376,13 +1360,15 @@ impl Repository {
     /// objects it pinned can later be `gc`'d.
     pub fn reflog_expire(&self, refname: &str, expire_before: i64) -> Result<usize> {
         let path = self.git_dir.join("logs").join(refname);
-        let content = match std::fs::read_to_string(&path) {
+        // As bytes: names in there need not be UTF-8.
+        let content = match std::fs::read(&path) {
             Ok(c) => c,
             Err(_) => return Ok(0),
         };
-        let mut kept = String::new();
+        let mut kept = alloc::vec::Vec::new();
         let mut removed = 0usize;
-        for line in content.lines() {
+        for raw in content.split_inclusive(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(raw);
             // A reflog line is "<old> <new> <ident> <email> <time> <tz>\t<msg>";
             // the two whitespace tokens before the TAB are <time> <tz>.
             let time = line
@@ -1391,8 +1377,7 @@ impl Repository {
                 .and_then(|t| t.parse::<i64>().ok())
                 .unwrap_or(i64::MAX); // unparseable → keep (fail safe)
             if time >= expire_before {
-                kept.push_str(line);
-                kept.push('\n');
+                kept.extend_from_slice(raw);
             } else {
                 removed += 1;
             }
@@ -1402,7 +1387,7 @@ impl Repository {
     }
 
     /// Appends one raw line to `logs/<refname>`, creating parent directories.
-    fn append_log_file(&self, refname: &str, line: &str) -> Result<()> {
+    fn append_log_file(&self, refname: &str, line: &[u8]) -> Result<()> {
         use std::io::Write;
         let path = self.git_dir.join("logs").join(refname);
         if let Some(parent) = path.parent() {
@@ -1413,8 +1398,7 @@ impl Repository {
             .append(true)
             .open(&path)
             .map_err(|e| Error::Io(e.to_string()))?;
-        f.write_all(line.as_bytes())
-            .map_err(|e| Error::Io(e.to_string()))
+        f.write_all(line).map_err(|e| Error::Io(e.to_string()))
     }
 }
 

@@ -20,6 +20,8 @@ use puregit::odb::ObjectDatabase;
 use puregit::oid::{HashAlgo, ObjectId};
 use puregit::pathspec::{self, MatchKind, Pathspec, PathspecItem};
 use puregit::refs::Reference;
+use puregit::repository::identity::{IdentityError, Role};
+use puregit::status::IgnoreSubmodules;
 use puregit::worktree_fs::WorkDir;
 use toctou::oscall::fs::FileType;
 
@@ -57,6 +59,15 @@ impl From<puregit::Error> for Fail {
     }
 }
 
+impl From<IdentityError> for Fail {
+    fn from(e: IdentityError) -> Self {
+        match e.advice() {
+            Some(advice) => Fail::Code(128, format!("{advice}fatal: {e}")),
+            None => Fail::Fatal(e.to_string()),
+        }
+    }
+}
+
 impl From<std::io::Error> for Fail {
     fn from(e: std::io::Error) -> Self {
         Fail::Fatal(e.to_string())
@@ -89,7 +100,11 @@ fn emit(bytes: &[u8]) {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<Vec<u8>> = std::env::args_os().skip(1).map(arg_bytes).collect();
+    let args: Vec<String> = raw
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
     let Some(command) = args.first() else {
         println!("{USAGE}");
         // Bare `git` prints its usage and exits 1.
@@ -111,14 +126,30 @@ fn main() -> ExitCode {
     }
 
     let rest = &args[1..];
+    // The commands that take the names of files as they are.
+    let by_name: Option<PathCommand> = match command.as_str() {
+        "add" => Some(cmd_add),
+        "rm" => Some(cmd_rm),
+        "mv" => Some(cmd_mv),
+        "status" => Some(cmd_status),
+        "check-ignore" => Some(cmd_check_ignore),
+        "ls-files" => Some(cmd_ls_files),
+        _ => None,
+    };
+    if let Some(run) = by_name {
+        return finish(run(&raw[1..]));
+    }
+    // To the others an argument altered to be text could mean something else.
+    if let Some((_, arg)) = raw.iter().zip(&args).find(|(r, a)| r[..] != *a.as_bytes()) {
+        return finish(Err(Fail::Fatal(format!(
+            "the argument '{arg}' is not valid UTF-8, which puregit {command} does not support"
+        ))));
+    }
     let result = match command.as_str() {
         "init" => cmd_init(rest),
         "hash-object" => cmd_hash_object(rest),
         "cat-file" => cmd_cat_file(rest),
         "rev-parse" => cmd_rev_parse(rest),
-        "add" => cmd_add(rest),
-        "rm" => cmd_rm(rest),
-        "mv" => cmd_mv(rest),
         "write-tree" => cmd_write_tree(rest),
         "read-tree" => cmd_read_tree(rest),
         "mktree" => cmd_mktree(rest),
@@ -127,14 +158,11 @@ fn main() -> ExitCode {
         "log" => cmd_log(rest),
         "reflog" => cmd_reflog(rest),
         "show" => cmd_show(rest),
-        "status" => cmd_status(rest),
-        "check-ignore" => cmd_check_ignore(rest),
         "branch" => cmd_branch(rest),
         "checkout" => cmd_checkout(rest),
         "switch" => cmd_switch(rest),
         "reset" => cmd_reset(rest),
         "config" => cmd_config(rest),
-        "ls-files" => cmd_ls_files(rest),
         "gc" | "repack" => cmd_gc(rest),
         "fsck" => cmd_fsck(rest),
         "prune" => cmd_prune(rest),
@@ -164,6 +192,27 @@ fn main() -> ExitCode {
         }
     };
 
+    finish(result)
+}
+
+/// A command that takes its arguments as bytes, since they can name any file.
+type PathCommand = fn(&[Vec<u8>]) -> CmdResult;
+
+/// The bytes of a command-line argument, which on Unix need not be UTF-8.
+fn arg_bytes(arg: std::ffi::OsString) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        arg.into_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// Reports how a command went and turns it into the exit code.
+fn finish(result: CmdResult) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Fail::Fatal(msg)) => {
@@ -716,8 +765,7 @@ fn resolve_base(repo: &Repository, base: &str) -> Result<ObjectId, RevErr> {
         if !safe_ref_name(&refname) {
             return Err(RevErr::Unknown);
         }
-        let log = std::fs::read_to_string(repo.git_dir().join("logs").join(&refname))
-            .map_err(|_| RevErr::Unknown)?;
+        let log = read_log(repo, &refname).ok_or(RevErr::Unknown)?;
         let lines: Vec<&str> = log.lines().filter(|l| !l.is_empty()).collect();
         let line = lines
             .len()
@@ -825,7 +873,7 @@ fn rev_path(repo: &Repository, path: &str) -> Result<String, RevErr> {
     })?;
     let found = cwd
         .locate(path)
-        .ok_or_else(|| RevErr::BadRelativePath(cwd.outside(path)))?;
+        .ok_or_else(|| RevErr::BadRelativePath(cwd.outside(path.as_bytes())))?;
     String::from_utf8(found).map_err(|_| RevErr::Unknown)
 }
 
@@ -939,17 +987,6 @@ fn resolve_tree(repo: &Repository, spec: &str) -> Result<ObjectId, Fail> {
 // Identities and dates
 // ---------------------------------------------------------------------------
 
-/// Days since 1970-01-01 for a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (i64::from(m) + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// The civil date for a day count since 1970-01-01.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -1020,77 +1057,14 @@ fn fmt_date_iso(sig: &Signature) -> String {
     )
 }
 
-/// Parses a `GIT_*_DATE` value: git's raw `<seconds> <tz>` (optionally with a
-/// leading `@`) or ISO 8601 `YYYY-MM-DD[T ]HH:MM:SS [<tz>]`.
-fn parse_date(s: &str) -> Option<(i64, Vec<u8>)> {
-    let s = s.trim();
-    let valid_tz = |tz: &str| {
-        tz.len() == 5
-            && matches!(tz.as_bytes()[0], b'+' | b'-')
-            && tz[1..].bytes().all(|b| b.is_ascii_digit())
-    };
-    let raw = s.strip_prefix('@').unwrap_or(s);
-    let mut parts = raw.split_whitespace();
-    if let Some(secs) = parts.next()
-        && let Ok(secs) = secs.parse::<i64>()
-    {
-        let tz = parts.next().unwrap_or("+0000");
-        if parts.next().is_none() && valid_tz(tz) {
-            return Some((secs, tz.as_bytes().to_vec()));
-        }
-        return None;
-    }
-    // ISO 8601.
-    let (date, rest) = s.split_at(s.find(['T', ' '])?);
-    let rest = rest[1..].trim();
-    let (time, tz) = match rest.split_once(' ') {
-        Some((t, z)) => (t, z.trim()),
-        None => (rest, "+0000"),
-    };
-    let tz = if tz == "Z" { "+0000" } else { tz };
-    if !valid_tz(tz) {
-        return None;
-    }
-    let mut dp = date.split('-').map(|p| p.parse::<i64>().ok());
-    let (y, mo, d) = (dp.next()??, dp.next()??, dp.next()??);
-    let mut tp = time.split(':').map(|p| p.parse::<i64>().ok());
-    let (h, mi) = (tp.next()??, tp.next()??);
-    let sec = tp.next().flatten().unwrap_or(0);
-    let local = days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + sec;
-    Some((local - tz_offset(tz.as_bytes()), tz.as_bytes().to_vec()))
-}
-
-/// Builds the author (`role = "AUTHOR"`) or committer (`"COMMITTER"`) identity
-/// the way git does: `GIT_<role>_NAME`/`_EMAIL`/`_DATE` from the environment
-/// win, then `user.name`/`user.email` from config; the date defaults to now.
+/// The author (`role = "AUTHOR"`) or committer (`"COMMITTER"`) to record, or
+/// git's request to configure one (see [`Repository::identity`]).
 fn ident(repo: &Repository, role: &str) -> Result<Signature, Fail> {
-    let cfg = repo.effective_config()?;
-    let name = std::env::var(format!("GIT_{role}_NAME"))
-        .ok()
-        .or_else(|| cfg.get("user", None, "name").map(String::from))
-        .unwrap_or_else(|| "puregit".into());
-    let email = std::env::var(format!("GIT_{role}_EMAIL"))
-        .ok()
-        .or_else(|| cfg.get("user", None, "email").map(String::from))
-        .unwrap_or_else(|| "puregit@localhost".into());
-    let (time, tz) = match std::env::var(format!("GIT_{role}_DATE")) {
-        Ok(v) if !v.is_empty() => {
-            parse_date(&v).ok_or_else(|| Fail::Fatal(format!("invalid date format: {v}")))?
-        }
-        _ => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            (now, b"+0000".to_vec())
-        }
+    let role = match role {
+        "AUTHOR" => Role::Author,
+        _ => Role::Committer,
     };
-    Ok(Signature {
-        name: name.into_bytes(),
-        email: email.into_bytes(),
-        time,
-        tz,
-    })
+    Ok(repo.identity(role)?.signature)
 }
 
 /// git's commit-message cleanup for `-m`: paragraphs joined by a blank line,
@@ -1886,6 +1860,25 @@ fn path_bytes(p: &Path) -> Vec<u8> {
     }
 }
 
+/// The reverse of [`path_bytes`]. (Where the system insists on it, a path that
+/// is not Unicode is made so; there is no file of that name then.)
+fn os_path(path: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(path))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(lossy(path).into_owned())
+    }
+}
+
+/// A path or argument as text for a message.
+fn lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(bytes)
+}
+
 impl Cwd {
     /// Locates the current directory in `repo`.
     ///
@@ -1949,7 +1942,8 @@ impl Cwd {
     /// kept (and added for `dir/.`), since it says the path must be a
     /// directory (see [`under`]). Empty means the work-tree root. An empty
     /// argument, or a path outside the work tree, is git's fatal error.
-    fn spec(&self, arg: &str) -> Result<Vec<u8>, Fail> {
+    fn spec(&self, arg: impl AsRef<[u8]>) -> Result<Vec<u8>, Fail> {
+        let arg = arg.as_ref();
         if arg.is_empty() {
             return Err(
                 "empty string is not a valid pathspec. please use . instead if you meant \
@@ -1958,35 +1952,38 @@ impl Cwd {
             );
         }
         self.locate(arg)
-            .ok_or_else(|| format!("{arg}: {}", self.outside(arg)).into())
+            .ok_or_else(|| format!("{}: {}", lossy(arg), self.outside(arg)).into())
     }
 
     /// git's complaint about a path that is not in the work tree.
-    fn outside(&self, arg: &str) -> String {
-        format!("'{arg}' is outside repository at '{}'", self.root_name())
+    fn outside(&self, arg: &[u8]) -> String {
+        let (arg, root) = (lossy(arg), self.root_name());
+        format!("'{arg}' is outside repository at '{root}'")
     }
 
     /// The lookup behind [`Cwd::spec`]: `None` if `arg` is outside the work
     /// tree. `..` is resolved textually, as git does, so a path never depends
     /// on what a symbolic link along it points at.
-    fn locate(&self, arg: &str) -> Option<Vec<u8>> {
-        self.locate_from(arg).map(|(path, _)| path)
+    fn locate(&self, arg: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+        self.locate_from(arg.as_ref()).map(|(path, _)| path)
     }
 
     /// [`Cwd::locate`], also returning how much of the path is the current
     /// directory's (see [`puregit::pathspec::normalize`]).
-    fn locate_from(&self, arg: &str) -> Option<(Vec<u8>, usize)> {
-        let arg = if cfg!(windows) {
-            arg.replace('\\', "/")
-        } else {
-            arg.to_string()
-        };
-        if !arg.starts_with('/') && !Path::new(&arg).is_absolute() {
-            return pathspec::normalize(&self.prefix, arg.as_bytes());
+    fn locate_from(&self, arg: &[u8]) -> Option<(Vec<u8>, usize)> {
+        let mut arg = arg.to_vec();
+        if cfg!(windows) {
+            for b in arg.iter_mut().filter(|b| **b == b'\\') {
+                *b = b'/';
+            }
         }
-        let mut path = self.strip_root(Path::new(&arg))?;
+        let as_path = os_path(&arg);
+        if !arg.starts_with(b"/") && !as_path.is_absolute() {
+            return pathspec::normalize(&self.prefix, &arg);
+        }
+        let mut path = self.strip_root(&as_path)?;
         // Taking the path apart has dropped the end that says "a directory".
-        if matches!(arg.rsplit('/').next(), Some("" | "." | "..")) {
+        if matches!(arg.rsplit(|&b| b == b'/').next(), Some(b"" | b"." | b"..")) {
             path.push(b'/');
         }
         pathspec::normalize(b"", &path)
@@ -2000,21 +1997,19 @@ impl Cwd {
     /// `:(exclude)` sort it selects everything else, in the whole work tree; see
     /// [`Pathspec::or_beneath`] for the commands that keep to the current
     /// directory then.
-    fn pathspec<S: AsRef<str>>(&self, args: &[S]) -> Result<Pathspec, Fail> {
+    fn pathspec<S: AsRef<[u8]>>(&self, args: &[S]) -> Result<Pathspec, Fail> {
         let mut items = Vec::new();
         for arg in args {
             let arg = arg.as_ref();
             let (magic, rest) =
-                pathspec::Magic::split(arg.as_bytes()).map_err(|e| Fail::Fatal(e.to_string()))?;
-            // Magic is ASCII, so what follows it starts at a character.
-            let rest = &arg[arg.len() - rest.len()..];
+                pathspec::Magic::split(arg).map_err(|e| Fail::Fatal(e.to_string()))?;
             let (path, fixed) = if magic.top {
-                (path_bytes(Path::new(rest)), 0)
+                (path_bytes(&os_path(rest)), 0)
             } else {
                 self.locate_from(rest)
-                    .ok_or_else(|| format!("{arg}: {}", self.outside(rest)))?
+                    .ok_or_else(|| format!("{}: {}", lossy(arg), self.outside(rest)))?
             };
-            items.push(PathspecItem::new(arg.as_bytes(), magic, path, fixed));
+            items.push(PathspecItem::new(arg, magic, path, fixed));
         }
         Ok(Pathspec::from_items(items))
     }
@@ -2138,14 +2133,14 @@ fn check_beyond_symlink(wd: &WorkDir, arg: &str, spec: &[u8]) -> CmdResult {
 /// that is a directory on disk (or is written with a trailing `/`) is checked
 /// as a directory; like git, a symbolic link to a directory is a link, not a
 /// directory, and is never followed.
-fn cmd_check_ignore(args: &[String]) -> CmdResult {
+fn cmd_check_ignore(args: &[Vec<u8>]) -> CmdResult {
     const SYN: &str = "check-ignore [<options>] <pathname>...";
     let mut paths = Vec::new();
     for a in args {
-        match a.as_str() {
+        match &lossy(a)[..] {
             "--" => {}
             s if s.starts_with('-') => return Err(unknown_option("check-ignore", s, SYN)),
-            s => paths.push(s.to_string()),
+            _ => paths.push(&a[..]),
         }
     }
     if paths.is_empty() {
@@ -2165,20 +2160,22 @@ fn cmd_check_ignore(args: &[String]) -> CmdResult {
             (magic.icase, "'icase'"),
         ] {
             if used {
-                return Err(
-                    format!("{p}: pathspec magic not supported by this command: {name}").into(),
-                );
+                return Err(format!(
+                    "{}: pathspec magic not supported by this command: {name}",
+                    lossy(p)
+                )
+                .into());
             }
         }
-        check_beyond_symlink(&wd, p, item.path())?;
-        specs.push((p, item.path().to_vec()));
+        check_beyond_symlink(&wd, &lossy(p), item.path())?;
+        specs.push((*p, item.path().to_vec()));
     }
     let ignore = repo.ignore()?;
     let mut any = false;
     for (p, spec) in &specs {
         let is_dir = spec.ends_with(b"/") || spec_kind(&wd, spec) == Some(FileType::Directory);
         if ignore.is_path_ignored(spec, is_dir) {
-            println!("{}", quote_path(p.as_bytes()));
+            println!("{}", quote_path(p));
             any = true;
         }
     }
@@ -2200,17 +2197,17 @@ fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// Splits clustered single-letter options (`-nv`) into one argument each. Only
 /// those made of `letters` alone are taken apart; anything else, and whatever
 /// follows `--`, is left for the caller to judge.
-fn split_flags(args: &[String], letters: &str) -> Vec<String> {
+fn split_flags(args: &[Vec<u8>], letters: &str) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut only_paths = false;
     for a in args {
-        only_paths |= a == "--";
-        match a.strip_prefix('-') {
-            Some(flags) if !only_paths && flags.chars().all(|c| letters.contains(c)) => {
+        only_paths |= a == b"--";
+        match a.strip_prefix(b"-") {
+            Some(flags) if !only_paths && flags.iter().all(|c| letters.as_bytes().contains(c)) => {
                 if flags.is_empty() {
                     out.push(a.clone());
                 }
-                out.extend(flags.chars().map(|c| format!("-{c}")));
+                out.extend(flags.iter().map(|c| vec![b'-', *c]));
             }
             _ => out.push(a.clone()),
         }
@@ -2237,7 +2234,7 @@ fn advice(repo: &Repository, name: &str) -> Result<bool, Fail> {
 /// A pathspec that matches nothing is an error, and then nothing is staged.
 /// Naming an ignored file is one as well (exit 1), but the other files are
 /// staged all the same.
-fn cmd_add(args: &[String]) -> CmdResult {
+fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
     const SYN: &str = "add [<options>] [--] <pathspec>...";
     let (mut all, mut update, mut force) = (false, false, false);
     let (mut dry_run, mut verbose, mut intent) = (false, false, false);
@@ -2245,8 +2242,8 @@ fn cmd_add(args: &[String]) -> CmdResult {
     let mut paths = Vec::new();
     let args = split_flags(args, "AufnvN");
     for a in &args {
-        match a.as_str() {
-            s if only_paths => paths.push(s),
+        match &lossy(a)[..] {
+            _ if only_paths => paths.push(&a[..]),
             "-A" | "--all" => all = true,
             "-u" | "--update" => update = true,
             "-f" | "--force" => force = true,
@@ -2255,7 +2252,7 @@ fn cmd_add(args: &[String]) -> CmdResult {
             "-N" | "--intent-to-add" => intent = true,
             "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("add", s, SYN)),
-            s => paths.push(s),
+            _ => paths.push(&a[..]),
         }
     }
     if all && update {
@@ -2284,7 +2281,10 @@ fn cmd_add(args: &[String]) -> CmdResult {
         .collect();
     let is_gitlink = |mode: u32| mode & 0o170000 == 0o160000;
 
-    let mut options = puregit::status::StatusOptions::new().with_renames(None);
+    // Of a submodule only the commit it is at can be staged.
+    let mut options = puregit::status::StatusOptions::new()
+        .with_renames(None)
+        .with_ignore_submodules(Some(IgnoreSubmodules::Dirty));
     options.untracked = if update {
         puregit::status::UntrackedFiles::No
     } else {
@@ -2356,29 +2356,8 @@ fn cmd_add(args: &[String]) -> CmdResult {
     }
 
     // The tracked files first, then the new ones, as git goes about it.
-    let mut changed: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
-    for change in status.unstaged {
-        // An intent-to-add file counts as added in the work tree.
-        let gone = change.kind == puregit::status::ChangeKind::Deleted;
-        changed.insert(change.path, gone);
-    }
-    for path in status.unmerged.into_iter().map(|u| u.path) {
-        let gone = !matches!(
-            spec_kind(&wd, &path),
-            Some(FileType::File | FileType::Symlink)
-        );
-        changed.insert(path, gone);
-    }
+    let mut changed = tracked_changes(&repo, &wd, status.unstaged, status.unmerged);
     changed.retain(|p, _| spec.matches(p));
-    let mut modules = Vec::new();
-    for e in index.entries.iter().filter(|e| is_gitlink(e.mode)) {
-        if spec.matches(&e.path)
-            && !changed.contains_key(&e.path)
-            && submodule_head(&cwd, &wd, &e.path).is_some_and(|head| head != e.id)
-        {
-            modules.push(e.path.clone());
-        }
-    }
     untracked.retain(|p| spec.matches(p) && !tracked.contains_key(&p[..]));
 
     let mut out = Vec::new();
@@ -2390,17 +2369,15 @@ fn cmd_add(args: &[String]) -> CmdResult {
         }
     };
     let mut stage = || -> CmdResult {
-        for (path, gone) in &changed {
-            say(if *gone { "remove" } else { "add" }, path);
+        for (path, now) in &changed {
+            let gone = *now == Tracked::Gone;
+            say(if gone { "remove" } else { "add" }, path);
             // With `-N`, the changes to a file already tracked are left alone.
-            if !dry_run && (*gone || !intent) {
-                add_file(&repo, path)?;
-            }
-        }
-        for path in &modules {
-            say("add", path);
-            if !dry_run && !intent {
-                add_repository(&repo, &cwd, &wd, path)?;
+            if !dry_run && (gone || !intent) {
+                match now {
+                    Tracked::Submodule => add_repository(&repo, path)?,
+                    _ => add_file(&repo, path)?,
+                }
             }
         }
         for path in &unchanged {
@@ -2427,7 +2404,7 @@ fn cmd_add(args: &[String]) -> CmdResult {
             }
             match path.strip_suffix(b"/") {
                 Some(module) => {
-                    add_repository(&repo, &cwd, &wd, module)?;
+                    add_repository(&repo, module)?;
                     eprintln!(
                         "warning: adding embedded git repository: {}",
                         String::from_utf8_lossy(module)
@@ -2458,6 +2435,47 @@ fn cmd_add(args: &[String]) -> CmdResult {
     }
     emit_err(&msg);
     Err(Fail::Code(1, String::new()))
+}
+
+/// What there is now where a file or submodule was tracked, and changed.
+#[derive(Clone, Copy, PartialEq)]
+enum Tracked {
+    File,
+    Submodule,
+    Gone,
+}
+
+/// What `add` and `commit -a` are to stage of the tracked files, given what
+/// `status` has found: a conflict is resolved with whatever is there now.
+fn tracked_changes(
+    repo: &Repository,
+    wd: &WorkDir,
+    unstaged: Vec<puregit::status::FileChange>,
+    unmerged: Vec<puregit::status::UnmergedPath>,
+) -> BTreeMap<Vec<u8>, Tracked> {
+    let mut changed = BTreeMap::new();
+    for change in unstaged {
+        let now = if change.kind == puregit::status::ChangeKind::Deleted {
+            Tracked::Gone
+        } else if change.submodule.is_some() {
+            Tracked::Submodule
+        } else {
+            // An intent-to-add file counts as added in the work tree.
+            Tracked::File
+        };
+        changed.insert(change.path, now);
+    }
+    for path in unmerged.into_iter().map(|u| u.path) {
+        let now = match spec_kind(wd, &path) {
+            Some(FileType::File | FileType::Symlink) => Tracked::File,
+            Some(FileType::Directory) if submodule_head(repo, &path).is_some() => {
+                Tracked::Submodule
+            }
+            _ => Tracked::Gone,
+        };
+        changed.insert(path, now);
+    }
+    changed
 }
 
 /// Collects the files beneath the directory `dir` that are not tracked, ignored
@@ -2504,11 +2522,8 @@ fn list_untracked(
 
 /// Stages the file `path` as it is in the work tree, or its deletion.
 fn add_file(repo: &Repository, path: &[u8]) -> CmdResult {
-    let Ok(name) = std::str::from_utf8(path) else {
-        let shown = quote_path(path);
-        return Err(format!("cannot add {shown}: the path is not UTF-8").into());
-    };
     if !is_trackable(path) {
+        let name = lossy(path);
         return Err(Fail::Code(
             128,
             format!(
@@ -2518,7 +2533,7 @@ fn add_file(repo: &Repository, path: &[u8]) -> CmdResult {
             ),
         ));
     }
-    repo.add_path(name)?;
+    repo.add_path_bytes(path)?;
     Ok(())
 }
 
@@ -2578,17 +2593,14 @@ fn add_intent(repo: &Repository, path: &[u8]) -> CmdResult {
 
 /// The commit checked out in the repository at the work-tree directory `path`.
 /// `None` if there is no repository right there, or it has no commit.
-fn submodule_head(cwd: &Cwd, wd: &WorkDir, path: &[u8]) -> Option<ObjectId> {
-    // Without a `.git` of its own, opening it would find this repository.
-    wd.kind(&[path, b"/.git"].concat()).ok().flatten()?;
-    let path = std::str::from_utf8(path).ok()?;
-    Repository::open(cwd.root.join(path)).ok()?.head_id().ok()
+fn submodule_head(repo: &Repository, path: &[u8]) -> Option<ObjectId> {
+    repo.submodule(path)?.head_id().ok()
 }
 
 /// Stages the repository at `path` as a submodule: the commit it is at, not its
 /// files.
-fn add_repository(repo: &Repository, cwd: &Cwd, wd: &WorkDir, path: &[u8]) -> CmdResult {
-    let Some(head) = submodule_head(cwd, wd, path) else {
+fn add_repository(repo: &Repository, path: &[u8]) -> CmdResult {
+    let Some(head) = submodule_head(repo, path) else {
         let shown = String::from_utf8_lossy(path);
         return Err(Fail::Code(
             128,
@@ -2606,7 +2618,7 @@ fn add_repository(repo: &Repository, cwd: &Cwd, wd: &WorkDir, path: &[u8]) -> Cm
 /// `--cached`) the work tree. Pathspecs are relative to the current directory; the
 /// `rm '<path>'` lines name them from the work-tree root, as git prints them.
 /// Nothing is removed if that would lose changes, unless forced with `-f`.
-fn cmd_rm(args: &[String]) -> CmdResult {
+fn cmd_rm(args: &[Vec<u8>]) -> CmdResult {
     const SYN: &str = "rm [<options>] [--] <file>...";
     let mut cached = false;
     let mut quiet = false;
@@ -2615,8 +2627,8 @@ fn cmd_rm(args: &[String]) -> CmdResult {
     let mut only_paths = false;
     let mut paths = Vec::new();
     for a in args {
-        match a.as_str() {
-            s if only_paths => paths.push(s),
+        match &lossy(a)[..] {
+            _ if only_paths => paths.push(&a[..]),
             "--cached" => cached = true,
             "-q" | "--quiet" => quiet = true,
             "-r" => recursive = true,
@@ -2624,7 +2636,7 @@ fn cmd_rm(args: &[String]) -> CmdResult {
             "-rf" | "-fr" => (recursive, force) = (true, true),
             "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("rm", s, SYN)),
-            s => paths.push(s),
+            _ => paths.push(&a[..]),
         }
     }
     if paths.is_empty() {
@@ -2762,7 +2774,7 @@ fn refuse_lossy_rm(
 /// - `-f` overwrites an existing file;
 /// - `-k` skips the moves that would fail;
 /// - `-n` only prints what would be done, `-v` prints what is done.
-fn cmd_mv(args: &[String]) -> CmdResult {
+fn cmd_mv(args: &[Vec<u8>]) -> CmdResult {
     const SYN: &str = "mv [-v] [-f] [-n] [-k] <source> <destination>\n   \
                        or: git mv [-v] [-f] [-n] [-k] <source>... <destination-directory>";
     let (mut force, mut skip, mut dry_run, mut verbose) = (false, false, false, false);
@@ -2770,15 +2782,15 @@ fn cmd_mv(args: &[String]) -> CmdResult {
     let mut paths = Vec::new();
     let args = split_flags(args, "fknv");
     for a in &args {
-        match a.as_str() {
-            s if only_paths => paths.push(s),
+        match &lossy(a)[..] {
+            _ if only_paths => paths.push(&a[..]),
             "-f" | "--force" => force = true,
             "-k" => skip = true,
             "-n" | "--dry-run" => dry_run = true,
             "-v" | "--verbose" => verbose = true,
             "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("mv", s, SYN)),
-            s => paths.push(s),
+            _ => paths.push(&a[..]),
         }
     }
     let Some((dst_arg, sources)) = paths.split_last().filter(|(_, s)| !s.is_empty()) else {
@@ -2786,7 +2798,7 @@ fn cmd_mv(args: &[String]) -> CmdResult {
     };
     let repo = open_here()?;
     let cwd = Cwd::in_work_tree(&repo)?;
-    let locate = |arg: &str| -> Result<Vec<u8>, Fail> {
+    let locate = |arg: &[u8]| -> Result<Vec<u8>, Fail> {
         Ok(cwd.locate(arg).ok_or_else(|| cwd.outside(arg))?)
     };
     let text = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
@@ -2798,7 +2810,7 @@ fn cmd_mv(args: &[String]) -> CmdResult {
     let dst = locate(dst_arg)?;
     let into_dir = spec_kind(&wd, &dst) == Some(FileType::Directory);
     if !into_dir && sources.len() > 1 {
-        return Err(format!("destination '{dst_arg}' is not a directory").into());
+        return Err(format!("destination '{}' is not a directory", lossy(dst_arg)).into());
     }
 
     // The sources as given, with their destinations, then the tracked files in
@@ -2806,7 +2818,8 @@ fn cmd_mv(args: &[String]) -> CmdResult {
     let mut moves: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for arg in sources {
         let mut src = locate(arg)?;
-        if arg.ends_with(['/', std::path::MAIN_SEPARATOR]) && src.ends_with(b"/") {
+        let separator = |b: &u8| [b'/', std::path::MAIN_SEPARATOR as u8].contains(b);
+        if arg.last().is_some_and(separator) && src.ends_with(b"/") {
             src.pop();
         }
         let to = if into_dir {
@@ -2821,6 +2834,9 @@ fn cmd_mv(args: &[String]) -> CmdResult {
     }
 
     let mut out = Vec::new();
+    let say_checking = |out: &mut Vec<u8>, src: &[u8], to: &[u8]| {
+        out.extend_from_slice(&[b"Checking rename of '", src, b"' to '", to, b"'\n"].concat());
+    };
     let mut listed: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut inside: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut warnings = Vec::new();
@@ -2828,9 +2844,7 @@ fn cmd_mv(args: &[String]) -> CmdResult {
     // Keeps the order in which git goes through them, for what `-n` prints.
     for (src, to) in moves {
         if dry_run {
-            out.extend_from_slice(
-                format!("Checking rename of '{}' to '{}'\n", text(&src), text(&to)).as_bytes(),
-            );
+            say_checking(&mut out, &src, &to);
         }
         let kind = spec_kind(&wd, &src).filter(|_| !src.is_empty());
         let is_dir = kind == Some(FileType::Directory);
@@ -2910,9 +2924,7 @@ fn cmd_mv(args: &[String]) -> CmdResult {
     }
     if dry_run {
         for (src, to) in &inside {
-            out.extend_from_slice(
-                format!("Checking rename of '{}' to '{}'\n", text(src), text(to)).as_bytes(),
-            );
+            say_checking(&mut out, src, to);
         }
     }
     for (src, _) in &listed {
@@ -2974,7 +2986,7 @@ fn cmd_mv(args: &[String]) -> CmdResult {
     }
     if verbose || dry_run {
         for (src, to) in doable.iter().chain(&inside) {
-            out.extend_from_slice(format!("Renaming {} to {}\n", text(src), text(to)).as_bytes());
+            out.extend_from_slice(&[b"Renaming ", &src[..], b" to ", to, b"\n"].concat());
         }
     }
     emit(&out);
@@ -3004,7 +3016,7 @@ fn can_move_repositories(wd: &WorkDir, index: &puregit::index::Index, path: &[u8
 /// `ls-files [-s] [-z] [--full-name] [<path>...]` — lists the index entries
 /// under the current directory (or those the pathspecs select), named relative to the
 /// current directory, or to the work-tree root with `--full-name`.
-fn cmd_ls_files(args: &[String]) -> CmdResult {
+fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
     const SYN: &str = "ls-files [<options>] [<file>...]";
     let mut stage = false;
     let mut nul = false;
@@ -3012,15 +3024,15 @@ fn cmd_ls_files(args: &[String]) -> CmdResult {
     let mut only_paths = false;
     let mut paths = Vec::new();
     for a in args {
-        match a.as_str() {
-            s if only_paths => paths.push(s),
+        match &lossy(a)[..] {
+            _ if only_paths => paths.push(&a[..]),
             "-s" | "--stage" => stage = true,
             "-z" => nul = true,
             "-c" | "--cached" => {}
             "--full-name" => full_name = true,
             "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("ls-files", s, SYN)),
-            s => paths.push(s),
+            _ => paths.push(&a[..]),
         }
     }
     let repo = open_here()?;
@@ -3232,35 +3244,28 @@ fn cmd_commit(args: &[String]) -> CmdResult {
         )));
     }
     let merging = repo.merge_state()?.is_some();
+    // Before anything is staged or written, not even if in the end there is
+    // nothing to commit: but unresolved conflicts come first.
+    if !all {
+        refuse_unmerged(&repo)?;
+    }
+    let author = ident(&repo, "AUTHOR")?;
+    let committer = repo.identity(Role::Committer)?;
     if all {
-        let st = puregit::status::status(&repo)?;
-        // That resolves conflicts, too: with whatever the files hold now.
-        let unmerged: BTreeSet<Vec<u8>> = repo
-            .index()?
-            .entries
-            .into_iter()
-            .filter(|e| e.stage != 0)
-            .map(|e| e.path)
-            .collect();
-        for p in st.unstaged.iter().map(|(p, _)| p).chain(&unmerged) {
-            repo.add_path(&String::from_utf8_lossy(p))?;
+        let options = puregit::status::StatusOptions::new()
+            .with_renames(None)
+            .with_untracked(puregit::status::UntrackedFiles::No)
+            .with_ignore_submodules(Some(IgnoreSubmodules::Dirty));
+        let status = puregit::status::status_with(&repo, &options)?;
+        let wd = open_work_dir(&work_tree(&repo, "commit")?)?;
+        for (path, now) in tracked_changes(&repo, &wd, status.unstaged, status.unmerged) {
+            match now {
+                Tracked::Submodule => add_repository(&repo, &path)?,
+                _ => add_file(&repo, &path)?,
+            }
         }
     }
     let index = repo.index()?;
-    let unmerged: BTreeSet<&Vec<u8>> = index
-        .entries
-        .iter()
-        .filter(|e| e.stage != 0)
-        .map(|e| &e.path)
-        .collect();
-    if !unmerged.is_empty() {
-        let mut out = Vec::new();
-        for path in unmerged {
-            out.extend_from_slice(format!("U\t{}\n", quote_path(path)).as_bytes());
-        }
-        emit(&out);
-        return Err(unresolved(&repo, "Committing")?);
-    }
     let tree = puregit::tree_builder::write_tree_from_index(repo.objects(), &index)?;
     let parent = repo.head_id().ok();
     let parent_tree = match &parent {
@@ -3293,9 +3298,8 @@ fn cmd_commit(args: &[String]) -> CmdResult {
             "Aborting commit due to empty commit message.".into(),
         ));
     }
-    let author = ident(&repo, "AUTHOR")?;
-    let committer = ident(&repo, "COMMITTER")?;
-    let id = repo.commit(&message, author, committer)?;
+    let who = identity_notes(&repo, &author, &committer)?;
+    let id = repo.commit(&message, author, committer.signature)?;
     if !quiet {
         let label = match head_branch(&repo) {
             Some(b) => b.strip_prefix("refs/heads/").unwrap_or(&b).to_string(),
@@ -3308,6 +3312,7 @@ fn cmd_commit(args: &[String]) -> CmdResult {
         };
         let subject = subject_of(&message);
         let mut out = format!("[{label}{root} {}] {subject}\n", abbrev(&repo, &id)).into_bytes();
+        out.extend_from_slice(&who);
         if !merging {
             let formats = Formats {
                 shortstat: true,
@@ -3319,6 +3324,83 @@ fn cmd_commit(args: &[String]) -> CmdResult {
         emit(&out);
     }
     Ok(())
+}
+
+/// Fails, listing them, if there are unresolved conflicts to commit.
+fn refuse_unmerged(repo: &Repository) -> CmdResult {
+    let index = repo.index()?;
+    let unmerged = index.entries.iter().filter(|e| e.stage != 0);
+    let unmerged: BTreeSet<&[u8]> = unmerged.map(|e| &e.path[..]).collect();
+    if unmerged.is_empty() {
+        return Ok(());
+    }
+    let mut out = Vec::new();
+    for path in unmerged {
+        out.extend_from_slice(format!("U\t{}\n", quote_path(path)).as_bytes());
+    }
+    emit(&out);
+    Err(unresolved(repo, "Committing")?)
+}
+
+/// What `commit` says about who made the commit: the author if that is not the
+/// committer, and the committer if nobody has configured one, with the advice to
+/// do so.
+fn identity_notes(
+    repo: &Repository,
+    author: &Signature,
+    committer: &puregit::repository::identity::Identity,
+) -> Result<Vec<u8>, Fail> {
+    let mut out = Vec::new();
+    let mut note = |what: &str, who: &Signature| {
+        out.extend_from_slice(what.as_bytes());
+        out.extend_from_slice(&[&who.name[..], b" <", &who.email, b">\n"].concat());
+    };
+    let who = &committer.signature;
+    if (&author.name, &author.email) != (&who.name, &who.email) {
+        note(" Author: ", author);
+    }
+    if committer.explicit {
+        return Ok(out);
+    }
+    note(" Committer: ", who);
+    if !advice(repo, "implicitIdentity")? {
+        return Ok(out);
+    }
+    // It depends on whether there is a file yet to add the settings to.
+    let dir = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let home = dir("HOME")
+        .or_else(|| dir("USERPROFILE"))
+        .map(PathBuf::from);
+    let xdg = (dir("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let has_file = home.is_some_and(|h| h.join(".gitconfig").exists())
+        || xdg.is_some_and(|x| x.join("git/config").exists());
+    let how = if has_file {
+        "You can suppress this message by setting them explicitly:\n\
+         \n    \
+             git config --global user.name \"Your Name\"\n    \
+             git config --global user.email you@example.com\n"
+    } else {
+        "You can suppress this message by setting them explicitly. Run the\n\
+         following command and follow the instructions in your editor to edit\n\
+         your configuration file:\n\
+         \n    \
+             git config --global --edit\n"
+    };
+    out.extend_from_slice(
+        format!(
+            "Your name and email address were configured automatically based\n\
+             on your username and hostname. Please check that they are accurate.\n\
+             {how}\
+             \n\
+             After doing this, you may fix the identity used for this commit with:\n\
+             \n    \
+                 git commit --amend --reset-author\n\
+             \n"
+        )
+        .as_bytes(),
+    );
+    Ok(out)
 }
 
 /// A prepared commit message with its lines tidied up as by [`clean_message`],
@@ -5661,6 +5743,9 @@ struct StatusView {
     /// Whether this is what `commit` prints when there is nothing to commit,
     /// which words the unborn-branch line differently.
     commit: bool,
+    /// Whether this is for scripts, for which nothing new was added to the
+    /// format: whatever changed about a submodule is an `M`.
+    porcelain: bool,
 }
 
 /// The configuration `status` reads: the system's, the user's and the
@@ -5718,6 +5803,9 @@ impl StatusConfig {
         if let Some(mode) = self.get("status", None, "showUntrackedFiles") {
             options.untracked = untracked_mode(mode)?;
         }
+        if let Some(what) = self.get("diff", None, "ignoreSubmodules") {
+            options.submodule_default = ignored_in_submodules(what)?;
+        }
         Ok(options)
     }
 
@@ -5737,6 +5825,7 @@ impl StatusConfig {
             hints: advice != Some(false) && self.bool("advice", "statusHints")? != Some(false),
             ahead_behind: self.bool("status", "aheadBehind")? != Some(false),
             commit: false,
+            porcelain: false,
         })
     }
 }
@@ -5763,6 +5852,12 @@ fn untracked_mode(v: &str) -> Result<puregit::status::UntrackedFiles, Fail> {
             None => Err(format!("Invalid untracked files mode '{v}'").into()),
         },
     }
+}
+
+/// The value of `--ignore-submodules=` or `diff.ignoreSubmodules`.
+fn ignored_in_submodules(v: &str) -> Result<IgnoreSubmodules, Fail> {
+    IgnoreSubmodules::from_name(v)
+        .ok_or_else(|| format!("bad --ignore-submodules argument: {v}").into())
 }
 
 /// Reads the number of `-M<n>` the way git does: `<n>%` is a percentage, a
@@ -5813,7 +5908,9 @@ impl StatusView {
 
     /// The short format: one `XY <path>` line per changed path (`X` for the
     /// index, `Y` for the work tree), then `?? <path>` for the untracked ones.
-    /// A rename reads `R  <old> -> <new>`.
+    /// A rename reads `R  <old> -> <new>`. For people, a submodule at the
+    /// recorded commit is an `m` if its content is modified, and a `?` if it
+    /// just has untracked files.
     fn short(&self, report: &puregit::status::StatusReport) -> Vec<u8> {
         use puregit::status::{ChangeKind, FileChange, UnmergedKind};
         let code = |kind: ChangeKind| match kind {
@@ -5850,7 +5947,15 @@ impl StatusView {
                 Some(UnmergedKind::DeletedByUs) => *b"DU",
                 Some(UnmergedKind::BothAdded) => *b"AA",
                 Some(UnmergedKind::BothModified) => *b"UU",
-                None => [row.index, row.work].map(|c| c.map_or(b' ', |c| code(c.kind))),
+                None => [row.index, row.work].map(|c| match c {
+                    None => b' ',
+                    Some(c) => match c.submodule {
+                        Some(sub) if !self.porcelain && !sub.new_commits => {
+                            if sub.modified_content { b'm' } else { b'?' }
+                        }
+                        _ => code(c.kind),
+                    },
+                }),
             };
             out.extend_from_slice(&xy);
             out.push(b' ');
@@ -5946,6 +6051,17 @@ impl StatusView {
                         entry.extend_from_slice(b" -> ");
                     }
                     entry.extend_from_slice(&self.path(&c.path));
+                    if let Some(sub) = &c.submodule {
+                        let what: Vec<&str> = [
+                            (sub.new_commits, "new commits"),
+                            (sub.modified_content, "modified content"),
+                            (sub.untracked_content, "untracked content"),
+                        ]
+                        .into_iter()
+                        .filter_map(|(is, what)| is.then_some(what))
+                        .collect();
+                        entry.extend_from_slice(format!(" ({})", what.join(", ")).as_bytes());
+                    }
                     entry
                 })
                 .collect()
@@ -6008,13 +6124,18 @@ impl StatusView {
         } else {
             r#"use "git add <file>..." to update what will be committed"#
         };
+        let mut hints = vec![
+            update,
+            r#"use "git restore <file>..." to discard changes in working directory"#,
+        ];
+        let dirty = |s: puregit::status::SubmoduleChange| s.modified_content || s.untracked_content;
+        if (report.unstaged.iter()).any(|c| c.submodule.is_some_and(dirty)) {
+            hints.push("commit or discard the untracked or modified content in submodules");
+        }
         section(
             &mut out,
             "Changes not staged for commit",
-            &[
-                update,
-                r#"use "git restore <file>..." to discard changes in working directory"#,
-            ],
+            &hints,
             changed(&report.unstaged),
         );
         section(
@@ -6370,7 +6491,7 @@ fn status_of(
     Ok(report)
 }
 
-fn cmd_status(args: &[String]) -> CmdResult {
+fn cmd_status(args: &[Vec<u8>]) -> CmdResult {
     use puregit::status::UntrackedFiles;
     const SYN: &str = "status [<options>] [--] [<pathspec>...]";
     #[derive(Clone, Copy, PartialEq)]
@@ -6382,14 +6503,15 @@ fn cmd_status(args: &[String]) -> CmdResult {
     let mut format = None;
     let mut untracked = None;
     let mut ahead_behind = None;
+    let mut ignore_submodules = None;
     // `Some(None)` is `-M` without a number.
     let mut find_renames = None;
     let mut no_renames = false;
     let mut only_paths = false;
     let mut paths = Vec::new();
     for a in args {
-        match a.as_str() {
-            s if only_paths => paths.push(s),
+        match &lossy(a)[..] {
+            _ if only_paths => paths.push(&a[..]),
             "--" => only_paths = true,
             "--porcelain" | "--porcelain=v1" | "--porcelain=1" => format = Some(Format::Porcelain),
             "-s" | "--short" => format = Some(Format::Short),
@@ -6398,6 +6520,10 @@ fn cmd_status(args: &[String]) -> CmdResult {
             s if s.starts_with("-u") => untracked = Some(untracked_mode(&s[2..])?),
             s if s.starts_with("--untracked-files=") => {
                 untracked = Some(untracked_mode(&s[18..])?);
+            }
+            "--ignore-submodules" => ignore_submodules = Some(IgnoreSubmodules::All),
+            s if s.starts_with("--ignore-submodules=") => {
+                ignore_submodules = Some(ignored_in_submodules(&s[20..])?);
             }
             "--ahead-behind" => ahead_behind = Some(true),
             "--no-ahead-behind" => ahead_behind = Some(false),
@@ -6409,7 +6535,7 @@ fn cmd_status(args: &[String]) -> CmdResult {
                 find_renames = Some(rename_threshold(&s[15..]));
             }
             s if s.starts_with('-') => return Err(unknown_option("status", s, SYN)),
-            s => paths.push(s),
+            _ => paths.push(&a[..]),
         }
     }
     let repo = open_here()?;
@@ -6419,6 +6545,7 @@ fn cmd_status(args: &[String]) -> CmdResult {
     if let Some(mode) = untracked {
         options.untracked = mode;
     }
+    options.ignore_submodules = ignore_submodules;
     // `-M` turns detection on, even against `--no-renames`.
     if let Some(threshold) = find_renames {
         let mut detect = options.renames.take().unwrap_or_default();
@@ -6428,7 +6555,7 @@ fn cmd_status(args: &[String]) -> CmdResult {
         options.renames = Some(detect);
     } else if no_renames {
         options.renames = None;
-    } else if args.iter().any(|a| a == "--renames") && options.renames.is_none() {
+    } else if args.iter().any(|a| a == b"--renames") && options.renames.is_none() {
         options.renames = Some(Default::default());
     }
     let format = match format {
@@ -6438,7 +6565,11 @@ fn cmd_status(args: &[String]) -> CmdResult {
     };
 
     let report = if spec.is_empty() {
-        puregit::status::status_with(&repo, &options)?
+        // Without the prefix for errors in settings, which git does not have.
+        puregit::status::status_with(&repo, &options).map_err(|e| match e {
+            puregit::Error::Config(message) => Fail::Fatal(message),
+            e => e.into(),
+        })?
     } else {
         status_of(&repo, &options, &spec)?
     };
@@ -6452,6 +6583,7 @@ fn cmd_status(args: &[String]) -> CmdResult {
         // For scripts: paths are always relative to the root.
         Format::Porcelain => {
             view.prefix.clear();
+            view.porcelain = true;
             view.short(&report)
         }
     };
@@ -6466,7 +6598,7 @@ fn cmd_status(args: &[String]) -> CmdResult {
 /// Where a detached `HEAD` came from, read from the `HEAD` reflog the way
 /// `git branch`/`git status` do: `(at|from, label)`.
 fn detached_label(repo: &Repository, head: &ObjectId) -> Option<String> {
-    let log = std::fs::read_to_string(repo.git_dir().join("logs").join("HEAD")).ok()?;
+    let log = read_log(repo, "HEAD")?;
     for line in log.lines().rev() {
         let (meta, msg) = line.split_once('\t')?;
         let Some(rest) = msg.strip_prefix("checkout: moving from ") else {
@@ -6802,25 +6934,26 @@ fn emit_err(bytes: &[u8]) {
     let _ = std::io::stderr().lock().write_all(bytes);
 }
 
+/// The reflog of `refname`, if there is one. The names in it need not be UTF-8,
+/// but nothing here is after those.
+fn read_log(repo: &Repository, refname: &str) -> Option<String> {
+    let log = std::fs::read(repo.git_dir().join("logs").join(refname)).ok()?;
+    Some(String::from_utf8_lossy(&log).into_owned())
+}
+
 /// Appends an entry to `logs/HEAD` (git's reflog for `HEAD`).
 fn append_head_log(repo: &Repository, old: &ObjectId, new: &ObjectId, msg: &str) -> CmdResult {
-    let who = ident(repo, "COMMITTER")?;
-    let line = format!(
-        "{} {} {} <{}> {} {}\t{msg}\n",
-        old.to_hex(),
-        new.to_hex(),
-        String::from_utf8_lossy(&who.name),
-        String::from_utf8_lossy(&who.email),
-        who.time,
-        String::from_utf8_lossy(&who.tz),
-    );
+    let who = repo.reflog_identity()?;
+    let mut line = format!("{} {} ", old.to_hex(), new.to_hex()).into_bytes();
+    who.write_to(&mut line);
+    line.extend_from_slice(format!("\t{msg}\n").as_bytes());
     let dir = repo.git_dir().join("logs");
     std::fs::create_dir_all(&dir)?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join("HEAD"))?;
-    f.write_all(line.as_bytes())?;
+    f.write_all(&line)?;
     Ok(())
 }
 
@@ -7512,8 +7645,7 @@ fn cmd_reflog(args: &[String]) -> CmdResult {
     if !safe_ref_name(&full) {
         return Err(format!("invalid ref name '{refname}'").into());
     }
-    let path = repo.git_dir().join("logs").join(&full);
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
+    let content = read_log(&repo, &full).unwrap_or_default();
 
     // Entries are appended oldest-first; git numbers them newest-first as @{0}.
     let lines: Vec<&str> = content.lines().collect();
@@ -7832,13 +7964,28 @@ fn cmd_merge(args: &[String]) -> CmdResult {
         .with_allow_unrelated(opts.allow_unrelated)
         .with_explicit_message(have_message)
         .with_ancestor_name(ancestor.as_deref().map(str::as_bytes));
-    let report = repo.start_merge(
-        &their,
-        ident(&repo, "AUTHOR")?,
-        ident(&repo, "COMMITTER")?,
-        &message,
-        &options,
-    );
+    let (author, committer) = match (ident(&repo, "COMMITTER"), ident(&repo, "AUTHOR")) {
+        (Ok(committer), Ok(author)) => (author, committer),
+        (Err(e), _) | (_, Err(e)) => {
+            // That is no obstacle as long as no commit is to be made.
+            let odb = repo.objects();
+            let moves_only = match &head {
+                None => true,
+                Some(head) => {
+                    fast_forward == FastForward::Only
+                        || puregit::walk::is_ancestor(odb, &their, head)?
+                        || (fast_forward == FastForward::Allowed
+                            && puregit::walk::is_ancestor(odb, head, &their)?)
+                }
+            };
+            if !moves_only {
+                return Err(e);
+            }
+            let who = repo.reflog_identity()?;
+            (who.clone(), who)
+        }
+    };
+    let report = repo.start_merge(&their, author, committer, &message, &options);
     let report = match report {
         Err(puregit::Error::WouldOverwrite(o)) => {
             return Err(merge_refused(&repo, &their, &o, opts.quiet)?);
@@ -8474,11 +8621,8 @@ mod tests {
     }
 
     #[test]
-    fn dates_round_trip() {
-        let (t, tz) = parse_date("2005-04-07T22:13:13 +0200").unwrap();
-        assert_eq!((t, tz.as_slice()), (1_112_904_793, b"+0200".as_slice()));
-        assert_eq!(parse_date("@1700000000 +0000").unwrap().0, 1_700_000_000);
-        let sig = Signature {
+    fn dates_in_their_zone() {
+        let mut sig = Signature {
             name: vec![],
             email: vec![],
             time: 1_700_000_000,
@@ -8486,6 +8630,10 @@ mod tests {
         };
         assert_eq!(fmt_date(&sig), "Tue Nov 14 22:13:20 2023 +0000");
         assert_eq!(fmt_date_iso(&sig), "2023-11-14 22:13:20 +0000");
+        sig.tz = b"-0330".to_vec();
+        assert_eq!(fmt_date(&sig), "Tue Nov 14 18:43:20 2023 -0330");
+        sig.tz = b"+0900".to_vec();
+        assert_eq!(fmt_date_iso(&sig), "2023-11-15 07:13:20 +0900");
     }
 
     #[test]

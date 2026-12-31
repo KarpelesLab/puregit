@@ -123,6 +123,8 @@ pub mod repository;
 #[cfg(feature = "std")]
 pub mod status;
 #[cfg(feature = "std")]
+mod tz;
+#[cfg(feature = "std")]
 pub mod worktree;
 #[cfg(feature = "std")]
 pub mod worktree_fs;
