@@ -167,13 +167,22 @@ impl Attributes {
     /// Whether no rule has any bearing on LFS (none mentions `filter`), so
     /// that [`is_lfs`](Self::is_lfs) is false for every path.
     pub fn is_empty(&self) -> bool {
-        !self
-            .rules
-            .iter()
-            .map(|(_, a)| a)
+        !self.mentions(&["filter"])
+    }
+
+    /// Whether any rule may decide one of the attributes `names`: if not, all of
+    /// them are unspecified for every path.
+    pub(crate) fn mentions(&self, names: &[&str]) -> bool {
+        let is = |name: &[u8]| {
+            // The built-in macro.
+            let binary =
+                name == b"binary" && ["text", "merge", "diff"].iter().any(|n| names.contains(n));
+            binary || names.iter().any(|n| n.as_bytes() == name)
+        };
+        (self.rules.iter().map(|(_, a)| a))
             .chain(self.macros.values())
             .flatten()
-            .any(|(name, _)| name == b"filter")
+            .any(|(name, _)| is(name))
     }
 
     /// Whether the file at `path` (relative, `/`-separated bytes) is
@@ -185,13 +194,25 @@ impl Attributes {
     /// The state of attribute `name` for the file at `path` (relative,
     /// `/`-separated bytes), as `git check-attr <name> -- <path>` reports it.
     pub fn get(&self, path: &[u8], name: &str) -> AttributeValue {
+        let [value] = self.get_each(path, [name]);
+        value
+    }
+
+    /// The states of several attributes (all different) for the file at `path`,
+    /// found in one go.
+    pub(crate) fn get_each<const N: usize>(
+        &self,
+        path: &[u8],
+        names: [&str; N],
+    ) -> [AttributeValue; N] {
         let comps: Vec<&[u8]> = components(path).collect();
         // From the highest precedence down, the first mention of an attribute
-        // decides it. Attributes other than `name` matter too: whether a macro
+        // decides it. Attributes other than `names` matter too: whether a macro
         // is expanded depends on whether something already decided the macro's
         // own attribute (a later `-m` cancels an earlier `m`).
         let mut decided: BTreeMap<&[u8], &AttributeValue> = BTreeMap::new();
-        for (pattern, assignments) in self.rules.iter().rev() {
+        let mut missing = N;
+        'rules: for (pattern, assignments) in self.rules.iter().rev() {
             if !pattern.matches(&comps, false, self.case) {
                 continue;
             }
@@ -207,10 +228,8 @@ impl Attributes {
                 if decided.contains_key(&attr[..]) {
                     continue;
                 }
-                if attr == name.as_bytes() {
-                    return value.clone();
-                }
                 decided.insert(attr, value);
+                missing -= usize::from(names.iter().any(|n| n.as_bytes() == attr));
                 if *value == AttributeValue::Set {
                     if let Some(body) = self.macros.get(attr) {
                         stack.push(body.iter().rev());
@@ -218,17 +237,21 @@ impl Attributes {
                         // The built-in macro, unless redefined.
                         for unset in ["text", "merge", "diff"] {
                             if !decided.contains_key(unset.as_bytes()) {
-                                if unset == name {
-                                    return AttributeValue::Unset;
-                                }
                                 decided.insert(unset.as_bytes(), &AttributeValue::Unset);
+                                missing -= usize::from(names.contains(&unset));
                             }
                         }
                     }
                 }
+                if missing == 0 {
+                    break 'rules;
+                }
             }
         }
-        AttributeValue::Unspecified
+        names.map(|name| match decided.get(name.as_bytes()) {
+            Some(value) => (*value).clone(),
+            None => AttributeValue::Unspecified,
+        })
     }
 }
 

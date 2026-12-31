@@ -65,6 +65,8 @@
 //! - [`pathspec`] — which paths a command acts on (globs and `:(magic)`).
 //! - [`rename`]   — rename detection between deleted and added paths.
 //! - [`config`]   — the git config (`.git/config`) parser.
+//! - [`convert`]  — line endings, `$Id$` keywords and encodings between the
+//!   work tree and the repository.
 //! - [`protocol`] — pkt-line framing, capabilities, and the sans-IO
 //!   fetch/push negotiation state machines.
 //!
@@ -91,6 +93,7 @@ extern crate alloc;
 pub mod commit_graph;
 pub mod compress;
 pub mod config;
+pub mod convert;
 pub mod diff;
 pub mod error;
 pub mod hash;

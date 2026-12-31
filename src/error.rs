@@ -71,6 +71,11 @@ pub enum Error {
     /// `Repository::merge_with`) go ahead regardless.
     WouldOverwrite(Box<Overwrites>),
 
+    /// The content of a file could not be converted between the work tree and
+    /// the repository: a wrong or unknown encoding, line endings that
+    /// `core.safecrlf` protects, or a required filter that is not available.
+    Conversion(Box<crate::convert::ConversionError>),
+
     /// The caller asked for something this build does not support — a feature
     /// compiled out, an unimplemented protocol version, or a SHA-256 repository
     /// where only SHA-1 is wired up.
@@ -142,6 +147,7 @@ impl core::fmt::Display for Error {
             Error::Reference(m) => write!(f, "reference error: {m}"),
             Error::Pack(m) => write!(f, "packfile error: {m}"),
             Error::Protocol(m) => write!(f, "protocol error: {m}"),
+            Error::Conversion(e) => e.fmt(f),
             Error::Config(m) => write!(f, "config error: {m}"),
             Error::Io(m) => write!(f, "io error: {m}"),
             Error::WouldOverwrite(o) => {
