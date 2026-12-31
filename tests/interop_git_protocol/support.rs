@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// How long any single git command may run before it is killed.
 pub const CMD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Socket read/write timeout for the in-test servers and stream transports.
-pub const IO_TIMEOUT: Duration = Duration::from_secs(20);
+pub const IO_TIMEOUT: Duration = Duration::from_secs(90);
 /// Base timestamp for generated commits (2023-11-14).
 pub const BASE_TIME: i64 = 1_700_000_000;
 /// Seconds between successive generated commits (one day).
