@@ -18,21 +18,18 @@
 //! *histogram* method, and so does this module: it finds the longest run of
 //! common lines containing the rarest line, keeps that fixed, and continues
 //! with what lies before and after it. A region whose common lines are all
-//! very frequent falls back to a longest-common-subsequence search (Myers'
-//! linear-space algorithm). Each group of changed lines that could be moved up
+//! very frequent falls back to the search [`crate::diff`] uses throughout
+//! (Myers' linear-space algorithm). Each group of changed lines that could be moved up
 //! or down without changing the meaning (an added blank line next to another)
 //! is then moved down as far as it goes, or to where the other file has a change
 //! as well.
-//!
-//! Memory use is linear in the size of the input, unlike that of the table the
-//! rest of [`crate::diff`] uses.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::split_lines;
+use super::{runs, search, slide, split_lines};
 
 /// The result of a three-way line merge.
 pub struct Merge3 {
@@ -175,27 +172,6 @@ pub fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], options: &Merge3Opti
         merged: out,
         conflicted,
     }
-}
-
-/// How many lines have to be added and removed to turn `old` into `new`: the
-/// numbers of a diffstat. They are the smallest possible, except for large
-/// files with little in common, where finding that takes too long.
-pub fn count_changes(old: &[u8], new: &[u8]) -> (usize, usize) {
-    let mut ids = BTreeMap::new();
-    let old = intern(&mut ids, &split_lines(old));
-    let new = intern(&mut ids, &split_lines(new));
-    let mut gone = vec![false; old.len()];
-    let mut added = vec![false; new.len()];
-    shortest_edit(
-        &old,
-        &new,
-        0..old.len(),
-        0..new.len(),
-        &mut gone,
-        &mut added,
-    );
-    let count = |marks: Vec<bool>| marks.into_iter().filter(|m| *m).count();
-    (count(added), count(gone))
 }
 
 /// Replaces each line by a number, equal lines by the same one.
@@ -441,8 +417,8 @@ fn edits(old: &[u32], new: &[u32]) -> Vec<Edit> {
     let mut gone = vec![false; old.len()];
     let mut added = vec![false; new.len()];
     mark_changes(old, new, &mut gone, &mut added);
-    settle(old, &mut gone, &gaps(&added));
-    settle(new, &mut added, &gaps(&gone));
+    slide(None, old, &mut gone, &added);
+    slide(None, new, &mut added, &gone);
     // Moving a group next to a change of the other file can bring together lines
     // that are the same: those did not change after all.
     for e in collect(&gone, &added) {
@@ -479,106 +455,12 @@ fn edits(old: &[u32], new: &[u32]) -> Vec<Edit> {
 
 /// Turns the marks on both files into a list of changes.
 fn collect(gone: &[bool], added: &[bool]) -> Vec<Edit> {
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < gone.len() || j < added.len() {
-        let (from_i, from_j) = (i, j);
-        while i < gone.len() && gone[i] {
-            i += 1;
-        }
-        while j < added.len() && added[j] {
-            j += 1;
-        }
-        if i == from_i && j == from_j {
-            i += 1;
-            j += 1;
-        } else {
-            out.push(Edit {
-                old: from_i..i,
-                new: from_j..j,
-            });
-        }
-    }
-    out
-}
-
-/// For each place between two consecutive unchanged lines (and before the first
-/// and after the last), whether there are changed lines. Both files have the
-/// same number of unchanged lines, so these places correspond.
-fn gaps(changed: &[bool]) -> Vec<bool> {
-    let mut out = vec![false];
-    for &c in changed {
-        match c {
-            true => *out.last_mut().expect("never empty") = true,
-            false => out.push(false),
-        }
-    }
-    out
-}
-
-/// Moves each group of changed lines that can be moved: a group followed by a
-/// line equal to its own first line describes the same change when shifted down
-/// by one (and likewise upwards). Groups that meet on the way become one. The
-/// final position is the lowest, or the lowest one at which the other file has
-/// changed lines too, if there is any, so that a replacement is one change.
-fn settle(lines: &[u32], changed: &mut [bool], other: &[bool]) {
-    let n = lines.len();
-    // The group under consideration, and how many unchanged lines precede it.
-    let (mut start, mut gap) = (0, 0);
-    loop {
-        let mut end = start;
-        while end < n && changed[end] {
-            end += 1;
-        }
-        if end > start {
-            let mut top;
-            let mut matched;
-            loop {
-                let size = end - start;
-                while start > 0 && lines[start - 1] == lines[end - 1] {
-                    start -= 1;
-                    end -= 1;
-                    changed[start] = true;
-                    changed[end] = false;
-                    gap -= 1;
-                    while start > 0 && changed[start - 1] {
-                        start -= 1;
-                    }
-                }
-                top = end;
-                matched = other[gap];
-                while end < n && lines[start] == lines[end] {
-                    changed[start] = false;
-                    changed[end] = true;
-                    start += 1;
-                    end += 1;
-                    gap += 1;
-                    while end < n && changed[end] {
-                        end += 1;
-                    }
-                    matched |= other[gap];
-                }
-                // Having absorbed another group, it may move further.
-                if end - start == size {
-                    break;
-                }
-            }
-            if end != top && matched {
-                while !other[gap] {
-                    start -= 1;
-                    end -= 1;
-                    changed[start] = true;
-                    changed[end] = false;
-                    gap -= 1;
-                }
-            }
-        }
-        if end >= n {
-            return;
-        }
-        start = end + 1;
-        gap += 1;
-    }
+    (runs(gone, added).into_iter())
+        .map(|c| Edit {
+            old: c.old..c.old + c.old_len,
+            new: c.new..c.new + c.new_len,
+        })
+        .collect()
 }
 
 /// A line that occurs more often than this in a region is never what the
@@ -687,10 +569,11 @@ fn split_point(old: &[u32], new: &[u32], a: &Range<usize>, b: &Range<usize>) -> 
     }
 }
 
-/// Marks a smallest set of changed lines between two regions, by Myers'
-/// O(ND) algorithm in its linear-space form: find where a shortest edit path
-/// passes the middle by searching from both ends at once, then do the same on
-/// either side of it.
+/// Marks a smallest set of changed lines between two regions (or nearly, if
+/// that takes too long), by the search of [`crate::diff`].
+///
+/// The sides change places for it. That finds a script of the same length, but
+/// where there are several, the one git's merge uses.
 fn shortest_edit(
     old: &[u32],
     new: &[u32],
@@ -699,97 +582,9 @@ fn shortest_edit(
     gone: &mut [bool],
     added: &mut [bool],
 ) {
-    let mut todo = vec![(a, b)];
-    while let Some((mut a, mut b)) = todo.pop() {
-        trim_equal_ends(old, new, &mut a, &mut b);
-        if a.is_empty() || b.is_empty() {
-            gone[a].fill(true);
-            added[b].fill(true);
-            continue;
-        }
-        let (x, y) = middle(&old[a.clone()], &new[b.clone()]);
-        let (x, y) = (a.start + x, b.start + y);
-        todo.push((x..a.end, y..b.end));
-        todo.push((a.start..x, b.start..y));
-    }
-}
-
-/// How many edits [`middle`] looks ahead from either end.
-const MAX_SEARCH: isize = 1024;
-
-/// A point on a shortest edit path between `a` and `b`, neither of which is
-/// empty and which share neither their first nor their last line. When
-/// the shortest path is too expensive to find, a point on some path. It is never
-/// a corner, which would leave the whole problem to be solved again.
-fn middle(a: &[u32], b: &[u32]) -> (usize, usize) {
-    let (n, m) = (a.len() as isize, b.len() as isize);
-    let delta = n - m;
-    // Searching on would find a shorter path, but not in a reasonable time.
-    let limit = ((n + m + 1) / 2).min(MAX_SEARCH);
-    let at = |k: isize| (k + limit + 1) as usize;
-    let size = (2 * limit + 3) as usize;
-    // Furthest reaching x per diagonal, from the start and (as a distance)
-    // from the end.
-    let mut forward = vec![0isize; size];
-    let mut backward = vec![0isize; size];
-    for d in 0..=limit {
-        for k in (-d..=d).step_by(2) {
-            let down = k == -d || (k != d && forward[at(k - 1)] < forward[at(k + 1)]);
-            let mut x = match down {
-                true => forward[at(k + 1)],
-                false => forward[at(k - 1)] + 1,
-            };
-            let mut y = x - k;
-            while x < n && y < m && x >= 0 && y >= 0 && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            forward[at(k)] = x;
-            let mirrored = delta - k;
-            if delta % 2 != 0
-                && mirrored.abs() < d
-                && x <= n
-                && y <= m
-                && x + backward[at(mirrored)] >= n
-            {
-                return (x as usize, y as usize);
-            }
-        }
-        for k in (-d..=d).rev().step_by(2) {
-            let down = k == -d || (k != d && backward[at(k - 1)] < backward[at(k + 1)]);
-            let mut x = match down {
-                true => backward[at(k + 1)],
-                false => backward[at(k - 1)] + 1,
-            };
-            let mut y = x - k;
-            while x < n
-                && y < m
-                && x >= 0
-                && y >= 0
-                && a[(n - 1 - x) as usize] == b[(m - 1 - y) as usize]
-            {
-                x += 1;
-                y += 1;
-            }
-            backward[at(k)] = x;
-            let mirrored = delta - k;
-            if delta % 2 == 0
-                && mirrored.abs() <= d
-                && x <= n
-                && y <= m
-                && x + forward[at(mirrored)] >= n
-            {
-                return ((n - x) as usize, (m - y) as usize);
-            }
-        }
-    }
-    // Given up: continue from the point closest to the end.
-    let reached = (-limit..=limit)
-        .step_by(2)
-        .map(|k| (forward[at(k)], forward[at(k)] - k))
-        .filter(|&(x, y)| x <= n && (0..=m).contains(&y) && x + y < n + m)
-        .max_by_key(|(x, y)| x + y);
-    reached.map_or((a.len(), 0), |(x, y)| (x as usize, y as usize))
+    let changed = search(&new[b.clone()], &old[a.clone()], false);
+    gone[a].copy_from_slice(&changed.new);
+    added[b].copy_from_slice(&changed.old);
 }
 
 #[cfg(test)]

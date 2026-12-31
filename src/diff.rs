@@ -1,20 +1,53 @@
 //! Textual line diffs (unified format).
 //!
-//! Given two byte buffers, [`unified`] produces a `git diff`-style unified diff:
-//! the lines are compared by an LCS (longest-common-subsequence) so the result
-//! is a minimal-ish set of insertions and deletions, grouped into `@@ … @@`
-//! hunks with surrounding context. This is the engine behind `git diff` for
-//! file contents; it is `no_std` (operates on byte slices) and makes no
-//! assumption that the input is UTF-8.
+//! Given two byte buffers, [`unified_bytes`] produces a `git diff`-style
+//! unified diff: a set of deleted and inserted lines, grouped into `@@ … @@`
+//! hunks with surrounding context. [`hunks`] is the same without the file
+//! header and with more settings, and [`count_changes`] only counts. This is
+//! the engine behind `git diff` for file contents; it is `no_std` (operates on
+//! byte slices) and makes no assumption that the input is UTF-8: every line
+//! comes out with exactly the bytes it went in with.
 //!
 //! [`combined`] compares one buffer with several older versions of it at once
 //! and produces the `@@@ … @@@` hunks git shows for merge commits
 //! (`git show`, `git diff --cc`).
 //!
-//! The LCS is computed with the classic O(n·m) dynamic-programming table, which
-//! is simple and exact; switching to Myers' O(nd) algorithm for very large
-//! inputs is a possible later optimization.
+//! # Which diff
+//!
+//! Two files usually have many equally short diffs, and people (and scripts)
+//! expect the one git shows. The comparison therefore goes through the same
+//! stages as git's, each of which was matched to git (2.55) by observing its
+//! output:
+//!
+//! 1. **Frequent lines.** Lines the other file does not have at all are
+//!    certain to be changed and are set aside. So is a line that is very
+//!    common in the other file (a lone `}`, say) when nearly everything around
+//!    it is set aside: matching it would only cut a rewritten passage into
+//!    confetti (`candidates`).
+//! 2. **Search.** The rest is compared with the linear-space variant of
+//!    E. W. Myers' algorithm ("An O(ND) Difference Algorithm and Its
+//!    Variations", 1986): find a point in the middle of a shortest edit script
+//!    by searching from both ends, then do the same on either side of it. It
+//!    needs time proportional to the size of the files times that of the
+//!    difference, and next to no memory beyond the lines themselves. When the
+//!    ends do not meet within a set number of edits, the search settles for
+//!    the point that got furthest, which keeps the time in check for large
+//!    files with little in common (`split_point`).
+//! 3. **Sliding.** A block of inserted or deleted lines can often be moved up
+//!    or down without changing what the diff means (is it this `}` that is
+//!    new, or the one before?). Blocks are moved to line up with a change on
+//!    the other side if there is one, and otherwise to where the indentation
+//!    suggests a natural boundary: git's "indent heuristic" (`slide`).
+//!
+//! With [`HunkOptions::minimal`] (`git diff --minimal`) the shortcuts of the
+//! first two stages are off and the result is a shortest possible diff.
+//!
+//! The result agrees with git's on every pair tried, random or taken from real
+//! histories, up to about 32,000 lines per file. In larger files git gives up
+//! on parts of the search by rules that are not imitated here, so a hunk there
+//! can differ now and then (still a correct diff, and usually a shorter one).
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -48,142 +81,832 @@ fn split_lines(data: &[u8]) -> Vec<&[u8]> {
     lines
 }
 
-/// Computes the line-level edit script between `old` and `new` via LCS.
-/// Returns `(op, line)` pairs in output order.
-fn line_ops<'a>(old: &[&'a [u8]], new: &[&'a [u8]]) -> Vec<(Op, &'a [u8])> {
-    let (n, m) = (old.len(), new.len());
-    // lcs[i][j] = length of the LCS of old[i..] and new[j..].
-    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if old[i] == new[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
+// ---------------------------------------------------------------------------
+// Comparison
+// ---------------------------------------------------------------------------
+
+/// How [`compare`] goes about it (see the [module docs](self)).
+#[derive(Clone, Copy)]
+struct Method {
+    /// Whether to do without the shortcuts that can make a diff longer.
+    minimal: bool,
+    /// Whether to place blocks by indentation, rather than as low as possible.
+    indent: bool,
+}
+
+/// Which lines differ: one flag per line of the old and of the new side. The
+/// lines not flagged are the same on both sides, in the same order.
+struct Changed {
+    old: Vec<bool>,
+    new: Vec<bool>,
+}
+
+/// A run of changed lines: `old_len` lines at `old` were replaced by `new_len`
+/// lines at `new` (0-based). At least one of the lengths is not zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Change {
+    old: usize,
+    old_len: usize,
+    new: usize,
+    new_len: usize,
+}
+
+/// The runs of changed lines, in order, given the flags of both sides.
+fn runs(old: &[bool], new: &[bool]) -> Vec<Change> {
+    let run = |flags: &[bool], from: usize| {
+        flags[from.min(flags.len())..]
+            .iter()
+            .take_while(|&&c| c)
+            .count()
+    };
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        let (old_len, new_len) = (run(old, i), run(new, j));
+        if old_len + new_len > 0 {
+            out.push(Change {
+                old: i,
+                old_len,
+                new: j,
+                new_len,
+            });
+        }
+        // Past the run and the common line that ends it, if any.
+        i += old_len + 1;
+        j += new_len + 1;
+    }
+    out
+}
+
+/// Finds the lines that differ between `old` and `new`.
+fn compare(old: &[&[u8]], new: &[&[u8]], method: Method) -> Changed {
+    // From here on lines are numbers, equal for equal lines, which are cheap
+    // to compare.
+    let mut numbers: BTreeMap<&[u8], u32> = BTreeMap::new();
+    let mut a: Vec<u32> = Vec::with_capacity(old.len());
+    let mut b: Vec<u32> = Vec::with_capacity(new.len());
+    for (lines, ids) in [(old, &mut a), (new, &mut b)] {
+        for &line in lines {
+            let next = numbers.len() as u32;
+            ids.push(*numbers.entry(line).or_insert(next));
+        }
+    }
+    let distinct = numbers.len();
+    drop(numbers);
+
+    let mut changed = Changed {
+        old: vec![false; a.len()],
+        new: vec![false; b.len()],
+    };
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let end = (a[start..].iter().rev())
+        .zip(b[start..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a_mid, b_mid) = (start..a.len() - end, start..b.len() - end);
+    if !a_mid.is_empty() && !b_mid.is_empty() {
+        let count = |ids: &[u32]| {
+            let mut counts = vec![0usize; distinct];
+            ids.iter().for_each(|&id| counts[id as usize] += 1);
+            counts
+        };
+        let (in_a, in_b) = (count(&a), count(&b));
+        let a_at = candidates(&a, a_mid, &in_b, method.minimal, &mut changed.old);
+        let b_at = candidates(&b, b_mid, &in_a, method.minimal, &mut changed.new);
+        let a_ids: Vec<u32> = a_at.iter().map(|&i| a[i]).collect();
+        let b_ids: Vec<u32> = b_at.iter().map(|&i| b[i]).collect();
+        let found = search(&a_ids, &b_ids, method.minimal);
+        for (at, flag) in a_at.iter().zip(found.old) {
+            changed.old[*at] = flag;
+        }
+        for (at, flag) in b_at.iter().zip(found.new) {
+            changed.new[*at] = flag;
+        }
+    } else {
+        changed.old[a_mid].fill(true);
+        changed.new[b_mid].fill(true);
+    }
+
+    let text = |lines| method.indent.then_some(lines);
+    slide(text(old), &a, &mut changed.old, &changed.new);
+    slide(text(new), &b, &mut changed.new, &changed.old);
+    changed
+}
+
+/// The least power of two whose square exceeds `n`.
+fn root_above(n: usize) -> usize {
+    1 << (n.checked_ilog2().map_or(0, |bits| bits / 2 + 1))
+}
+
+/// How many lines on either side [`candidates`] looks at to judge a frequent
+/// line.
+const NEIGHBOURS: usize = 100;
+
+/// The positions in `range` of one side's lines that take part in the search;
+/// the others are flagged in `changed`.
+///
+/// `ids` are all lines of this side, and `in_other` how often each distinct
+/// line occurs in the whole other side. Left out are:
+///
+/// - lines the other side does not have, which cannot be matched;
+/// - unless `minimal`, *frequent* lines among those. A line is frequent if the
+///   other side has it at least about √n times (n being the number of lines on
+///   this side; exactly, the power of two above that, but at most 1024). It is
+///   left out if, among the lines around it up to the nearest one that is
+///   neither frequent nor unmatched, there are unmatched lines both before and
+///   after it, and more than three for every frequent one. The line itself
+///   counts as one of the frequent lines before it, and after it.
+///
+/// The numbers were found by feeding git files made up for the purpose.
+fn candidates(
+    ids: &[u32],
+    range: core::ops::Range<usize>,
+    in_other: &[usize],
+    minimal: bool,
+    changed: &mut [bool],
+) -> Vec<usize> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Matchable,
+        Frequent,
+        Unmatched,
+    }
+    let frequent = root_above(ids.len()).min(1024);
+    let kinds: Vec<Kind> = ids[range.clone()]
+        .iter()
+        .map(|&id| match in_other[id as usize] {
+            0 => Kind::Unmatched,
+            n if !minimal && n >= frequent => Kind::Frequent,
+            _ => Kind::Matchable,
+        })
+        .collect();
+    /// Counts `(unmatched, frequent)` lines up to the first matchable one.
+    fn around<'k>(kinds: impl Iterator<Item = &'k Kind>) -> (usize, usize) {
+        let mut counts = (0, 0);
+        for kind in kinds.take(NEIGHBOURS) {
+            match kind {
+                Kind::Matchable => break,
+                Kind::Frequent => counts.1 += 1,
+                Kind::Unmatched => counts.0 += 1,
+            }
+        }
+        counts
+    }
+    let mut kept = Vec::new();
+    for (i, kind) in kinds.iter().enumerate() {
+        let leave_out = match kind {
+            Kind::Matchable => false,
+            Kind::Unmatched => true,
+            Kind::Frequent => {
+                let before = around(kinds[..i].iter().rev());
+                let after = around(kinds[i + 1..].iter());
+                before.0 > 0 && after.0 > 0 && before.0 + after.0 > 3 * (before.1 + 1 + after.1 + 1)
+            }
+        };
+        if leave_out {
+            changed[range.start + i] = true;
+        } else {
+            kept.push(range.start + i);
+        }
+    }
+    kept
+}
+
+/// Finds the lines that differ, by splitting the problem in two at a point an
+/// optimal edit script passes through until nothing is left to decide.
+fn search(old: &[u32], new: &[u32], minimal: bool) -> Changed {
+    let mut changed = Changed {
+        old: vec![false; old.len()],
+        new: vec![false; new.len()],
+    };
+    let total = old.len() + new.len();
+    // The number of edits, from either end, after which to stop looking for
+    // the best point. The smaller value is git's; for large files, where git
+    // has further rules, a more patient search comes closer to its result.
+    let limit = if minimal {
+        usize::MAX
+    } else if total < 1 << 16 {
+        256
+    } else {
+        1024
+    };
+    let mut ends = (Frontier::default(), Frontier::default());
+    // A stack instead of recursion: the parts can be very uneven.
+    let mut todo = vec![(0..old.len(), 0..new.len())];
+    while let Some((mut a, mut b)) = todo.pop() {
+        while !a.is_empty() && !b.is_empty() && old[a.start] == new[b.start] {
+            a.start += 1;
+            b.start += 1;
+        }
+        while !a.is_empty() && !b.is_empty() && old[a.end - 1] == new[b.end - 1] {
+            a.end -= 1;
+            b.end -= 1;
+        }
+        if a.is_empty() || b.is_empty() {
+            changed.old[a].fill(true);
+            changed.new[b].fill(true);
+            continue;
+        }
+        let (x, y) = split_point(&old[a.clone()], &new[b.clone()], limit, &mut ends);
+        debug_assert!(x + y > 0 && x + y < a.len() + b.len());
+        let (x, y) = (a.start + x, b.start + y);
+        todo.push((a.start..x, b.start..y));
+        todo.push((x..a.end, y..b.end));
+    }
+    changed
+}
+
+/// How far a search has come from one corner of the edit graph with a given
+/// number of edits.
+///
+/// A point `(x, y)` of the graph means that `x` old and `y` new lines are dealt
+/// with. All points with the same `x - y` form a *diagonal*; matching lines
+/// move along it for free, an edit changes to a neighbouring one. So one `x`
+/// per diagonal, the furthest reached, says it all.
+#[derive(Default)]
+struct Frontier {
+    /// The furthest `x` on the diagonals from `first` on.
+    reached: Vec<isize>,
+    /// The diagonal `reached` starts with.
+    first: isize,
+    /// The outermost diagonals of the current round. A round covers every
+    /// other diagonal between them: an edit always changes the diagonal.
+    low: isize,
+    high: isize,
+    /// The `x` of a diagonal that was not reached.
+    unreached: isize,
+}
+
+impl Frontier {
+    /// Starts at `x` on `diagonal`, for a search of at most `edits` edits.
+    fn start(&mut self, diagonal: isize, x: isize, edits: usize, unreached: isize) {
+        self.first = diagonal - edits as isize - 1;
+        // No need to clear it: `widen` prepares each diagonal it comes to.
+        self.reached.resize(2 * edits + 3, 0);
+        (self.low, self.high) = (diagonal, diagonal);
+        self.unreached = unreached;
+        self.set(diagonal, x);
+    }
+
+    fn get(&self, diagonal: isize) -> isize {
+        self.reached[(diagonal - self.first) as usize]
+    }
+
+    fn set(&mut self, diagonal: isize, x: isize) {
+        self.reached[(diagonal - self.first) as usize] = x;
+    }
+
+    /// Moves on to the diagonals of the next round. Those outside `min..=max`
+    /// do not touch the graph and are left out.
+    fn widen(&mut self, min: isize, max: isize) {
+        if self.low > min {
+            self.low -= 1;
+            self.set(self.low - 1, self.unreached);
+        } else {
+            self.low += 1;
+        }
+        if self.high < max {
+            self.high += 1;
+            self.set(self.high + 1, self.unreached);
+        } else {
+            self.high -= 1;
         }
     }
 
-    let mut ops = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if old[i] == new[j] {
-            ops.push((Op::Equal, old[i]));
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            ops.push((Op::Delete, old[i]));
-            i += 1;
-        } else {
-            ops.push((Op::Insert, new[j]));
-            j += 1;
+    /// The diagonals of the current round. The order decides which of several
+    /// equally good points is found, and is git's.
+    fn round(&self) -> impl Iterator<Item = isize> + use<> {
+        (self.low..=self.high).rev().step_by(2)
+    }
+
+    fn covers(&self, diagonal: isize) -> bool {
+        (self.low..=self.high).contains(&diagonal)
+    }
+}
+
+/// A point `(x, y)` that splits the comparison of `old` and `new` in two: some
+/// shortest edit script turns the first `x` old lines into the first `y` new
+/// ones, and the rest into the rest. The first lines must differ, and the last
+/// ones too.
+///
+/// This is Myers' "middle snake": one search runs forwards from the start and
+/// one backwards from the end, an edit at a time in turn, until they meet on
+/// some diagonal. After `limit` edits each without meeting, the result is
+/// instead the point where one of them has dealt with the most lines.
+fn split_point(
+    old: &[u32],
+    new: &[u32],
+    limit: usize,
+    (forward, backward): &mut (Frontier, Frontier),
+) -> (usize, usize) {
+    let (n, m) = (old.len() as isize, new.len() as isize);
+    let limit = limit.min((old.len() + new.len()).div_ceil(2));
+    // The diagonals of the two corners. An edit script's length has the parity
+    // of their distance, which says whose step makes the searches meet.
+    let (start, end) = (0, n - m);
+    let odd = end % 2 != 0;
+    forward.start(start, 0, limit, -1);
+    backward.start(end, n, limit, isize::MAX);
+    for edits in 1.. {
+        forward.widen(-m, n);
+        for k in forward.round() {
+            // Delete an old line from the diagonal below, or insert a new one
+            // from the one above, whichever is further.
+            let mut x = (forward.get(k - 1) + 1).max(forward.get(k + 1));
+            while x < n && x - k < m && old[x as usize] == new[(x - k) as usize] {
+                x += 1;
+            }
+            forward.set(k, x);
+            if odd && backward.covers(k) && backward.get(k) <= x {
+                return (x as usize, (x - k) as usize);
+            }
+        }
+        backward.widen(-m, n);
+        for k in backward.round() {
+            let mut x = backward.get(k - 1).min(backward.get(k + 1) - 1);
+            while x > 0 && x > k && old[x as usize - 1] == new[(x - k) as usize - 1] {
+                x -= 1;
+            }
+            backward.set(k, x);
+            if !odd && forward.covers(k) && x <= forward.get(k) {
+                return (x as usize, (x - k) as usize);
+            }
+        }
+        if edits >= limit {
+            break;
         }
     }
-    while i < n {
-        ops.push((Op::Delete, old[i]));
-        i += 1;
+
+    // Out of patience. A frontier can have run past the edge of the graph;
+    // what counts is the last point of the diagonal inside it.
+    let mut best_ahead = (0, 0, 0);
+    for k in forward.round() {
+        let x = forward.get(k).min(n).min(m + k);
+        if x >= 0 && x >= k && 2 * x - k > best_ahead.0 {
+            best_ahead = (2 * x - k, x, x - k);
+        }
     }
-    while j < m {
-        ops.push((Op::Insert, new[j]));
-        j += 1;
+    let mut best_behind = (0, n, m);
+    for k in backward.round() {
+        let x = backward.get(k).max(0).max(k);
+        let done = n + m - (2 * x - k);
+        if x <= n && x - k <= m && done > best_behind.0 {
+            best_behind = (done, x, x - k);
+        }
+    }
+    let (_, x, y) = if best_ahead.0 > best_behind.0 {
+        best_ahead
+    } else {
+        best_behind
+    };
+    (x as usize, y as usize)
+}
+
+// ---------------------------------------------------------------------------
+// Sliding
+// ---------------------------------------------------------------------------
+
+/// Moves each block of changed lines of one side to the best of its equivalent
+/// places.
+///
+/// A block can move up by one line if the line above it equals its last line,
+/// and down if the line below it equals its first: the diff then means the
+/// same. A block that runs into another becomes one with it. Once a block has
+/// grown as much as it can, its place is
+///
+/// - the lowest one next to a change on the other side, so that lines that
+///   were replaced are shown with their replacement;
+/// - failing that, given the `lines`, the one [`best_place`] picks;
+/// - or else the lowest.
+///
+/// `ids` are the numbers of the lines, `changed` this side's flags and `other`
+/// the other side's.
+fn slide(lines: Option<&[&[u8]]>, ids: &[u32], changed: &mut [bool], other: &[bool]) {
+    // Whether the other side has a change after its first `c` common lines.
+    // The common lines are the same on both sides, and moving a block replaces
+    // one with an equal one, so this holds whatever moves.
+    let mut other_change = vec![false];
+    for &c in other {
+        match other_change.last_mut() {
+            Some(last) if c => *last = true,
+            _ => other_change.push(false),
+        }
+    }
+    let n = ids.len();
+    // The block, and the number of common lines before it.
+    let (mut start, mut common) = (0, 0);
+    while start < n {
+        if !changed[start] {
+            start += 1;
+            common += 1;
+            continue;
+        }
+        let run_end = |changed: &[bool], from: usize| {
+            from + changed[from..].iter().take_while(|&&c| c).count()
+        };
+        let mut end = run_end(changed, start);
+        let top = loop {
+            let len = end - start;
+            while start > 0 && ids[start - 1] == ids[end - 1] {
+                start -= 1;
+                end -= 1;
+                common -= 1;
+                changed[start] = true;
+                changed[end] = false;
+                start -= changed[..start].iter().rev().take_while(|&&c| c).count();
+            }
+            let top = start;
+            while end < n && ids[start] == ids[end] {
+                changed[start] = false;
+                changed[end] = true;
+                start += 1;
+                common += 1;
+                end = run_end(changed, end);
+            }
+            if end - start == len {
+                break top;
+            }
+        };
+        // It is now at the lowest place, and `top` is the highest.
+        let highest = common - (start - top);
+        let place = match (highest..=common).rev().find(|&c| other_change[c]) {
+            _ if top == start => start,
+            Some(c) => top + (c - highest),
+            None => lines.map_or(start, |lines| best_place(lines, top, start, end - start)),
+        };
+        // Everything between the places equals the line a block length away,
+        // so the flags are all there is to move.
+        changed[start..end].fill(false);
+        changed[place..place + (end - start)].fill(true);
+        start = end;
+    }
+}
+
+/// A line's indentation in columns, or `None` if it is blank. Tabs go to the
+/// next multiple of eight. Deeper than 200 columns is all the same.
+fn indentation(line: &[u8]) -> Option<usize> {
+    let mut columns = 0;
+    for &b in line {
+        match b {
+            b' ' => columns += 1,
+            b'\t' => columns += 8 - columns % 8,
+            b'\r' | b'\n' => {}
+            _ => return Some(columns),
+        }
+        if columns >= 200 {
+            return Some(200);
+        }
+    }
+    None
+}
+
+/// How unnatural it is to have a block of changed lines begin or end at a
+/// boundary between two lines. Less is better.
+#[derive(Clone, Copy)]
+struct Awkwardness {
+    /// The indentation after the boundary: the less of it, the more likely
+    /// something new begins there. It is compared as such, by which is less
+    /// and not by how much.
+    indent: isize,
+    /// Everything else, in points.
+    points: isize,
+}
+
+impl Awkwardness {
+    /// Judges the boundary before line `at` (after the last line, if that is
+    /// the number of lines).
+    ///
+    /// Neither git's documentation nor anything else says how the indent
+    /// heuristic weighs its evidence. The points are the solution of a system
+    /// of some seven thousand inequalities, each stating that git (2.55)
+    /// preferred one place over another in a random file; up to a constant per
+    /// boundary, no other values satisfy all of them.
+    fn of(lines: &[&[u8]], at: usize) -> Self {
+        /// Counts blank lines, up to 20, and tells the indentation of the
+        /// first line that is not blank: 0 if it was not found within those,
+        /// `None` if there is none.
+        fn past_blanks<'l>(lines: impl Iterator<Item = &'l &'l [u8]>) -> (isize, Option<isize>) {
+            let mut blanks = 0;
+            for line in lines {
+                if let Some(columns) = indentation(line) {
+                    return (blanks, Some(columns as isize));
+                }
+                blanks += 1;
+                if blanks == 20 {
+                    return (blanks, Some(0));
+                }
+            }
+            (blanks, None)
+        }
+        let (blanks_before, before) = past_blanks(lines[..at].iter().rev());
+        let own = lines.get(at).and_then(|l| indentation(l));
+        let (following, next) = past_blanks(lines[lines.len().min(at + 1)..].iter());
+        let (blanks_after, after) = match own {
+            Some(columns) => (0, Some(columns as isize)),
+            None if at < lines.len() => (following + 1, next),
+            None => (0, None),
+        };
+
+        let blank = blanks_before + blanks_after > 0;
+        // Is this the start of something, judging by the change of indentation?
+        let shape = match (before, after) {
+            _ if at == lines.len() => {
+                if blank {
+                    -4
+                } else {
+                    -3
+                }
+            }
+            (Some(before), Some(after)) if after > before => {
+                if blank {
+                    10
+                } else {
+                    -4
+                }
+            }
+            (Some(before), Some(after)) if after < before => {
+                if blank {
+                    17
+                } else if next > Some(after) {
+                    24
+                } else {
+                    23
+                }
+            }
+            (None, _) if !blank => 1,
+            _ => 0,
+        };
+        Awkwardness {
+            indent: after.unwrap_or(-1),
+            points: shape - 30 * blanks_before - 24 * blanks_after,
+        }
+    }
+}
+
+/// Picks the place of a block of `len` changed lines that may start anywhere
+/// in `top..=bottom`: the one whose two boundaries look the most natural by
+/// indentation and blank lines (git's indent heuristic).
+///
+/// Places are compared in order, each with the best so far, and an equally
+/// good later one wins. The order matters: "better" is not transitive here. At
+/// most 100 places are considered, and no more than bring the block just past
+/// where it started.
+fn best_place(lines: &[&[u8]], top: usize, bottom: usize, len: usize) -> usize {
+    let judge = |place: usize| {
+        let (first, last) = (
+            Awkwardness::of(lines, place),
+            Awkwardness::of(lines, place + len),
+        );
+        Awkwardness {
+            indent: first.indent + last.indent,
+            points: first.points + last.points,
+        }
+    };
+    let top = top.max(bottom.saturating_sub(100.min(len + 1)));
+    let mut best = (top, judge(top));
+    for place in top + 1..=bottom {
+        let found = judge(place);
+        let indent = (found.indent - best.1.indent).signum();
+        if 60 * indent + found.points <= best.1.points {
+            best = (place, found);
+        }
+    }
+    best.0
+}
+
+/// Computes the line-level edit script between `old` and `new`: `(op, line)`
+/// pairs in output order, where lines are changed the deleted ones first.
+fn line_ops<'a>(old: &[&'a [u8]], new: &[&'a [u8]]) -> Vec<(Op, &'a [u8])> {
+    let changed = compare(old, new, HunkOptions::new().method());
+    let mut ops = Vec::with_capacity(old.len().max(new.len()));
+    let mut done = 0;
+    let end = Change {
+        old: old.len(),
+        old_len: 0,
+        new: new.len(),
+        new_len: 0,
+    };
+    for c in runs(&changed.old, &changed.new).into_iter().chain([end]) {
+        ops.extend(old[done..c.old].iter().map(|&l| (Op::Equal, l)));
+        done = c.old + c.old_len;
+        ops.extend(old[c.old..done].iter().map(|&l| (Op::Delete, l)));
+        let inserted = &new[c.new..c.new + c.new_len];
+        ops.extend(inserted.iter().map(|&l| (Op::Insert, l)));
     }
     ops
 }
 
-/// Produces a unified diff of `old` vs `new` with `context` lines of context,
-/// labeled `--- old_name` / `+++ new_name`. Returns an empty string when the
-/// inputs are identical.
-pub fn unified(old: &[u8], new: &[u8], old_name: &str, new_name: &str, context: usize) -> String {
+// ---------------------------------------------------------------------------
+// Unified format
+// ---------------------------------------------------------------------------
+
+/// Settings for [`hunks`]. `Default` is what `git diff` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HunkOptions {
+    /// The number of unchanged lines shown around a change (git's `-U<n>`; 3).
+    pub context: usize,
+    /// Whether to put a section heading after the second `@@` of a hunk
+    /// header: the nearest line above the hunk that starts with a letter, `_`
+    /// or `$`, cut to 80 bytes (on).
+    pub headings: bool,
+    /// Whether to use indentation to choose among equivalent places for a
+    /// block of changed lines (git's `--indent-heuristic`; on).
+    pub indent_heuristic: bool,
+    /// Whether to spend extra time to find a shortest possible diff (git's
+    /// `--minimal`; off).
+    pub minimal: bool,
+}
+
+impl Default for HunkOptions {
+    fn default() -> Self {
+        HunkOptions {
+            context: 3,
+            headings: true,
+            indent_heuristic: true,
+            minimal: false,
+        }
+    }
+}
+
+impl HunkOptions {
+    /// git's default settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`context`](Self::context).
+    pub fn with_context(mut self, context: usize) -> Self {
+        self.context = context;
+        self
+    }
+
+    /// Sets [`headings`](Self::headings).
+    pub fn with_headings(mut self, headings: bool) -> Self {
+        self.headings = headings;
+        self
+    }
+
+    /// Sets [`indent_heuristic`](Self::indent_heuristic).
+    pub fn with_indent_heuristic(mut self, on: bool) -> Self {
+        self.indent_heuristic = on;
+        self
+    }
+
+    /// Sets [`minimal`](Self::minimal).
+    pub fn with_minimal(mut self, minimal: bool) -> Self {
+        self.minimal = minimal;
+        self
+    }
+
+    fn method(&self) -> Method {
+        Method {
+            minimal: self.minimal,
+            indent: self.indent_heuristic,
+        }
+    }
+}
+
+/// The hunks of a unified diff of `old` vs `new`, without a file header; empty
+/// when the inputs are identical.
+///
+/// Lines are copied byte for byte. One that does not end in a newline is
+/// followed by git's `\ No newline at end of file`.
+pub fn hunks(old: &[u8], new: &[u8], options: &HunkOptions) -> Vec<u8> {
+    let mut out = Vec::new();
     if old == new {
-        return String::new();
+        return out;
     }
     let old_lines = split_lines(old);
     let new_lines = split_lines(new);
-    let ops = line_ops(&old_lines, &new_lines);
+    let changed = compare(&old_lines, &new_lines, options.method());
+    let changes = runs(&changed.old, &changed.new);
+    let context = options.context;
+    let mut rest = &changes[..];
+    while let Some(first) = rest.first() {
+        // Changes whose context would touch or overlap share a hunk.
+        let gap = |pair: &[Change]| pair[1].old - (pair[0].old + pair[0].old_len);
+        let joined = rest
+            .windows(2)
+            .take_while(|pair| gap(pair) <= context.saturating_mul(2))
+            .count();
+        let (hunk, after) = rest.split_at(joined + 1);
+        rest = after;
+        let last = hunk[joined];
+        let lead = context.min(first.old);
+        let (old_start, new_start) = (first.old - lead, first.new - lead);
+        let changed_to = (last.old + last.old_len, last.new + last.new_len);
+        let trail = context.min(old_lines.len() - changed_to.0);
+        let (old_end, new_end) = (changed_to.0 + trail, changed_to.1 + trail);
 
-    // Group the ops into hunks: runs of changes plus `context` equal lines
-    // around them, merging hunks whose context windows overlap.
-    let mut hunks: Vec<(usize, usize)> = Vec::new(); // (start, end) indices into ops
-    let mut idx = 0;
-    while idx < ops.len() {
-        if ops[idx].0 == Op::Equal {
-            idx += 1;
-            continue;
+        out.extend_from_slice(
+            format!(
+                "@@ -{} +{} @@",
+                hunk_range(old_start + 1, old_end - old_start),
+                hunk_range(new_start + 1, new_end - new_start)
+            )
+            .as_bytes(),
+        );
+        if options.headings
+            && let Some(heading) = heading(&old_lines[..old_start])
+        {
+            out.push(b' ');
+            out.extend_from_slice(heading);
         }
-        // A change run begins; extend it to include changes separated by <=
-        // 2*context equal lines.
-        let mut start = idx;
-        let mut equal_run = 0;
-        let mut end = idx;
-        let mut k = idx;
-        while k < ops.len() {
-            if ops[k].0 == Op::Equal {
-                equal_run += 1;
-                if equal_run > 2 * context {
-                    break;
+        out.push(b'\n');
+        let mut put = |prefix: u8, lines: &[&[u8]]| {
+            for line in lines {
+                out.push(prefix);
+                out.extend_from_slice(line);
+                if !line.ends_with(b"\n") {
+                    out.extend_from_slice(b"\n\\ No newline at end of file\n");
                 }
-            } else {
-                equal_run = 0;
-                end = k;
             }
-            k += 1;
+        };
+        let mut done = old_start;
+        for c in hunk {
+            put(b' ', &old_lines[done..c.old]);
+            done = c.old + c.old_len;
+            put(b'-', &old_lines[c.old..done]);
+            put(b'+', &new_lines[c.new..c.new + c.new_len]);
         }
-        // Trim leading/trailing context to `context`.
-        start = start.saturating_sub(context);
-        let trail = (end + context + 1).min(ops.len());
-        // Skip leading equals beyond context already handled by start clamp.
-        let _ = &mut start;
-        hunks.push((start, trail));
-        idx = trail;
-    }
-
-    let mut out = String::new();
-    out.push_str(&format!("--- {old_name}\n+++ {new_name}\n"));
-
-    for (start, end) in hunks {
-        // Compute the 1-based old/new line numbers at `start`.
-        let (mut old_no, mut new_no) = (1usize, 1usize);
-        for (op, _) in &ops[..start] {
-            match op {
-                Op::Equal => {
-                    old_no += 1;
-                    new_no += 1;
-                }
-                Op::Delete => old_no += 1,
-                Op::Insert => new_no += 1,
-            }
-        }
-        let (mut old_count, mut new_count) = (0usize, 0usize);
-        for (op, _) in &ops[start..end] {
-            match op {
-                Op::Equal => {
-                    old_count += 1;
-                    new_count += 1;
-                }
-                Op::Delete => old_count += 1,
-                Op::Insert => new_count += 1,
-            }
-        }
-        out.push_str(&format!(
-            "@@ -{} +{} @@\n",
-            hunk_range(old_no, old_count),
-            hunk_range(new_no, new_count)
-        ));
-        for (op, line) in &ops[start..end] {
-            let prefix = match op {
-                Op::Equal => ' ',
-                Op::Delete => '-',
-                Op::Insert => '+',
-            };
-            out.push(prefix);
-            out.push_str(&String::from_utf8_lossy(line));
-            if !line.ends_with(b"\n") {
-                out.push('\n');
-                out.push_str("\\ No newline at end of file\n");
-            }
-        }
+        put(b' ', &old_lines[done..old_end]);
     }
     out
+}
+
+/// The section heading for a hunk below the lines `above`: the nearest one that
+/// starts with a letter, `_` or `$`, cut to 80 bytes and without trailing
+/// blanks. It also stops before the first byte that is not UTF-8, for a hunk
+/// header is not part of the file. (git's default, for files with no `diff`
+/// driver.)
+fn heading<'a>(above: &[&'a [u8]]) -> Option<&'a [u8]> {
+    let line = above
+        .iter()
+        .rfind(|l| matches!(l.first(), Some(c) if c.is_ascii_alphabetic() || b"_$".contains(c)))?;
+    let line = line[..line.len().min(80)].trim_ascii_end();
+    let valid = core::str::from_utf8(line).map_or_else(|e| e.valid_up_to(), str::len);
+    Some(&line[..valid])
+}
+
+/// Produces a unified diff of `old` vs `new` with `context` lines of context,
+/// labeled `--- old_name` / `+++ new_name`. Returns an empty buffer when the
+/// inputs are identical.
+///
+/// The hunks have no section headings; see [`hunks`] for those and for more
+/// settings.
+pub fn unified_bytes(
+    old: &[u8],
+    new: &[u8],
+    old_name: &[u8],
+    new_name: &[u8],
+    context: usize,
+) -> Vec<u8> {
+    if old == new {
+        return Vec::new();
+    }
+    let options = HunkOptions::new()
+        .with_context(context)
+        .with_headings(false);
+    let mut out = [b"--- ", old_name, b"\n+++ ", new_name, b"\n"].concat();
+    out.extend_from_slice(&hunks(old, new, &options));
+    out
+}
+
+/// [`unified_bytes`] as text, for display.
+///
+/// A string has to be UTF-8, so bytes that are not come out as U+FFFD: a patch
+/// of a file in another encoding does not apply. Use [`unified_bytes`] or
+/// [`hunks`] for anything that will be read by a program.
+pub fn unified(old: &[u8], new: &[u8], old_name: &str, new_name: &str, context: usize) -> String {
+    let diff = unified_bytes(old, new, old_name.as_bytes(), new_name.as_bytes(), context);
+    match String::from_utf8(diff) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+/// The number of lines `new` adds to and removes from `old`, in this order: the
+/// numbers of a diffstat (`git diff --numstat`).
+pub fn count_changes(old: &[u8], new: &[u8]) -> (usize, usize) {
+    count_changes_with(old, new, &HunkOptions::new())
+}
+
+/// [`count_changes`] with settings. These are the lines [`hunks`] shows with
+/// the same options, of which only [`HunkOptions::minimal`] makes a difference.
+pub fn count_changes_with(old: &[u8], new: &[u8], options: &HunkOptions) -> (usize, usize) {
+    if old == new {
+        return (0, 0);
+    }
+    let changed = compare(&split_lines(old), &split_lines(new), options.method());
+    let count = |flags: &[bool]| flags.iter().filter(|&&c| c).count();
+    (count(&changed.new), count(&changed.old))
+}
+
+/// Whether git takes `data` for binary: it has a NUL among its first 8000
+/// bytes. git shows no hunks for such a file, only that it differs.
+pub fn is_binary(data: &[u8]) -> bool {
+    data[..data.len().min(8000)].contains(&0)
 }
 
 /// Formats one side of a `@@` hunk header the way git (GNU diff) does: the
@@ -207,6 +930,52 @@ struct Lost<'a> {
     from: Vec<bool>,
 }
 
+/// The most cells [`align`] fills in; beyond, it takes [`line_ops`]' word.
+const ALIGN_CELLS: usize = 1 << 22;
+
+/// Aligns two short lists of lines by their longest common subsequence, in the
+/// textbook way: from a table of the common length of every pair of tails.
+/// Where both choices are as good, `old` lines go first. The table is quadratic
+/// in size, but picks the alignment git has in combined diffs.
+fn align<'a>(old: &[&'a [u8]], new: &[&'a [u8]]) -> Vec<(Op, &'a [u8])> {
+    let (n, m) = (old.len(), new.len());
+    if n.saturating_mul(m) > ALIGN_CELLS {
+        return line_ops(old, new);
+    }
+    let width = m + 1;
+    // The cell `i * width + j` is for the lines from `old[i]` and `new[j]` on.
+    let mut common = vec![0u32; (n + 1) * width];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            let at = i * width + j;
+            common[at] = if old[i] == new[j] {
+                common[at + width + 1] + 1
+            } else {
+                common[at + width].max(common[at + 1])
+            };
+        }
+    }
+    let mut ops = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        let at = i * width + j;
+        if old[i] == new[j] {
+            ops.push((Op::Equal, old[i]));
+            i += 1;
+            j += 1;
+        } else if common[at + width] >= common[at + 1] {
+            ops.push((Op::Delete, old[i]));
+            i += 1;
+        } else {
+            ops.push((Op::Insert, new[j]));
+            j += 1;
+        }
+    }
+    ops.extend(old[i..].iter().map(|&l| (Op::Delete, l)));
+    ops.extend(new[j..].iter().map(|&l| (Op::Insert, l)));
+    ops
+}
+
 /// Merges the lines `parent` lost at one gap into those already recorded
 /// there for earlier parents. A line several parents lost at the same place is
 /// recorded once, flagged for each of them; aligning the two lists by LCS
@@ -222,7 +991,7 @@ fn add_lost<'a>(lost: &mut Vec<Lost<'a>>, new: &[&'a [u8]], parent: usize, paren
     let known: Vec<&[u8]> = lost.iter().rev().map(|l| l.line).collect();
     let new: Vec<&[u8]> = new.iter().rev().copied().collect();
     let mut old = core::mem::take(lost).into_iter().rev();
-    for (op, line) in line_ops(&new, &known) {
+    for (op, line) in align(&new, &known) {
         // `Delete` is a line only this parent lost, `Insert` one it did not.
         let recorded = if op == Op::Delete { None } else { old.next() };
         let mut entry = recorded.unwrap_or_else(|| Lost {
@@ -251,7 +1020,9 @@ fn add_lost<'a>(lost: &mut Vec<Lost<'a>>, new: &[&'a [u8]], parent: usize, paren
 /// change in it is against the same proper subset of the parents. Without it
 /// (git's `-c`), every hunk is shown.
 ///
-/// As in git, a missing newline at the end of a file is not marked.
+/// As in git, a missing newline at the end of a file is not marked. With a
+/// `context` of 0 or 1, git judges some hunks of a dense diff by other rules,
+/// so what is dropped can differ there.
 pub fn combined(parents: &[&[u8]], result: &[u8], context: usize, dense: bool) -> Vec<u8> {
     let count = parents.len();
     let lines = split_lines(result);
@@ -466,7 +1237,7 @@ fn write_combined_hunk(
 
 mod three_way;
 
-pub use three_way::{ConflictStyle, Merge3, Merge3Options, count_changes, merge3, merge3_with};
+pub use three_way::{ConflictStyle, Merge3, Merge3Options, merge3, merge3_with};
 
 #[cfg(test)]
 mod tests {
@@ -509,6 +1280,151 @@ mod tests {
     fn no_trailing_newline_marker() {
         let d = unified(b"a\n", b"a\nb", "a", "b", 3);
         assert!(d.contains("\\ No newline at end of file"));
+    }
+
+    #[test]
+    fn bytes_are_kept_as_they_are() {
+        let d = unified_bytes(b"caf\xe9\n", b"caf\xe8\n", b"a/\xff", b"b/\xff", 3);
+        assert_eq!(
+            d,
+            b"--- a/\xff\n+++ b/\xff\n@@ -1 +1 @@\n-caf\xe9\n+caf\xe8\n"
+        );
+        assert!(unified(b"\xe9", b"", "a", "b", 3).contains("-\u{fffd}\n"));
+        // A heading ends where its line stops being text.
+        let old: Vec<u8> = [&b"ab \xe9\n"[..], &b" \n".repeat(5), b"x"].concat();
+        let hunk = hunks(&old, &old[..old.len() - 1], &HunkOptions::new());
+        assert!(hunk.starts_with(b"@@ -4,4 +4,3 @@ ab \n"));
+    }
+
+    #[test]
+    fn binary_is_a_nul_near_the_start() {
+        let mut data = vec![b'a'; 8001];
+        data[8000] = 0;
+        assert!(!is_binary(&data));
+        assert!(is_binary(&data[1..]));
+        assert!(!is_binary(b""));
+    }
+
+    /// The hunks without context or headings, each as `old new` ranges.
+    fn ranges(old: &str, new: &str, options: HunkOptions) -> Vec<String> {
+        let options = options.with_context(0).with_headings(false);
+        String::from_utf8(hunks(old.as_bytes(), new.as_bytes(), &options))
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.strip_prefix("@@ ")?.strip_suffix(" @@"))
+            .map(String::from)
+            .collect()
+    }
+
+    /// Each expected value is what git 2.55 prints.
+    #[test]
+    fn blocks_are_placed_as_git_places_them() {
+        let on = HunkOptions::new();
+        let off = HunkOptions::new().with_indent_heuristic(false);
+        // A comment belongs to the function below it.
+        let f = |n| format!("/**\n */\nfn {n}\n\n");
+        let (old, new) = (f("a") + &f("c"), f("a") + &f("b") + &f("c"));
+        assert_eq!(ranges(&old, &new, on.clone()), ["-4,0 +5,4"]);
+        assert_eq!(ranges(&old, &new, off.clone()), ["-6,0 +7,4"]);
+        // Next to a change on the other side, in either case.
+        let (old, new) = ("x\na\na\ny\n", "z\na\na\na\ny\n");
+        assert_eq!(ranges(old, new, on.clone()), ["-1 +1,2"]);
+        assert_eq!(ranges(old, new, off), ["-1 +1,2"]);
+        // Nothing to go by: the lowest place.
+        assert_eq!(ranges("a\na\nb\n", "a\na\na\nb\n", on), ["-2,0 +3"]);
+    }
+
+    /// Lines that are common in the other file do not break up a rewritten
+    /// passage, unless a minimal diff is asked for.
+    #[test]
+    fn frequent_lines_do_not_split_a_rewrite() {
+        let unique = |t: &str, n| (0..n).map(|i| format!("{t}{i}\n")).collect::<String>();
+        let old = format!("{}}}\n{}", unique("a", 4), unique("b", 4));
+        let new = |n| format!("{}{}{}", unique("c", 4), "}\n".repeat(n), unique("d", 4));
+        let normal = HunkOptions::new();
+        assert_eq!(ranges(&old, &new(3), normal.clone()).len(), 2);
+        assert_eq!(ranges(&old, &new(4), normal), ["-1,9 +1,12"]);
+        let minimal = HunkOptions::new().with_minimal(true);
+        assert_eq!(ranges(&old, &new(4), minimal).len(), 2);
+    }
+
+    /// Rebuilds the new file from the old one and the hunks between them.
+    fn apply(old: &[u8], patch: &[u8]) -> Vec<u8> {
+        let old = split_lines(old);
+        let mut out: Vec<u8> = Vec::new();
+        let mut at = 0;
+        let mut last = b' ';
+        for line in split_lines(patch) {
+            let before = core::mem::replace(&mut last, line[0]);
+            match line[0] {
+                b'@' => {
+                    let text = core::str::from_utf8(line).unwrap();
+                    let range = text[4..].split(' ').next().unwrap();
+                    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+                    let start = start.parse::<usize>().unwrap() - usize::from(count != "0");
+                    out.extend(old[at..start].concat());
+                    at = start;
+                }
+                b'\\' => {
+                    if before != b'-' {
+                        out.pop();
+                    }
+                }
+                mark => {
+                    if mark != b'+' {
+                        assert_eq!(old[at].trim_ascii_end(), line[1..].trim_ascii_end());
+                        at += 1;
+                    }
+                    if mark != b'-' {
+                        out.extend(&line[1..]);
+                    }
+                }
+            }
+        }
+        out.extend(old[at..].concat());
+        out
+    }
+
+    /// Whatever the shortcuts do, the result is a diff of the two inputs.
+    #[test]
+    fn hunks_turn_old_into_new() {
+        let mut state = 1u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % n
+        };
+        for round in 0..300 {
+            // The last few are far enough apart to run into the search limit.
+            let (len, kinds) = if round < 295 { (60, 6) } else { (3000, 40) };
+            let mut file = || -> Vec<u8> {
+                let n = random(len) + len / 2;
+                (0..n)
+                    .flat_map(|_| {
+                        format!("{}{}\n", " ".repeat(random(3) as usize), random(kinds))
+                            .into_bytes()
+                    })
+                    .collect()
+            };
+            let (mut old, mut new) = (file(), file());
+            if round % 3 == 0 {
+                old.pop();
+            }
+            if round % 5 == 0 {
+                new.pop();
+            }
+            for minimal in [false, true] {
+                let options = HunkOptions::new()
+                    .with_minimal(minimal)
+                    .with_context(round as usize % 4);
+                let patch = hunks(&old, &new, &options);
+                assert!(apply(&old, &patch) == new, "round {round}");
+                let marks = |mark| split_lines(&patch).iter().filter(|l| l[0] == mark).count();
+                assert_eq!(
+                    count_changes_with(&old, &new, &options),
+                    (marks(b'+'), marks(b'-'))
+                );
+            }
+        }
     }
 
     fn cc(parents: &[&[u8]], result: &[u8], dense: bool) -> String {
