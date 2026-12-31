@@ -20,7 +20,7 @@ use puregit::object::{Commit, FileMode, Object, ObjectType, Signature, Tag, Tree
 use puregit::odb::ObjectDatabase;
 use puregit::oid::{HashAlgo, ObjectId};
 use puregit::pathspec::{self, MatchKind, Pathspec, PathspecItem};
-use puregit::refs::Reference;
+use puregit::refs::{Expected, Reference};
 use puregit::repository::identity::{IdentityError, Role};
 use puregit::status::IgnoreSubmodules;
 use puregit::worktree_fs::WorkDir;
@@ -6928,7 +6928,8 @@ fn cmd_branch(args: &[String]) -> CmdResult {
         let mut errors = Vec::new();
         for name in &positional {
             let full = format!("refs/heads/{name}");
-            let Ok(id) = repo.refs().resolve(&full) else {
+            // What is checked below is what gets deleted, or nothing is.
+            let (Ok(seen), Ok(id)) = (repo.refs().lookup(&full), repo.refs().resolve(&full)) else {
                 errors.push(format!("error: branch '{name}' not found"));
                 continue;
             };
@@ -6948,7 +6949,7 @@ fn cmd_branch(args: &[String]) -> CmdResult {
                 ));
                 continue;
             }
-            repo.refs().delete(&full)?;
+            repo.refs().delete_if(&full, &Expected::Value(seen))?;
             let _ = std::fs::remove_file(repo.reflog_path(&full));
             out.push_str(&format!(
                 "Deleted branch {name} (was {}).\n",
@@ -7031,7 +7032,9 @@ fn reset_branch(
     new: &ObjectId,
     name: &str,
 ) -> CmdResult {
-    repo.refs().update(full, &Reference::Direct(*new))?;
+    let expected = Expected::from(*old);
+    repo.refs()
+        .update_if(full, &Reference::Direct(*new), &expected)?;
     repo.write_reflog(full, old, new, &format!("branch: Reset to {name}"));
     Ok(())
 }
@@ -7626,11 +7629,10 @@ fn cmd_tag(args: &[String]) -> CmdResult {
         let mut out = String::new();
         for name in &positional {
             let full = format!("refs/tags/{name}");
-            let id = repo
-                .refs()
-                .resolve(&full)
-                .map_err(|_| Fail::Code(1, format!("error: tag '{name}' not found.")))?;
-            repo.refs().delete(&full)?;
+            let missing = |_| Fail::Code(1, format!("error: tag '{name}' not found."));
+            let seen = repo.refs().lookup(&full).map_err(missing)?;
+            let id = repo.refs().resolve(&full).map_err(missing)?;
+            repo.refs().delete_if(&full, &Expected::Value(seen))?;
             out.push_str(&format!(
                 "Deleted tag '{name}' (was {})\n",
                 abbrev(&repo, &id)
@@ -7657,9 +7659,13 @@ fn cmd_tag(args: &[String]) -> CmdResult {
     if !puregit::refs::is_valid_ref_name(&full) {
         return Err(format!("'{name}' is not a valid tag name.").into());
     }
-    if !force && repo.refs().lookup(&full).is_ok() {
-        return Err(format!("tag '{name}' already exists").into());
-    }
+    // Someone else's tag is not to be replaced, even one made meanwhile.
+    let expected = match repo.refs().lookup(&full) {
+        Ok(_) if !force => return Err(format!("tag '{name}' already exists").into()),
+        Ok(seen) => Expected::Value(seen),
+        Err(_) if force => Expected::Any,
+        Err(_) => Expected::Missing,
+    };
     let target = match positional.get(1) {
         Some(rev) => resolve_object(&repo, rev)?,
         None => repo
@@ -7682,7 +7688,8 @@ fn cmd_tag(args: &[String]) -> CmdResult {
     } else {
         target
     };
-    repo.refs().update(&full, &Reference::Direct(id))?;
+    repo.refs()
+        .update_if(&full, &Reference::Direct(id), &expected)?;
     Ok(())
 }
 
