@@ -245,30 +245,37 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
             .max_input
             .unwrap_or(u64::MAX)
             .min(2 * 1024 * 1024 * 1024);
-        let prepared = repo
-            .prepare_pack(
-                |out| {
-                    if let Some((expected, maximum)) = body {
-                        use std::io::Read;
-                        let limit = limit.min(maximum);
-                        let n = std::io::copy(&mut input.take(limit + 1), out)?;
-                        if n > limit {
-                            return Err(Error::Pack("pack exceeds maximum allowed size".into()));
-                        }
-                        if expected.is_some_and(|size| n != size) {
-                            return Err(Error::Pack("truncated request body".into()));
-                        }
-                        Ok(())
-                    } else {
-                        crate::pack::copy_stream(input, out, base.algo(), limit)
+        let prepared = repo.prepare_pack(
+            |out| {
+                if let Some((expected, maximum)) = body {
+                    use std::io::Read;
+                    let limit = limit.min(maximum);
+                    let n = std::io::copy(&mut input.take(limit + 1), out)?;
+                    if n > limit {
+                        return Err(Error::Pack("pack exceeds maximum allowed size".into()));
                     }
-                },
-                true,
-            )
-            .map_err(|e| match e {
-                Error::Pack(msg) => one_line(&msg),
-                _ => one_line(&e.to_string()),
-            })?;
+                    if expected.is_some_and(|size| n != size) {
+                        return Err(Error::Pack("truncated request body".into()));
+                    }
+                    Ok(())
+                } else {
+                    crate::pack::copy_stream(input, out, base.algo(), limit)
+                }
+            },
+            true,
+        );
+        Self::from_prepared(base, policy, prepared)
+    }
+
+    fn from_prepared(
+        base: &'a D,
+        policy: &Policy,
+        prepared: Result<crate::repository::incoming::Prepared>,
+    ) -> core::result::Result<Self, String> {
+        let prepared = prepared.map_err(|e| match e {
+            Error::Pack(msg) => one_line(&msg),
+            _ => one_line(&e.to_string()),
+        })?;
         let keep = prepared.ids.len() >= policy.unpack_limit;
         let quarantine = Self {
             base,
@@ -659,8 +666,29 @@ struct Push<'a, D, V: Vfs> {
     warnings: RefCell<Vec<&'static str>>,
 }
 
+struct CappedWriter<'a> {
+    out: &'a mut dyn std::io::Write,
+    left: u64,
+}
+
+impl std::io::Write for CappedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.left {
+            return Err(std::io::Error::other("pack exceeds maximum allowed size"));
+        }
+        let n = self.out.write(bytes)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 pub(super) enum Request<'a> {
     Buffered(&'a [u8]),
+    Generated(&'a [u8], &'a mut crate::transport::PackSender<'a>),
     Stream(&'a [u8], &'a mut dyn std::io::Read),
     Body(&'a [u8], &'a mut dyn std::io::Read, Option<u64>, u64),
 }
@@ -705,7 +733,12 @@ where
 {
     // The commands are pkt-lines up to the first flush; then comes the pack,
     // unless there is nothing but deletions.
+    let mut generate = None;
     let (request, mut stream, mut body) = match request {
+        Request::Generated(commands, sender) => {
+            generate = Some(sender);
+            (commands, None, None)
+        }
         Request::Buffered(bytes) => (bytes, None, None),
         Request::Stream(commands, input) => (commands, Some(input), None),
         Request::Body(commands, input, expected, maximum) => {
@@ -744,6 +777,22 @@ where
         None
     };
     let quarantine = match (repo, stream) {
+        (Some(repo), None) if generate.is_some() => {
+            // The sender writes directly to the receiver's staging file. A
+            // local push needs neither a second buffer nor a helper thread.
+            let send = generate.unwrap();
+            let prepared = repo.prepare_pack(
+                |out| {
+                    let mut capped = CappedWriter {
+                        out,
+                        left: policy.max_input.unwrap_or(u64::MAX),
+                    };
+                    send(&mut capped)
+                },
+                true,
+            );
+            Quarantine::from_prepared(odb, policy, prepared)
+        }
         (Some(repo), Some(input)) if req.commands.iter().any(|c| !c.new.is_zero()) => {
             Quarantine::stream(odb, repo, input, policy, body)
         }

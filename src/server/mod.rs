@@ -922,6 +922,23 @@ impl crate::transport::Transport for LocalTransport<'_> {
         crate::protocol::RefAdvertisement::parse(self.remote.algo(), &packets)
     }
 
+    fn push_pack(
+        &mut self,
+        commands: Vec<u8>,
+        send: &mut crate::transport::PackSender<'_>,
+    ) -> Result<Vec<u8>> {
+        let policy = receive::Policy::of(self.remote)?;
+        receive::receive(
+            self.remote.objects(),
+            self.remote.refs(),
+            Some(self.remote),
+            &policy,
+            receive::Request::Generated(&commands, &mut |out| send(out)),
+            &|_| Ok(()),
+            &|_| {},
+        )
+    }
+
     fn exchange(&mut self, service: Service, request: &[u8]) -> Result<Vec<u8>> {
         match service {
             Service::UploadPack => upload_pack(self.remote, request),

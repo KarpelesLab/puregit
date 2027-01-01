@@ -590,3 +590,33 @@ fn push_reports_and_partial_success() {
         c.git_ok(&p, &["rev-parse", "main"])
     );
 }
+
+#[test]
+fn local_pack_limit_and_recovery() {
+    let Some(c) = Ctx::new("push-limit") else {
+        return;
+    };
+    let src = c.copy("work");
+    let remote = c.dir("receiver.git");
+    c.git_ok(&remote, &["init", "--bare", "-b", "main"]);
+    c.git_ok(&remote, &["config", "receive.maxInputSize", "15"]);
+    c.git_ok(&remote, &["config", "receive.unpackLimit", "1"]);
+    let args = ["push", remote.to_str().unwrap(), "main"];
+    let out = c.pure(&src, &args);
+    assert_eq!(out.code, 1, "{}", out.err());
+    assert!(out.err().contains("maximum allowed size"), "{}", out.err());
+    let files = || {
+        std::fs::read_dir(remote.join("objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert!(files().is_empty());
+    assert!(c.git_ok(&remote, &["for-each-ref"]).is_empty());
+    c.git_ok(&remote, &["config", "receive.maxInputSize", "0"]);
+    c.pure_ok(&src, &args);
+    let saved = files();
+    assert_eq!(saved.len(), 2, "{saved:?}");
+    assert!(saved.iter().all(|name| name.starts_with("pack-")));
+    c.git_ok(&remote, &["fsck", "--strict"]);
+}

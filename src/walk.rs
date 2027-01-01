@@ -209,6 +209,10 @@ fn collect_closure<D: ObjectDatabase>(
     roots: &[ObjectId],
     exclude: &BTreeSet<ObjectId>,
 ) -> Result<BTreeSet<ObjectId>> {
+    // A regular file or symlink is a leaf. Its tree entry already
+    // supplies the ID and type. The pack writer validates the contents
+    // when actually sending that blob, avoiding a full extra inflate.
+    let mut leaves = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut stack: Vec<ObjectId> = roots
         .iter()
@@ -236,10 +240,14 @@ fn collect_closure<D: ObjectDatabase>(
             ObjectType::Tree => {
                 let tree = Tree::parse(odb.algo(), &payload)?;
                 for entry in tree.entries {
-                    if entry.mode == FileMode::Gitlink {
-                        continue; // a commit in another repository
+                    match entry.mode {
+                        FileMode::Gitlink => (),
+                        FileMode::Tree => push_if_new(&mut stack, &seen, exclude, entry.id),
+                        _ if !exclude.contains(&entry.id) => {
+                            leaves.insert(entry.id);
+                        }
+                        _ => (),
                     }
-                    push_if_new(&mut stack, &seen, exclude, entry.id);
                 }
             }
             ObjectType::Tag => {
@@ -249,6 +257,7 @@ fn collect_closure<D: ObjectDatabase>(
             ObjectType::Blob => {}
         }
     }
+    seen.extend(leaves);
     Ok(seen)
 }
 

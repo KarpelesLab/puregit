@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream local pushes directly into the receiver's staged pack and
+  enforce `receive.maxInputSize` while writing. Skip inflating file
+  contents during reachability walks. Compare peak memory and elapsed
+  time across builds with `benchmarks/push.py`.
+
 - Run receive hooks for CLI pushes and pack services. Pass incoming
   objects to checks in quarantine and keep rejected transactions private.
   Support push options in the CLI, protocol and opt-in Rust callbacks.
