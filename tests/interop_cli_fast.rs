@@ -84,7 +84,7 @@ fn stream_queries_and_incremental_marks() {
         std::fs::read(g.join("marks")).unwrap(),
         std::fs::read(p.join("marks")).unwrap()
     );
-    let second=b"feature done\ncommit refs/heads/main\nmark :5\ncommitter Test <a@b.c> 1700000003 +0000\ndata 4\nmore\nfrom :3\nmerge :2\nD folder\nM 644 inline binary\ndata 6\na\0b\nc\0\nM 100644 :1 \"dir/quoted\\tname\"\n\ncheckpoint\nget-mark :5\ndone\n";
+    let second=b"feature done\ncommit refs/heads/main\nmark :5\ncommitter Test <a@b.c> 1700000003 +0000\ndata 4\nmore\nfrom :3\nmerge :2\nD folder\nM 644 inline binary\ndata 6\na\0b\nc\0\nM 100644 :1 \"dir/quoted\\040name\"\n\ncheckpoint\nget-mark :5\ndone\n";
     import(
         &ctx,
         &g,
@@ -98,6 +98,44 @@ fn stream_queries_and_incremental_marks() {
     );
     ctx.same(&g, &p, &["ls-tree", "-rz", "main"]);
     assert!(ctx.git_ok(&p, &["ls-files"]).is_empty());
+}
+
+#[test]
+fn imported_paths_follow_platform_rules() {
+    let Some(ctx) = Ctx::new("fast-paths") else {
+        return;
+    };
+    for (i, edit) in [
+        r#"M 644 :1 "dir/quoted\tname""#,
+        "M 644 :1 dir/AuX.txt",
+        "C source dir/name?",
+        "R source dir/trailing.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let g = init(&ctx, &format!("g{i}"));
+        let p = init(&ctx, &format!("p{i}"));
+        let stream = format!(
+            "blob\nmark :1\ndata 1\na\ncommit refs/heads/main\ncommitter Test <a@b.c> 1700000003 +0000\ndata 4\nmore\nM 644 :1 source\n{edit}\n\ndone\n"
+        );
+        let args = ["fast-import", "--quiet"];
+        let (a, b) = ctx.both_stdin(&g, &p, &args, stream.as_bytes());
+        assert_same(&args, &a, &b);
+        if cfg!(windows) {
+            assert_eq!(a.code, 128);
+            assert_eq!(a.err_line(), b.err_line());
+            assert!(!ctx.git(&p, &["rev-parse", "--verify", "HEAD"]).ok());
+            let opts = ["-c", "core.protectNTFS=false", "fast-import", "--quiet"];
+            let (a, b) = ctx.both_stdin(&g, &p, &opts, stream.as_bytes());
+            assert_same(&opts, &a, &b);
+            assert!(a.ok(), "{}", a.err());
+            assert_eq!(ctx.git_ok(&g, &["show-ref"]), ctx.git_ok(&p, &["show-ref"]));
+        } else {
+            assert!(a.ok());
+            verify(&ctx, &g, &p);
+        }
+    }
 }
 
 #[test]

@@ -370,7 +370,8 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             }
             wd.create_new(name.as_bytes(), &out, false)?;
             if !quiet {
-                writeln!(output, "{}", dir.join(name).display())?;
+                output.write_all(&path_bytes(&dir.join(name)))?;
+                output.write_all(b"\n")?;
             }
         } else {
             if i > 0 {

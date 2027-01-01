@@ -10,6 +10,7 @@ const SYN: &str = "[--date-format=<f>] [--export-marks=<file>] [--import-marks=<
 #[derive(Default)]
 struct Options {
     force: bool,
+    protect_ntfs: bool,
     done: bool,
     date: String,
     export: Option<String>,
@@ -34,6 +35,13 @@ struct Import<'a, R> {
 pub(crate) fn run(args: &[String]) -> CmdResult {
     let repo = open_here()?;
     let mut options = Options::default();
+    #[cfg(windows)]
+    {
+        options.protect_ntfs = repo
+            .effective_config()?
+            .get_bool("core", None, "protectntfs")
+            .unwrap_or(true);
+    }
     let mut marks = Marks::new();
     for arg in args {
         let (key, value) = arg.split_once('=').unwrap_or((arg, ""));
@@ -62,6 +70,38 @@ pub(crate) fn run(args: &[String]) -> CmdResult {
         counts: [0; 3],
     }
     .run()
+}
+
+// Git for Windows checks the unquoted destination of M, C and R commands.
+// A source path may still name an existing file from a different platform.
+fn check_destination(path: &[u8], protect_ntfs: bool) -> CmdResult {
+    if protect_ntfs
+        && path.split(|&b| b == b'/').any(|part| {
+            if part.ends_with(b".")
+                || part.ends_with(b" ")
+                || part.iter().any(|&b| b < 32 || b"<>\":|?*".contains(&b))
+            {
+                return true;
+            }
+            let base = part.split(|&b| b == b'.').next().unwrap().trim_ascii_end();
+            [
+                b"aux".as_slice(),
+                b"con",
+                b"conin$",
+                b"conout$",
+                b"nul",
+                b"prn",
+            ]
+            .iter()
+            .any(|name| base.eq_ignore_ascii_case(name))
+                || (base.len() == 4
+                    && (base[..3].eq_ignore_ascii_case(b"com") && matches!(base[3], b'1'..=b'9')
+                        || base[..3].eq_ignore_ascii_case(b"lpt") && base[3].is_ascii_digit()))
+        })
+    {
+        return Err(format!("invalid path '{}'", lossy(path)).into());
+    }
+    Ok(())
 }
 
 fn date_format(name: &str) -> Result<String, Fail> {
@@ -402,6 +442,7 @@ impl<R: BufRead> Import<'_, R> {
                 if path.is_empty() && mode == FileMode::Tree {
                     editor.reset(Some(id));
                 } else {
+                    check_destination(&path, self.options.protect_ntfs)?;
                     editor.set(&path, mode, id)?;
                 }
             } else if line.starts_with(b"R ") || line.starts_with(b"C ") {
@@ -409,6 +450,7 @@ impl<R: BufRead> Import<'_, R> {
                 let (mode, id) = editor
                     .get(&a)?
                     .ok_or_else(|| format!("Path {} not in branch", lossy(&a)))?;
+                check_destination(&b, self.options.protect_ntfs)?;
                 if line[0] == b'R' {
                     editor.remove(&a)?;
                 }

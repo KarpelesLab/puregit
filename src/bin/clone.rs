@@ -377,13 +377,18 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
             StdFs::new(repo.git_path("objects")).write("info/alternates", data.as_bytes())?;
             repo.reload_odb()?;
         }
-        let stored_url =
-            if (local.is_some() || Path::new(&url).is_file()) && plain && original == &url {
-                // Git uses slashes for local remote URLs on Windows too.
-                lossy(&path_bytes(&std::env::current_dir()?.join(original))).into_owned()
-            } else {
-                original.clone()
-            };
+        let stored_url = if (local.is_some() || Path::new(&url).is_file())
+            && plain
+            && original == &url
+            && !Path::new(original).is_absolute()
+        {
+            // Git prefixes relative paths with its slash-separated cwd,
+            // preserving the spelling of the supplied path on Windows.
+            let cwd = path_bytes(&std::env::current_dir()?);
+            format!("{}/{original}", lossy(&cwd).trim_end_matches('/'))
+        } else {
+            original.clone()
+        };
         let mut cfg = repo.config()?;
         if let Some(admin) = admin {
             cfg.set(
