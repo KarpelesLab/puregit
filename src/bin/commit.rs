@@ -14,6 +14,7 @@ struct Options {
     allow_empty: bool,
     empty_message: bool,
     all: bool,
+    patch: bool,
     amend: bool,
     reset_author: bool,
     signoff: bool,
@@ -62,12 +63,14 @@ fn parse(args: &[Vec<u8>]) -> Result<Options, Fail> {
             "--no-signoff" => opt.signoff = false,
             "--reset-author" => opt.reset_author = true,
             "--all" => opt.all = true,
+            "--patch" => opt.patch = true,
             "--include" => opt.include = true,
             "--only" => opt.only = true,
             s if !s.starts_with("--") && s.len() > 1 => {
                 for (pos, ch) in s.char_indices().skip(1) {
                     match ch {
                         'a' => opt.all = true,
+                        'p' => opt.patch = true,
                         'q' => opt.quiet = true,
                         's' => opt.signoff = true,
                         'e' => opt.edit = Some(true),
@@ -335,7 +338,7 @@ fn message(
 }
 
 pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
-    let opt = parse(args)?;
+    let mut opt = parse(args)?;
     let repo = open_here()?;
     work_tree(&repo, "commit")?;
     let merging = repo.merge_state()?.is_some();
@@ -355,7 +358,10 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
     if merging && !opt.paths.is_empty() && !opt.include {
         return Err("cannot do a partial commit during a merge.".into());
     }
-    let mut lock = (opt.all || !opt.paths.is_empty())
+    if opt.patch && (opt.all || opt.include || opt.only) {
+        return Err("cannot combine --patch with --all, --include or --only".into());
+    }
+    let mut lock = (opt.patch || opt.all || !opt.paths.is_empty())
         .then(|| repo.lock_index())
         .transpose()?;
     if !opt.all {
@@ -388,7 +394,16 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
         }
     }
     let committer = repo.identity(Role::Committer)?;
-    let mut index = repo.index()?;
+    let mut index = if opt.patch {
+        let mut selection = vec![b"-p".to_vec(), b"--".to_vec()];
+        selection.append(&mut opt.paths);
+        match interactive::prepare(&repo, "add", &selection)? {
+            Some(index) => index,
+            None => repo.index()?,
+        }
+    } else {
+        repo.index()?
+    };
     let selected = select(&repo, &opt, tip.as_ref(), &mut index)?;
     let snapshot = selected.as_ref().unwrap_or(&index);
     let tree = puregit::tree_builder::write_tree_from_index(repo.objects(), snapshot)?;

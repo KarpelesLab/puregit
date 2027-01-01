@@ -107,6 +107,7 @@ pub mod object_filter;
 pub mod odb;
 pub mod oid;
 pub mod pack;
+pub mod patch;
 pub mod pathspec;
 pub mod protocol;
 pub mod refs;

@@ -36,6 +36,7 @@ mod hash_object;
 mod help;
 mod info;
 mod init;
+mod interactive;
 mod lfs;
 mod log;
 mod ls_files;
@@ -261,6 +262,14 @@ fn main() -> ExitCode {
     }
 
     let rest = &args[1..];
+    if matches!(command.as_str(), "add" | "reset" | "restore" | "checkout")
+        && rest
+            .iter()
+            .take_while(|s| s.as_str() != "--")
+            .any(|arg| matches!(arg.as_str(), "-p" | "--patch"))
+    {
+        return finish(interactive::run(command, &raw[1..]));
+    }
     // The commands that take the names of files as they are.
     let by_name: Option<PathCommand> = match command.as_str() {
         "restore" => Some(restore::restore),
@@ -441,7 +450,7 @@ commands:
     cat-file -t|-p|-s|-e <object>  show an object's type, contents, or size
     cat-file --batch[-check]    print type/size[/contents] for names on stdin
     rev-parse <rev>...          resolve revisions to object ids
-    add [-A|-u|--renormalize] [-f] [-n] [-N] <pathspec>...
+    add [-p|-A|-u|--renormalize] [-f] [-n] [-N] <pathspec>...
                                 stage working-tree files (or deletions)
     rm [--cached] [-r] [-f] <file>...
                                 remove files from the index and work tree
@@ -486,13 +495,13 @@ commands:
     remote [-v] [add|remove|rename|set-url|get-url|show]
     ls-remote [--heads|--tags] [<remote>] [<patterns>...]
     branch [-d] [<name> [<start>]]  list, create, or delete branches
-    restore [--staged] [--worktree] [--source=<tree>] -- <path>...
+    restore [-p] [--staged] [--worktree] [--source=<tree>] -- <path>...
     checkout-index [-a] [-f] [--] [<path>...]
     checkout [-f] [-b <new>] <branch>|<commit>
                                 switch branches or detach HEAD
     switch [-f] [-c <new>] <branch>
                                 switch branches
-    reset [--soft|--mixed|--hard] [<commit>]
+    reset [-p|--soft|--mixed|--hard] [<commit>]
                                 move HEAD (and index/work tree) to a commit
     config [--global|--system|--local|--worktree|--file <path>] [--show-origin] <key> [<value>]
     ls-files [-s] [--full-name] [<pathspec>...]

@@ -52,6 +52,14 @@ impl Repository {
         }
     }
 
+    /// Apply the checkout conversions for a regular file at `path`,
+    /// including keyword expansion, encoding, line endings and LFS.
+    pub fn convert_to_work_tree(&self, path: &[u8], content: Vec<u8>) -> Result<Vec<u8>> {
+        let converter = Converter::for_paths(self, self.effective_config()?, None, [path])?;
+        let id = crate::hash::hash_object(self.algo(), ObjectType::Blob, &content);
+        converter.smudge(&converter.at(path)?, path, content, &id, true)
+    }
+
     /// What staging a file with this `content` at `path` would store, after the
     /// Git LFS clean filter and the conversion of encoding, line endings and
     /// keywords, as the attributes and settings have it (`git hash-object

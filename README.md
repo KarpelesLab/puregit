@@ -112,6 +112,10 @@ matches git's HEAD, history, and checkout exactly).
 - **Message trailers** can be read or edited with `interpret-trailers`
   and added with `commit --trailer`. Supports configured keys, separators,
   placement and duplicate policies, and preserves patch text after a divider.
+- **Interactive changes** use `add -p`, `commit -p`, `reset -p`,
+  `restore -p`, `restore --staged -p` and `checkout -p` on text files.
+  Split hunks, jump between them, search, edit and select changes. The
+  `patch` module parses, splits, reverses and applies unified hunks.
 - **Bisection** finds a change with `bisect start`, `good`, `bad`, `skip`,
   `next` and `reset`. Use custom terms, paths, `--first-parent`,
   `--no-checkout`, `visualize`, `log`, `replay` and automated tests with

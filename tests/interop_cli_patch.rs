@@ -1,0 +1,130 @@
+//! Compare both the displayed choices and the selected index/worktree snapshots.
+#![cfg(all(feature = "std", feature = "client"))]
+#[path = "interop_cli_support/mod.rs"]
+mod support;
+use std::path::PathBuf;
+use support::*;
+
+fn fixture(ctx: &Ctx, name: &str) -> PathBuf {
+    let d = ctx.dir(name);
+    ctx.git_init(&d, &[]);
+    let text: String = (1..=30).map(|i| format!("{i}\n")).collect();
+    write(&d, "f", &text);
+    write(&d, "g", "foo\n");
+    ctx.git_ok(&d, &["add", "."]);
+    ctx.git_ok(&d, &["commit", "-qm", "first"]);
+    let mut lines: Vec<_> = text.lines().collect();
+    lines[1] = "aa";
+    lines[5] = "bb";
+    lines[19] = "cc";
+    write(&d, "f", &(lines.join("\n") + "\n"));
+    write(&d, "g", "bar\n");
+    d
+}
+
+#[test]
+fn stage_split_unstage_and_discard() {
+    let Some(ctx) = Ctx::new("patch") else { return };
+    let g = fixture(&ctx, "git");
+    let p = fixture(&ctx, "pure");
+    for (args, input) in [
+        (&["add", "-p"][..], "s\ny\nn\nn\ny\n"),
+        (&["reset", "-p"], "n\ny\n"),
+        (&["add", "-p", "--", "f"], "j\ny\nn\n"),
+        (&["restore", "-p", "--staged"], "n\ny\n"),
+        (&["restore", "-p", "--", "f"], "y\nn\n"),
+        (&["checkout", "-p", "--", "g"], "n\n"),
+        (&["add", "-p"], "q\n"),
+        (&["add", "-p"], "a\na\n"),
+        (&["add", "-p"], ""),
+        (&["reset", "-p"], "a\na\n"),
+        (&["commit", "-p", "-qm", "chosen"], "n\ny\ny\n"),
+    ] {
+        let (a, b) = ctx.both_stdin(&g, &p, args, input.as_bytes());
+        assert_same(args, &a, &b);
+        assert_eq!(
+            ctx.git_ok(&g, &["write-tree"]),
+            ctx.git_ok(&p, &["write-tree"]),
+            "{args:?}"
+        );
+        assert_eq!(
+            ctx.git_ok(&g, &["diff"]),
+            ctx.git_ok(&p, &["diff"]),
+            "{args:?}"
+        );
+        assert_eq!(
+            ctx.git_ok(&g, &["rev-parse", "HEAD"]),
+            ctx.git_ok(&p, &["rev-parse", "HEAD"]),
+            "{args:?}"
+        );
+    }
+}
+#[test]
+fn deletion_addition_binary_and_no_final_newline() {
+    let Some(ctx) = Ctx::new("patch-edge") else {
+        return;
+    };
+    let g = fixture(&ctx, "git");
+    let p = fixture(&ctx, "pure");
+    for d in [&g, &p] {
+        write(d, "new", "new data");
+        ctx.git_ok(d, &["add", "-N", "new"]);
+        std::fs::remove_file(d.join("g")).unwrap();
+        write(d, "bin", "\0before");
+        ctx.git_ok(d, &["add", "bin"]);
+        write(d, "bin", "\0after");
+    }
+    for path in ["bin", "new", "g", "missing"] {
+        let args = ["add", "-p", path];
+        let (a, b) = ctx.both_stdin(&g, &p, &args, b"y\n");
+        assert_same(&args, &a, &b);
+        assert_eq!(
+            ctx.git_ok(&g, &["ls-files", "-s"]),
+            ctx.git_ok(&p, &["ls-files", "-s"])
+        );
+    }
+}
+
+#[test]
+fn failed_commit_keeps_index_untouched() {
+    let Some(ctx) = Ctx::new("patch-failed") else {
+        return;
+    };
+    let d = fixture(&ctx, "repo");
+    let before = std::fs::read(d.join(".git/index")).unwrap();
+    let head = ctx.git_ok(&d, &["rev-parse", "HEAD"]);
+    let o = ctx.run_full(
+        Tool::Pure,
+        &d,
+        &["commit", "-p"],
+        Some(b"y\nn\nn\n"),
+        &[("GIT_EDITOR", "false")],
+    );
+    assert!(!o.ok());
+    assert_eq!(std::fs::read(d.join(".git/index")).unwrap(), before);
+    assert_eq!(ctx.git_ok(&d, &["rev-parse", "HEAD"]), head);
+    assert!(!d.join(".git/index.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_worktree_edit_survives_discard() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(ctx) = Ctx::new("patch-changed") else {
+        return;
+    };
+    let d = fixture(&ctx, "repo");
+    let editor = ctx.root().join("editor");
+    std::fs::write(&editor, b"#!/bin/sh\necho concurrent >g\n").unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = ctx.run_full(
+        Tool::Pure,
+        &d,
+        &["restore", "-p", "g"],
+        Some(b"e\n"),
+        &[("GIT_EDITOR", editor.to_str().unwrap())],
+    );
+    assert!(!o.ok());
+    assert!(o.err().contains("changed while selecting"), "{}", o.err());
+    assert_eq!(std::fs::read(d.join("g")).unwrap(), b"concurrent\n");
+}
