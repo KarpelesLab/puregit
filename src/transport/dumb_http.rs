@@ -58,6 +58,8 @@ impl DumbConfig {
             req = req.header("Authorization", auth);
         }
         let response = req.send().map_err(|e| Error::Io(e.to_string()))?;
+        self.settings
+            .record_cookies(&self.base_url, url, &response.headers)?;
         match response.status {
             200 => Ok(Some(response.body)),
             404 => Ok(None),

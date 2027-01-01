@@ -378,7 +378,11 @@ matches git's HEAD, history, and checkout exactly).
   and `http.sslKeyType`. Use `http.pinnedPubkey` with `sha256//` SPKI hashes,
   `http.sslCipherList` for cipher selection and `http.sslVersion` for a
   TLS 1.2 or 1.3 minimum. Certificate verification stays enabled.
-  Custom headers and TLS settings stay on the original origin. With these
+  Set `http.cookieFile` to a Netscape cookie file to share cookies across
+  requests. Set `http.saveCookies=true` to persist changes. The file must
+  be a regular file or a new path in an existing directory. Concurrent
+  edits abort the save. Cookies, custom headers and TLS settings stay on
+  the original origin. With these
   settings, discovery only follows redirects within that origin.
   A remote's proxy overrides the HTTP default. HTTPS proxies have separate
   `http.proxySSLCAInfo`, `http.proxySSLCert` and `http.proxySSLKey` settings.

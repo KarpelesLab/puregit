@@ -45,7 +45,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 3. Network and server
 
-- [ ] `http.*` **[partial]**: cookie files, low-speed limits, encrypted
+- [ ] `http.*` **[partial]**: low-speed limits, encrypted
       client key prompts and remaining TLS and proxy options.
 - [ ] Signed pushes **[new]**.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.

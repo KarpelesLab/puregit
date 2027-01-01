@@ -101,7 +101,7 @@ impl LfsClient {
         if let Some(body) = body {
             req = req.header("Content-Type", LFS_JSON).body(body.into_bytes());
         }
-        Json::parse(&Self::json_response(req, "locks")?)
+        Json::parse(&self.json_response(req, &url, "locks")?)
     }
 
     /// Create a lock for a worktree-relative path on the given branch.

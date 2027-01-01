@@ -89,21 +89,24 @@ impl LfsClient {
         pointers: &[Pointer],
     ) -> Result<Vec<batch::ObjectResult>> {
         let body = batch::build_request(operation, pointers);
+        let url = self.batch_url();
         let request = self
-            .request("POST", &self.batch_url())?
+            .request("POST", &url)?
             .header("Accept", LFS_JSON)
             .header("Content-Type", LFS_JSON)
             .body(body.into_bytes());
-        batch::parse_response(&Self::json_response(request, "batch")?)
+        batch::parse_response(&self.json_response(request, &url, "batch")?)
     }
 
-    fn json_response(request: rsurl::Request, operation: &str) -> Result<String> {
+    fn json_response(&self, request: rsurl::Request, url: &str, operation: &str) -> Result<String> {
         use std::io::Read;
         const LIMIT: u64 = 16 << 20;
         let response = request
             .header("Accept-Encoding", "identity")
             .send_reader()
             .map_err(map_err)?;
+        self.settings
+            .record_cookies(&self.endpoint, url, &response.head().headers)?;
         let status = response.status();
         if !(200..300).contains(&status) {
             return Err(Error::Protocol(format!("lfs {operation}: HTTP {status}")));
@@ -148,6 +151,8 @@ impl LfsClient {
             req = req.header(k, v);
         }
         let mut response = req.send_reader().map_err(map_err)?;
+        self.settings
+            .record_cookies(&self.endpoint, &action.href, &response.head().headers)?;
         if response.status() != 200 {
             return Err(Error::Protocol(alloc::format!(
                 "lfs download: HTTP {}",
@@ -187,6 +192,8 @@ impl LfsClient {
             req = req.header(k, v);
         }
         let response = req.body(content.to_vec()).send().map_err(map_err)?;
+        self.settings
+            .record_cookies(&self.endpoint, &action.href, &response.headers)?;
         if !(200..300).contains(&response.status) {
             return Err(Error::Protocol(alloc::format!(
                 "lfs upload: HTTP {}",

@@ -14,6 +14,7 @@
 //! owns only the HTTP round-trips and the smart-HTTP envelope.
 
 pub(crate) mod config;
+mod cookies;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -25,6 +26,22 @@ use crate::protocol::pktline::{self, Packet};
 
 use super::dumb_http::{self, DumbConfig, DumbHttpOdb};
 use super::{Service, Transport};
+
+trait ResponseHeaders {
+    fn headers(&self) -> &[(String, String)];
+}
+
+impl ResponseHeaders for rsurl::Response {
+    fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+}
+
+impl ResponseHeaders for rsurl::BodyReader {
+    fn headers(&self) -> &[(String, String)] {
+        &self.head().headers
+    }
+}
 
 /// Retain only the command section for recovery. Cloning a request backed
 /// by a TempBlob shares the storage and starts an independent reader.
@@ -224,7 +241,7 @@ impl HttpTransport {
 
     /// Issues one request (no `401` retry), applying the current auth header,
     /// redirect policy, and any extra headers.
-    fn send_once<T>(
+    fn send_once<T: ResponseHeaders>(
         &self,
         method: &str,
         url: &str,
@@ -274,6 +291,8 @@ impl HttpTransport {
                 }
                 Ok(r) => {
                     self.interrupted.set(false);
+                    self.settings
+                        .record_cookies(&self.base_url, url, r.headers())?;
                     return Ok(r);
                 }
             }

@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Use URL-scoped Netscape cookie files for HTTP and LFS. Persist changes
+  on request, including session cookies, with checked atomic writes.
+
 - Track lockable LFS files and update generated rules in place. Apply
   read-only checkout modes on Unix, remember locally acquired locks and
   update access on lock or unlock without following links.

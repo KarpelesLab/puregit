@@ -22,6 +22,7 @@ pub(crate) struct Settings {
     proxy_key: Option<String>,
     version: HttpVersionPref,
     headers: Vec<(String, String)>,
+    cookies: Option<super::cookies::Cookies>,
     pub(super) initial_only: bool,
     pub(super) post_buffer: Option<u64>,
 }
@@ -78,6 +79,8 @@ impl Settings {
         validate_base_url(base_url)?;
         let target = Url::parse(base_url).map_err(map_rsurl_err)?;
         let mut follow = None;
+        let mut cookie_file = None;
+        let mut save_cookies = false;
         let mut settings = Settings {
             initial_only: true,
             ..Default::default()
@@ -103,6 +106,13 @@ impl Settings {
         entries.sort_by_key(|e| e.0);
         for (_, key, value) in entries {
             match key {
+                "cookiefile" => cookie_file = nonempty(value),
+                "savecookies" => {
+                    save_cookies = matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "yes" | "true" | "on" | "1"
+                    )
+                }
                 "postbuffer" => {
                     let size = crate::config::parse_size(value)
                         .ok_or_else(|| Error::Config("invalid http.postBuffer".into()))?;
@@ -160,6 +170,9 @@ impl Settings {
             .is_some_and(|a| a.chars().any(char::is_control))
         {
             return Err(Error::Protocol("invalid http.userAgent".into()));
+        }
+        if let Some(path) = cookie_file {
+            settings.cookies = Some(super::cookies::Cookies::open(&path, save_cookies)?);
         }
         Ok((settings, follow))
     }
@@ -245,6 +258,16 @@ impl Settings {
                 req = req.header(name, value);
             }
         }
+        if origin
+            && let Some(jar) = &self.cookies
+            && !self
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            && let Some(header) = jar.header(req.url())?
+        {
+            req = req.header("Cookie", &header);
+        }
         // Follow redirects ourselves when a request carries an identity,
         // custom trust settings, pins or potentially sensitive headers.
         Ok(req
@@ -253,8 +276,23 @@ impl Settings {
             .header("User-Agent", self.agent.as_deref().unwrap_or(USER_AGENT)))
     }
 
+    pub(crate) fn record_cookies(
+        &self,
+        base: &str,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<()> {
+        if let Some(jar) = &self.cookies
+            && same_origin(base, url)
+        {
+            jar.record(url, headers)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn origin_bound(&self) -> bool {
         !self.headers.is_empty()
+            || self.cookies.is_some()
             || self.cert.is_some()
             || self.key.is_some()
             || self.ca_info.is_some()
