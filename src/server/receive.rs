@@ -8,8 +8,8 @@
 //! 2. every update is vetted: the name, the settings ([`Policy`]), the value the
 //!    ref has now, whether everything the new value leads to is there. An
 //!    `atomic` push ends here if any is refused;
-//! 3. the objects are stored, so that
-//! 4. the caller's hook, which has the last word, can look at them;
+//! 3. hooks inspect the proposed objects in a thread-local quarantine;
+//! 4. only objects needed by the remaining updates are stored;
 //! 5. the refs are written.
 //!
 //! In the last step, each ref is locked the way git does, and then checked again
@@ -82,6 +82,7 @@ pub(super) struct Policy {
     non_fast_forwards: bool,
     fsck: bool,
     max_input: Option<u64>,
+    unpack_limit: usize,
     advertise_atomic: bool,
     hidden: HiddenRefs,
 }
@@ -95,6 +96,7 @@ impl Default for Policy {
             non_fast_forwards: true,
             fsck: false,
             max_input: None,
+            unpack_limit: 100,
             advertise_atomic: true,
             hidden: HiddenRefs::default(),
         }
@@ -148,6 +150,14 @@ impl Policy {
             non_fast_forwards: flag("denyNonFastForwards", default.non_fast_forwards)?,
             fsck,
             max_input,
+            unpack_limit: receive("unpackLimit")
+                .or_else(|| config.get("transfer", None, "unpackLimit"))
+                .map(|v| {
+                    v.parse()
+                        .map_err(|_| bad_setting("receive", "unpackLimit", v))
+                })
+                .transpose()?
+                .unwrap_or(default.unpack_limit),
             advertise_atomic: flag("advertiseAtomic", default.advertise_atomic)?,
             hidden: HiddenRefs::from_config(config, "receive"),
         })
@@ -200,7 +210,8 @@ fn parse_size(v: &str) -> Option<u64> {
 /// can be read while it is not decided yet whether to keep the former.
 struct Quarantine<'a, D> {
     base: &'a D,
-    received: BTreeMap<ObjectId, (ObjectType, Vec<u8>)>,
+    received: crate::odb::Incoming,
+    indexed: RefCell<Option<crate::pack::PackOutput>>,
 }
 
 impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
@@ -208,7 +219,8 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
     fn unpack(base: &'a D, pack: &[u8], policy: &Policy) -> core::result::Result<Self, String> {
         let mut quarantine = Quarantine {
             base,
-            received: BTreeMap::new(),
+            received: Default::default(),
+            indexed: RefCell::new(None),
         };
         if pack.is_empty() {
             return Ok(quarantine);
@@ -218,17 +230,19 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
         }
         let algo = base.algo();
         let resolver = |id: &ObjectId| base.read(id);
-        let (objects, end) =
-            crate::pack::explode_pack_prefix(pack, algo, &resolver).map_err(|e| match e {
-                Error::Pack(msg) if msg == "pack is corrupt: checksum mismatch" => msg,
-                _ => one_line(&e.to_string()),
+        let (objects, indexed) =
+            crate::pack::receive_pack(pack, algo, policy.unpack_limit, &resolver).map_err(|e| {
+                match e {
+                    Error::Pack(msg) => one_line(&msg),
+                    _ => one_line(&e.to_string()),
+                }
             })?;
-        if end != pack.len() {
-            return Err("unexpected bytes after pack".into());
-        }
-        for (id, ty, payload) in objects {
-            quarantine.received.insert(id, (ty, payload));
-        }
+        quarantine.indexed.replace(indexed);
+        quarantine.received = objects
+            .into_iter()
+            .map(|(id, ty, data)| (id, (ty, data)))
+            .collect::<BTreeMap<_, _>>()
+            .into();
         if policy.fsck {
             quarantine.fsck()?;
         }
@@ -238,7 +252,7 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
     /// `receive.fsckObjects`: checks the form of every object received.
     fn fsck(&self) -> core::result::Result<(), String> {
         let mut modules = BTreeSet::new();
-        for (id, (ty, payload)) in &self.received {
+        for (id, (ty, payload)) in self.received.iter() {
             check_object(self.algo(), *ty, payload, &mut modules)
                 .map_err(|e| alloc::format!("object {id}: {e}"))?;
         }
@@ -252,8 +266,30 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
     }
 
     /// Stores those of the received objects that are among `wanted`.
-    fn keep(&self, wanted: &BTreeSet<ObjectId>) -> Result<()> {
-        for (id, (ty, payload)) in &self.received {
+    fn keep(&self, wanted: &BTreeSet<ObjectId>, repo: Option<&Repository>) -> Result<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        if let Some(repo) = repo
+            && let Some(output) = self.indexed.take()
+        {
+            if self.received.keys().all(|id| wanted.contains(id)) {
+                return repo.objects().install_pack(output);
+            }
+            // There can be extra objects, or more than one command and only
+            // some accepted. A delta may depend on a refused object's bytes.
+            let mut writer = crate::pack::PackWriter::new(repo.algo());
+            for (id, (ty, data)) in self.received.iter() {
+                if wanted.contains(id) {
+                    writer.add(*ty, data);
+                }
+            }
+            if !writer.is_empty() {
+                repo.objects().install_pack(writer.finish()?)?;
+            }
+            return Ok(());
+        }
+        for (id, (ty, payload)) in self.received.iter() {
             if wanted.contains(id) {
                 self.base.write(*ty, payload)?;
             }
@@ -839,29 +875,40 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
         if self.give_up(&good, outcomes) {
             return Ok(());
         }
-        if good.len() < connected {
-            // Keep nothing that came for those just refused.
-            let news: Vec<ObjectId> = (good.iter().map(|u| u.new))
-                .filter(|id| !id.is_zero())
-                .collect();
-            wanted = self.reach(&news, &tips).unwrap_or_default();
-        }
-
-        if self.objects.keep(&wanted).is_err() {
-            for update in &good {
-                outcomes.set(update, &Err("failed to store the objects".to_string()));
-            }
-            return Ok(());
-        }
+        let repo = self.around.as_ref().map(|a| a.repo);
         good.retain(|update| {
-            let verdict =
-                (update.commands.iter()).try_for_each(|&i| (self.hook)(&self.commands[i]));
+            let hook = || {
+                update
+                    .commands
+                    .iter()
+                    .try_for_each(|&i| (self.hook)(&self.commands[i]))
+            };
+            let verdict = match repo {
+                Some(repo) => repo
+                    .objects()
+                    .during_hook(self.objects.received.clone(), hook),
+                None => hook(),
+            };
             if verdict.is_err() {
                 outcomes.set(update, &verdict);
             }
             verdict.is_ok()
         });
-        if self.give_up(&good, outcomes) {
+        if self.give_up(&good, outcomes) || good.is_empty() {
+            return Ok(());
+        }
+        if good.len() < connected {
+            let news: Vec<_> = good
+                .iter()
+                .map(|u| u.new)
+                .filter(|id| !id.is_zero())
+                .collect();
+            wanted = self.reach(&news, &tips).map_err(Error::Pack)?;
+        }
+        if self.objects.keep(&wanted, repo).is_err() {
+            for update in &good {
+                outcomes.set(update, &Err("failed to store the objects".to_string()));
+            }
             return Ok(());
         }
 

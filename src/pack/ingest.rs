@@ -183,16 +183,45 @@ pub fn index_pack_prefix(
     fix_thin: bool,
     external: &ExternalResolver<'_>,
 ) -> Result<(PackOutput, Vec<ObjectId>, usize)> {
+    let decoded = decode(data, algo, external)?;
+    let end = decoded.end;
+    let ids = decoded.objects.iter().map(|o| o.0).collect();
+    let output = index(data, algo, fix_thin, decoded)?;
+    Ok((output, ids, end))
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn receive_pack(
+    data: &[u8],
+    algo: HashAlgo,
+    limit: usize,
+    external: &ExternalResolver<'_>,
+) -> Result<(Vec<ExplodedObject>, Option<PackOutput>)> {
+    let mut decoded = decode(data, algo, external)?;
+    if decoded.end != data.len() {
+        return Err(Error::Pack("unexpected bytes after pack".into()));
+    }
+    if decoded.objects.len() < limit {
+        return Ok((decoded.objects, None));
+    }
+    let mut objects = Vec::with_capacity(decoded.objects.len());
+    for (id, ty, bytes) in &mut decoded.objects {
+        objects.push((*id, *ty, core::mem::take(bytes)));
+    }
+    Ok((objects, Some(index(data, algo, true, decoded)?)))
+}
+
+fn index(data: &[u8], algo: HashAlgo, fix_thin: bool, decoded: Decoded) -> Result<PackOutput> {
     let Decoded {
         objects,
         mut offsets,
         external,
         end,
-    } = decode(data, algo, external)?;
+    } = decoded;
     if !fix_thin && !external.is_empty() {
         return Err(Error::Pack("pack: thin pack requires --fix-thin".into()));
     }
-    let mut ids = Vec::with_capacity(objects.len());
+
     let mut meta = Vec::with_capacity(objects.len() + external.len());
     let body_len = end - algo.raw_len();
     offsets.push(body_len);
@@ -202,7 +231,6 @@ pub fn index_pack_prefix(
             range[0] as u64,
             writer::crc32(&data[range[0]..range[1]]),
         ));
-        ids.push(id);
     }
     let mut pack = data[..body_len].to_vec();
     let hash = if external.is_empty() {
@@ -224,13 +252,9 @@ pub fn index_pack_prefix(
     if meta.windows(2).any(|r| r[0].0 == r[1].0) {
         return Err(Error::Pack("pack: duplicate object".into()));
     }
-    Ok((
-        PackOutput {
-            pack,
-            idx,
-            hash: ObjectId::from_bytes(algo, &hash)?,
-        },
-        ids,
-        end,
-    ))
+    Ok(PackOutput {
+        pack,
+        idx,
+        hash: ObjectId::from_bytes(algo, &hash)?,
+    })
 }

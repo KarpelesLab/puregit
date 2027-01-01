@@ -2013,6 +2013,10 @@ mod tests {
         let dst_dir = scratch("hookdst");
         let dst = init_bare(&dst_dir);
 
+        let mut cfg = dst.config().unwrap();
+        cfg.set("receive", None, "unpackLimit", "1");
+        dst.write_config(&cfg).unwrap();
+
         // Build a receive-pack request: create refs/heads/main = tip, with a pack
         // of everything reachable from it.
         let objs = crate::walk::reachable_objects(src.objects(), &[tip]).unwrap();
@@ -2052,6 +2056,10 @@ mod tests {
         );
         assert!(dst.refs().resolve("refs/heads/main").is_err());
 
+        assert!(!dst.objects().contains(&tip));
+        assert!(dst.loose_object_ids().unwrap().is_empty());
+        assert_eq!(dst.objects().pack_count(), 0);
+
         // With an allowing pre-hook the same request succeeds, and the
         // post-receive hook observes the applied update.
         let notified = core::cell::RefCell::new(Vec::new());
@@ -2060,6 +2068,10 @@ mod tests {
         };
         let response = receive_pack_with_hooks(&dst, &bytes, &|_| Ok(()), &post).unwrap();
         let report = ReportStatus::parse(&pktline::decode_all(&response).unwrap()).unwrap();
+        assert_eq!(dst.objects().pack_count(), 1);
+        assert!(dst.loose_object_ids().unwrap().is_empty());
+        assert!(dst.objects().contains(&tip));
+        assert!(Repository::open(&dst_dir).unwrap().objects().contains(&tip));
         assert!(report.is_ok());
         assert_eq!(dst.refs().resolve("refs/heads/main").unwrap(), tip);
         let seen = notified.borrow();

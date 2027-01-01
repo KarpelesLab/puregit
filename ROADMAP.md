@@ -23,8 +23,8 @@ Each item is marked with what there is to build on:
 ### Large repositories
 
 - [ ] Streaming fetch and receive **[partial]**: fetch keeps packs according to
-      `fetch.unpackLimit` and completes thin packs. Stream to disk as data arrives
-      and keep large pushes packed, preserving quarantine.
+      `fetch.unpackLimit` and receive uses `receive.unpackLimit`. Stream to disk as
+      data arrives and bound memory use when resolving deltas.
 - [ ] A complete `gc` **[partial]**: only loose objects are packed, and existing packs
       are never combined, so they pile up. Add a full repack with deltas across packs,
       respecting `.keep`, then `pack-refs`, reflog expiry, a grace period or cruft

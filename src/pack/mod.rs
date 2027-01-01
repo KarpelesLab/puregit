@@ -25,6 +25,8 @@ pub mod ewah;
 mod ingest;
 mod writer;
 pub use ingest::index_pack_prefix;
+#[cfg(feature = "server")]
+pub(crate) use ingest::receive_pack;
 
 pub use writer::{PackOutput, PackWriter};
 
@@ -127,6 +129,15 @@ impl Pack {
             algo,
             object_count,
         })
+    }
+
+    /// The trailer id as stored in the pack, without rehashing its contents.
+    pub fn checksum(&self) -> Option<ObjectId> {
+        let start = self.data.len().checked_sub(self.algo.raw_len())?;
+        if start < 12 {
+            return None;
+        }
+        ObjectId::from_bytes(self.algo, &self.data[start..]).ok()
     }
 
     /// The number of objects the header declares.

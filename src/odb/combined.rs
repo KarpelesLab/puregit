@@ -23,6 +23,25 @@ use crate::vfs::Vfs;
 
 use super::{LooseOdb, ObjectDatabase};
 
+#[cfg(feature = "std")]
+use std::sync::{Arc, RwLock};
+
+#[cfg(feature = "std")]
+type PackList = RwLock<Vec<Arc<LoadedPack>>>;
+#[cfg(not(feature = "std"))]
+type PackList = Vec<LoadedPack>;
+
+#[cfg(feature = "server")]
+pub(crate) type Incoming =
+    alloc::rc::Rc<alloc::collections::BTreeMap<ObjectId, (crate::object::ObjectType, Vec<u8>)>>;
+
+// A synchronous update hook may look up proposed objects through its repository
+// handle. Scope this view to the invoking thread and store, even during unwinding.
+#[cfg(feature = "server")]
+std::thread_local! {
+    static PENDING: core::cell::RefCell<Vec<(usize,Incoming)>> = const {core::cell::RefCell::new(Vec::new())};
+}
+
 /// One loaded pack: its index (for id→offset lookup) and the pack bytes.
 struct LoadedPack {
     index: PackIndex,
@@ -35,7 +54,7 @@ struct LoadedPack {
 /// directory (so loose objects are at `ab/cdef…` and packs at `pack/…`).
 pub struct CombinedOdb<V: Vfs + Clone> {
     loose: LooseOdb<V>,
-    packs: Vec<LoadedPack>,
+    packs: PackList,
     /// Flattened in depth-first order. Writes and maintenance stay local.
     alternates: Vec<CombinedOdb<V>>,
     algo: HashAlgo,
@@ -85,6 +104,9 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
 
         Ok(CombinedOdb {
             loose: LooseOdb::new(vfs, algo),
+            #[cfg(feature = "std")]
+            packs: RwLock::new(packs.into_iter().map(Arc::new).collect()),
+            #[cfg(not(feature = "std"))]
             packs,
             alternates: Vec::new(),
             algo,
@@ -122,12 +144,65 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         }
     }
 
+    #[cfg(feature = "std")]
+    fn packs(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<LoadedPack>>> {
+        self.packs.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn packs(&self) -> &[LoadedPack] {
+        &self.packs
+    }
+
+    /// Publish a freshly indexed pack and make it visible to this handle
+    /// without reading all the other packs from disk again.
+    #[cfg(feature = "std")]
+    pub(crate) fn install_pack(&self, output: crate::pack::PackOutput) -> Result<()> {
+        let index = PackIndex::parse(self.algo, &output.idx)?;
+        let fs = self.loose.vfs();
+        let stem = format!("pack/pack-{}", output.hash);
+        fs.write(&format!("{stem}.pack"), &output.pack)?;
+        fs.write(&format!("{stem}.idx"), &output.idx)?;
+        let pack = Pack::new(output.pack, self.algo)?;
+        let mut packs = self.packs.write().unwrap_or_else(|e| e.into_inner());
+        if !packs.iter().any(|p| p.pack.checksum() == Some(output.hash)) {
+            packs.push(Arc::new(LoadedPack { index, pack }));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn during_hook<R>(&self, incoming: Incoming, f: impl FnOnce() -> R) -> R {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                PENDING.with_borrow_mut(|v| {
+                    v.pop();
+                });
+            }
+        }
+        PENDING.with_borrow_mut(|v| v.push((core::ptr::from_ref(self) as usize, incoming)));
+        let _guard = Guard;
+        f()
+    }
+
+    #[cfg(feature = "server")]
+    fn pending(&self) -> Option<Incoming> {
+        let key = core::ptr::from_ref(self) as usize;
+        PENDING.with_borrow(|v| {
+            v.iter()
+                .rev()
+                .find(|(k, _)| *k == key)
+                .map(|(_, m)| m.clone())
+        })
+    }
+
     /// All ids visible to revision lookup, including borrowed objects.
     /// Uses the already loaded indexes and deduplicates redundant copies.
     pub fn object_ids(&self) -> Result<Vec<ObjectId>> {
         let mut ids = BTreeSet::new();
         for db in core::iter::once(self).chain(&self.alternates) {
-            for pack in &db.packs {
+            for pack in db.packs().iter() {
                 ids.extend((0..pack.index.len()).filter_map(|row| pack.index.id_at(row)));
             }
             let fs = db.loose.vfs();
@@ -156,7 +231,7 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
 
     /// The number of packs loaded.
     pub fn pack_count(&self) -> usize {
-        self.packs.len()
+        self.packs().len()
     }
 
     /// Reads an object, tracking delta-resolution depth so cyclic or
@@ -172,17 +247,18 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         if self.loose.contains(id) {
             return self.loose.read(id);
         }
-        for lp in &self.packs {
-            if let Some(offset) = lp.index.offset_of(id) {
-                // REF_DELTA bases in this same pack are followed iteratively
-                // inside the pack reader (git packs written with
-                // `repack.useDeltaBaseOffset=false` chain them deeply); only a
-                // base living elsewhere recurses through the whole store
-                // (loose + every pack), one level deeper.
-                let locate = |base: &ObjectId| lp.index.offset_of(base);
-                let resolver = |base: &ObjectId| self.read_depth(base, depth + 1);
-                return lp.pack.read_at_with(offset, &locate, &resolver);
-            }
+        // Release the read lock before following an external base. It can
+        // lead back here while a simultaneous push waits for the write lock.
+        let hit = self.packs().iter().find_map(|lp| {
+            let offset = lp.index.offset_of(id)?;
+            #[cfg(feature = "std")]
+            let lp = Arc::clone(lp);
+            Some((lp, offset))
+        });
+        if let Some((lp, offset)) = hit {
+            let locate = |base: &ObjectId| lp.index.offset_of(base);
+            let resolver = |base: &ObjectId| self.read_depth(base, depth + 1);
+            return lp.pack.read_at_with(offset, &locate, &resolver);
         }
         // Not in this store: try each alternate object store.
         for alt in &self.alternates {
@@ -232,12 +308,22 @@ impl<V: Vfs + Clone> ObjectDatabase for CombinedOdb<V> {
     }
 
     fn contains(&self, id: &ObjectId) -> bool {
+        #[cfg(feature = "server")]
+        if self.pending().is_some_and(|m| m.contains_key(id)) {
+            return true;
+        }
         self.loose.contains(id)
-            || self.packs.iter().any(|lp| lp.index.contains(id))
+            || self.packs().iter().any(|lp| lp.index.contains(id))
             || self.alternates.iter().any(|alt| alt.contains(id))
     }
 
     fn read(&self, id: &ObjectId) -> Result<(crate::object::ObjectType, Vec<u8>)> {
+        #[cfg(feature = "server")]
+        if let Some(objects) = self.pending()
+            && let Some(object) = objects.get(id)
+        {
+            return Ok(object.clone());
+        }
         self.read_depth(id, 0)
     }
 

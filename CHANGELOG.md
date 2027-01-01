@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Receive pushes into quarantine. Update hooks can inspect proposed objects
+  without publishing them. Accepted packs are visible without reloading the store.
+
 - Keep large fetches packed, verify checksums, resolve forward delta references
   and complete thin packs. Add `index-pack` and `pack-objects` commands.
 

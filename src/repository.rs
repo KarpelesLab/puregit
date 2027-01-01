@@ -797,9 +797,7 @@ impl Repository {
             } else {
                 let (output, ids, n) =
                     crate::pack::index_pack_prefix(data, self.algo, true, &resolver)?;
-                self.write_pack(&output)?;
-                drop(output);
-                self.reload_odb()?;
+                self.objects().install_pack(output)?;
                 received.extend(ids);
                 data = &data[n..];
             }
