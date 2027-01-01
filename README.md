@@ -112,6 +112,11 @@ matches git's HEAD, history, and checkout exactly).
 - **Message trailers** can be read or edited with `interpret-trailers`
   and added with `commit --trailer`. Supports configured keys, separators,
   placement and duplicate policies, and preserves patch text after a divider.
+- **Line history** uses `blame` and `annotate` to trace lines through renames
+  and merges. Select line, pattern and function ranges with `-L`, compare
+  external text with `--contents`, or request `--porcelain`,
+  `--line-porcelain` or `--incremental`. Changed-path Bloom filters let
+  the walk skip runs of commits that leave the file alone.
 - **Notes** attach messages to objects in separate histories. Use `notes`
   to list, show, add, append, edit, copy, remove and prune annotations.
   Select histories with `--ref`, `log --notes=<ref>` or `show --notes=<ref>`.

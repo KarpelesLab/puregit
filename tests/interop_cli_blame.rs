@@ -1,0 +1,137 @@
+//! Compare line attribution, rename handling, merge parents and raw output.
+#![cfg(all(feature = "std", feature = "client"))]
+#[path = "interop_cli_support/mod.rs"]
+mod support;
+use std::path::PathBuf;
+use support::*;
+
+fn fixture(ctx: &Ctx) -> PathBuf {
+    let d = ctx.dir("repo");
+    ctx.git_init(&d, &[]);
+    write(
+        &d,
+        "file",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\nlast",
+    );
+    ctx.git_ok(&d, &["add", "."]);
+    ctx.git_ok(&d, &["commit", "-qm", "first"]);
+    write(
+        &d,
+        "file",
+        "one\nsecond\nthird\nfour\nfive\nsix\nseven\neight\nnine\nten\nlast",
+    );
+    ctx.git_ok_env(
+        &d,
+        &["commit", "-qam", "second"],
+        &[
+            ("GIT_AUTHOR_NAME", "Jack"),
+            ("GIT_AUTHOR_DATE", "1710000000 +0530"),
+        ],
+    );
+    ctx.git_ok(&d, &["mv", "file", "name"]);
+    ctx.git_ok(&d, &["commit", "-qm", "renamed"]);
+    write(
+        &d,
+        "name",
+        "one\nsecond\nthird\nfour\n  five\nsix\nseven\neight\nhere\nnine\nten\nlast",
+    );
+    ctx.git_ok(&d, &["commit", "-qam", "last"]);
+    d
+}
+
+#[test]
+fn blame_display_and_ranges() {
+    let Some(ctx) = Ctx::new("blame") else { return };
+    let d = fixture(&ctx);
+    for args in [
+        &["blame", "name"][..],
+        &["blame", "-e", "-f", "-n", "-l", "name"],
+        &["blame", "--root", "-s", "name"],
+        &["blame", "--no-follow", "-p", "name"],
+        &["blame", "-w", "-t", "HEAD", "--", "name"],
+        &["blame", "-p", "name"],
+        &["blame", "--line-porcelain", "name"],
+        &["blame", "--incremental", "HEAD", "name"],
+        &["blame", "-L", "2,+3", "-L8,10", "--date=short", "name"],
+        &["blame", "-L", "4,-2", "--abbrev=10", "name"],
+        &["blame", "-L", "/second/,/four/", "--date=raw", "name"],
+        &["blame", "-L", "7,99", "--date=unix", "name"],
+        &["blame", "--date=iso-strict", "name"],
+        &["blame", "-b", "HEAD~2", "file"],
+        &["blame", "HEAD~2..HEAD", "--", "name"],
+        &["annotate", "HEAD", "name"],
+    ] {
+        let (o, _) = ctx.same(&d, &d, args);
+        assert!(o.ok(), "{args:?} {}", o.err());
+    }
+    for args in [
+        &["blame", "missing"][..],
+        &["blame", "-L", "100,101", "name"],
+        &["blame", "HEAD", "--", "missing"],
+    ] {
+        ctx.same(&d, &d, args);
+    }
+    write(&d, "name", "one\ndirty\nthird\nfour\nfive\n");
+    ctx.same(&d, &d, &["blame", "-s", "name"]);
+    ctx.same(&d, &d, &["blame", "--date=short", "name"]);
+    ctx.same(&d, &d, &["blame", "--date=short", "HEAD", "name"]);
+    let args = ["blame", "--contents", "-", "-s", "--", "name"];
+    let (g, p) = ctx.both_stdin(&d, &d, &args, b"one\nsecond\nsomething else\n");
+    assert_same(&args, &g, &p);
+}
+
+#[test]
+fn blame_through_merge_and_mailmap() {
+    let Some(ctx) = Ctx::new("blame-merge") else {
+        return;
+    };
+    let d = fixture(&ctx);
+    let file = std::fs::read_to_string(d.join("name")).unwrap();
+    ctx.git_ok(&d, &["checkout", "-qb", "side"]);
+    write(&d, "name", &file.replace("last", "side change"));
+    ctx.git_ok(&d, &["commit", "-qam", "side"]);
+    ctx.git_ok(&d, &["checkout", "-q", "main"]);
+    write(&d, "name", &file.replace("one", "main change"));
+    ctx.git_ok(&d, &["commit", "-qam", "main"]);
+    ctx.git_ok(&d, &["merge", "-qm", "merge", "side"]);
+    write(
+        &d,
+        ".mailmap",
+        "Canonical <canon@example.com> <author@example.com>\n",
+    );
+    for arg in ["--first-parent", "-p", "-e", "--line-porcelain", "-w"] {
+        ctx.same(&d, &d, &["blame", arg, "--", "name"]);
+    }
+}
+
+#[test]
+fn blame_with_bloom_filters_and_function_ranges() {
+    let Some(ctx) = Ctx::new("blame-graph") else {
+        return;
+    };
+    let d = fixture(&ctx);
+    write(&d, ".gitattributes", "*.rs diff=rust\n");
+    write(
+        &d,
+        "code.rs",
+        "impl Example {\n    fn first() {\n        run();\n    }\n    fn second() {}\n}\n",
+    );
+    ctx.git_ok(&d, &["add", "."]);
+    ctx.git_ok(&d, &["commit", "-qm", "code"]);
+    for i in 0..5 {
+        write(&d, "other", &format!("{i}"));
+        ctx.git_ok(&d, &["add", "."]);
+        ctx.git_ok(&d, &["commit", "-qm", "other"]);
+    }
+    ctx.git_ok(
+        &d,
+        &["commit-graph", "write", "--reachable", "--changed-paths"],
+    );
+    for args in [
+        &["blame", "-L:first", "code.rs"][..],
+        &["blame", "--line-porcelain", "name"],
+        &["blame", "-L1,3", "HEAD~3..HEAD", "name"],
+    ] {
+        assert!(ctx.same(&d, &d, args).0.ok());
+    }
+}

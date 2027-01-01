@@ -44,18 +44,24 @@ impl Driver {
         if self.headings.is_empty() {
             return puregit::diff::hunks(old, new, options);
         }
-        puregit::diff::hunks_with_heading(old, new, options, |line| {
-            let line = line.strip_suffix(b"\n").unwrap_or(line);
-            for (exclude, re) in &self.headings {
-                if let Some(caps) = re.captures(line) {
-                    if *exclude {
-                        return None;
-                    }
-                    return caps.get(1).or_else(|| caps.get(0)).map(|m| m.as_bytes());
+        puregit::diff::hunks_with_heading(old, new, options, |line| self.heading(line))
+    }
+
+    pub fn heading<'a>(&self, line: &'a [u8]) -> Option<&'a [u8]> {
+        if self.headings.is_empty() {
+            return matches!(line.first(),Some(b) if b.is_ascii_alphabetic() || b"_$".contains(b))
+                .then_some(line);
+        }
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        for (exclude, re) in &self.headings {
+            if let Some(caps) = re.captures(line) {
+                if *exclude {
+                    return None;
                 }
+                return caps.get(1).or_else(|| caps.get(0)).map(|m| m.as_bytes());
             }
-            None
-        })
+        }
+        None
     }
 }
 

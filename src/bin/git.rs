@@ -8,6 +8,7 @@
 
 mod add;
 mod archive;
+mod blame;
 mod branch;
 mod bundle;
 mod cat_file;
@@ -299,6 +300,8 @@ fn main() -> ExitCode {
         "count-objects" => info::count(rest),
         "bundle" => bundle::run(rest),
         "notes" => notes::run(rest),
+        "blame" => blame::run(rest, false),
+        "annotate" => blame::run(rest, true),
         "archive" => archive::run(rest),
         "get-tar-commit-id" => archive::tar_commit(rest),
         "interpret-trailers" => trailers::run(rest),
@@ -425,6 +428,8 @@ commands:
     archive [--format=<fmt>] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]
     get-tar-commit-id         read the commit ID from a Git tar archive
     bundle (create|verify|list-heads|unbundle) [<options>] <file> [<rev>...]
+    blame [-L <start>,<end>] [<rev>] [--] <path>
+    annotate [<options>] [<rev>] [--] <path>
     notes [--ref=<ref>] [list|show|add|append|copy|edit|remove|prune|get-ref] [<object>]
     var (-l | <variable>)      show a Git logical variable
     count-objects [-v] [-H]    report object storage usage
@@ -542,6 +547,8 @@ const SUBCOMMANDS: &[&str] = &[
     "count-objects",
     "bundle",
     "notes",
+    "blame",
+    "annotate",
     "archive",
     "get-tar-commit-id",
     "interpret-trailers",

@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Trace lines with `blame` and `annotate`. Follow renames and merge parents,
+  handle checkout changes, line ranges and mailmaps, and use commit-graph
+  filters to bypass unchanged history.
+
 - Render word-level patches, including porcelain, custom word expressions
   and color output. Honor `diff.wordRegex` and per-driver settings.
 
