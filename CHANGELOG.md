@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream stateless fetch results and incoming pushes in `http-backend`,
+  `upload-pack` and `receive-pack`. Check HTTP body lengths before
+  updating any reference, including deletion-only pushes.
+
 - Stream single-pack smart HTTP fetches and clones through the on-disk
   indexer, including v2 packfile sections. Avoid an extra copy of every
   HTTP POST body on the first attempt.

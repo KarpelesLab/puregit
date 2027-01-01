@@ -247,6 +247,7 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
         repo: &Repository,
         input: &mut dyn std::io::Read,
         policy: &Policy,
+        body: Option<(Option<u64>, u64)>,
     ) -> core::result::Result<Self, String> {
         let limit = policy
             .max_input
@@ -254,7 +255,22 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
             .min(2 * 1024 * 1024 * 1024);
         let prepared = repo
             .prepare_pack(
-                |out| crate::pack::copy_stream(input, out, base.algo(), limit),
+                |out| {
+                    if let Some((expected, maximum)) = body {
+                        use std::io::Read;
+                        let limit = limit.min(maximum);
+                        let n = std::io::copy(&mut input.take(limit + 1), out)?;
+                        if n > limit {
+                            return Err(Error::Pack("pack exceeds maximum allowed size".into()));
+                        }
+                        if expected.is_some_and(|size| n != size) {
+                            return Err(Error::Pack("truncated request body".into()));
+                        }
+                        Ok(())
+                    } else {
+                        crate::pack::copy_stream(input, out, base.algo(), limit)
+                    }
+                },
                 true,
             )
             .map_err(|e| match e {
@@ -695,6 +711,7 @@ struct Push<'a, D, V: Vfs> {
 pub(super) enum Request<'a> {
     Buffered(&'a [u8]),
     Stream(&'a [u8], &'a mut dyn std::io::Read),
+    Body(&'a [u8], &'a mut dyn std::io::Read, Option<u64>, u64),
 }
 
 /// Handles a push: see the [module docs](self). `repo` is the repository that
@@ -714,16 +731,27 @@ where
 {
     // The commands are pkt-lines up to the first flush; then comes the pack,
     // unless there is nothing but deletions.
-    let (request, stream) = match request {
-        Request::Buffered(bytes) => (bytes, None),
-        Request::Stream(commands, input) => (commands, Some(input)),
+    let (request, stream, body) = match request {
+        Request::Buffered(bytes) => (bytes, None, None),
+        Request::Stream(commands, input) => (commands, Some(input), None),
+        Request::Body(commands, input, expected, maximum) => {
+            (commands, Some(input), Some((expected, maximum)))
+        }
     };
     let (command_bytes, pack_start) = split_at_flush(request)?;
     let packets = pktline::decode_all(command_bytes)?;
     let req = PushRequest::parse(odb.algo(), &packets)?;
     let quarantine = match (repo, stream) {
         (Some(repo), Some(input)) if req.commands.iter().any(|c| !c.new.is_zero()) => {
-            Quarantine::stream(odb, repo, input, policy)
+            Quarantine::stream(odb, repo, input, policy, body)
+        }
+        (_, Some(input)) if body.is_some() => {
+            if body.unwrap().0.is_some_and(|n| n != 0) || input.read(&mut [0; 1])? != 0 {
+                return Err(Error::Protocol(
+                    "unexpected body for deletion-only push".into(),
+                ));
+            }
+            Quarantine::unpack(odb, &[], policy)
         }
         _ => Quarantine::unpack(odb, &request[pack_start..], policy),
     };

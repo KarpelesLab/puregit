@@ -153,6 +153,9 @@ matches git's HEAD, history, and checkout exactly).
   handler and a `git://` daemon. Smart HTTP fetches stream a single
   pack to disk, including shallow and filtered protocol v2 responses.
   The multi-pack `packfile-uris` path still buffers the response.
+  CGI and stateless RPC commands stream outgoing packs and stage incoming
+  uncompressed pushes on disk. Embedded servers can use `upload_pack_to`,
+  `serve_v2_upload_pack_to` and `receive_pack_from` for streaming I/O.
   Build with `--features server` for the `upload-pack`, `receive-pack`,
   `http-backend` and `daemon` commands. The daemon defaults to
   `127.0.0.1:9418`, eight workers and read-only access. Set `--base-path`

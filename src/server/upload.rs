@@ -754,6 +754,17 @@ pub(crate) fn serve_stateless<D: ObjectDatabase>(
     refs: &dyn RefView,
     request: &[u8],
 ) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    serve_stateless_to(odb, refs, request, &mut out)?;
+    Ok(out)
+}
+
+pub(super) fn serve_stateless_to<D: ObjectDatabase>(
+    odb: &D,
+    refs: &dyn RefView,
+    request: &[u8],
+    stream: &mut impl std::io::Write,
+) -> Result<()> {
     let packets = pktline::decode_all(request)?;
     // Split the want section (up to the first flush) from the have section.
     let want_end = packets
@@ -765,7 +776,7 @@ pub(crate) fn serve_stateless<D: ObjectDatabase>(
         return Err(Error::Protocol("upload-pack: request has no wants".into()));
     }
     if let Some(id) = refs.refused(&req.wants, true)? {
-        return not_our_ref(&id);
+        return Ok(stream.write_all(&not_our_ref(&id)?)?);
     }
     let deepen = Deepen::from_request(&req);
     let mut out = Vec::new();
@@ -809,7 +820,7 @@ pub(crate) fn serve_stateless<D: ObjectDatabase>(
         if saw_round {
             neg.flush(&mut out)?;
         }
-        return Ok(out);
+        return Ok(stream.write_all(&out)?);
     }
     neg.done(&mut out)?;
     let want = Want {
@@ -821,16 +832,16 @@ pub(crate) fn serve_stateless<D: ObjectDatabase>(
         include_tags(odb, refs, &mut p)?;
     }
     let thin = req.capabilities.has("thin-pack");
+    stream.write_all(&out)?;
     send_pack(
-        &mut out,
+        stream,
         odb,
         &p,
         req.filter.as_deref(),
         &req.wants,
         thin,
         band_size(&req.capabilities),
-    )?;
-    Ok(out)
+    )
 }
 
 /// Serves a whole stateful v0/v1 upload-pack conversation (`git://`, SSH,

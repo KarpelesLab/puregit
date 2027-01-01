@@ -108,13 +108,19 @@ pub(super) fn pack(command: &str, args: &[String]) -> CmdResult {
             }
         };
         stream.write_all(&data)?;
+    } else if stateless && !upload {
+        let result = server::receive_pack_from(
+            &repo,
+            &mut stream.input,
+            None,
+            server::http::DEFAULT_MAX_BODY as u64,
+            &|_| Ok(()),
+            &|_| {},
+        )?;
+        stream.write_all(&result)?;
     } else if stateless {
-        let limit = if upload {
-            4 * 1024 * 1024
-        } else {
-            server::http::DEFAULT_MAX_BODY
-        };
         let mut data = Vec::new();
+        let limit = 4 * 1024 * 1024;
         stream
             .input
             .by_ref()
@@ -123,16 +129,7 @@ pub(super) fn pack(command: &str, args: &[String]) -> CmdResult {
         if data.len() > limit {
             return Err("request exceeds size limit".into());
         }
-        let response = if !upload {
-            server::receive_pack(&repo, &data)?
-        } else if version == 2 {
-            server::serve_v2_upload_pack_to(&repo, &data, &mut stream)?;
-            stream.flush()?;
-            return Ok(());
-        } else {
-            server::upload_pack(&repo, &data)?
-        };
-        stream.write_all(&response)?;
+        upload_response(&repo, version, &data, &mut stream)?;
     } else if upload {
         server::serve_upload_pack_stream(&repo, &mut stream, version)?;
     } else {
@@ -314,6 +311,38 @@ fn response(status: u16, content_type: &str, body: &[u8], head: bool) -> CmdResu
     Ok(())
 }
 
+fn upload_response(
+    repo: &Repository,
+    version: u8,
+    body: &[u8],
+    out: &mut impl Write,
+) -> puregit::Result<()> {
+    if version == 2 {
+        server::serve_v2_upload_pack_to(repo, body, out)
+    } else {
+        server::upload_pack_to(repo, body, out)
+    }
+}
+
+// Defer success headers until the service has accepted the request.
+// CGI delimits a streamed result at EOF, without a Content-Length.
+struct CgiOutput<W> {
+    out: W,
+    started: bool,
+}
+impl<W: Write> Write for CgiOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !self.started {
+            self.started = true;
+            self.out.write_all(b"Status: 200 OK\r\nContent-Type: application/x-git-upload-pack-result\r\nCache-Control: no-cache, max-age=0, must-revalidate\r\n\r\n")?;
+        }
+        self.out.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
 pub(super) fn http_backend(args: &[String]) -> CmdResult {
     use server::http::{ServerConfig, handle_http_with_version};
     if !args.is_empty() {
@@ -380,6 +409,20 @@ pub(super) fn http_backend(args: &[String]) -> CmdResult {
             }
             n
         };
+        if endpoint == "/git-receive-pack" && matches!(encoding.as_str(), "" | "identity") {
+            let report = server::receive_pack_from(
+                &repo,
+                io::stdin().lock(),
+                (!length.is_empty()).then_some(limit as u64),
+                policy.max_body as u64,
+                &|_| Ok(()),
+                &|_| {},
+            );
+            return match report {
+                Ok(bytes) => response(200, "application/x-git-receive-pack-result", &bytes, false),
+                Err(_) => reject(400),
+            };
+        }
         io::stdin()
             .lock()
             .take(limit as u64)
@@ -395,6 +438,26 @@ pub(super) fn http_backend(args: &[String]) -> CmdResult {
                 return reject(400);
             };
             body = decoded;
+        }
+        if endpoint == "/git-upload-pack" {
+            let mut cgi = CgiOutput {
+                out: io::BufWriter::new(io::stdout().lock()),
+                started: false,
+            };
+            let v = protocol(&env("HTTP_GIT_PROTOCOL"));
+            if upload_response(&repo, v, &body, &mut cgi).is_err() {
+                if !cgi.started {
+                    drop(cgi);
+                    return reject(500);
+                }
+                return Err("upload-pack stream interrupted".into());
+            }
+            if !cgi.started {
+                drop(cgi);
+                return response(200, "application/x-git-upload-pack-result", &[], false);
+            }
+            cgi.flush()?;
+            return Ok(());
         }
     }
     let result = handle_http_with_version(

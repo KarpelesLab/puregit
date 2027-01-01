@@ -291,6 +291,16 @@ pub fn upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
     upload::serve_stateless(repo.objects(), &access::Access::of(repo)?, request)
 }
 
+/// Serve a stateless v0/v1 fetch to a writer without buffering the pack.
+/// The caller is responsible for HTTP service authorization and body limits.
+pub fn upload_pack_to(
+    repo: &Repository,
+    request: &[u8],
+    stream: &mut impl std::io::Write,
+) -> Result<()> {
+    upload::serve_stateless_to(repo.objects(), &access::Access::of(repo)?, request, stream)
+}
+
 /// The storage-generic form of [`upload_pack`]: serves a fetch from any
 /// [`ObjectDatabase`], so a custom / in-memory object store can be served
 /// directly. Without a ref store, `deepen-not <ref>` cannot be resolved and is
@@ -716,6 +726,41 @@ fn unquote_posix(s: &str) -> alloc::string::String {
 /// updates.
 pub fn receive_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
     receive_pack_with(repo, request, &|_| Ok(()))
+}
+
+/// Receive a stateless push from a bounded reader. The pack goes directly
+/// to a temporary file. When supplied, the declared length must be met in
+/// full before any ref update, including for a deletion-only request.
+pub fn receive_pack_from(
+    repo: &Repository,
+    input: impl std::io::Read,
+    length: Option<u64>,
+    max_body: u64,
+    hook: &UpdateHook<'_>,
+    post: &PostReceiveHook<'_>,
+) -> Result<Vec<u8>> {
+    use crate::error::Error;
+    if length.is_some_and(|n| n > max_body) {
+        return Err(Error::Protocol("request body too large".into()));
+    }
+    let limit = length.unwrap_or_else(|| max_body.saturating_add(1));
+    let mut input = input.take(limit);
+    let commands = read_receive_commands(&mut input)?;
+    if !commands.ends_with(b"0000") || commands.len() as u64 > max_body {
+        return Err(Error::Protocol("invalid receive-pack commands".into()));
+    }
+    let remaining = length.map(|_| input.limit());
+    let maximum = max_body - commands.len() as u64;
+    let policy = receive::Policy::of(repo)?;
+    receive::receive(
+        repo.objects(),
+        repo.refs(),
+        Some(repo),
+        &policy,
+        receive::Request::Body(&commands, &mut input, remaining, maximum),
+        hook,
+        post,
+    )
 }
 
 /// A pre-receive/update access-policy hook: given a proposed ref-update command,
@@ -1547,6 +1592,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&refs_dir);
+    }
+
+    #[test]
+    fn streamed_http_length_checked_before_updates() {
+        use crate::protocol::RefUpdateCommand;
+        let local_dir = scratch("http-push-source");
+        let remote_dir = scratch("http-push-target");
+        let local = Repository::init(&local_dir).unwrap();
+        let remote = init_bare(&remote_dir);
+        std::fs::write(local_dir.join("f"), b"file\n").unwrap();
+        local.add_path("f").unwrap();
+        let tip = local.commit(b"first\n", sig(), sig()).unwrap();
+        let name = "refs/heads/review";
+        let zero = crate::oid::ObjectId::zero(local.algo());
+        let command = |old, new| {
+            encode_push_request(
+                &local,
+                alloc::vec![RefUpdateCommand {
+                    old,
+                    new,
+                    name: name.into()
+                }],
+                &[],
+            )
+        };
+        let create = command(zero, tip);
+        let send = |data: &[u8], length: Option<u64>, limit| {
+            receive_pack_from(&remote, data, length, limit, &|_| Ok(()), &|_| {})
+        };
+        let n = create.len() as u64;
+        for (expected, limit) in [(Some(n + 1), n + 1), (Some(n - 1), n), (None, n - 1)] {
+            let result = send(&create, expected, limit);
+            if let Ok(bytes) = result {
+                assert!(!String::from_utf8_lossy(&bytes).contains("unpack ok"));
+            }
+            assert!(remote.refs().lookup(name).is_err());
+            assert!(!remote.objects().contains(&tip));
+        }
+        send(&create, Some(n), n).unwrap();
+        assert!(remote.refs().lookup(name).is_ok());
+        let delete = command(tip, zero);
+        assert!(send(&delete, Some(delete.len() as u64 + 1), n).is_err());
+        assert!(remote.refs().lookup(name).is_ok());
+        send(&delete, None, n).unwrap();
+        assert!(remote.refs().lookup(name).is_err());
+        let _ = std::fs::remove_dir_all(local_dir);
+        let _ = std::fs::remove_dir_all(remote_dir);
     }
 
     #[test]
