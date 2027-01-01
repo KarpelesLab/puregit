@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Apply text and binary patches to the worktree, index or both. Add path
+  and preimage checks, summary and stats modes, reverse application, and
+  rollback of earlier worktree writes on a later failure.
+
 - Emit reversible binary patches with `diff --binary`. Add base85, bounded
   zlib decoding, literals and pack deltas to the patch library.
 

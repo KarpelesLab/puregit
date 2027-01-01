@@ -40,7 +40,8 @@ Each item is marked with what there is to build on:
 
 - [ ] `rebase` **[partial]**: `--rebase-merges`
       and the remaining interactive commands (exec, label, reset, merge and update-ref).
-- [ ] `apply`, `am` and `format-patch` **[new]**.
+- [ ] `apply` **[partial]**: three-way fallback and reject files.
+- [ ] `am` and `format-patch` **[new]**.
 
 ### History and search
 

@@ -1,0 +1,623 @@
+//! Apply patches to the checkout, the index, or both. Read and validate
+//! the complete input before publishing any changes.
+use super::*;
+use puregit::index::{EXT_INTENT_TO_ADD, EXT_SKIP_WORKTREE, Index, is_safe_index_path};
+use puregit::patch::{FilePatch, Line};
+use std::io::Read;
+
+const SYN: &str =
+    "[--check] [--index | --cached] [-R] [-p<n>] [--stat] [--numstat] [--summary] [<patch>...]";
+
+#[derive(Default)]
+struct Options {
+    index: bool,
+    cached: bool,
+    check: bool,
+    apply: bool,
+    reverse: bool,
+    recount: bool,
+    zero: bool,
+    empty: bool,
+    stat: bool,
+    numstat: bool,
+    summary: bool,
+    nul: bool,
+    verbose: bool,
+    strip: usize,
+    directory: Vec<u8>,
+    whitespace: String,
+    filters: Vec<(bool, Pathspec)>,
+}
+
+fn problem(text: impl AsRef<str>) -> Fail {
+    Fail::Code(1, format!("error: {}", text.as_ref()))
+}
+fn invalid(text: impl AsRef<str>) -> Fail {
+    Fail::Code(128, format!("error: {}", text.as_ref()))
+}
+fn path(file: &FilePatch) -> &[u8] {
+    file.new.as_deref().or(file.old.as_deref()).unwrap()
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Result<(Self, Vec<&str>), Fail> {
+        let mut opt = Self {
+            strip: 1,
+            ..Self::default()
+        };
+        let mut patches = Vec::new();
+        let mut args = args.iter().map(String::as_str);
+        let bad = || usage("apply", SYN);
+        while let Some(arg) = args.next() {
+            let (key, attached) = arg
+                .split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            let mut value = || attached.or_else(|| args.next()).ok_or_else(bad);
+            match key {
+                "--" => {
+                    patches.extend(args);
+                    break;
+                }
+                "--index" => opt.index = true,
+                "--cached" => {
+                    opt.index = true;
+                    opt.cached = true;
+                }
+                "--check" => opt.check = true,
+                "--apply" => opt.apply = true,
+                "-R" | "--reverse" => opt.reverse = true,
+                "--stat" => opt.stat = true,
+                "--numstat" => opt.numstat = true,
+                "--summary" => opt.summary = true,
+                "-z" => opt.nul = true,
+                "--allow-empty" => opt.empty = true,
+                "--recount" => opt.recount = true,
+                "--unidiff-zero" => opt.zero = true,
+                "-v" | "--verbose" => opt.verbose = true,
+                "--binary" | "--allow-binary-replacement" | "--quiet" | "-q" => (),
+                "--directory" => opt.directory = value()?.trim_end_matches('/').as_bytes().to_vec(),
+                "--whitespace" => {
+                    let mode = value()?;
+                    if !matches!(
+                        mode,
+                        "warn" | "nowarn" | "fix" | "strip" | "error" | "error-all"
+                    ) {
+                        return Err(bad());
+                    }
+                    opt.whitespace = mode.into();
+                }
+                "-p" => opt.strip = value()?.parse().map_err(|_| bad())?,
+                _ if arg.starts_with("-p") => opt.strip = arg[2..].parse().map_err(|_| bad())?,
+                "--include" | "--exclude" => {
+                    let pattern = value()?;
+                    let item = PathspecItem::new(
+                        pattern.as_bytes(),
+                        pathspec::Magic::default(),
+                        pattern.as_bytes().to_vec(),
+                        0,
+                    );
+                    opt.filters
+                        .push((key == "--include", Pathspec::from_items(vec![item])));
+                }
+                _ if arg.starts_with('-') && arg != "-" => {
+                    return Err(unknown_option("apply", arg, SYN));
+                }
+                _ => patches.push(arg),
+            }
+        }
+        if patches.is_empty() {
+            patches.push("-");
+        }
+        Ok((opt, patches))
+    }
+
+    fn parse_files(&self, data: &[u8]) -> Result<Vec<FilePatch>, Fail> {
+        let mut files = FilePatch::parse_all(data, self.strip, self.recount)
+            .map_err(|e| invalid(e.to_string()))?;
+        if files.is_empty() && !self.empty {
+            return Err(invalid(
+                "No valid patches in input (allow with \"--allow-empty\")",
+            ));
+        }
+        if self.reverse {
+            files.reverse();
+            for file in &mut files {
+                file.reverse();
+            }
+        }
+        for file in &mut files {
+            for path in [&mut file.old, &mut file.new].into_iter().flatten() {
+                if !self.directory.is_empty() {
+                    *path = [self.directory.as_slice(), b"/", path.as_slice()].concat();
+                }
+                if !is_safe_index_path(path) {
+                    return Err(invalid(format!("invalid path '{}'", lossy(path))));
+                }
+            }
+        }
+        files.retain(|file| {
+            self.filters
+                .iter()
+                .find(|(_, spec)| spec.matches(path(file)))
+                .map_or_else(
+                    || !self.filters.iter().any(|(include, _)| *include),
+                    |(include, _)| *include,
+                )
+        });
+        Ok(files)
+    }
+
+    fn reports(&self, files: &[FilePatch]) -> CmdResult {
+        let mut out = Vec::new();
+        if self.stat {
+            let max = files
+                .iter()
+                .map(|f| quote_path(path(f)).chars().count())
+                .max()
+                .unwrap_or(0);
+            let (mut add, mut del) = (0, 0);
+            let largest = files
+                .iter()
+                .map(|f| {
+                    let (a, d) = f.counts();
+                    a + d
+                })
+                .max()
+                .unwrap_or(0);
+            let width = 80usize.saturating_sub(max + 10).max(6);
+            for file in files {
+                let name = quote_path(path(file));
+                write!(out, " {name:<max$} | ")?;
+                if file.binary {
+                    out.extend(b" Bin\n");
+                    continue;
+                }
+                let (a, d) = file.counts();
+                add += a;
+                del += d;
+                write!(out, "{:4} ", a + d)?;
+                let scale = |n: usize| {
+                    if largest <= width || n == 0 {
+                        n
+                    } else {
+                        (n * width / largest).max(1)
+                    }
+                };
+                out.extend(std::iter::repeat_n(b'+', scale(a)));
+                out.extend(std::iter::repeat_n(b'-', scale(d)));
+                out.push(b'\n');
+            }
+            out.extend(change_totals(files.len(), add, del).bytes());
+        }
+        if self.numstat {
+            for file in files {
+                if file.binary {
+                    out.extend(b"-\t-\t");
+                } else {
+                    let (a, d) = file.counts();
+                    write!(out, "{a}\t{d}\t")?;
+                }
+                if self.nul {
+                    out.extend(path(file));
+                    out.push(0);
+                } else {
+                    writeln!(out, "{}", quote_path(path(file)))?;
+                }
+            }
+        }
+        if self.summary {
+            for file in files {
+                let name = path(file);
+                let old = file.old_mode.unwrap_or(FileMode::Regular).as_octal();
+                let new = file.new_mode.unwrap_or(FileMode::Regular).as_octal();
+                match (&file.old, &file.new) {
+                    (None, _) => {
+                        write!(out, " create mode {new} ")?;
+                        out.extend(name);
+                        out.push(b'\n');
+                    }
+                    (_, None) => {
+                        write!(out, " delete mode {old} ")?;
+                        out.extend(name);
+                        out.push(b'\n');
+                    }
+                    (Some(a), Some(b)) => {
+                        if a != b {
+                            write!(out, " {} ", if file.copy { "copy" } else { "rename" })?;
+                            out.extend(a);
+                            out.extend(b" => ");
+                            out.extend(b);
+                            writeln!(out, " ({}%)", file.similarity.unwrap_or(0))?;
+                        }
+                        if old != new {
+                            write!(out, " mode change {old} => {new} ")?;
+                            out.extend(name);
+                            out.push(b'\n');
+                        }
+                    }
+                }
+            }
+        }
+        emit(&out);
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Image {
+    mode: FileMode,
+    data: Vec<u8>,
+}
+
+fn read(wd: &WorkDir, path: &[u8]) -> Result<Option<Image>, Fail> {
+    match wd.kind(path)? {
+        None => Ok(None),
+        Some(FileType::File | FileType::Symlink) => Ok(wd.read(path)?.map(|e| Image {
+            mode: e.mode,
+            data: e.content,
+        })),
+        _ => Err(problem(format!("{}: not a regular file", lossy(path)))),
+    }
+}
+
+fn write(wd: &WorkDir, path: &[u8], image: Option<&Image>) -> CmdResult {
+    if let Some(image) = image {
+        if let Some(i) = path.iter().rposition(|&b| b == b'/') {
+            wd.create_dir_all(&path[..i])?;
+        }
+        if image.mode == FileMode::Symlink {
+            wd.write_symlink_atomic(path, &image.data)?;
+        } else {
+            wd.write_atomic(
+                path,
+                &image.data,
+                if image.mode == FileMode::Executable {
+                    0o777
+                } else {
+                    0o666
+                },
+            )?;
+        }
+    } else {
+        wd.remove_file(path)?;
+        wd.remove_empty_parents(path);
+    }
+    Ok(())
+}
+
+fn transform(
+    file: &mut FilePatch,
+    opts: &Options,
+    base: &[u8],
+    algo: HashAlgo,
+) -> Result<Vec<u8>, Fail> {
+    let name = lossy(path(file)).into_owned();
+    let fail = || problem(format!("{name}: patch does not apply"));
+    if file.binary {
+        let (old, new) = file.ids.as_ref().ok_or_else(fail)?;
+        let oid = |b: &[u8]| puregit::hash::hash_object(algo, ObjectType::Blob, b).to_hex();
+        if file.old.is_some() && old != oid(base).as_bytes() {
+            return Err(fail());
+        }
+        let data = file
+            .forward
+            .as_ref()
+            .ok_or_else(fail)?
+            .apply(base)
+            .map_err(|_| fail())?;
+        if file.new.is_some() && new != oid(&data).as_bytes() {
+            return Err(fail());
+        }
+        return Ok(data);
+    }
+    let mut whitespace = 0;
+    let limit = base.split_inclusive(|&b| b == b'\n').count();
+    for h in &mut file.hunks {
+        if !opts.zero && file.old.is_some() && file.new.is_some() {
+            if !matches!(h.lines.first(), Some(Line::Context(_))) && h.old != 0 {
+                return Err(fail());
+            }
+            let n = h
+                .lines
+                .iter()
+                .filter(|l| !matches!(l, Line::Add(_)))
+                .count();
+            if !matches!(h.lines.last(), Some(Line::Context(_))) && h.old.saturating_add(n) != limit
+            {
+                return Err(fail());
+            }
+        }
+        for line in &mut h.lines {
+            if let Line::Add(data) = line {
+                let newline = data.ends_with(b"\n");
+                let body = data.strip_suffix(b"\n").unwrap_or(data);
+                let good = body.trim_ascii_end();
+                if good.len() < body.len() {
+                    whitespace += 1;
+                    if matches!(opts.whitespace.as_str(), "fix" | "strip") {
+                        data.truncate(good.len());
+                        if newline {
+                            data.push(b'\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if whitespace > 0 && opts.whitespace.starts_with("error") {
+        return Err(invalid(format!(
+            "{whitespace} lines add whitespace errors."
+        )));
+    }
+    if whitespace > 0 && opts.whitespace != "nowarn" {
+        eprintln!("warning: {whitespace} lines add whitespace errors.");
+    }
+    puregit::patch::apply(base, &file.hunks, true).map_err(|_| {
+        let line = file.hunks.first().map_or(1, |h| h.old.saturating_add(1));
+        problem(format!(
+            "patch failed: {name}:{line}\nerror: {name}: patch does not apply"
+        ))
+    })
+}
+
+type Images = BTreeMap<Vec<u8>, Option<Image>>;
+
+fn conflict(path: &[u8]) -> Fail {
+    problem(format!("{}: does not match index", lossy(path)))
+}
+
+fn prepare(
+    repo: Option<&Repository>,
+    wd: Option<&WorkDir>,
+    index: Option<&Index>,
+    files: &mut [FilePatch],
+    opts: &Options,
+) -> Result<(Images, Images), Fail> {
+    let algo = repo.map_or(HashAlgo::Sha1, Repository::algo);
+    let mut original = Images::new();
+    let mut result = Images::new();
+    let mut paths = BTreeSet::new();
+    for file in files.iter() {
+        for p in [&file.old, &file.new].into_iter().flatten() {
+            paths.insert(p.as_slice());
+        }
+    }
+    let mut entries = BTreeMap::new();
+    if let Some(index) = index {
+        for entry in &index.entries {
+            if !paths.contains(entry.path.as_slice()) {
+                continue;
+            }
+            if entry.stage != 0 || entry.extended_flags & EXT_SKIP_WORKTREE != 0 {
+                return Err(conflict(&entry.path));
+            }
+            if entry.extended_flags & EXT_INTENT_TO_ADD == 0 {
+                entries.insert(entry.path.as_slice(), entry);
+            }
+        }
+    }
+    for p in &paths {
+        let mut content = None;
+        if let (Some(repo), Some(entry)) = (repo, entries.get(*p)) {
+            let mode = FileMode::from_mode_bits(entry.mode)?;
+            if mode == FileMode::Gitlink {
+                return Err(problem("cannot patch submodule contents"));
+            }
+            let data = repo.history().read_typed(&entry.id, ObjectType::Blob)?;
+            content = Some(Image { mode, data });
+        }
+        if let Some(wd) = wd {
+            let raw = read(wd, p)?;
+            let mut work = raw.clone();
+            if let Some(repo) = repo
+                && let Some(image) = &mut work
+                && image.mode != FileMode::Symlink
+            {
+                image.data = repo.convert_to_repository(p, &image.data, false)?;
+            }
+            if index.is_some() && work != content {
+                return Err(conflict(p));
+            }
+            original.insert(p.to_vec(), raw);
+            content = work;
+        }
+        result.insert(p.to_vec(), content);
+    }
+    let mut changed = BTreeSet::new();
+    for file in files {
+        if opts.verbose {
+            eprintln!("Checking patch {}...", lossy(path(file)));
+        }
+        let old = file.old.clone();
+        let new = file.new.clone();
+        let prior = if let Some(p) = old.as_ref() {
+            let prior = result[p]
+                .as_ref()
+                .ok_or_else(|| problem(format!("{}: No such file or directory", lossy(p))))?;
+            if let Some(mode) = file.old_mode
+                && (prior.mode == FileMode::Symlink) != (mode == FileMode::Symlink)
+            {
+                return Err(problem(format!("{}: wrong file type", lossy(p))));
+            }
+            Some(prior)
+        } else {
+            None
+        };
+        if let Some(p) = new.as_ref()
+            && old.as_ref() != Some(p)
+            && result[p].is_some()
+        {
+            return Err(problem(format!(
+                "{}: already exists in working directory",
+                lossy(p)
+            )));
+        }
+        let mode = file
+            .new_mode
+            .filter(|m| Some(*m) != file.old_mode)
+            .or_else(|| prior.map(|i| i.mode))
+            .unwrap_or(FileMode::Regular);
+        if matches!(mode, FileMode::Gitlink | FileMode::Tree) {
+            return Err(problem("unsupported patch mode"));
+        }
+        let base = prior.map_or(&[][..], |img| img.data.as_slice());
+        let bytes = transform(file, opts, base, algo)?;
+        if new.is_none() && !bytes.is_empty() {
+            return Err(problem("removal patch leaves file contents"));
+        }
+        if mode == FileMode::Symlink && new.is_some() && (bytes.is_empty() || bytes.contains(&0)) {
+            return Err(problem("invalid symlink target"));
+        }
+        if !file.copy
+            && let Some(p) = old
+            && new.as_ref() != Some(&p)
+        {
+            changed.insert(p.clone());
+            result.insert(p, None);
+        }
+        if let Some(p) = new {
+            changed.insert(p.clone());
+            result.insert(p, Some(Image { mode, data: bytes }));
+        }
+    }
+    result.retain(|path, _| changed.contains(path));
+    for (p, item) in &result {
+        if item.is_some() && parents(p).any(|d| result.contains_key(d)) {
+            return Err(problem("patch has overlapping file and directory paths"));
+        }
+    }
+    Ok((original, result))
+}
+
+fn worktree(wd: &WorkDir, original: &Images, ready: &Images) -> CmdResult {
+    let mut written: Vec<&Vec<u8>> = Vec::new();
+    // Put destinations in place before removing sources. Recheck preimages
+    // and roll back installed files if publication fails part way through.
+    for (path, image) in ready
+        .iter()
+        .filter(|(_, v)| v.is_some())
+        .chain(ready.iter().filter(|(_, v)| v.is_none()))
+    {
+        let install = || -> CmdResult {
+            if read(wd, path)? != original[path] {
+                return Err(problem(format!("{} changed during apply", lossy(path))));
+            }
+            write(wd, path, image.as_ref())
+        };
+        if let Err(e) = install() {
+            for previous in written.into_iter().rev() {
+                if read(wd, previous).is_ok_and(|v| v == ready[previous])
+                    && let Err(failure) = write(wd, previous, original[previous].as_ref())
+                {
+                    eprintln!("error: could not restore {}: {failure:?}", lossy(previous));
+                }
+            }
+            return Err(e);
+        }
+        written.push(path);
+    }
+    Ok(())
+}
+
+fn execute(repo: Option<&Repository>, opts: &Options, files: &mut [FilePatch]) -> CmdResult {
+    let cwd = repo.map(Cwd::of).transpose()?;
+    let root = cwd
+        .as_ref()
+        .map(|c| c.root.clone())
+        .unwrap_or(std::env::current_dir()?);
+    let wd = if opts.cached {
+        None
+    } else {
+        if repo.is_some_and(|r| r.work_tree().is_none()) {
+            return Err("this operation must be run in a work tree".into());
+        }
+        Some(WorkDir::open(&root)?)
+    };
+    let indexed = if opts.index {
+        Some(repo.ok_or("--index outside a repository")?)
+    } else {
+        None
+    };
+    let mut lock = if !opts.check {
+        indexed.map(Repository::lock_index).transpose()?
+    } else {
+        None
+    };
+    let mut index = indexed.map(Repository::index).transpose()?;
+    let (original, mut ready) = prepare(repo, wd.as_ref(), index.as_ref(), files, opts)?;
+    if opts.check {
+        return Ok(());
+    }
+    if let (Some(repo), Some(index), Some(lock)) = (indexed, index.as_mut(), lock.as_mut()) {
+        index.entries.retain(|e| !ready.contains_key(&e.path));
+        for (p, image) in &ready {
+            if let Some(image) = image {
+                let id = repo.write_object(ObjectType::Blob, &image.data)?;
+                index
+                    .entries
+                    .push(puregit::checkout::fresh_entry(p, image.mode, id));
+            }
+        }
+        index
+            .entries
+            .sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
+        for e in &index.entries {
+            if parents(&e.path).any(|p| {
+                index
+                    .entries
+                    .binary_search_by(|e| e.path.as_slice().cmp(p))
+                    .is_ok()
+            }) {
+                return Err(problem("patch would create a file/directory conflict"));
+            }
+        }
+        lock.prepare(index)?;
+    }
+    if let Some(wd) = wd {
+        if let Some(repo) = repo {
+            for (path, image) in &mut ready {
+                if let Some(image) = image
+                    && image.mode != FileMode::Symlink
+                {
+                    image.data =
+                        repo.convert_to_work_tree(path, std::mem::take(&mut image.data))?;
+                }
+            }
+        }
+        worktree(&wd, &original, &ready)?;
+    }
+    if let Some(lock) = lock {
+        lock.publish()?;
+    }
+    Ok(())
+}
+
+pub(super) fn run(args: &[String]) -> CmdResult {
+    let (opts, patches) = Options::parse(args)?;
+    let repo = open_optional()?;
+    let mut files = Vec::new();
+    for name in patches {
+        let mut data = Vec::new();
+        if name == "-" {
+            std::io::stdin().read_to_end(&mut data)?;
+        } else {
+            bundle::input(Path::new(name))?.read_to_end(&mut data)?;
+        }
+        files.extend(opts.parse_files(&data)?);
+    }
+    if let Some(repo) = &repo {
+        let cwd = Cwd::of(repo)?;
+        if !cwd.prefix.is_empty() {
+            files.retain(|f| {
+                [&f.old, &f.new]
+                    .into_iter()
+                    .flatten()
+                    .all(|p| p.starts_with(&cwd.prefix))
+            });
+        }
+    }
+    if opts.apply || opts.check || !(opts.stat || opts.numstat || opts.summary) {
+        execute(repo.as_ref(), &opts, &mut files)?;
+    }
+    opts.reports(&files)
+}

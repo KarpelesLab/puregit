@@ -113,6 +113,10 @@ matches git's HEAD, history, and checkout exactly).
 - **Message trailers** can be read or edited with `interpret-trailers`
   and added with `commit --trailer`. Supports configured keys, separators,
   placement and duplicate policies, and preserves patch text after a divider.
+- **Patch application** supports `apply` with `--check`, `--cached`,
+  `--index`, `-R`, path stripping and selection, whitespace fixes,
+  recounting and change summaries. Parse Git and unified diffs including
+  binary data, modes, copies and renames. Validate preimages before writing.
 - **Interactive changes** use `add -p`, `commit -p`, `reset -p`,
   `restore -p`, `restore --staged -p` and `checkout -p` on text files.
   Split hunks, jump between them, search, edit and select changes. The

@@ -5,7 +5,9 @@ use alloc::format;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 mod binary;
+mod file;
 pub use binary::{Binary, binary_patch};
+pub use file::FilePatch;
 
 /// One line of a unified patch, retaining the original line ending.
 #[derive(Clone, Debug, PartialEq, Eq)]

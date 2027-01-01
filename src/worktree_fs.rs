@@ -340,6 +340,22 @@ impl WorkDir {
         self.root.symlink(target, rel).map_err(fs_err)
     }
 
+    /// Install a symlink via an exclusive sibling lock so failure to create
+    /// the new link preserves the original file. The parent must exist.
+    pub fn write_symlink_atomic(&self, rel: &[u8], target: &[u8]) -> Result<()> {
+        if !cfg!(unix) {
+            return self.write_atomic(rel, target, 0o666);
+        }
+        let rel = check_rel(rel)?;
+        let lock = [rel, b".lock"].concat();
+        self.root.symlink(target, &lock[..]).map_err(fs_err)?;
+        if let Err(e) = self.root.rename(&lock[..], &self.root, rel) {
+            let _ = self.root.remove_file(&lock[..]);
+            return Err(fs_err(e));
+        }
+        Ok(())
+    }
+
     /// Makes `rel` ready to be created: its parents exist (as real
     /// directories), and any non-directory at `rel` itself is removed.
     fn prepare_leaf(&self, rel: &[u8]) -> Result<()> {

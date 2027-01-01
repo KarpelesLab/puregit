@@ -7,6 +7,7 @@
 //! rather than silently ignored.
 
 mod add;
+mod apply;
 mod archive;
 mod bisect;
 mod blame;
@@ -313,6 +314,7 @@ fn main() -> ExitCode {
         "bisect" => bisect::run(rest),
         "blame" => blame::run(rest, false),
         "annotate" => blame::run(rest, true),
+        "apply" => apply::run(rest),
         "archive" => archive::run(rest),
         "get-tar-commit-id" => archive::tar_commit(rest),
         "interpret-trailers" => trailers::run(rest),
@@ -436,6 +438,7 @@ commands:
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
     interpret-trailers [--parse] [--trailer <key>=<value>]... [<file>...]
+    apply [--check] [--index | --cached] [-R] [-p<n>] [<patch>...]
     archive [--format=<fmt>] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]
     get-tar-commit-id         read the commit ID from a Git tar archive
     bundle (create|verify|list-heads|unbundle) [<options>] <file> [<rev>...]
@@ -562,6 +565,7 @@ const SUBCOMMANDS: &[&str] = &[
     "bisect",
     "blame",
     "annotate",
+    "apply",
     "archive",
     "get-tar-commit-id",
     "interpret-trailers",

@@ -262,7 +262,7 @@ fn extension_blocks(mut data: &[u8]) -> Vec<([u8; 4], &[u8])> {
 /// `.git` in every form. That subsumes the "absolute path" and "leading `/`"
 /// cases: a leading `/` produces an empty first component, and on Windows any
 /// absolute or drive-relative form contains a rejected component. Reused for D4.
-pub(crate) fn is_safe_index_path(path: &[u8]) -> bool {
+pub fn is_safe_index_path(path: &[u8]) -> bool {
     if path.is_empty() {
         return false;
     }
