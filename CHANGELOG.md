@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compare lines with `-w`, `-b`, `--ignore-space-at-eol`, `--ignore-cr-at-eol`
+  and `--ignore-blank-lines`. Add inter-hunk context, driver-specific headings
+  and a public byte sequence edit script API.
+
 - Read and edit notes histories with `Notes` and the `notes` command.
   Protect concurrent updates, preserve unrelated tree entries and display
   selected notes in `log`, `show` and `%N` formats.

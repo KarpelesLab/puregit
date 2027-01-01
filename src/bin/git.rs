@@ -23,6 +23,7 @@ mod commit_tree;
 mod completion;
 mod config;
 mod diff;
+mod diff_driver;
 mod diff_tree;
 mod editor;
 mod fetch;
@@ -2819,6 +2820,13 @@ impl DiffOpts {
                 .parse()
                 .map_err(|_| Fail::Fatal(format!("bad config variable 'diff.context': '{v}'")))?;
         }
+        if let Some(v) = config.get("diff", None, "interhunkcontext") {
+            opts.hunks.inter_hunk_context = v.trim().parse().map_err(|_| {
+                Fail::Fatal(format!(
+                    "bad config variable 'diff.interHunkContext': '{v}'"
+                ))
+            })?;
+        }
         opts.detect.copies = matches!(config.get("diff", None, "renames"), Some("copies" | "copy"));
         opts.renames = opts.detect.copies || config.bool("diff", "renames")? != Some(false);
         if config.bool("diff", "noprefix")? == Some(true) {
@@ -2883,6 +2891,27 @@ impl DiffOpts {
             "--find-copies-harder" => {
                 find(self, "", true)?;
                 self.harder = true;
+            }
+            "-w" | "--ignore-all-space" => self.hunks.whitespace = puregit::diff::Whitespace::All,
+            "-b" | "--ignore-space-change" => {
+                self.hunks.whitespace = self.hunks.whitespace.max(puregit::diff::Whitespace::Change)
+            }
+            "--ignore-space-at-eol" => {
+                self.hunks.whitespace = self.hunks.whitespace.max(puregit::diff::Whitespace::AtEol)
+            }
+            "--ignore-cr-at-eol" => {
+                self.hunks.whitespace = self
+                    .hunks
+                    .whitespace
+                    .max(puregit::diff::Whitespace::CrAtEol)
+            }
+            "--ignore-blank-lines" => self.hunks.ignore_blank_lines = true,
+            "--no-ignore-blank-lines" => self.hunks.ignore_blank_lines = false,
+            _ if arg.starts_with("--inter-hunk-context=") => {
+                self.hunks.inter_hunk_context = number(
+                    &arg["--inter-hunk-context=".len()..],
+                    "invalid inter-hunk context",
+                )?;
             }
             "--patience" => self.hunks.algorithm = puregit::diff::Algorithm::Patience,
             "--histogram" => self.hunks.algorithm = puregit::diff::Algorithm::Histogram,
@@ -3007,7 +3036,8 @@ struct Differ<'r> {
     opts: DiffOpts,
     /// What the attributes say about the paths seen so far: binary, text, or
     /// nothing.
-    attributes: std::cell::RefCell<BTreeMap<Vec<u8>, Option<bool>>>,
+    attributes: std::cell::RefCell<BTreeMap<Vec<u8>, std::rc::Rc<diff_driver::Driver>>>,
+    drivers: std::cell::RefCell<BTreeMap<String, std::rc::Rc<diff_driver::Driver>>>,
 }
 
 impl<'r> Differ<'r> {
@@ -3016,6 +3046,7 @@ impl<'r> Differ<'r> {
             repo,
             opts,
             attributes: Default::default(),
+            drivers: Default::default(),
         }
     }
 
@@ -3031,19 +3062,25 @@ impl<'r> Differ<'r> {
             return Ok(());
         }
         let attributes = self.repo.attributes_for(new.iter().copied())?;
+        let mut drivers = self.drivers.borrow_mut();
+        let default = std::rc::Rc::<diff_driver::Driver>::default();
         for path in new {
-            let binary = match attributes.get(path, "diff") {
-                AttributeValue::Unspecified => None,
-                AttributeValue::Set => Some(false),
-                AttributeValue::Unset => Some(true),
+            let driver = match attributes.get(path, "diff") {
+                AttributeValue::Unspecified => default.clone(),
+                AttributeValue::Set => diff_driver::Driver::binary(false).into(),
+                AttributeValue::Unset => diff_driver::Driver::binary(true).into(),
                 AttributeValue::Value(driver) => {
-                    let driver = String::from_utf8_lossy(&driver);
-                    let config = self.repo.effective_config()?;
-                    let setting = config.get("diff", Some(&driver), "binary");
-                    setting.and_then(status_bool)
+                    let name = String::from_utf8_lossy(&driver).into_owned();
+                    match drivers.entry(name) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let driver = diff_driver::Driver::load(self.repo, entry.key())?;
+                            entry.insert(driver.into()).clone()
+                        }
+                    }
                 }
             };
-            known.insert(path.to_vec(), binary);
+            known.insert(path.to_vec(), driver);
         }
         Ok(())
     }
@@ -3069,6 +3106,31 @@ impl<'r> Differ<'r> {
         })
     }
 
+    // Whitespace-only edits also disappear from name lists, stats, and
+    // --quiet. A mode change or rename is still significant on its own.
+    fn visible(&self, changes: Vec<Change>) -> Result<Vec<Change>, Fail> {
+        let opts = &self.opts.hunks;
+        if opts.whitespace == puregit::diff::Whitespace::Exact && !opts.ignore_blank_lines {
+            return Ok(changes);
+        }
+        self.load_attributes(changes.iter().map(|c| c.path.as_slice()))?;
+        let mut out = Vec::new();
+        for c in changes {
+            let (a, b) = c.modes();
+            if !c.unmerged && c.from.is_none() && a == b && a.is_some() && a != Some(0o040000) {
+                let (old, new) = self.contents(&c)?;
+                if !self.is_binary(&c.path, &old)
+                    && !self.is_binary(&c.path, &new)
+                    && puregit::diff::count_changes_with(&old, &new, opts) == (0, 0)
+                {
+                    continue;
+                }
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
     /// Turns pairs of a deletion and an addition into renames, and additions
     /// into copies, as the options say. `all` lists the whole old side, which
     /// only `--find-copies-harder` needs.
@@ -3078,6 +3140,7 @@ impl<'r> Differ<'r> {
         all: impl FnOnce() -> Result<Vec<(Vec<u8>, Side)>, Fail>,
     ) -> Result<Vec<Change>, Fail> {
         use puregit::rename::{self, Candidate};
+        let changes = self.visible(changes)?;
         let options = &self.opts.detect;
         if !self.opts.renames {
             return Ok(changes);
@@ -3179,7 +3242,7 @@ impl<'r> Differ<'r> {
 
     /// Whether the content of the file `path` is not to be shown as text.
     fn is_binary(&self, path: &[u8], content: &[u8]) -> bool {
-        let attribute = self.attributes.borrow().get(path).copied().flatten();
+        let attribute = self.attributes.borrow().get(path).and_then(|d| d.binary);
         !self.opts.text && attribute.unwrap_or_else(|| is_binary(content))
     }
 
@@ -3768,7 +3831,7 @@ impl<'r> Differ<'r> {
             s.extend([b"Binary files ", &from[..], b" and ", &to, b" differ\n"].concat());
             return Ok(s);
         }
-        let hunks = puregit::diff::hunks(&old, &new, &self.opts.hunks);
+        let hunks = self.attributes.borrow()[&c.path].hunks(&old, &new, &self.opts.hunks);
         if hunks.is_empty() {
             return Ok(s);
         }

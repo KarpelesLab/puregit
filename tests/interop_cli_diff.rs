@@ -217,6 +217,7 @@ fn settings_and_mistakes() {
     }
     for args in [
         &["diff", "--name-only", "--name-status"][..],
+        &["diff", "-w"],
         &["diff", "-Mx"],
         &["diff", "-Ux"],
         &["log", "--bogus"],
@@ -235,8 +236,7 @@ fn settings_and_mistakes() {
     }
     // What is not supported is refused, never ignored.
     for args in [
-        &["diff", "-w"][..],
-        &["diff", "--diff-algorithm=unknown"],
+        &["diff", "--diff-algorithm=unknown"][..],
         &["show", "--word-diff"],
     ] {
         let o = ctx.pure(&dir, args);
@@ -698,4 +698,88 @@ fn diff_checks_same_size_edits_even_with_restored_mtime() {
     assert_eq!(out.code, 1);
     let out = ctx.pure(&d, &["diff-files", "-p"]);
     assert!(out.out().contains("+new"));
+}
+
+#[test]
+fn whitespace_and_hunk_context() {
+    let ctx = ctx!("ignore-space");
+    let d = repo(&ctx, "work");
+    put(
+        &d,
+        "a",
+        "one two\nthree four\n  indent\n\nchange me\nkeep\n",
+    );
+    put(&d, "b", "one\ntwo\nthree\n");
+    put(&d, "c", lines(0..24));
+    put(&d, "d", "a\0b\n");
+    commit(&ctx, &d, "base", 0);
+    put(
+        &d,
+        "a",
+        "one  two\nthreefour\n\tindent\n\nchanged\nkeep   \n",
+    );
+    put(&d, "b", "one\r\ntwo\r\nthree\r\n");
+    put(
+        &d,
+        "c",
+        lines(0..24)
+            .replace("line 1\n", "line 1\n\n")
+            .replace("line 10\n", "ten\n")
+            .replace("line 18\n", "eighteen\n"),
+    );
+    put(&d, "d", "a\0 b\n");
+    for opt in [
+        "-b",
+        "-w",
+        "--ignore-space-at-eol",
+        "--ignore-cr-at-eol",
+        "--ignore-blank-lines",
+        "--inter-hunk-context=2",
+    ] {
+        for mode in ["--numstat", "--name-only", "--quiet", "-p"] {
+            same(&ctx, &d, &["diff", opt, mode]);
+            same(&ctx, &d, &["diff", opt, mode, "--", "b"]);
+        }
+    }
+    commit(&ctx, &d, "edited", 1);
+    same(&ctx, &d, &["show", "-w"]);
+    same(&ctx, &d, &["diff", "-b", "HEAD^", "HEAD"]);
+    same(
+        &ctx,
+        &d,
+        &["diff", "--ignore-blank-lines", "-U10", "HEAD^", "HEAD"],
+    );
+}
+
+#[test]
+fn diff_driver_headings() {
+    let ctx = ctx!("driver-headings");
+    let d = repo(&ctx, "work");
+    put(
+        &d,
+        ".gitattributes",
+        "*.rs diff=rust\n*.py diff=python\n*.x diff=custom\n",
+    );
+    ctx.git_ok(
+        &d,
+        &[
+            "config",
+            "diff.custom.xfuncname",
+            "!^section ignored\n^section (.*)$",
+        ],
+    );
+    for (path, title) in [
+        ("a.rs", "impl Example {\n    pub(crate) async fn run() {"),
+        ("b.py", "class Thing:\n    def run(self):"),
+        ("c.x", "section local\nsection ignored"),
+    ] {
+        put(&d, path, format!("{title}\n    before\n    old\n"));
+    }
+    commit(&ctx, &d, "base", 0);
+    for path in ["a.rs", "b.py", "c.x"] {
+        let old = std::fs::read_to_string(d.join(path)).unwrap();
+        put(&d, path, old.replace("old", "new"));
+    }
+    same(&ctx, &d, &["diff", "-U0"]);
+    same(&ctx, &d, &["diff", "-U1"]);
 }

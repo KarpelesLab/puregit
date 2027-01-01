@@ -47,6 +47,7 @@
 //! on parts of the search by rules that are not imitated here, so a hunk there
 //! can differ now and then (still a correct diff, and usually a shorter one).
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -115,9 +116,62 @@ impl Algorithm {
     }
 }
 
+/// Whitespace to disregard when aligning lines. The original bytes are
+/// retained for output and indentation heuristics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Whitespace {
+    /// Compare every byte.
+    #[default]
+    Exact,
+    /// Ignore carriage returns at line endings.
+    CrAtEol,
+    /// Ignore trailing whitespace.
+    AtEol,
+    /// Treat runs of whitespace as a single space and ignore trailing space.
+    Change,
+    /// Disregard all whitespace.
+    All,
+}
+
+impl Whitespace {
+    fn key(self, line: &[u8]) -> Cow<'_, [u8]> {
+        match self {
+            Self::Exact => Cow::Borrowed(line),
+            Self::CrAtEol => Cow::Borrowed(
+                line.strip_suffix(b"\r\n")
+                    .or_else(|| line.strip_suffix(b"\n"))
+                    .unwrap_or(line),
+            ),
+            Self::AtEol => Cow::Borrowed(line.trim_ascii_end()),
+            Self::Change | Self::All => {
+                let line = line.trim_ascii_end();
+                let Some(first) = line.iter().position(u8::is_ascii_whitespace) else {
+                    return Cow::Borrowed(line);
+                };
+                let mut key = Vec::with_capacity(line.len());
+                key.extend(&line[..first]);
+                let mut space = false;
+                for &c in &line[first..] {
+                    if c.is_ascii_whitespace() {
+                        space = self == Self::Change;
+                    } else {
+                        if space {
+                            key.push(b' ');
+                        }
+                        key.push(c);
+                        space = false;
+                    }
+                }
+                Cow::Owned(key)
+            }
+        }
+    }
+}
+
 /// How [`compare`] goes about it (see the [module docs](self)).
 #[derive(Clone, Copy)]
 struct Method {
+    whitespace: Whitespace,
     algorithm: Algorithm,
     /// Whether to do without the shortcuts that can make a diff longer.
     minimal: bool,
@@ -173,15 +227,25 @@ fn runs(old: &[bool], new: &[bool]) -> Vec<Change> {
 fn compare(old: &[&[u8]], new: &[&[u8]], method: Method) -> Changed {
     // From here on lines are numbers, equal for equal lines, which are cheap
     // to compare.
-    let mut numbers: BTreeMap<&[u8], u32> = BTreeMap::new();
-    let mut a: Vec<u32> = Vec::with_capacity(old.len());
-    let mut b: Vec<u32> = Vec::with_capacity(new.len());
-    for (lines, ids) in [(old, &mut a), (new, &mut b)] {
-        for &line in lines {
-            let next = numbers.len() as u32;
-            ids.push(*numbers.entry(line).or_insert(next));
-        }
-    }
+    let mut numbers = BTreeMap::new();
+    let mut intern = |line| {
+        let next = numbers.len() as u32;
+        *numbers.entry(method.whitespace.key(line)).or_insert(next)
+    };
+    let a: Vec<u32> = old.iter().map(|&line| intern(line)).collect();
+    // The same line at the same position is common, even for changed files.
+    // Reuse its ID without normalizing or looking it up a second time.
+    let b: Vec<u32> = new
+        .iter()
+        .enumerate()
+        .map(|(i, &line)| {
+            if old.get(i) == Some(&line) {
+                a[i]
+            } else {
+                intern(line)
+            }
+        })
+        .collect();
     let distinct = numbers.len();
     drop(numbers);
 
@@ -740,6 +804,12 @@ fn line_ops<'a>(old: &[&'a [u8]], new: &[&'a [u8]]) -> Vec<(Op, &'a [u8])> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HunkOptions {
+    /// How whitespace affects line equality.
+    pub whitespace: Whitespace,
+    /// Omit changes consisting entirely of empty lines outside other hunks.
+    pub ignore_blank_lines: bool,
+    /// Additional unchanged lines allowed between hunks before separating them.
+    pub inter_hunk_context: usize,
     /// Line alignment algorithm.
     pub algorithm: Algorithm,
     /// The number of unchanged lines shown around a change (git's `-U<n>`; 3).
@@ -759,6 +829,9 @@ pub struct HunkOptions {
 impl Default for HunkOptions {
     fn default() -> Self {
         HunkOptions {
+            whitespace: Whitespace::Exact,
+            ignore_blank_lines: false,
+            inter_hunk_context: 0,
             algorithm: Algorithm::Myers,
             context: 3,
             headings: true,
@@ -806,11 +879,80 @@ impl HunkOptions {
 
     fn method(&self) -> Method {
         Method {
+            whitespace: self.whitespace,
             algorithm: self.algorithm,
             minimal: self.minimal || self.algorithm == Algorithm::Minimal,
             indent: self.indent_heuristic,
         }
     }
+}
+
+/// A contiguous replacement. Both ranges are zero-based and half-open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    /// Removed elements in the old input.
+    pub old: core::ops::Range<usize>,
+    /// Added elements in the new input.
+    pub new: core::ops::Range<usize>,
+}
+
+/// Compare arbitrary sequences of lines or tokens, returning the complete
+/// edit script before hunk grouping and blank-line suppression.
+pub fn edits(old: &[&[u8]], new: &[&[u8]], options: &HunkOptions) -> Vec<Edit> {
+    let changed = compare(old, new, options.method());
+    runs(&changed.old, &changed.new)
+        .into_iter()
+        .map(|c| Edit {
+            old: c.old..c.old + c.old_len,
+            new: c.new..c.new + c.new_len,
+        })
+        .collect()
+}
+
+/// Include an otherwise ignored change if it lies inside the context of
+/// another change. Keep the original line numbers even across omitted runs.
+fn visible_changes(left: &[&[u8]], right: &[&[u8]], options: &HunkOptions) -> Vec<Change> {
+    let changed = compare(left, right, options.method());
+    let changes = runs(&changed.old, &changed.new);
+    if !options.ignore_blank_lines {
+        return changes;
+    }
+    let blank = |line: &&[u8]| {
+        let key = options.whitespace.key(line);
+        key.strip_suffix(b"\n").unwrap_or(&key).is_empty()
+    };
+    let mut result = Vec::new();
+    let mut prior: Option<usize> = None;
+    let mut start = 0;
+    for (i, c) in changes.iter().enumerate() {
+        let ignored = left[c.old..c.old + c.old_len]
+            .iter()
+            .chain(&right[c.new..c.new + c.new_len])
+            .all(blank);
+        if ignored && !prior.is_some_and(|end| c.old - end < options.context) {
+            continue;
+        }
+        let adjacent = prior.is_some_and(|end| {
+            c.old - end
+                <= options
+                    .context
+                    .saturating_mul(2)
+                    .saturating_add(options.inter_hunk_context)
+        });
+        if !adjacent {
+            while start < i
+                && c.old - (changes[start].old + changes[start].old_len) >= options.context
+            {
+                start += 1;
+            }
+        }
+        result.extend_from_slice(&changes[start..=i]);
+        start = i + 1;
+        if !ignored {
+            prior = Some(c.old + c.old_len);
+        }
+    }
+    result
 }
 
 /// Test only lines that were added or removed, without formatting a patch.
@@ -826,11 +968,14 @@ pub fn any_changed_line(
     }
     let left = split_lines(old);
     let right = split_lines(new);
-    let changed = compare(&left, &right, options.method());
-    left.into_iter()
-        .zip(changed.old)
-        .chain(right.into_iter().zip(changed.new))
-        .any(|(line, changed)| changed && predicate(line))
+    visible_changes(&left, &right, options)
+        .into_iter()
+        .any(|c| {
+            left[c.old..c.old + c.old_len]
+                .iter()
+                .chain(&right[c.new..c.new + c.new_len])
+                .any(|line| predicate(line))
+        })
 }
 
 /// The hunks of a unified diff of `old` vs `new`, without a file header; empty
@@ -839,14 +984,27 @@ pub fn any_changed_line(
 /// Lines are copied byte for byte. One that does not end in a newline is
 /// followed by git's `\ No newline at end of file`.
 pub fn hunks(old: &[u8], new: &[u8], options: &HunkOptions) -> Vec<u8> {
+    hunks_with_heading(old, new, options, |line| {
+        matches!(line.first(),Some(c) if c.is_ascii_alphabetic() || b"_$".contains(c))
+            .then_some(line)
+    })
+}
+
+/// As [`hunks`], with a path-specific rule to identify function headings.
+/// Return the part of a candidate line to display or `None` to keep searching.
+pub fn hunks_with_heading(
+    old: &[u8],
+    new: &[u8],
+    options: &HunkOptions,
+    heading: impl Fn(&[u8]) -> Option<&[u8]>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     if old == new {
         return out;
     }
     let old_lines = split_lines(old);
     let new_lines = split_lines(new);
-    let changed = compare(&old_lines, &new_lines, options.method());
-    let changes = runs(&changed.old, &changed.new);
+    let changes = visible_changes(&old_lines, &new_lines, options);
     let context = options.context;
     let mut rest = &changes[..];
     while let Some(first) = rest.first() {
@@ -854,15 +1012,22 @@ pub fn hunks(old: &[u8], new: &[u8], options: &HunkOptions) -> Vec<u8> {
         let gap = |pair: &[Change]| pair[1].old - (pair[0].old + pair[0].old_len);
         let joined = rest
             .windows(2)
-            .take_while(|pair| gap(pair) <= context.saturating_mul(2))
+            .take_while(|pair| {
+                gap(pair)
+                    <= context
+                        .saturating_mul(2)
+                        .saturating_add(options.inter_hunk_context)
+            })
             .count();
         let (hunk, after) = rest.split_at(joined + 1);
         rest = after;
         let last = hunk[joined];
-        let lead = context.min(first.old);
+        let lead = context.min(first.old).min(first.new);
         let (old_start, new_start) = (first.old - lead, first.new - lead);
         let changed_to = (last.old + last.old_len, last.new + last.new_len);
-        let trail = context.min(old_lines.len() - changed_to.0);
+        let trail = context
+            .min(old_lines.len() - changed_to.0)
+            .min(new_lines.len() - changed_to.1);
         let (old_end, new_end) = (changed_to.0 + trail, changed_to.1 + trail);
 
         out.extend_from_slice(
@@ -874,10 +1039,12 @@ pub fn hunks(old: &[u8], new: &[u8], options: &HunkOptions) -> Vec<u8> {
             .as_bytes(),
         );
         if options.headings
-            && let Some(heading) = heading(&old_lines[..old_start])
+            && let Some(heading) = old_lines[..old_start].iter().rev().find_map(|l| heading(l))
         {
             out.push(b' ');
-            out.extend_from_slice(heading);
+            let line = heading[..heading.len().min(80)].trim_ascii_end();
+            let valid = core::str::from_utf8(line).map_or_else(|e| e.valid_up_to(), str::len);
+            out.extend_from_slice(&line[..valid]);
         }
         out.push(b'\n');
         let mut put = |prefix: u8, lines: &[&[u8]]| {
@@ -889,30 +1056,16 @@ pub fn hunks(old: &[u8], new: &[u8], options: &HunkOptions) -> Vec<u8> {
                 }
             }
         };
-        let mut done = old_start;
+        let mut done = new_start;
         for c in hunk {
-            put(b' ', &old_lines[done..c.old]);
-            done = c.old + c.old_len;
-            put(b'-', &old_lines[c.old..done]);
-            put(b'+', &new_lines[c.new..c.new + c.new_len]);
+            put(b' ', &new_lines[done..c.new]);
+            done = c.new + c.new_len;
+            put(b'-', &old_lines[c.old..c.old + c.old_len]);
+            put(b'+', &new_lines[c.new..done]);
         }
-        put(b' ', &old_lines[done..old_end]);
+        put(b' ', &new_lines[done..new_end]);
     }
     out
-}
-
-/// The section heading for a hunk below the lines `above`: the nearest one that
-/// starts with a letter, `_` or `$`, cut to 80 bytes and without trailing
-/// blanks. It also stops before the first byte that is not UTF-8, for a hunk
-/// header is not part of the file. (git's default, for files with no `diff`
-/// driver.)
-fn heading<'a>(above: &[&'a [u8]]) -> Option<&'a [u8]> {
-    let line = above
-        .iter()
-        .rfind(|l| matches!(l.first(), Some(c) if c.is_ascii_alphabetic() || b"_$".contains(c)))?;
-    let line = line[..line.len().min(80)].trim_ascii_end();
-    let valid = core::str::from_utf8(line).map_or_else(|e| e.valid_up_to(), str::len);
-    Some(&line[..valid])
 }
 
 /// Produces a unified diff of `old` vs `new` with `context` lines of context,
@@ -958,13 +1111,18 @@ pub fn count_changes(old: &[u8], new: &[u8]) -> (usize, usize) {
     count_changes_with(old, new, &HunkOptions::new())
 }
 
-/// [`count_changes`] with settings. These are the lines [`hunks`] shows with
-/// the same options, of which only [`HunkOptions::minimal`] makes a difference.
+/// [`count_changes`] with the same comparison settings as [`hunks`].
 pub fn count_changes_with(old: &[u8], new: &[u8], options: &HunkOptions) -> (usize, usize) {
     if old == new {
         return (0, 0);
     }
-    let changed = compare(&split_lines(old), &split_lines(new), options.method());
+    let (left, right) = (split_lines(old), split_lines(new));
+    if options.ignore_blank_lines {
+        return visible_changes(&left, &right, options)
+            .iter()
+            .fold((0, 0), |(ins, del), c| (ins + c.new_len, del + c.old_len));
+    }
+    let changed = compare(&left, &right, options.method());
     let count = |flags: &[bool]| flags.iter().filter(|&&c| c).count();
     (count(&changed.new), count(&changed.old))
 }

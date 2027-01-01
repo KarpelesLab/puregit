@@ -58,8 +58,7 @@ Each item is marked with what there is to build on:
 
 ### Merge, diff and status
 
-- [ ] `diff` **[partial]**: word diff, whitespace options,
-      language-specific hunk headings (`diff=rust`).
+- [ ] `diff` **[partial]**: word diff.
 - [ ] `add -p` and the other interactive modes **[new]**.
 
 ### Plumbing for scripts

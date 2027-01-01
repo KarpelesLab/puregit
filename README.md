@@ -234,7 +234,10 @@ matches git's HEAD, history, and checkout exactly).
   `merge-tree` previews a merge without touching files or the index. It
   supports explicit bases, batch input and the older three-tree form.
   Choose Myers, minimal, patience or histogram diff with `--diff-algorithm`
-  or `diff.algorithm`.
+  or `diff.algorithm`. Ignore whitespace changes, CRLF differences and blank
+  lines, or join nearby hunks with `--inter-hunk-context`. Select function
+  headings through `diff=rust`, `diff=python` and other language drivers or
+  configure `diff.<driver>.xfuncname` and `funcname`.
   `log` and `rev-list` share range, date, parent, author and message filters.
   `rev-list` can count, show parents and enumerate objects. `log` supports
   ASCII graphs, decorations, reverse output, topological and date ordering,

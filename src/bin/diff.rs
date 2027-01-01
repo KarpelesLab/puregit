@@ -198,14 +198,14 @@ pub(super) fn run(command: &str, args: &[String]) -> CmdResult {
         }
     }
 
+    if revs.len() < 2 {
+        changes = differ.find_renames(changes, || Ok(old_side))?;
+    }
     let differs = !changes.is_empty();
     if !quiet {
         if exit_code && !plumbing {
             // git then compares the files themselves, and has their ids.
             changes.iter_mut().for_each(|c| c.hashed = true);
-        }
-        if revs.len() < 2 {
-            changes = differ.find_renames(changes, || Ok(old_side))?;
         }
         let mut out = Vec::new();
         if formats.patch {
