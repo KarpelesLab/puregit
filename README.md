@@ -149,7 +149,10 @@ matches git's HEAD, history, and checkout exactly).
   each line of a file in A. Select ranges with `-L`, compare
   external text with `--contents`, or request `--porcelain`,
   `--line-porcelain` or `--incremental`. Changed-path Bloom filters let
-  the walk skip runs of commits that leave the file alone.
+  the walk skip runs of commits that leave the file alone. Skip formatting
+  commits with `--ignore-rev`, `--ignore-revs-file` or `blame.ignoreRevsFile`.
+  Enable `blame.markIgnoredLines` and `blame.markUnblamableLines` to
+  distinguish reassigned lines from ones that could not be traced.
 - **Notes** attach messages to objects in separate histories. Use `notes`
   to list, show, add, append, edit, copy, remove and prune annotations.
   Select histories with `--ref`, `log --notes=<ref>` or `show --notes=<ref>`.

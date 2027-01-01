@@ -207,3 +207,73 @@ fn reverse_blame_across_rename_and_deletion() {
         &["blame", "--reverse", "-p", "HEAD~4..HEAD", "--", "file"],
     );
 }
+
+#[test]
+fn ignored_revisions_and_annotations() {
+    let Some(ctx) = Ctx::new("blame-ignore") else {
+        return;
+    };
+    let d = fixture(&ctx);
+    let second = ctx.git_ok(&d, &["rev-parse", "HEAD~2"]);
+    write(
+        &d,
+        "ignore",
+        &format!("# Formatting\n\n  {}  # skip\n", second.trim()),
+    );
+    write(&d, "bad", "HEAD\n");
+    for args in [
+        &["blame", "--ignore-rev", "missing", "name"][..],
+        &["blame", "--ignore-rev", "HEAD:name", "name"],
+        &["blame", "--ignore-revs-file", "bad", "name"],
+        &["blame", "--ignore-revs-file", "missing", "name"],
+    ] {
+        ctx.same_err(&d, &d, args);
+    }
+    for config in ["false", "true"] {
+        ctx.git_ok(&d, &["config", "blame.markIgnoredLines", config]);
+        ctx.git_ok(&d, &["config", "blame.markUnblamableLines", config]);
+        for flags in [
+            &["--ignore-rev", "HEAD"][..],
+            &["--ignore-rev", "HEAD~2", "-n"],
+            &["--ignore-rev", "HEAD", "--line-porcelain"],
+            &["--ignore-rev", "HEAD", "--incremental"],
+            &["--ignore-revs-file=ignore", "-p"],
+            &["--ignore-revs-file", "ignore", "-b"],
+            &["--ignore-rev", "HEAD", "--ignore-revs-file", "ignore", "-l"],
+            &["--ignore-rev=HEAD~2", "--no-ignore-rev"],
+        ] {
+            let args = [&["blame"][..], flags, &["--", "name"]].concat();
+            assert!(ctx.same(&d, &d, &args).0.ok());
+        }
+    }
+    ctx.git_ok(&d, &["config", "blame.ignoreRevsFile", "ignore"]);
+    ctx.same(&d, &d, &["blame", "name"]);
+    ctx.same(&d, &d, &["blame", "--ignore-revs-file", "", "name"]);
+}
+
+#[test]
+fn ignore_line_splits_and_reformatting() {
+    let Some(ctx) = Ctx::new("blame-splits") else {
+        return;
+    };
+    let d = ctx.dir("repo");
+    ctx.git_init(&d, &[]);
+    ctx.git_ok(&d, &["config", "blame.markIgnoredLines", "true"]);
+    ctx.git_ok(&d, &["config", "blame.markUnblamableLines", "true"]);
+    write(
+        &d,
+        "f",
+        "alpha bravo charlie delta\nstable\nfn hello() {\nlet message = 123;\n}\n",
+    );
+    ctx.git_ok(&d, &["add", "f"]);
+    ctx.git_ok(&d, &["commit", "-qm", "first"]);
+    write(
+        &d,
+        "f",
+        "alpha bravo\ncharlie delta\nstable\nfn hello() {\n    let message = 123;\n}\nalpha bravo charlie delta\n",
+    );
+    ctx.git_ok(&d, &["commit", "-qam", "reformat"]);
+    for arg in ["-p", "-n", "--root", "-L2,4"] {
+        ctx.same(&d, &d, &["blame", arg, "--ignore-rev=HEAD", "f"]);
+    }
+}

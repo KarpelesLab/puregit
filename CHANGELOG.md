@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Skip selected revisions during blame. Match reformatted lines using
+  character pairs and support ignore files and attribution markers.
+
 - Trace surviving lines forward through history with `blame --reverse`,
   including renames, merge branches and first-parent ranges.
 

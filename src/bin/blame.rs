@@ -1,5 +1,6 @@
 //! Pass unresolved lines to their parents. Skip the diff altogether for
 //! unchanged blobs and only widen the tree comparison at a possible rename.
+mod ignored;
 use super::*;
 use puregit::diff::{HunkOptions, Whitespace};
 use std::io::Read;
@@ -11,6 +12,9 @@ const SYN: &str = "[<options>] [-L <start>,<end>] [<rev>] [--] <file>";
 struct Options {
     mode: Mode,
     reverse: bool,
+    ignored: BTreeSet<ObjectId>,
+    mark_ignored: bool,
+    mark_unblamable: bool,
     first_parent: bool,
     no_follow: bool,
     email: bool,
@@ -53,6 +57,8 @@ struct Origin {
 struct Line {
     final_line: usize,
     source: usize,
+    ignored: bool,
+    unblamable: bool,
 }
 
 struct Task {
@@ -84,7 +90,7 @@ fn lookup(repo: &Repository, root: ObjectId, path: &[u8]) -> Result<Option<Objec
     Ok((!matches!(entry.0, FileMode::Tree | FileMode::Gitlink)).then_some(entry.1))
 }
 
-fn lines(data: &[u8]) -> Vec<&[u8]> {
+fn lines_from_bytes(data: &[u8]) -> Vec<&[u8]> {
     data.split_inclusive(|&c| c == b'\n').collect()
 }
 
@@ -94,8 +100,7 @@ fn blob(repo: &Repository, id: &ObjectId) -> Result<Rc<Vec<u8>>, Fail> {
 
 // Transfer every line that aligns with the parent, using a linear pass over
 // sorted source positions and zero-based edit ranges.
-fn pass(pending: &mut Vec<Line>, old: &[u8], new: &[u8], opts: &HunkOptions) -> Vec<Line> {
-    let edits = puregit::diff::edits(&lines(old), &lines(new), opts);
+fn pass(pending: &mut Vec<Line>, edits: &[puregit::diff::Edit]) -> Vec<Line> {
     let mut inherited = Vec::new();
     let mut edits = edits.iter().peekable();
     let (mut before, mut after) = (0, 0);
@@ -114,8 +119,8 @@ fn pass(pending: &mut Vec<Line>, old: &[u8], new: &[u8], opts: &HunkOptions) -> 
             return true;
         }
         inherited.push(Line {
-            final_line: line.final_line,
             source: before + (line.source - after),
+            ..*line
         });
         false
     });
@@ -124,8 +129,12 @@ fn pass(pending: &mut Vec<Line>, old: &[u8], new: &[u8], opts: &HunkOptions) -> 
 
 fn groups(blocks: &mut Vec<Block>, origin: Origin, lines: &[Line]) {
     let origin = Rc::new(origin);
-    for group in lines.chunk_by(|a, b| a.source + 1 == b.source && a.final_line + 1 == b.final_line)
-    {
+    for group in lines.chunk_by(|a, b| {
+        a.source + 1 == b.source
+            && a.final_line + 1 == b.final_line
+            && a.ignored == b.ignored
+            && a.unblamable == b.unblamable
+    }) {
         blocks.push(Block {
             origin: origin.clone(),
             first: group[0],
@@ -303,18 +312,42 @@ fn trace(
             continue;
         }
         let previous = parents.first().map(|p| (p.id, p.path.clone()));
+        let ignore = !parents.is_empty() && opts.ignored.contains(&source.id);
+        let data = if parents.is_empty() {
+            Vec::new()
+        } else {
+            lines_from_bytes(&bytes)
+        };
+        let mut comparisons = Vec::new();
         for parent in parents {
             if lines.is_empty() {
                 break;
             }
             let old = blob(repo, &parent.blob)?;
-            let inherited = pass(&mut lines, &old, &bytes, &opts.diff);
-            if !inherited.is_empty() {
-                todo.push(Task {
-                    source: parent,
-                    bytes: old,
-                    lines: inherited,
-                });
+            let edits = puregit::diff::edits(&lines_from_bytes(&old), &data, &opts.diff);
+            let inherited = pass(&mut lines, &edits);
+            let task = Task {
+                source: parent,
+                bytes: old,
+                lines: inherited,
+            };
+            if ignore {
+                comparisons.push((task, edits));
+            } else if !task.lines.is_empty() {
+                todo.push(task);
+            }
+        }
+        for (mut parent, edits) in comparisons {
+            if !lines.is_empty() {
+                ignored::reassign(&mut lines, &mut parent, &data, &edits);
+            }
+            if !parent.lines.is_empty() {
+                todo.push(parent);
+            }
+        }
+        if ignore {
+            for line in &mut lines {
+                line.unblamable = true;
             }
         }
         if !lines.is_empty() {
@@ -341,6 +374,8 @@ fn trace(
             if let Some(prior) = merged.last_mut()
                 && prior.origin.source.id == b.origin.source.id
                 && prior.origin.source.path == b.origin.source.path
+                && prior.first.ignored == b.first.ignored
+                && prior.first.unblamable == b.first.unblamable
                 && prior.first.source + prior.count == b.first.source
                 && prior.first.final_line + prior.count == b.first.final_line
             {
@@ -450,6 +485,8 @@ fn selected(
         .map(|(i, _)| Line {
             final_line: i,
             source: i,
+            ignored: false,
+            unblamable: false,
         })
         .collect())
 }
@@ -559,10 +596,11 @@ fn date(sig: &Signature, format: &str) -> Result<String, Fail> {
 fn porcelain(
     blocks: &[Block],
     data: &[&[u8]],
-    mode: &Mode,
+    opts: &Options,
     map: &puregit::mailmap::Mailmap,
     seen: &mut BTreeSet<ObjectId>,
 ) -> CmdResult {
+    let mode = &opts.mode;
     let incremental = *mode == Mode::Incremental;
     let mut out = Vec::new();
     for block in blocks {
@@ -609,6 +647,12 @@ fn porcelain(
             }
             if incremental {
                 break;
+            }
+            if block.first.ignored && opts.mark_ignored {
+                out.extend(b"ignored\n");
+            }
+            if block.first.unblamable && opts.mark_unblamable {
+                out.extend(b"unblamable\n");
             }
             out.push(b'\t');
             out.extend(data[final_line]);
@@ -663,15 +707,21 @@ fn display(
         let s = &b.origin.source;
         let (person, stamp) = &labels[&s.id];
         let hash = s.id.to_hex_short(width);
-        let mark = if b.origin.boundary {
-            if opts.blank {
-                " ".repeat(width)
-            } else {
-                format!("^{}", &hash[..width - 1])
-            }
+        let mut mark = String::new();
+        if b.origin.boundary && !opts.blank {
+            mark.push('^');
+        }
+        if b.first.unblamable && opts.mark_unblamable {
+            mark.push('*');
+        } else if b.first.ignored && opts.mark_ignored {
+            mark.push('?');
+        }
+        let remaining = width.saturating_sub(mark.len());
+        if b.origin.boundary && opts.blank {
+            mark.push_str(&" ".repeat(remaining));
         } else {
-            hash.clone()
-        };
+            mark.push_str(&hash[..remaining]);
+        }
         for i in 0..b.count {
             let n = b.first.final_line + i + 1;
             if opts.mode == Mode::Annotate {
@@ -716,6 +766,8 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
         },
         root: setting("showroot"),
         blank: setting("blankboundary"),
+        mark_ignored: setting("markignoredlines"),
+        mark_unblamable: setting("markunblamablelines"),
         email: setting("showemail"),
         abbrev: config
             .get("core", None, "abbrev")
@@ -727,6 +779,8 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
     let mut args = args.iter().map(String::as_str);
     let mut files = Vec::new();
     let mut rev = None;
+    let mut ignore_files = config.get_all("blame", None, "ignorerevsfile");
+    let mut ignore_revs = Vec::new();
     while let Some(arg) = args.next() {
         let (key, attached) = arg
             .split_once('=')
@@ -743,6 +797,10 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
             }
             "--contents" => opts.contents = Some(value()?.into()),
             "--reverse" => opts.reverse = true,
+            "--ignore-rev" => ignore_revs.push(value()?),
+            "--no-ignore-rev" => ignore_revs.clear(),
+            "--ignore-revs-file" => ignore_files.push(value()?),
+            "--no-ignore-revs-file" => ignore_files.clear(),
             "--first-parent" => opts.first_parent = true,
             "--no-follow" => opts.no_follow = true,
             "--follow" => opts.no_follow = false,
@@ -779,6 +837,7 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
     if files.len() != 1 {
         return Err(bad());
     }
+    opts.ignored = ignored::load(&repo, &ignore_files, &ignore_revs)?;
     let path = Cwd::of(&repo)?.spec(files[0])?;
     let mut stop = None;
     if opts.reverse {
@@ -802,11 +861,11 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
         rev = Some(if b.is_empty() { "HEAD" } else { b });
     }
     let (source, bytes) = start(&repo, &opts, path.clone(), rev)?;
-    let data = lines(&bytes);
+    let data = lines_from_bytes(&bytes);
     let lines = selected(&repo, &data, &opts.ranges, &path)?;
     let map = mailmap::load(&repo)?;
     let mut seen = BTreeSet::new();
-    let mut output = |blocks: &[Block]| porcelain(blocks, &data, &opts.mode, &map, &mut seen);
+    let mut output = |blocks: &[Block]| porcelain(blocks, &data, &opts, &map, &mut seen);
     let blocks = trace(
         &repo,
         &opts,
