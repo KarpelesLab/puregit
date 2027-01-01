@@ -223,7 +223,9 @@ matches git's HEAD, history, and checkout exactly).
   Use `--autostash` to preserve local changes. Inspect remaining steps and
   conflicts with `status` and resume in either Git or puregit.
   Edit the replay order with `rebase -i` or `--edit-todo`. Supported actions
-  include pick, edit, reword, squash, fixup, drop and break. Use
+  include pick, edit, reword, squash, fixup, drop, break and exec. Run
+  a command after each commit with `-x` or `--exec`. Use
+  `--reschedule-failed-exec` to retry on continuation. Use
   `--autosquash` to place `fixup!`, `squash!` and `amend!` commits after
   their targets. The sequence editor follows `GIT_SEQUENCE_EDITOR` and
   `sequence.editor`, then the commit editor.

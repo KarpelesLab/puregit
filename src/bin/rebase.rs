@@ -1,5 +1,6 @@
 //! Replay a branch with the on-disk state used by Git's merge backend.
 use super::*;
+mod exec;
 mod rewrites;
 mod todo;
 use puregit::diff::Favor;
@@ -16,6 +17,7 @@ const DETACHED: &str = "detached HEAD";
 struct Options {
     quiet: bool,
     interactive: bool,
+    reschedule: bool,
     autosquash: Option<bool>,
     force: bool,
     autostash: bool,
@@ -80,10 +82,12 @@ pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResul
     let config = repo.effective_config()?;
     let mut opts = Options {
         keep_empty: true,
+        reschedule: config.get_bool("rebase", None, "rescheduleFailedExec") == Some(true),
         reflog_action,
         autostash: config.get_bool("rebase", None, "autoStash") == Some(true),
         ..Options::default()
     };
+    let mut commands = Vec::new();
     let mut onto = None;
     let mut reapply = false;
     let mut names = Vec::new();
@@ -104,6 +108,11 @@ pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResul
             "--onto" => onto = Some(rest.next().ok_or_else(usage)?),
             s if s.starts_with("--onto=") => onto = Some(&s[7..]),
             "-i" | "--interactive" => opts.interactive = true,
+            "--exec" | "-x" => commands.push(rest.next().ok_or_else(usage)?.to_owned()),
+            s if s.starts_with("--exec=") => commands.push(s[7..].to_owned()),
+            s if s.starts_with("-x") => commands.push(s[2..].to_owned()),
+            "--reschedule-failed-exec" => opts.reschedule = true,
+            "--no-reschedule-failed-exec" => opts.reschedule = false,
             "--reapply-cherry-picks" => reapply = true,
             "--no-reapply-cherry-picks" => reapply = false,
             "--autosquash" => opts.autosquash = Some(true),
@@ -210,7 +219,8 @@ If you wish to set tracking information for this branch you can do so with:
     let autosquash = opts.autosquash.unwrap_or_else(|| {
         opts.interactive && config.get_bool("rebase", None, "autosquash") == Some(true)
     });
-    let current = !opts.interactive
+    let current = commands.is_empty()
+        && !opts.interactive
         && !autosquash
         && onto == base
         && linear
@@ -269,6 +279,7 @@ If you wish to set tracking information for this branch you can do so with:
     if autosquash {
         todo::autosquash(&mut todo);
     }
+    exec::insert(&mut todo, commands, ObjectId::zero(repo.algo()))?;
     let rb = Rebase {
         repo: &repo,
         dir,
@@ -403,7 +414,14 @@ impl<'a> Rebase<'a> {
         self.write("onto", format!("{}\n", self.onto))?;
         self.write("orig-head", format!("{}\n", self.original))?;
         self.write("interactive", "")?;
-        self.write("no-reschedule-failed-exec", "")?;
+        self.write(
+            if self.opts.reschedule {
+                "reschedule-failed-exec"
+            } else {
+                "no-reschedule-failed-exec"
+            },
+            "",
+        )?;
         self.write(
             if self.opts.keep_redundant {
                 "keep_redundant_commits"
@@ -490,6 +508,7 @@ impl<'a> Rebase<'a> {
         let onto = ObjectId::from_hex(repo.algo(), required("onto")?.trim())?;
         let opts = Options {
             quiet: read("quiet")?.is_some(),
+            reschedule: read("reschedule-failed-exec")?.is_some(),
             signoff: read("signoff")?.is_some(),
             keep_redundant: read("keep_redundant_commits")?.is_some(),
             favor: read("strategy_opts")?
@@ -612,7 +631,20 @@ impl<'a> Rebase<'a> {
         Ok(())
     }
 
-    fn sequence(&self, todo: &[Instruction], done: usize) -> CmdResult {
+    fn sequence(&self, todo: &[Instruction], mut done: usize) -> CmdResult {
+        let mut plan = std::borrow::Cow::Borrowed(todo);
+        while let Some((edited, count)) = self.run_plan(&plan, done)? {
+            plan = std::borrow::Cow::Owned(edited);
+            done = count;
+        }
+        Ok(())
+    }
+
+    fn run_plan(
+        &self,
+        todo: &[Instruction],
+        done: usize,
+    ) -> Result<Option<(Vec<Instruction>, usize)>, Fail> {
         let mut pending = String::new();
         let offsets: Vec<_> = todo
             .iter()
@@ -630,29 +662,57 @@ impl<'a> Rebase<'a> {
                 eprint!("Rebasing ({count}/{end})\r");
             }
             self.write("msgnum", format!("{count}\n"))?;
+            if item.action == Action::Exec {
+                rewrites.save(self)?;
+                past.extend_from_slice(item.render().as_bytes());
+                self.write("done", &past)?;
+                let remaining = &pending[offsets[i]..];
+                self.write("git-rebase-todo", remaining)?;
+                let result = self.execute(&item.subject);
+                let actual = self
+                    .read("git-rebase-todo")?
+                    .ok_or("missing git-rebase-todo")?;
+                if !matches!(result, Ok(Progress::Next)) && self.opts.reschedule {
+                    self.write(
+                        "git-rebase-todo",
+                        [item.render().as_bytes(), &actual].concat(),
+                    )?;
+                    eprintln!(
+                        "hint: The command has been rescheduled. Use git rebase --edit-todo to change it."
+                    );
+                }
+                if result? != Progress::Next {
+                    return Err(Fail::Code(1, String::new()));
+                }
+                if actual != remaining.as_bytes() {
+                    return Ok(Some((self.parse_todo(&actual, true)?, count)));
+                }
+                continue;
+            }
             let next_meld = todo.get(i + 1).is_some_and(|s| s.action.meld());
             let step = self.step(item, next_meld);
             if matches!(step, Ok(Progress::Next)) {
-                if !matches!(item.action, Action::Drop | Action::Noop) {
+                if item.action.writes_commit() {
                     rewrites.record(self, item.id, next_meld)?;
                 }
             } else {
                 rewrites.save(self)?;
             }
             if step.is_err() && self.read("stopped-sha")?.is_none() {
-                return step.map(|_| ());
+                return step.map(|_| None);
             }
             past.extend_from_slice(item.render().as_bytes());
             self.write("done", &past)?;
             self.write("git-rebase-todo", &pending[offsets[i]..])?;
             match step? {
                 Progress::Next => (),
-                Progress::Stop => return Ok(()),
+                Progress::Stop => return Ok(None),
                 Progress::Conflict => return Err(Fail::Code(1, String::new())),
             }
         }
         rewrites.save(self)?;
-        self.finish(false)
+        self.finish(false)?;
+        Ok(None)
     }
 
     fn step(&self, item: &Instruction, next_meld: bool) -> Result<Progress, Fail> {
@@ -990,7 +1050,14 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
                 if attached && repo.refs().resolve(branch)? != self.original {
                     return Err("original branch changed during rebase".into());
                 }
-                repo.restore_replay_index(&read_commit(repo, &target)?.tree)?;
+                // Rebase starts from a clean index or an autostash. On
+                // explicit abort, undo tracked edits left by an exec too,
+                // while still protecting obstructing untracked files.
+                repo.lock_index()?.apply_switch(plan_switch(
+                    repo,
+                    &target,
+                    CheckoutMode::DiscardChanges,
+                )?)?;
                 self.clear_step(true)?;
             } else {
                 repo.refs()

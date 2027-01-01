@@ -39,7 +39,7 @@ Each item is marked with what there is to build on:
 ### Rewriting and moving work
 
 - [ ] `rebase` **[partial]**: `--rebase-merges`
-      and the remaining interactive commands (exec, label, reset, merge and update-ref).
+      and the remaining interactive commands (label, reset, merge and update-ref).
 
 ### History and search
 

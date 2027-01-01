@@ -1,5 +1,4 @@
 //! Interactive rebase plans. Parse the entire edit before moving HEAD.
-//! Unsupported commands, including shell commands, are never run.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,10 +12,15 @@ pub(super) enum Action {
     Squash,
     Drop,
     Break,
+    Exec,
     Noop,
 }
 
 impl Action {
+    pub(super) fn writes_commit(self) -> bool {
+        self.meld() || matches!(self, Self::Pick | Self::Reword | Self::Edit)
+    }
+
     pub(super) fn meld(self) -> bool {
         matches!(
             self,
@@ -33,6 +37,7 @@ impl Action {
             Self::Squash => "squash",
             Self::Drop => "drop",
             Self::Break => "break",
+            Self::Exec => "exec",
             Self::Noop => "noop",
         }
     }
@@ -54,6 +59,7 @@ impl Instruction {
         let name = self.action.name();
         let flag = match self.action {
             Action::Break | Action::Noop => return format!("{name}\n"),
+            Action::Exec => return format!("{name} {}\n", self.subject),
             Action::FixupEdit => " -c",
             Action::FixupReplace => " -C",
             _ => "",
@@ -159,12 +165,22 @@ impl Rebase<'_> {
                 "drop" | "d" => Action::Drop,
                 "break" | "b" => Action::Break,
                 "noop" => Action::Noop,
+                "exec" | "x" => Action::Exec,
                 _ => return Err(bad()),
             };
             if action.meld() && !can_meld {
                 return Err(bad());
             }
-            let (id, subject) = if matches!(action, Action::Noop | Action::Break) {
+            let (id, subject) = if action == Action::Exec {
+                let (_, command) = line.split_once(char::is_whitespace).ok_or_else(bad)?;
+                if command.contains('\0') {
+                    return Err(bad());
+                }
+                (
+                    ObjectId::zero(self.repo.algo()),
+                    command.trim_start().to_owned(),
+                )
+            } else if matches!(action, Action::Noop | Action::Break) {
                 if fields.next().is_some_and(|s| !s.starts_with('#')) {
                     return Err(bad());
                 }
@@ -206,7 +222,7 @@ impl Rebase<'_> {
             abbrev(self.repo, &self.original),
             abbrev(self.repo, &self.onto)
         ));
-        text.push_str("# p, pick = use commit\n# r, reword = edit the message\n# e, edit = stop to amend\n# s, squash = combine with the previous commit\n# f, fixup [-C | -c] = combine and keep one message\n# b, break = pause before the next instruction\n# d, drop = omit commit\n#\n# Reorder lines to reorder commits. Removing a line drops that commit.\n");
+        text.push_str("# p, pick = use commit\n# r, reword = edit the message\n# e, edit = stop to amend\n# s, squash = combine with the previous commit\n# f, fixup [-C | -c] = combine and keep one message\n# x, exec <command> = run a shell command from the worktree root\n# b, break = pause before the next instruction\n# d, drop = omit commit\n#\n# Reorder lines to reorder commits. Removing a line drops that commit.\n");
         self.write("git-rebase-todo", text)?;
         editor::sequence(
             self.repo,

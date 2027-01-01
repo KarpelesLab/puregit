@@ -2184,3 +2184,81 @@ fn rebase_equivalent_changes() {
         assert_eq!(case(&ctx, &d, "skip cherry picks", steps), 0);
     }
 }
+
+#[test]
+#[cfg(unix)]
+fn rebase_execute_commands() {
+    let ctx = ctx!("rebase-exec");
+    let d = interactive_fixture(&ctx);
+    for args in [
+        &["rebase", "-x", "git log -1 --format=%s", "side"][..],
+        &[
+            "rebase",
+            "--autosquash",
+            "--exec=git log -1 --format=%s >>commands",
+            "-x",
+            "echo 'checked' >>commands",
+            "side",
+        ],
+        &["rebase", "-x", "git log -1 --format=%s", "start^"],
+    ] {
+        assert_eq!(case(&ctx, &d, "exec", &[Run(args)]), 0);
+    }
+    for args in [
+        &["rebase", "-x", " ", "side"][..],
+        &["rebase", "-x", "echo one\necho two", "side"],
+    ] {
+        ctx.same_err(&d, &d, args);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn rebase_exec_recovery() {
+    let ctx = ctx!("rebase-exec-recover");
+    for (start, finish) in [(Tool::Pure, Tool::Git), (Tool::Git, Tool::Pure)] {
+        for reschedule in [true, false] {
+            let d = interactive_fixture(&ctx);
+            let env = [("GIT_EDITOR", ":")];
+            let opt = if reschedule {
+                "--reschedule-failed-exec"
+            } else {
+                "--no-reschedule-failed-exec"
+            };
+            let command = "echo run >>runs && test -e allow";
+            let result = ctx.run_full(
+                start,
+                &d,
+                &["rebase", "-x", command, opt, "side"],
+                None,
+                &env,
+            );
+            assert_eq!(result.code, 1, "{}", result.err());
+            let todo =
+                std::fs::read_to_string(d.join(".git/rebase-merge/git-rebase-todo")).unwrap();
+            assert_eq!(todo.starts_with("exec "), reschedule);
+            write(&d, "allow", "");
+            let result = ctx.run_full(finish, &d, &["rebase", "--continue"], None, &env);
+            assert!(result.ok(), "{}", result.err());
+            assert_eq!(
+                std::fs::read_to_string(d.join("runs"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                3 + usize::from(reschedule)
+            );
+            assert!(!d.join(".git/rebase-merge").exists());
+        }
+    }
+    let d = interactive_fixture(&ctx);
+    let result = ctx.pure(&d, &["rebase", "-x", "echo local edit >>ours", "side"]);
+    assert_eq!(result.code, 1, "{}", result.err());
+    assert!(
+        std::fs::read_to_string(d.join("ours"))
+            .unwrap()
+            .contains("local edit")
+    );
+    assert!(!ctx.pure(&d, &["rebase", "--continue"]).ok());
+    ctx.pure_ok(&d, &["rebase", "--abort"]);
+    assert_eq!(std::fs::read_to_string(d.join("ours")).unwrap(), "update\n");
+}

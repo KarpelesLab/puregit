@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Run interactive rebase commands with `exec` and `rebase -x`. Schedule
+  commands after autosquash groups, pause for worktree edits and share
+  failed-command recovery with Git.
+
 - Find moved or copied lines with `blame -M` and repeated `-C`. Skip
   comparisons with unrelated files and allow custom score thresholds.
 
