@@ -84,6 +84,8 @@ pub struct MergeOptions<'a> {
     /// What the commit merged is called, as in `git merge <name>`: in conflict
     /// markers, messages and the reflog.
     pub name: &'a [u8],
+    /// Label for the current tree in conflict messages.
+    pub our_name: &'a [u8],
     /// Whether to fast-forward.
     pub fast_forward: FastForward,
     /// Create the merge commit if there are no conflicts. Otherwise stop with
@@ -112,6 +114,7 @@ impl<'a> MergeOptions<'a> {
     pub fn new(name: &'a [u8]) -> Self {
         MergeOptions {
             name,
+            our_name: b"HEAD",
             fast_forward: FastForward::Allowed,
             commit: true,
             allow_unrelated: false,
@@ -435,6 +438,7 @@ impl Repository {
         let mut parents = alloc::vec![ours];
         let mut merged = TreeMerge {
             tree: ours_tree,
+            message_paths: Vec::new(),
             conflicts: Vec::new(),
             messages: Vec::new(),
             rename_limit_needed: None,
@@ -604,8 +608,12 @@ impl Repository {
         Ok(result)
     }
 
-    /// The tree-level merge with the repository's settings and attributes.
-    fn merge_histories(
+    /// Merge two tree ids using the repository's settings and attributes.
+    /// Only the object database is written. The index, work tree and refs
+    /// stay unchanged even when there are conflicts. Pass the merge base
+    /// commit ids, a single explicit base tree or no bases for an empty tree.
+    /// The labels, conflict style and favor settings of `options` apply.
+    pub fn merge_histories(
         &self,
         bases: &[ObjectId],
         ours: &ObjectId,
@@ -637,10 +645,21 @@ impl Repository {
             None => DirectoryRenames::Conflict,
         };
 
-        if let [base] = bases
+        let single = match bases {
+            [id] => match self.read_object(id)? {
+                crate::object::Object::Commit(c) => Some(c.tree),
+                crate::object::Object::Tree(_) => Some(*id),
+                _ => {
+                    return Err(Error::Reference(
+                        "merge base is not a tree or commit".into(),
+                    ));
+                }
+            },
+            _ => None,
+        };
+        if let Some(base) = single
             && config.get("merge", None, "renormalize").is_none()
-            && let Some(clean) =
-                tree::independent(self.history(), &self.commit_tree(base)?, ours, theirs)?
+            && let Some(clean) = tree::independent(self.history(), &base, ours, theirs)?
         {
             return Ok(clean);
         }
@@ -678,7 +697,7 @@ impl Repository {
         };
         let submodules = |path: &[u8], commits| self.merge_submodule(path, commits);
         let options = TreeMergeOptions::new()
-            .with_labels(ancestor, b"HEAD", options.name)
+            .with_labels(ancestor, options.our_name, options.name)
             .with_style(style)
             .with_favor(options.favor)
             .with_renames(renames.as_ref())
@@ -686,7 +705,10 @@ impl Repository {
             .with_attributes(Some(&converter.attributes))
             .with_renormalize(renormalizer)
             .with_submodules(&submodules);
-        let base = tree::ancestor_tree(self.history(), bases, &options)?;
+        let base = match single {
+            Some(id) => Some(id),
+            None => tree::ancestor_tree(self.history(), bases, &options)?,
+        };
         tree::merge_flat(
             self.history(),
             base.as_ref(),

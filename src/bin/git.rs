@@ -34,6 +34,7 @@ mod maintenance;
 mod merge;
 mod merge_base;
 mod merge_file;
+mod merge_tree;
 mod mktree;
 mod multi_pack_index;
 mod mv;
@@ -300,6 +301,7 @@ fn main() -> ExitCode {
         "commit-graph" => cmd_commit_graph(rest),
         "multi-pack-index" => cmd_multi_pack_index(rest),
         "worktree" => cmd_worktree(rest),
+        "merge-tree" => merge_tree::run(rest),
         "merge-file" => merge_file::run(rest),
         "merge-base" => cmd_merge_base(rest),
         "merge" => cmd_merge(rest),
@@ -434,6 +436,7 @@ commands:
                                 check out a branch or commit in another directory
     worktree list|remove|prune|lock|unlock
                                 manage linked worktrees
+    merge-tree <a> <b>          merge trees without updating the work tree
     merge-file <ours> <base> <theirs>
                                 perform a three-way file merge
     merge-base <a> <b>...       find the best common ancestors of commits
@@ -504,6 +507,7 @@ const SUBCOMMANDS: &[&str] = &[
     "fsck",
     "prune",
     "worktree",
+    "merge-tree",
     "merge-file",
     "merge-base",
     "merge",

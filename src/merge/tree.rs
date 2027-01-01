@@ -281,6 +281,8 @@ pub struct TreeMerge {
     /// What `git merge` prints about the merge, without the line ends: files
     /// merged, and conflicts. Paths are raw bytes.
     pub messages: Vec<Vec<u8>>,
+    /// Primary path for each message, in the same order.
+    pub message_paths: Vec<Vec<u8>>,
     /// Set when not all files were compared to find renames, because of
     /// [`RenameOptions::limit`]: the limit that would have allowed it.
     pub rename_limit_needed: Option<usize>,
@@ -450,6 +452,7 @@ pub(super) fn independent<D: ObjectDatabase>(
             tree,
             conflicts: Vec::new(),
             messages: Vec::new(),
+            message_paths: Vec::new(),
             rename_limit_needed: None,
         }),
     )
@@ -1163,6 +1166,11 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         Ok(TreeMerge {
             tree: write_tree_from_entries(self.odb, entries)?,
             conflicts,
+            message_paths: self
+                .messages
+                .iter()
+                .flat_map(|(path, msgs)| core::iter::repeat_n(path.clone(), msgs.len()))
+                .collect(),
             messages: self.messages.into_values().flatten().collect(),
             rename_limit_needed: self.limit_needed,
         })

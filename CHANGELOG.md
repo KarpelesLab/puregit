@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `merge-tree` and `Repository::merge_histories` for computing merged trees
+  without moving refs or updating the checkout. Report conflicted stages,
+  accept batches on stdin and support explicit base trees.
+
 - `merge-file` with explicit labels, conflict styles, union and side choices,
   object ids and atomic file replacement through `WorkDir`.
 

@@ -1369,3 +1369,52 @@ fn file_plumbing() {
         2
     );
 }
+
+#[test]
+fn tree_plumbing() {
+    let ctx = ctx!("merge-tree");
+    let d = repo(
+        &ctx,
+        &[W("gone", "base\n")],
+        &[W("f1", TEN_A), W("new", "ours\n"), W("mine", "o\n")],
+        &[
+            W("f1", TEN_B),
+            W("new", "theirs\n"),
+            W("their", "t\n"),
+            Rm("gone"),
+            W("keep", "now\n"),
+        ],
+    );
+    write(&d, "f1", "do not touch\n");
+    let before = (ctx.state(&d), files(&d), git_dir_state(&d));
+    ctx.same(&d, &d, &["merge-tree", "main^", "main", "side"]);
+    if ctx
+        .git(&d, &["merge-tree", "--write-tree", "main", "side"])
+        .code
+        == 129
+    {
+        return;
+    }
+    for args in [
+        &["merge-tree", "main", "side"][..],
+        &["merge-tree", "--write-tree", "--name-only", "main", "side"],
+        &["merge-tree", "--no-messages", "main", "side"],
+        &["merge-tree", "-z", "main", "side"],
+        &["merge-tree", "--messages", "main^", "side"],
+        &["merge-tree", "--quiet", "main", "side"],
+        &["merge-tree", "--merge-base=main^", "main", "side"],
+        &["merge-tree", "-Xtheirs", "main", "side"],
+        &["merge-tree", "main^", "side"],
+        &["merge-tree", "side", "main"],
+    ] {
+        if ctx.git(&d, args).code != 129 {
+            ctx.same_err(&d, &d, args);
+        }
+    }
+    let args = ["merge-tree", "--stdin"];
+    let (git, pure) = ctx.both_stdin(&d, &d, &args, b"main^ side\nmain side\n");
+    if git.code != 129 {
+        support::assert_same(&args, &git, &pure);
+    }
+    assert_eq!(before, (ctx.state(&d), files(&d), git_dir_state(&d)));
+}

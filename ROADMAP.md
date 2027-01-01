@@ -75,10 +75,13 @@ Each item is marked with what there is to build on:
 
 ### Plumbing for scripts
 
+- [ ] `merge-tree -z` **[partial]**: report all associated paths for complex
+      rename and directory messages. Only the primary path is included.
+
 - [ ] `update-index`, `diff-index`, `diff-files` **[new]**.
 - [ ] `upload-pack`, `receive-pack`, `http-backend`,
       `daemon` **[cli]**.
-- [ ] `check-attr`, `merge-tree` **[cli]**; `var`,
+- [ ] `check-attr` **[cli]**; `var`,
       `count-objects`, `interpret-trailers` **[new]**.
 - [ ] `archive`, `bundle`, `fast-export` and `fast-import` **[new]**.
 

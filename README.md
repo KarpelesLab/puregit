@@ -129,6 +129,8 @@ matches git's HEAD, history, and checkout exactly).
   Editor commands accept quoted arguments without shell expansion.
   `merge-file` merges three files or blob ids and returns the number of
   unresolved regions, capped at 127.
+  `merge-tree` previews a merge without touching files or the index. It
+  supports explicit bases, batch input and the older three-tree form.
   Choose Myers, minimal, patience or histogram diff with `--diff-algorithm`
   or `diff.algorithm`.
   `log` and `rev-list` share range, date, parent, author and message filters.
