@@ -88,6 +88,10 @@ impl LfsClient {
         operation: Operation,
         pointers: &[Pointer],
     ) -> Result<Vec<batch::ObjectResult>> {
+        batch::parse_response(&self.batch_response(operation, pointers)?)
+    }
+
+    fn batch_response(&self, operation: Operation, pointers: &[Pointer]) -> Result<String> {
         let body = batch::build_request(operation, pointers);
         let url = self.batch_url();
         let request = self
@@ -95,7 +99,7 @@ impl LfsClient {
             .header("Accept", LFS_JSON)
             .header("Content-Type", LFS_JSON)
             .body(body.into_bytes());
-        batch::parse_response(&self.json_response(request, &url, "batch")?)
+        self.json_response(request, &url, "batch")
     }
 
     fn json_response(&self, request: rsurl::Request, url: &str, operation: &str) -> Result<String> {
@@ -190,25 +194,122 @@ impl LfsClient {
 
     /// Uploads one object via a batch `upload` action.
     pub fn upload(&self, action: &batch::Action, content: &[u8]) -> Result<()> {
-        // Same SSRF guard as download (E4): never PUT our content — with the
-        // server-supplied auth headers attached — to an off-origin or
-        // non-HTTP(S) href.
+        let req = self.action_request("PUT", action)?.body(content.to_vec());
+        self.finish_upload(req, &action.href)
+    }
+
+    fn action_request(&self, method: &str, action: &batch::Action) -> Result<rsurl::Request> {
         validate_transfer_href(&self.endpoint, &action.href)?;
-        let mut req = self.request("PUT", &action.href)?;
+        let mut req = self.request(method, &action.href)?;
         for (k, v) in &action.headers {
             req = req.header(k, v);
         }
+        Ok(req)
+    }
+
+    fn finish_upload(&self, req: rsurl::Request, url: &str) -> Result<()> {
         let response = self
             .settings
-            .with_upload(req.body(content.to_vec()), |req| self.settings.send(req))
+            .with_upload(req, rsurl::Request::send_reader)
             .map_err(map_err)?;
         self.settings
-            .record_cookies(&self.endpoint, &action.href, &response.headers)?;
-        if !(200..300).contains(&response.status) {
+            .record_cookies(&self.endpoint, url, &response.head().headers)?;
+        if !(200..300).contains(&response.status()) {
             return Err(Error::Protocol(alloc::format!(
                 "lfs upload: HTTP {}",
-                response.status
+                response.status()
             )));
+        }
+        Ok(())
+    }
+
+    /// Check a stream against its pointer before sending the first byte.
+    /// Stage large inputs in a temporary file so changes to the source
+    /// after validation cannot affect the PUT.
+    pub fn upload_from(
+        &self,
+        pointer: &Pointer,
+        action: &batch::Action,
+        content: impl std::io::Read,
+    ) -> Result<()> {
+        pointer.storage_path()?;
+        let mut req = self.action_request("PUT", action)?;
+        if !action
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+        {
+            req = req.header("Content-Type", "application/octet-stream");
+        }
+        let mut blob = rsurl::TempBlob::new();
+        let got = Pointer::copy_and_hash(content.take(pointer.size.saturating_add(1)), &mut blob)?;
+        if got != *pointer {
+            return Err(Error::InvalidOid(alloc::format!(
+                "lfs upload: content differs from {}",
+                pointer.oid
+            )));
+        }
+        self.finish_upload(req.body_blob(blob), &action.href)
+    }
+
+    /// Negotiate one batch of unique pointers and upload only missing objects.
+    /// Check the complete response before opening local files. Verify each
+    /// successful upload when the server supplies a verification action.
+    pub fn upload_batch<R: std::io::Read>(
+        &self,
+        pointers: &[Pointer],
+        mut open: impl FnMut(&Pointer) -> Result<R>,
+    ) -> Result<()> {
+        use alloc::collections::BTreeMap;
+        let mut expected = BTreeMap::new();
+        for pointer in pointers {
+            pointer.storage_path()?;
+            if expected.insert(&pointer.oid, pointer).is_some() {
+                return Err(Error::Protocol("lfs upload: duplicate pointer".into()));
+            }
+        }
+        if pointers.is_empty() {
+            return Ok(());
+        }
+        let response = self.batch_response(Operation::Upload, pointers)?;
+        let mut uploads = Vec::new();
+        for (object, verify) in batch::parse_response_with_verify(&response)? {
+            let pointer = expected.remove(&object.oid).ok_or_else(|| {
+                Error::Protocol("lfs upload: unexpected or duplicate object".into())
+            })?;
+            if let Some(error) = object.error {
+                return Err(Error::Protocol(alloc::format!(
+                    "lfs upload: {}: {error}",
+                    pointer.oid
+                )));
+            }
+            if pointer.size != object.size {
+                return Err(Error::Protocol("lfs upload: size mismatch".into()));
+            }
+            if let Some(upload) = object.upload {
+                validate_transfer_href(&self.endpoint, &upload.href)?;
+                if let Some(action) = &verify {
+                    validate_transfer_href(&self.endpoint, &action.href)?;
+                }
+                uploads.push((pointer, upload, verify));
+            } else if verify.is_some() || object.download.is_some() {
+                return Err(Error::Protocol("lfs upload: missing upload action".into()));
+            }
+        }
+        if !expected.is_empty() {
+            return Err(Error::Protocol("lfs upload: incomplete batch".into()));
+        }
+        for (pointer, upload, verify) in uploads {
+            self.upload_from(pointer, &upload, open(pointer)?)?;
+            if let Some(action) = verify {
+                let body = alloc::format!(r#"{{"oid":"{}","size":{}}}"#, pointer.oid, pointer.size);
+                let req = self
+                    .action_request("POST", &action)?
+                    .header("Accept", LFS_JSON)
+                    .header("Content-Type", LFS_JSON)
+                    .body(body.into_bytes());
+                self.json_response(req, &action.href, "verify")?;
+            }
         }
         Ok(())
     }

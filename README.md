@@ -524,6 +524,13 @@ matches git's HEAD, history, and checkout exactly).
   the local store and are published only after size and SHA-256 checks.
   The working tree stays untouched. `lfs pull` batches missing objects
   and, like `lfs checkout`, streams large files without extensions to disk.
+  Use `lfs push [--dry-run] <remote> <ref>...` to upload historical
+  objects missing from remote-tracking history. Use `--all` to include
+  all reachable versions, `--object-id` for local SHA-256 IDs, or
+  `--stdin` to read one ref or ID per line. Uploads honor `lfs.pushurl`
+  and `remote.<name>.lfspushurl`, check size and SHA-256 in temporary
+  storage before each PUT and perform any requested verification POST.
+  Run this command explicitly before publishing Git refs.
   The allocating `LfsClient::download` convenience method has a 2 GiB
   limit. Extension commands and ordinary Git checkout filters still work
   on complete files in memory.

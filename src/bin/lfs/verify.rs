@@ -14,11 +14,7 @@ pub(crate) fn check(
     if commands.iter().all(|cmd| cmd.new.is_zero()) {
         return Ok(());
     }
-    let explicit = cfg
-        .get("lfs", None, "pushurl")
-        .or_else(|| cfg.get("remote", Some(remote), "lfspushurl"))
-        .or_else(|| cfg.get("lfs", None, "url"))
-        .or_else(|| cfg.get("remote", Some(remote), "lfsurl"));
+    let explicit = super::configured_endpoint(cfg, remote, true);
     let base = url.trim_end_matches('/');
     let endpoint = explicit.map(str::to_owned).unwrap_or_else(|| {
         let suffix = if base.ends_with(".git") { "" } else { ".git" };

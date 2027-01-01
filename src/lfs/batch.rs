@@ -37,7 +37,7 @@ impl Operation {
 /// attach (the server may hand back a signed CDN URL with auth headers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
-    /// The URL to `GET` (download) or `PUT` (upload).
+    /// The URL to `GET` (download), `PUT` (upload) or `POST` (verify).
     pub href: String,
     /// Headers to include on the transfer request.
     pub headers: Vec<(String, String)>,
@@ -173,7 +173,22 @@ fn action_json(action: &Action) -> String {
 
 /// Parses a batch-response body into per-object results.
 pub fn parse_response(body: &str) -> Result<Vec<ObjectResult>> {
+    Ok(parse_response_with_verify(body)?
+        .into_iter()
+        .map(|(result, _)| result)
+        .collect())
+}
+
+/// Parse a basic transfer response, retaining the optional verification
+/// POST for each object. A malformed action must never be mistaken for an
+/// object that already exists on the server.
+pub fn parse_response_with_verify(body: &str) -> Result<Vec<(ObjectResult, Option<Action>)>> {
     let root = Json::parse(body)?;
+    if let Some(transfer) = root.get("transfer")
+        && transfer.as_str() != Some("basic")
+    {
+        return Err(Error::Protocol("lfs batch: unsupported transfer".into()));
+    }
     let objects = root
         .get("objects")
         .and_then(Json::as_array)
@@ -186,42 +201,61 @@ pub fn parse_response(body: &str) -> Result<Vec<ObjectResult>> {
             .and_then(Json::as_str)
             .ok_or_else(|| Error::Protocol("lfs batch: object missing oid".into()))?
             .to_string();
-        let size = obj.get("size").and_then(Json::as_u64).unwrap_or(0);
-
-        let error = obj
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Json::as_str)
-            .map(String::from);
-
-        let actions = obj.get("actions");
-        let download = actions
-            .and_then(|a| a.get("download"))
-            .and_then(parse_action);
-        let upload = actions.and_then(|a| a.get("upload")).and_then(parse_action);
-
-        results.push(ObjectResult {
-            oid,
-            size,
-            download,
-            upload,
-            error,
+        let error = obj.get("error").filter(|e| **e != Json::Null).map(|e| {
+            e.get("message")
+                .and_then(Json::as_str)
+                .unwrap_or("object rejected")
+                .to_string()
         });
+        let size = match obj.get("size").and_then(Json::as_u64) {
+            Some(n) => n,
+            None if error.is_some() => 0,
+            None => return Err(Error::Protocol("lfs batch: object missing size".into())),
+        };
+        let actions = obj.get("actions");
+        if !matches!(actions, None | Some(Json::Obj(_) | Json::Null)) {
+            return Err(Error::Protocol("lfs batch: invalid actions".into()));
+        }
+        let action = |name| {
+            actions
+                .and_then(|a| a.get(name))
+                .map(parse_action)
+                .transpose()
+        };
+        results.push((
+            ObjectResult {
+                oid,
+                size,
+                download: action("download")?,
+                upload: action("upload")?,
+                error,
+            },
+            action("verify")?,
+        ));
     }
     Ok(results)
 }
 
-fn parse_action(action: &Json) -> Option<Action> {
-    let href = action.get("href").and_then(Json::as_str)?.to_string();
+fn parse_action(action: &Json) -> Result<Action> {
+    let invalid = || Error::Protocol("lfs batch: invalid transfer action".into());
+    let href = action
+        .get("href")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)?
+        .to_string();
     let mut headers = Vec::new();
-    if let Some(Json::Obj(pairs)) = action.get("header") {
+    if let Some(header) = action.get("header")
+        && !matches!(header, Json::Null)
+    {
+        let Json::Obj(pairs) = header else {
+            return Err(invalid());
+        };
         for (k, v) in pairs {
-            if let Some(v) = v.as_str() {
-                headers.push((k.clone(), v.to_string()));
-            }
+            headers.push((k.clone(), v.as_str().ok_or_else(invalid)?.to_string()));
         }
     }
-    Some(Action { href, headers })
+    Ok(Action { href, headers })
 }
 
 #[cfg(test)]

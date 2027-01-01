@@ -5,24 +5,48 @@ use super::*;
 mod fetch;
 #[cfg(feature = "http")]
 mod locks;
+#[cfg(feature = "http")]
+mod push;
 
 #[cfg(feature = "http")]
 fn client(repo: &Repository, remote: &str) -> Result<puregit::lfs::transfer::LfsClient, Fail> {
+    transfer_client(repo, remote, false)
+}
+
+#[cfg(feature = "http")]
+fn transfer_client(
+    repo: &Repository,
+    remote: &str,
+    push: bool,
+) -> Result<puregit::lfs::transfer::LfsClient, Fail> {
     use puregit::lfs::transfer::LfsClient;
     let cfg = repo.effective_config()?;
-    let endpoint = if let Some(url) = cfg
-        .get("lfs", None, "url")
-        .or_else(|| cfg.get("remote", Some(remote), "lfsurl"))
-    {
+    let endpoint = if let Some(url) = configured_endpoint(&cfg, remote, push) {
         url.to_owned()
     } else {
-        let url = network::urls(&cfg, remote, false)
+        let url = network::urls(&cfg, remote, push)
             .into_iter()
             .next()
             .ok_or_else(|| format!("lfs: no remote.{remote}.url configured"))?;
         LfsClient::endpoint_from_remote(&url)
     };
     Ok(LfsClient::new(endpoint).with_config(&cfg, Some(remote))?)
+}
+
+fn configured_endpoint<'a>(
+    cfg: &'a puregit::config::Config,
+    remote: &str,
+    push: bool,
+) -> Option<&'a str> {
+    let push_url = if push {
+        cfg.get("lfs", None, "pushurl")
+            .or_else(|| cfg.get("remote", Some(remote), "lfspushurl"))
+    } else {
+        None
+    };
+    push_url
+        .or_else(|| cfg.get("lfs", None, "url"))
+        .or_else(|| cfg.get("remote", Some(remote), "lfsurl"))
 }
 
 pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
@@ -87,6 +111,10 @@ pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
         "pointer" => pointer(&repo, &args[1..]),
         "pull" => cmd_lfs_pull(&repo),
         #[cfg(feature = "http")]
+        "push" => push::run(&repo, &args[1..]),
+        #[cfg(not(feature = "http"))]
+        "push" => Err("lfs push requires the `http` feature".into()),
+        #[cfg(feature = "http")]
         "fetch" => fetch::run(&repo, &args[1..]),
         #[cfg(not(feature = "http"))]
         "fetch" => Err("lfs fetch requires the `http` feature".into()),
@@ -95,7 +123,7 @@ pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
         #[cfg(not(feature = "http"))]
         "lock" | "unlock" | "locks" => Err("lfs locking requires the `http` feature".into()),
         other => Err(format!(
-            "lfs: unknown subcommand '{other}' (try track|ls-files|checkout|pointer|fetch|pull|lock|locks|unlock)"
+            "lfs: unknown subcommand '{other}' (try track|ls-files|checkout|pointer|fetch|pull|push|lock|locks|unlock)"
         )
         .into()),
     }

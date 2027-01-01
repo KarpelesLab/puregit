@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Upload outgoing LFS objects with `lfs push`, including dry runs,
+  full history and explicit object IDs. Validate batch responses,
+  stage and check large files, and honor server verification actions.
+
 - Apply HTTP low-speed limits to Git and LFS uploads. Measure the
   response separately from the request body and reset progress on replay.
 

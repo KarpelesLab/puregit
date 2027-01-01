@@ -336,3 +336,148 @@ fn push_verifies_the_outgoing_commits_before_updating_refs() {
         assert_eq!(head(), c.git_ok(dir, &["rev-parse", "HEAD"]));
     }
 }
+
+#[test]
+fn lfs_push_selects_outgoing_history_and_explicit_objects() {
+    use puregit::lfs::Pointer;
+    let Some(c) = Ctx::new("lfs-push-selection") else {
+        return;
+    };
+    let dir = c.fixture();
+    c.git_ok(dir, &["remote", "add", "origin", "http://127.0.0.1:1/test"]);
+    c.git_ok(dir, &["config", "lfs.locksverify", "false"]);
+    let old = Pointer::for_content(b"one");
+    let new = Pointer::for_content(b"two");
+    for (pointer, body) in [(&old, "one"), (&new, "two")] {
+        write(
+            dir,
+            "dir/a.bin",
+            &String::from_utf8(pointer.serialize()).unwrap(),
+        );
+        write(
+            dir,
+            &format!(".git/lfs/objects/{}", pointer.storage_path().unwrap()),
+            body,
+        );
+        c.git_ok(dir, &["add", "dir/a.bin"]);
+        c.git_ok(dir, &["commit", "-qm", body]);
+    }
+    c.git_ok(dir, &["tag", "-am", "nested", "latest"]);
+    c.git_ok(dir, &["update-ref", "refs/remotes/origin/main", "HEAD^"]);
+    let compare = c.git(dir, &["lfs", "version"]).ok();
+    let newest = format!("push {} => dir/a.bin\n", new.oid);
+    let both = format!("{newest}push {} => dir/a.bin\n", old.oid);
+    for (args, expected) in [
+        (
+            &["lfs", "push", "--dry-run", "origin", "HEAD", "HEAD"][..],
+            newest.as_str(),
+        ),
+        (&["lfs", "push", "--dry-run", "origin", "latest"], &newest),
+        (&["lfs", "push", "--dry-run", "origin", "HEAD^"], ""),
+        (
+            &["lfs", "push", "--dry-run", "--all", "origin", "main"],
+            &both,
+        ),
+        (&["lfs", "push", "--dry-run", "--all", "origin"], &both),
+    ] {
+        let out = c.pure(dir, args);
+        assert!(out.ok(), "{}", out.err());
+        assert_eq!(out.out(), expected);
+        if compare {
+            support::assert_same(args, &c.git(dir, args), &out);
+        }
+    }
+    let args = &[
+        "lfs",
+        "push",
+        "--dry-run",
+        "--object-id",
+        "origin",
+        &new.oid,
+    ];
+    let out = c.pure(dir, args);
+    assert!(out.ok(), "{}", out.err());
+    assert!(out.out().starts_with(&format!("push {} => ", new.oid)));
+    if compare && !cfg!(windows) {
+        support::assert_same(args, &c.git(dir, args), &out);
+    }
+    let args = &["lfs", "push", "--dry-run", "--stdin", "origin"];
+    let out = c.run_full(Tool::Pure, dir, args, Some(b"main\nmain\n"), &[]);
+    assert_eq!(out.out(), newest);
+    assert_eq!(c.pure(dir, &["lfs", "push", "origin"]).code, 1);
+    assert!(
+        !c.pure(dir, &["lfs", "push", "--object-id", "origin", "../data"])
+            .ok()
+    );
+}
+
+#[test]
+fn lfs_push_checks_content_and_verifies_uploads() {
+    use puregit::lfs::{
+        Pointer,
+        batch::{self, Operation},
+    };
+    let Some(c) = Ctx::new("lfs-push-transfer") else {
+        return;
+    };
+    let dir = c.fixture();
+    let body = "binary\0\n".repeat(160000);
+    let pointer = Pointer::for_content(body.as_bytes());
+    let path = format!(".git/lfs/objects/{}", pointer.storage_path().unwrap());
+    write(
+        dir,
+        "asset",
+        &String::from_utf8(pointer.serialize()).unwrap(),
+    );
+    c.git_ok(dir, &["add", "asset"]);
+    c.git_ok(dir, &["commit", "-qm", "asset"]);
+    c.git_ok(dir, &["config", "lfs.locksverify", "false"]);
+    let args = &["lfs", "push", "origin", "HEAD"];
+    let fields = format!(r#""oid":"{}","size":{}"#, pointer.oid, pointer.size);
+    let present = format!(r#"{{"objects":[{{{fields}}}]}}"#);
+    let actions = r#""upload":{"href":"@BASE@/put"},"verify":{"href":"@BASE@/check"}"#;
+    let object = format!(r#"{{{fields},"actions":{{{actions}}}}}"#);
+    let upload = format!(r#"{{"objects":[{object}]}}"#);
+    let (out, requests) = run(&c, Tool::Pure, args, vec![present]);
+    assert!(out.ok(), "{}", out.err());
+    assert_eq!(requests.len(), 1);
+    for invalid in [
+        r#"{"objects":[]}"#.into(),
+        format!(r#"{{"objects":[{object},{object}]}}"#),
+        format!(r#"{{"objects":[{{{fields},"error":{{"code":403}}}}]}}"#),
+        upload.replace("@BASE@/check", "https://example.invalid/check"),
+        upload.replace("\"upload\":{\"href\":\"@BASE@/put\"}", "\"upload\":{}"),
+        upload.replace(&pointer.size.to_string(), "5"),
+    ] {
+        write(dir, &path, &body);
+        let (out, requests) = run(&c, Tool::Pure, args, vec![invalid]);
+        assert!(!out.ok());
+        assert_eq!(requests.len(), 1);
+    }
+    for bad in [
+        "x".repeat(body.len()),
+        "short".into(),
+        format!("{body}extra"),
+    ] {
+        write(dir, &path, &bad);
+        let (out, requests) = run(&c, Tool::Pure, args, vec![upload.clone()]);
+        assert!(!out.ok());
+        assert_eq!(requests.len(), 1);
+    }
+    write(dir, &path, &body);
+    write(dir, "asset", "local edits");
+    let (out, requests) = run(&c, Tool::Pure, args, vec![upload, "".into(), "".into()]);
+    assert!(out.ok(), "{}", out.err());
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].0, "POST /project.git/info/lfs/objects/batch");
+    assert_eq!(
+        batch::parse_request(&requests[0].1).unwrap(),
+        (Operation::Upload, vec![pointer])
+    );
+    assert_eq!(requests[1], ("PUT /project/put".into(), body));
+    assert_eq!(
+        requests[2],
+        ("POST /project/check".into(), format!("{{{fields}}}"))
+    );
+    assert_eq!(std::fs::read(dir.join("asset")).unwrap(), b"local edits");
+}
