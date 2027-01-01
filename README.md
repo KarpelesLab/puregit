@@ -98,6 +98,7 @@ matches git's HEAD, history, and checkout exactly).
   `--all` and `--independent`.
   Use `-Xours` or `-Xtheirs` to resolve conflicting regions, `-s ours` to keep
   the current tree, `--signoff` for a trailer and `--squash` to stage the result.
+  `reset --merge` unwinds a merge while keeping unrelated local edits.
 - **Work tree safety** — every path is looked up beneath the open work tree with
   symbolic links refused (`toctou`), so a hostile tree or a directory swapped for
   a link cannot redirect a read or a write outside it.

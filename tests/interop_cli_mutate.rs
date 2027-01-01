@@ -753,3 +753,39 @@ fn partial_clone_backfills_the_selected_tree_only() {
         c.git_ok(&pd, &["fsck", "--strict"]);
     }
 }
+
+#[test]
+fn reset_merge_and_locked_index() {
+    let ctx = ctx!("reset-lock");
+    let (g, p) = ctx.pair("rslock");
+    for dir in [&g, &p] {
+        write(dir, ".git/index.lock", "occupied\n");
+    }
+    for args in [
+        &["reset", "--hard", "feature"][..],
+        &["reset", "--mixed", "HEAD~1"],
+        &["switch", "feature"],
+    ] {
+        let (a, b) = ctx.both(&g, &p, args);
+        assert!(!a.ok() && !b.ok());
+        for dir in [&g, &p] {
+            assert_eq!(read(dir, ".git/index.lock").unwrap(), b"occupied\n");
+        }
+        same_state(&ctx, &g, &p);
+    }
+    for dir in [&g, &p] {
+        std::fs::remove_file(dir.join(".git/index.lock")).unwrap();
+        write(dir, "a.txt", "edited\n");
+        ctx.git_ok(dir, &["add", "a.txt"]);
+    }
+    ctx.same(&g, &p, &["reset", "--merge", "HEAD"]);
+    same_state(&ctx, &g, &p);
+    for dir in [&g, &p] {
+        write(dir, "a.txt", "staged\n");
+        ctx.git_ok(dir, &["add", "a.txt"]);
+        write(dir, "a.txt", "unstaged\n");
+    }
+    ctx.same_err(&g, &p, &["reset", "--merge", "HEAD"]);
+    same_state(&ctx, &g, &p);
+    assert_eq!(read(&p, "a.txt").unwrap(), b"unstaged\n");
+}

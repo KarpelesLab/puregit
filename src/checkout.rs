@@ -160,7 +160,18 @@ impl SwitchPlan {
 
     /// Updates the work tree, then the index. No ref is touched.
     pub fn apply(self, repo: &Repository) -> Result<()> {
+        self.apply_locked(repo, repo.lock_index()?)
+    }
+
+    /// Prepare the entire index before the first work tree change. Leave the
+    /// previous index in place until all work tree writes have succeeded.
+    pub(crate) fn apply_locked(
+        self,
+        repo: &Repository,
+        mut lock: crate::repository::IndexLock<'_>,
+    ) -> Result<()> {
         let wd = open_work_dir(repo)?;
+        lock.prepare(&self.index)?;
         // Removals come first: they make room for files that take a removed
         // directory's place (and the reverse), and on a case-insensitive file
         // system a rename `F` → `f` must not delete the file just written.
@@ -181,7 +192,7 @@ impl SwitchPlan {
         }
         // Loaded now that the old tree's `.gitattributes` are out of the way.
         if self.write.is_empty() {
-            return repo.write_index(&self.index);
+            return lock.publish();
         }
         let converter = Converter::for_checkout(repo, &self.tree, &wd)?;
         let filemode = core_bool(repo, "filemode", cfg!(unix))?;
@@ -210,7 +221,7 @@ impl SwitchPlan {
             }
             crate::worktree::write_path(repo, &wd, &converter, *mode, id, path)?;
         }
-        repo.write_index(&self.index)
+        lock.publish()
     }
 }
 
@@ -277,6 +288,9 @@ impl Repository {
     /// the latter, and everything else stays as it is.
     pub(crate) fn plan_reset_merge(&self, to: &ObjectId) -> Result<SwitchPlan> {
         let target = crate::walk::flatten_tree(self.history(), to)?;
+        if target.keys().any(|path| !is_safe_index_path(path)) {
+            return Err(Error::Unsupported("reset: unsafe tree entry".into()));
+        }
         let index = self.index()?;
         let mut planner = Planner::new(self, FlatTree::new(), target, &index)?;
         planner.undo_merge(&index)?;

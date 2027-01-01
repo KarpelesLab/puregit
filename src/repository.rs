@@ -34,7 +34,7 @@ use crate::oid::{HashAlgo, ObjectId};
 use crate::refs::{Expected, RefStore, Reference};
 use crate::vfs::{StdFs, Vfs};
 
-/// How far [`Repository::reset`] resets — matching `git reset`'s three modes.
+/// How far [`Repository::reset`] resets — matching `git reset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetMode {
     /// Move the branch ref only; leave the index and working tree as they are.
@@ -45,6 +45,9 @@ pub enum ResetMode {
     /// Move the branch, reset the index, and overwrite the working tree with the
     /// target tree, discarding local modifications.
     Hard,
+    /// Restore paths differing from the index, keeping unrelated local edits
+    /// and refusing to overwrite unstaged changes (`git reset --merge`).
+    Merge,
 }
 
 /// An opened git repository.
@@ -971,7 +974,10 @@ impl Repository {
     ///   `target`, discarding local modifications and anything untracked in the
     ///   way of a tracked file. Requires a non-bare repo.
     ///
-    /// [`ResetMode::Mixed`] and [`ResetMode::Hard`] end a merge in progress;
+    /// - [`ResetMode::Merge`] restores the paths that differ from the index
+    ///   and unresolved conflicts, preserving unrelated local modifications.
+    ///
+    /// All modes except [`ResetMode::Soft`] end a merge in progress.
     /// [`ResetMode::Soft`] is refused during one. The previous `HEAD` is recorded
     /// as `ORIG_HEAD`.
     pub fn reset(&self, mode: ResetMode, target: &ObjectId) -> Result<()> {
@@ -999,20 +1005,34 @@ impl Repository {
             ));
         }
 
-        // Everything that can be checked is, before the branch moves.
-        let plan = if mode == ResetMode::Hard {
-            if self.work_tree().is_none() {
-                return Err(Error::Io(
-                    "reset --hard: bare repository has no work tree".into(),
-                ));
-            }
-            let force = crate::checkout::CheckoutMode::Force;
-            Some(self.plan_trees(None, &commit.tree, force, false)?)
-        } else {
-            None
-        };
-
         let old = self.head_id().ok();
+        if mode != ResetMode::Soft {
+            let mut lock = self.lock_index()?;
+            match mode {
+                ResetMode::Hard => {
+                    if self.work_tree().is_none() {
+                        return Err(Error::Io(
+                            "reset --hard: bare repository has no work tree".into(),
+                        ));
+                    }
+                    self.plan_trees(
+                        None,
+                        &commit.tree,
+                        crate::checkout::CheckoutMode::Force,
+                        false,
+                    )?
+                    .apply_locked(self, lock)?;
+                }
+                ResetMode::Merge => self
+                    .plan_reset_merge(&commit.tree)?
+                    .apply_locked(self, lock)?,
+                ResetMode::Mixed => {
+                    lock.prepare(&self.index_from_tree(&commit.tree)?)?;
+                    lock.publish()?;
+                }
+                ResetMode::Soft => unreachable!(),
+            }
+        }
         if let Some(old) = &old {
             self.write_state_file("ORIG_HEAD", alloc::format!("{old}\n").as_bytes())?;
         }
@@ -1021,15 +1041,10 @@ impl Repository {
             target,
             &alloc::format!("reset: moving to {name}"),
         )?;
-        if mode == ResetMode::Soft {
-            return Ok(());
+        if mode != ResetMode::Soft {
+            self.clear_merge_state()?;
         }
-        match plan {
-            Some(plan) => plan.apply(self)?,
-            // Mixed resets the index (only) to the target tree.
-            None => self.read_tree(&commit.tree)?,
-        }
-        self.clear_merge_state()
+        Ok(())
     }
 
     /// Opens the work tree for race-free access (see

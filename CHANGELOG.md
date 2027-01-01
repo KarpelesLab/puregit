@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `reset --merge` with local change checks. Acquire the index lock before
+  checkout edits files and finish the index update before moving a reset ref.
+
 - `check-attr` with `--all`, `--stdin`, `-z`, `--cached` and `--source`.
   Query multiple attributes in one pass and skip unrelated subtrees.
 

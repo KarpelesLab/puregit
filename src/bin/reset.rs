@@ -1,11 +1,11 @@
 use super::*;
 
-/// `reset [--soft|--mixed|--hard] [-q] [<commit>]` — move the current branch to
+/// `reset [--soft|--mixed|--hard|--merge] [-q] [<commit>]` — move the current branch to
 /// `<commit>` (default `HEAD`); `--mixed` (default) also resets the index,
 /// `--hard` also overwrites the working tree, `--soft` moves the ref only.
 pub(super) fn cmd_reset(args: &[String]) -> CmdResult {
     use puregit::repository::ResetMode;
-    const SYN: &str = "reset [--mixed | --soft | --hard] [-q] [<commit>]";
+    const SYN: &str = "reset [--mixed | --soft | --hard | --merge] [-q] [<commit>]";
 
     let mut mode = ResetMode::Mixed;
     let mut quiet = false;
@@ -15,6 +15,7 @@ pub(super) fn cmd_reset(args: &[String]) -> CmdResult {
             "--soft" => mode = ResetMode::Soft,
             "--mixed" => mode = ResetMode::Mixed,
             "--hard" => mode = ResetMode::Hard,
+            "--merge" => mode = ResetMode::Merge,
             "-q" | "--quiet" => quiet = true,
             other if other.starts_with('-') => return Err(unknown_option("reset", other, SYN)),
             other => target = Some(other.to_string()),
@@ -43,7 +44,7 @@ pub(super) fn cmd_reset(args: &[String]) -> CmdResult {
         // Inside the git directory there are no files to compare with.
         ResetMode::Mixed if repo.work_tree().is_none() => {}
         ResetMode::Mixed => unstaged(&repo)?,
-        ResetMode::Soft => {}
+        ResetMode::Soft | ResetMode::Merge => {}
     }
     Ok(())
 }

@@ -559,6 +559,7 @@ impl Repository {
         if let Some(plan) = &mut plan {
             plan.add_conflicts(self, &unmerged)?;
         }
+        let lock = self.lock_index()?;
         // The state comes first: should writing the files fail half way, it is
         // at least clear what was going on.
         let mut message = if options.squash.is_some() {
@@ -600,7 +601,7 @@ impl Repository {
             self.write_state_file("AUTO_MERGE", tree.as_bytes())?;
         }
         if let Some(plan) = plan {
-            plan.apply(self)?;
+            plan.apply_locked(self, lock)?;
         }
         if clean {
             result.status = MergeStatus::Uncommitted;
