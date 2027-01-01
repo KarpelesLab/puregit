@@ -53,6 +53,8 @@ pub struct Environment {
     pub index_file: Option<PathBuf>,
     /// `GIT_OBJECT_DIRECTORY`: the directory in the place of `objects`.
     pub object_directory: Option<PathBuf>,
+    /// Additional object stores from `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
+    pub alternate_object_directories: Vec<PathBuf>,
     /// `GIT_CEILING_DIRECTORIES`: directories not to look in, nor above,
     /// other than the current one. Relative paths are ignored.
     pub ceiling_directories: Vec<PathBuf>,
@@ -93,6 +95,15 @@ impl Environment {
             common_dir: file("GIT_COMMON_DIR"),
             index_file: file("GIT_INDEX_FILE"),
             object_directory: file("GIT_OBJECT_DIRECTORY"),
+            alternate_object_directories: crate::odb::alternate_paths(
+                var("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                    .unwrap_or_default()
+                    .as_encoded_bytes(),
+                if cfg!(windows) { b';' } else { b':' },
+            )
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
             ceiling_directories,
             across_filesystems: var("GIT_DISCOVERY_ACROSS_FILESYSTEM").is_some_and(|v| {
                 !["", "false", "no", "off", "0"]
@@ -114,6 +125,7 @@ pub struct Location {
     gitfile: Option<PathBuf>,
     index_file: Option<PathBuf>,
     object_directory: Option<PathBuf>,
+    pub(crate) alternates: Vec<String>,
 }
 
 /// Where the git directory was found, which decides about the work tree.
@@ -327,6 +339,7 @@ impl Location {
             gitfile,
             index_file: None,
             object_directory: None,
+            alternates: Vec::new(),
         };
         if env.git_dir.is_some() {
             location.apply(cwd, env)?;
@@ -352,6 +365,11 @@ impl Location {
             normalize(&anchor.join(file))
         });
         self.object_directory = env.object_directory.as_deref().map(normalize);
+        self.alternates = env
+            .alternate_object_directories
+            .iter()
+            .filter_map(|p| cwd.join(p).into_os_string().into_string().ok())
+            .collect();
         Ok(())
     }
 
@@ -367,6 +385,7 @@ impl Location {
             gitfile: None,
             index_file: None,
             object_directory: None,
+            alternates: Vec::new(),
         }
     }
 

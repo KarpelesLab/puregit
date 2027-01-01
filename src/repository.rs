@@ -177,7 +177,11 @@ impl Repository {
     }
 
     fn assemble(location: Location, algo: HashAlgo) -> Result<Self> {
-        let odb = CombinedOdb::open(StdFs::new(location.object_directory()), algo)?;
+        let odb = CombinedOdb::open_with_alternates(
+            StdFs::new(location.object_directory()),
+            algo,
+            &location.alternates,
+        )?;
         let own = StdFs::new(location.git_dir());
         let refs = if location.git_dir() == location.common_dir() {
             RefStore::new(own, algo)
@@ -199,7 +203,11 @@ impl Repository {
     /// after this repository was opened (e.g. by a just-completed fetch) is not
     /// visible until the store is rebuilt. Call this after ingesting a pack.
     pub fn reload_odb(&mut self) -> Result<()> {
-        self.odb = CombinedOdb::open(StdFs::new(self.location.object_directory()), self.algo)?;
+        self.odb = CombinedOdb::open_with_alternates(
+            StdFs::new(self.location.object_directory()),
+            self.algo,
+            &self.location.alternates,
+        )?;
         Ok(())
     }
 

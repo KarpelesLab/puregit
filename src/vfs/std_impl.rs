@@ -135,6 +135,15 @@ impl Vfs for StdFs {
         Ok(())
     }
 
+    fn root_identity(&self) -> Option<Vec<u8>> {
+        Some(
+            crate::discovery::real_path(&self.root)
+                .ok()?
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+    }
+
     fn open_relative(&self, path: &str) -> Result<Self> {
         // Trusted config (an alternates entry): an absolute path stands alone,
         // a relative one is resolved against this root. Deliberately *not* run

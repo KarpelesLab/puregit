@@ -24,11 +24,6 @@ Each item is marked with what there is to build on:
 
 Where puregit answers differently from git without saying so. These come first.
 
-- [ ] Alternates of alternates **[partial]**: a repository that borrows objects from one
-      that borrows them from a third does not find the third one's, and reports them
-      missing. Follow the chain as git does, with its depth limit and a guard against
-      cycles, and honour `GIT_ALTERNATE_OBJECT_DIRECTORIES`. `prune` and `gc` must
-      not take borrowed objects for missing or for their own.
 - [ ] `refs/replace` and grafts **[new]**: ignored, so `log`, `merge-base` and everything
       built on them can see another history than git. Apply replacements when reading
       objects, but not in `fsck`, `prune`, packing and transfers, which need the real

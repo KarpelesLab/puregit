@@ -11,7 +11,9 @@
 //! over the wire, an object the receiver already had. [`CombinedOdb`] supplies
 //! itself as the resolver, so a delta chain is followed across every backend.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::error::{Error, ObjectKindHint, Result};
@@ -34,10 +36,7 @@ struct LoadedPack {
 pub struct CombinedOdb<V: Vfs + Clone> {
     loose: LooseOdb<V>,
     packs: Vec<LoadedPack>,
-    /// Alternate object stores from `objects/info/alternates`, consulted after
-    /// this store's own loose and packed objects. Only one level deep: an
-    /// alternate's own alternates are not followed, so a cyclic `alternates`
-    /// file cannot cause an infinite lookup.
+    /// Flattened in depth-first order. Writes and maintenance stay local.
     alternates: Vec<CombinedOdb<V>>,
     algo: HashAlgo,
     /// Bound on recursion through delta chains, to stop a maliciously crafted
@@ -50,14 +49,22 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
     /// pack under `pack/` and every alternate object store listed in
     /// `info/alternates`.
     pub fn open(vfs: V, algo: HashAlgo) -> Result<Self> {
-        let alternates = Self::load_alternates(&vfs, algo)?;
-        Self::open_inner(vfs, algo, alternates)
+        Self::open_with_alternates(vfs, algo, &[])
     }
 
-    /// Opens the loose + packed store over `vfs` with the given (already-loaded)
-    /// alternates. Alternates themselves are opened with none, so the graph is
-    /// at most one level deep.
-    fn open_inner(vfs: V, algo: HashAlgo, alternates: Vec<CombinedOdb<V>>) -> Result<Self> {
+    /// Extra (environment) paths have priority over info/alternates.
+    pub(crate) fn open_with_alternates(vfs: V, algo: HashAlgo, extra: &[String]) -> Result<Self> {
+        let mut db = Self::open_inner(vfs, algo)?;
+        let mut seen = BTreeSet::new();
+        let root = db.loose.vfs();
+        if !extra.is_empty() || root.exists("info/alternates") {
+            seen.extend(root.root_identity());
+            Self::load_alternates(root, algo, extra, 0, &mut seen, &mut db.alternates);
+        }
+        Ok(db)
+    }
+
+    fn open_inner(vfs: V, algo: HashAlgo) -> Result<Self> {
         let mut packs = Vec::new();
         if vfs.exists("pack") {
             for entry in vfs.read_dir("pack")? {
@@ -79,33 +86,72 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         Ok(CombinedOdb {
             loose: LooseOdb::new(vfs, algo),
             packs,
-            alternates,
+            alternates: Vec::new(),
             algo,
             max_delta_depth: 50,
         })
     }
 
-    /// Reads `info/alternates` and opens each listed object store (no nested
-    /// alternates). A missing/blank file yields no alternates; an unreadable or
-    /// unopenable entry is skipped rather than failing the open.
-    fn load_alternates(vfs: &V, algo: HashAlgo) -> Result<Vec<CombinedOdb<V>>> {
-        let mut out = Vec::new();
-        let Ok(bytes) = vfs.read("info/alternates") else {
-            return Ok(out);
-        };
-        let text = core::str::from_utf8(&bytes).unwrap_or("");
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+    fn load_alternates(
+        root: &V,
+        algo: HashAlgo,
+        extra: &[String],
+        depth: usize,
+        seen: &mut BTreeSet<Vec<u8>>,
+        out: &mut Vec<Self>,
+    ) {
+        // Git reads the file at depths 0 through 5 inclusive.
+        if depth > 5 {
+            return;
+        }
+        let file = root.read("info/alternates").unwrap_or_default();
+        let paths = alternate_paths(&file, b'\n');
+        for path in extra.iter().chain(&paths) {
+            let Ok(sub) = root.open_relative(path) else {
+                continue;
+            };
+            if let Some(key) = sub.root_identity()
+                && !seen.insert(key)
+            {
                 continue;
             }
-            if let Ok(sub) = vfs.open_relative(line)
-                && let Ok(alt) = Self::open_inner(sub, algo, Vec::new())
-            {
-                out.push(alt);
+            if let Ok(store) = Self::open_inner(sub.clone(), algo) {
+                out.push(store);
+                Self::load_alternates(&sub, algo, &[], depth + 1, seen, out);
             }
         }
-        Ok(out)
+    }
+
+    /// All ids visible to revision lookup, including borrowed objects.
+    /// Uses the already loaded indexes and deduplicates redundant copies.
+    pub fn object_ids(&self) -> Result<Vec<ObjectId>> {
+        let mut ids = BTreeSet::new();
+        for db in core::iter::once(self).chain(&self.alternates) {
+            for pack in &db.packs {
+                ids.extend((0..pack.index.len()).filter_map(|row| pack.index.id_at(row)));
+            }
+            let fs = db.loose.vfs();
+            if !fs.exists("") {
+                continue;
+            }
+            for dir in fs.read_dir("")? {
+                if dir.name.len() != 2
+                    || !dir.name.bytes().all(|b| b.is_ascii_hexdigit())
+                    || dir.file_type != crate::vfs::FileType::Dir
+                {
+                    continue;
+                }
+                for file in fs.read_dir(&dir.name)? {
+                    if file.name.len() + 2 == self.algo.hex_len()
+                        && let Ok(id) =
+                            ObjectId::from_hex(self.algo, &format!("{}{}", dir.name, file.name))
+                    {
+                        ids.insert(id);
+                    }
+                }
+            }
+        }
+        Ok(ids.into_iter().collect())
     }
 
     /// The number of packs loaded.
@@ -146,6 +192,38 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         }
         Err(Error::NotFound(ObjectKindHint::Object(id.to_hex())))
     }
+}
+
+/// Split an alternates file or environment list. A C-quoted pathname may
+/// contain the separator itself, and unquoted spaces belong to the name.
+pub(crate) fn alternate_paths(mut input: &[u8], separator: u8) -> Vec<String> {
+    let mut paths = Vec::new();
+    while !input.is_empty() {
+        if let Some((quoted, rest)) = crate::lfs::attributes::unquote_c(input)
+            && (rest.is_empty() || rest.first() == Some(&separator))
+        {
+            if !quoted.is_empty()
+                && let Ok(path) = String::from_utf8(quoted)
+            {
+                paths.push(path);
+            }
+            input = rest.get(1..).unwrap_or_default();
+            continue;
+        }
+        let end = input
+            .iter()
+            .position(|b| *b == separator)
+            .unwrap_or(input.len());
+        let path = &input[..end];
+        input = input.get(end + 1..).unwrap_or_default();
+        if !path.is_empty()
+            && !path.starts_with(b"#")
+            && let Ok(path) = core::str::from_utf8(path)
+        {
+            paths.push(path.into());
+        }
+    }
+    paths
 }
 
 impl<V: Vfs + Clone> ObjectDatabase for CombinedOdb<V> {

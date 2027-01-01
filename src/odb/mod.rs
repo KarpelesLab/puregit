@@ -18,6 +18,8 @@ mod loose;
 mod memory;
 
 pub use combined::CombinedOdb;
+#[cfg(feature = "std")]
+pub(crate) use combined::alternate_paths;
 pub use loose::LooseOdb;
 pub use memory::MemoryOdb;
 

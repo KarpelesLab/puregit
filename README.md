@@ -58,7 +58,8 @@ matches git's HEAD, history, and checkout exactly).
 
 - **Object engine** — SHA-1 / SHA-256 ids; blob/tree/commit/tag parse +
   serialize (signed commits and annotated tags round-trip byte-for-byte); the
-  combined loose + packed object database with delta resolution across backends.
+  combined loose + packed object database with delta resolution across backends,
+  nested alternates and `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
 - **Packfiles** — read (random access + delta chains, v2 `.idx`), write
   (`PackWriter` + `.idx` generation), and ingest a received pack with no index
   (`explode_pack`) — verified against real `git repack` output.

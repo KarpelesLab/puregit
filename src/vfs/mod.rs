@@ -102,6 +102,12 @@ pub trait Vfs {
         self.write(path, data)
     }
 
+    /// Stable identity of the root, when available. Used to deduplicate
+    /// alternate stores reached by different paths, including symbolic links.
+    fn root_identity(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Opens a new backend of the same kind rooted at `path` — absolute, or
     /// relative to this backend's root.
     ///

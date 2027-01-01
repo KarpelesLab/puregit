@@ -6,6 +6,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Follow nested and environment object alternates, including abbreviated ids.
+  Reuse open pack indexes and binary search for unique abbreviations.
+
 ## [0.0.4](https://github.com/KarpelesLab/puregit/compare/v0.0.3...v0.0.4) - 2026-12-31
 
 ### Added

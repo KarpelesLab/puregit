@@ -727,31 +727,8 @@ fn mode_kind(mode: FileMode) -> &'static str {
 // Object enumeration and abbreviation
 // ---------------------------------------------------------------------------
 
-/// Every object id in the repository (loose and packed), sorted.
 fn all_object_ids(repo: &Repository) -> Vec<ObjectId> {
-    let mut ids: BTreeSet<ObjectId> = repo
-        .loose_object_ids()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    if let Ok(rd) = std::fs::read_dir(repo.git_path("objects/pack")) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("idx") {
-                continue;
-            }
-            if let Ok(data) = std::fs::read(&p)
-                && let Ok(idx) = puregit::pack::PackIndex::parse(repo.algo(), &data)
-            {
-                for row in 0..idx.len() {
-                    if let Some(id) = idx.id_at(row) {
-                        ids.insert(id);
-                    }
-                }
-            }
-        }
-    }
-    ids.into_iter().collect()
+    repo.objects().object_ids().unwrap_or_default()
 }
 
 thread_local! {
@@ -765,10 +742,17 @@ fn abbrev_len(repo: &Repository, id: &ObjectId, min: usize) -> String {
     let min = min.clamp(4, hex.len());
     ALL_HEX.with(|cell| {
         let all = cell.get_or_init(|| all_object_ids(repo).iter().map(|i| i.to_hex()).collect());
+        // Only the two neighbours of the insertion point can share the
+        // longest prefix. Avoid a linear scan per line of log --oneline.
+        let pos = all.partition_point(|h| h < &hex);
+        let neighbours = &all[pos.saturating_sub(1)..all.len().min(pos + 2)];
         let mut len = min;
         while len < hex.len() {
             let prefix = &hex[..len];
-            if !all.iter().any(|h| h != &hex && h.starts_with(prefix)) {
+            if !neighbours
+                .iter()
+                .any(|h| h != &hex && h.starts_with(prefix))
+            {
                 break;
             }
             len += 1;

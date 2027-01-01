@@ -316,7 +316,7 @@ fn is_valid_name(name: &[u8]) -> bool {
 /// Decodes the C-style quoted string `s` starts with, returning it and what
 /// follows the closing quote. `None` if `s` does not start with a well-formed
 /// one (an unknown escape, no closing quote).
-fn unquote_c(s: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+pub(crate) fn unquote_c(s: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let mut out = Vec::new();
     let mut i = 1;
     if s.first() != Some(&b'"') {
