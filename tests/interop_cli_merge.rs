@@ -2262,3 +2262,108 @@ fn rebase_exec_recovery() {
     ctx.pure_ok(&d, &["rebase", "--abort"]);
     assert_eq!(std::fs::read_to_string(d.join("ours")).unwrap(), "update\n");
 }
+
+#[test]
+fn rebase_update_refs() {
+    let ctx = ctx!("rebase-updates");
+    let d = interactive_fixture(&ctx);
+    ctx.git_ok(&d, &["branch", "first-branch", "HEAD~2"]);
+    ctx.git_ok(&d, &["branch", "second-branch", "HEAD~1"]);
+    for args in [
+        &["rebase", "--update-refs", "side"][..],
+        &["rebase", "--no-update-refs", "side"],
+        &["rebase", "--update-refs", "--force-rebase", "start^"],
+    ] {
+        assert_eq!(case(&ctx, &d, "update refs", &[Run(args)]), 0);
+    }
+    ctx.git_ok(&d, &["config", "rebase.updateRefs", "true"]);
+    assert_eq!(case(&ctx, &d, "configured", &[Run(&["rebase", "side"])]), 0);
+    let worktree = ctx.dir("other");
+    ctx.git_ok(
+        &d,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            worktree.to_str().unwrap(),
+            "first-branch",
+        ],
+    );
+    let before = ctx.git_ok(&d, &["rev-parse", "first-branch"]);
+    ctx.pure_ok(&d, &["rebase", "--update-refs", "side"]);
+    assert_eq!(before, ctx.git_ok(&d, &["rev-parse", "first-branch"]));
+    assert_eq!(
+        ctx.git_ok(&d, &["rev-parse", "second-branch"]),
+        ctx.git_ok(&d, &["rev-parse", "HEAD~1"])
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn rebase_labels_and_updates_across_tools() {
+    let ctx = ctx!("rebase-labels");
+    let editor = "sed -i.bak '1s|^|label onto\\n|;2s|^|label middle\\nupdate-ref refs/heads/fork\\nreset onto\\nbreak\\nreset middle\\n|'";
+    for (start, finish) in [
+        (Tool::Pure, Tool::Git),
+        (Tool::Git, Tool::Pure),
+        (Tool::Pure, Tool::Pure),
+    ] {
+        let d = interactive_fixture(&ctx);
+        ctx.git_ok(&d, &["branch", "fork", "start"]);
+        let result = ctx.run_full(
+            start,
+            &d,
+            &["rebase", "-i", "side"],
+            None,
+            &[("GIT_SEQUENCE_EDITOR", editor)],
+        );
+        assert!(result.ok(), "{}", result.err());
+        assert_eq!(
+            ctx.git_ok(&d, &["rev-parse", "HEAD"]),
+            ctx.git_ok(&d, &["rev-parse", "side"])
+        );
+        let middle = ctx.git_ok(&d, &["rev-parse", "refs/rewritten/middle"]);
+        assert_eq!(
+            ctx.git_ok(&d, &["rev-parse", "fork"]),
+            ctx.git_ok(&d, &["rev-parse", "start"])
+        );
+        let result = ctx.run_full(finish, &d, &["rebase", "--continue"], None, &[]);
+        assert!(result.ok(), "{}", result.err());
+        assert_eq!(ctx.git_ok(&d, &["rev-parse", "fork"]), middle);
+        assert_eq!(ctx.git_ok(&d, &["rev-parse", "main~2"]), middle);
+        assert!(
+            ctx.git_ok(&d, &["for-each-ref", "refs/rewritten/"])
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn rebase_ref_guard() {
+    let ctx = ctx!("rebase-ref-guard");
+    let d = interactive_fixture(&ctx);
+    ctx.git_ok(&d, &["branch", "fork", "start"]);
+    let original = ctx.git_ok(&d, &["rev-parse", "main"]);
+    let editor = "sed -i.bak '1s|^|label onto\\n|;2s|^|break\\n|'";
+    let result = ctx.run_full(
+        Tool::Pure,
+        &d,
+        &["rebase", "-i", "--update-refs", "side"],
+        None,
+        &[("GIT_SEQUENCE_EDITOR", editor)],
+    );
+    assert!(result.ok(), "{}", result.err());
+    ctx.git_ok(&d, &["update-ref", "refs/heads/fork", "side"]);
+    assert!(!ctx.pure(&d, &["rebase", "--continue"]).ok());
+    assert_eq!(ctx.git_ok(&d, &["rev-parse", "main"]), original);
+    assert_eq!(
+        ctx.git_ok(&d, &["rev-parse", "fork"]),
+        ctx.git_ok(&d, &["rev-parse", "side"])
+    );
+    ctx.pure_ok(&d, &["rebase", "--abort"]);
+    assert!(
+        ctx.git_ok(&d, &["for-each-ref", "refs/rewritten/"])
+            .is_empty()
+    );
+}

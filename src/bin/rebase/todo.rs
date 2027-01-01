@@ -13,6 +13,9 @@ pub(super) enum Action {
     Drop,
     Break,
     Exec,
+    Label,
+    Reset,
+    UpdateRef,
     Noop,
 }
 
@@ -38,6 +41,9 @@ impl Action {
             Self::Drop => "drop",
             Self::Break => "break",
             Self::Exec => "exec",
+            Self::Label => "label",
+            Self::Reset => "reset",
+            Self::UpdateRef => "update-ref",
             Self::Noop => "noop",
         }
     }
@@ -52,6 +58,15 @@ pub(super) struct Instruction {
 }
 
 impl Instruction {
+    pub(super) fn command(repo: &Repository, action: Action, subject: String) -> Self {
+        Self {
+            action,
+            subject,
+            id: ObjectId::zero(repo.algo()),
+            empty: false,
+        }
+    }
+
     pub(super) fn render(&self) -> String {
         self.line(&self.id.to_hex())
     }
@@ -59,7 +74,9 @@ impl Instruction {
         let name = self.action.name();
         let flag = match self.action {
             Action::Break | Action::Noop => return format!("{name}\n"),
-            Action::Exec => return format!("{name} {}\n", self.subject),
+            Action::Exec | Action::Label | Action::Reset | Action::UpdateRef => {
+                return format!("{name} {}\n", self.subject);
+            }
             Action::FixupEdit => " -c",
             Action::FixupReplace => " -C",
             _ => "",
@@ -166,35 +183,52 @@ impl Rebase<'_> {
                 "break" | "b" => Action::Break,
                 "noop" => Action::Noop,
                 "exec" | "x" => Action::Exec,
+                "label" | "l" => Action::Label,
+                "reset" | "t" => Action::Reset,
+                "update-ref" | "u" => Action::UpdateRef,
                 _ => return Err(bad()),
             };
             if action.meld() && !can_meld {
                 return Err(bad());
             }
-            let (id, subject) = if action == Action::Exec {
-                let (_, command) = line.split_once(char::is_whitespace).ok_or_else(bad)?;
-                if command.contains('\0') {
-                    return Err(bad());
-                }
-                (
-                    ObjectId::zero(self.repo.algo()),
-                    command.trim_start().to_owned(),
-                )
-            } else if matches!(action, Action::Noop | Action::Break) {
-                if fields.next().is_some_and(|s| !s.starts_with('#')) {
-                    return Err(bad());
-                }
-                (ObjectId::zero(self.repo.algo()), String::new())
-            } else {
-                let name = fields.next().ok_or_else(bad)?;
-                let id = resolve_commit(self.repo, name).map_err(|_| bad())?;
-                let commit = read_commit(self.repo, &id)?;
-                if commit.parents.len() > 1 {
-                    return Err(bad());
-                }
-                can_meld |= action != Action::Drop;
-                (id, subject_of(&commit.message))
-            };
+            let (id, subject) =
+                if matches!(action, Action::Label | Action::Reset | Action::UpdateRef) {
+                    let name = fields.next().ok_or_else(bad)?;
+                    if fields.next().is_some_and(|s| !s.starts_with('#'))
+                        || (action == Action::Label && !refs::valid_label(name))
+                        || (action == Action::UpdateRef
+                            && (!refs::valid_update(name) || name == self.branch))
+                    {
+                        return Err(bad());
+                    }
+                    if action == Action::Reset {
+                        can_meld = false;
+                    }
+                    (ObjectId::zero(self.repo.algo()), name.into())
+                } else if action == Action::Exec {
+                    let (_, command) = line.split_once(char::is_whitespace).ok_or_else(bad)?;
+                    if command.contains('\0') {
+                        return Err(bad());
+                    }
+                    (
+                        ObjectId::zero(self.repo.algo()),
+                        command.trim_start().to_owned(),
+                    )
+                } else if matches!(action, Action::Noop | Action::Break) {
+                    if fields.next().is_some_and(|s| !s.starts_with('#')) {
+                        return Err(bad());
+                    }
+                    (ObjectId::zero(self.repo.algo()), String::new())
+                } else {
+                    let name = fields.next().ok_or_else(bad)?;
+                    let id = resolve_commit(self.repo, name).map_err(|_| bad())?;
+                    let commit = read_commit(self.repo, &id)?;
+                    if commit.parents.len() > 1 {
+                        return Err(bad());
+                    }
+                    can_meld |= action != Action::Drop;
+                    (id, subject_of(&commit.message))
+                };
             todo.push(Instruction {
                 action,
                 id,
@@ -222,7 +256,7 @@ impl Rebase<'_> {
             abbrev(self.repo, &self.original),
             abbrev(self.repo, &self.onto)
         ));
-        text.push_str("# p, pick = use commit\n# r, reword = edit the message\n# e, edit = stop to amend\n# s, squash = combine with the previous commit\n# f, fixup [-C | -c] = combine and keep one message\n# x, exec <command> = run a shell command from the worktree root\n# b, break = pause before the next instruction\n# d, drop = omit commit\n#\n# Reorder lines to reorder commits. Removing a line drops that commit.\n");
+        text.push_str("# p, pick = use commit\n# r, reword = edit the message\n# e, edit = stop to amend\n# s, squash = combine with the previous commit\n# f, fixup [-C | -c] = combine and keep one message\n# l, label <name> = remember HEAD\n# t, reset <label> = reset HEAD to a label\n# u, update-ref <ref> = update a ref at the end of the rebase\n# x, exec <command> = run a shell command from the worktree root\n# b, break = pause before the next instruction\n# d, drop = omit commit\n#\n# Reorder lines to reorder commits. Removing a line drops that commit.\n");
         self.write("git-rebase-todo", text)?;
         editor::sequence(
             self.repo,

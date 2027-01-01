@@ -1555,6 +1555,23 @@ impl Repository {
     /// `git reflog` (which reads `logs/HEAD`) shows commits/resets on the current
     /// branch. Best-effort: a reflog write failure never fails the ref update.
     pub fn write_reflog(&self, refname: &str, old: &ObjectId, new: &ObjectId, message: &str) {
+        let line = self.reflog_line(old, new, message);
+        let _ = self.append_log_file(refname, &line);
+        if refname != "HEAD"
+            && let Ok(Reference::Symbolic(head_branch)) = self.head()
+            && head_branch == refname
+        {
+            let _ = self.append_log_file("HEAD", &line);
+        }
+    }
+
+    /// Append only to the named reflog. Use this when a transaction also
+    /// updates HEAD and supplies its own separate HEAD entry.
+    pub fn write_reflog_only(&self, refname: &str, old: &ObjectId, new: &ObjectId, message: &str) {
+        let _ = self.append_log_file(refname, &self.reflog_line(old, new, message));
+    }
+
+    fn reflog_line(&self, old: &ObjectId, new: &ObjectId, message: &str) -> alloc::vec::Vec<u8> {
         let sig = self
             .reflog_identity()
             .unwrap_or_else(|_| self.signature_now());
@@ -1566,13 +1583,7 @@ impl Repository {
             line.extend_from_slice(message.as_bytes());
         }
         line.push(b'\n');
-        let _ = self.append_log_file(refname, &line);
-        if refname != "HEAD"
-            && let Ok(Reference::Symbolic(head_branch)) = self.head()
-            && head_branch == refname
-        {
-            let _ = self.append_log_file("HEAD", &line);
-        }
+        line
     }
 
     /// Expires reflog entries for `refname` older than `expire_before` (a Unix

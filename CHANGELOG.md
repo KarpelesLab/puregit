@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Label commits and reset to labels in interactive rebases. Update
+  branches with `update-ref`, `--update-refs` or `rebase.updateRefs`.
+  Check expected tips and other worktrees before publishing changes.
+
 - Run interactive rebase commands with `exec` and `rebase -x`. Schedule
   commands after autosquash groups, pause for worktree edits and share
   failed-command recovery with Git.

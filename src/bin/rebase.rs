@@ -1,6 +1,7 @@
 //! Replay a branch with the on-disk state used by Git's merge backend.
 use super::*;
 mod exec;
+mod refs;
 mod rewrites;
 mod todo;
 use puregit::diff::Favor;
@@ -87,6 +88,7 @@ pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResul
         autostash: config.get_bool("rebase", None, "autoStash") == Some(true),
         ..Options::default()
     };
+    let mut update_refs = config.get_bool("rebase", None, "updateRefs") == Some(true);
     let mut commands = Vec::new();
     let mut onto = None;
     let mut reapply = false;
@@ -111,6 +113,8 @@ pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResul
             "--exec" | "-x" => commands.push(rest.next().ok_or_else(usage)?.to_owned()),
             s if s.starts_with("--exec=") => commands.push(s[7..].to_owned()),
             s if s.starts_with("-x") => commands.push(s[2..].to_owned()),
+            "--update-refs" => update_refs = true,
+            "--no-update-refs" => update_refs = false,
             "--reschedule-failed-exec" => opts.reschedule = true,
             "--no-reschedule-failed-exec" => opts.reschedule = false,
             "--reapply-cherry-picks" => reapply = true,
@@ -280,6 +284,9 @@ If you wish to set tracking information for this branch you can do so with:
         todo::autosquash(&mut todo);
     }
     exec::insert(&mut todo, commands, ObjectId::zero(repo.algo()))?;
+    if update_refs {
+        refs::insert(&repo, &branch, &mut todo)?;
+    }
     let rb = Rebase {
         repo: &repo,
         dir,
@@ -328,6 +335,7 @@ impl<'a> Rebase<'a> {
     }
 
     fn cleanup(&self, apply: bool) -> CmdResult {
+        refs::cleanup(self.repo, &self.dir)?;
         stash::finish_auto(self.repo, apply, true)?;
         self.dir.remove_dir_all(b"rebase-merge")?;
         Ok(())
@@ -377,6 +385,7 @@ impl<'a> Rebase<'a> {
         } else {
             todo
         };
+        self.prepare_updates(todo)?;
         // Reuse the longest unmodified prefix as a single checkout.
         let mut start = self.onto;
         let mut skipped = 0;
@@ -486,6 +495,7 @@ impl<'a> Rebase<'a> {
             return Err("no rebase in progress".into());
         }
         if action == "--quit" {
+            refs::cleanup(repo, &dir)?;
             stash::finish_auto(repo, false, true)?;
             dir.remove_dir_all(b"rebase-merge")?;
             return Ok(());
@@ -545,8 +555,10 @@ impl<'a> Rebase<'a> {
         let todo = rb.parse_todo(&data, count > 0)?;
         if action == "--edit-todo" {
             let edited = rb.edit_todo(&todo, false)?;
+            rb.prepare_updates(&edited)?;
             return rb.write("end", format!("{}\n", count + edited.len()));
         }
+        rb.prepare_updates(&todo)?;
         if action == "--skip" {
             repo.restore_replay_index(&read_commit(repo, &head)?.tree)?;
         } else {
@@ -634,6 +646,7 @@ impl<'a> Rebase<'a> {
     fn sequence(&self, todo: &[Instruction], mut done: usize) -> CmdResult {
         let mut plan = std::borrow::Cow::Borrowed(todo);
         while let Some((edited, count)) = self.run_plan(&plan, done)? {
+            self.prepare_updates(&edited)?;
             plan = std::borrow::Cow::Owned(edited);
             done = count;
         }
@@ -721,6 +734,9 @@ impl<'a> Rebase<'a> {
         let action = item.action;
         match action {
             Action::Drop | Action::Noop => return Ok(Progress::Next),
+            Action::Label => return self.label(&item.subject),
+            Action::Reset => return self.reset(&item.subject),
+            Action::UpdateRef => return self.record_update(&item.subject),
             Action::Break => {
                 let head = repo.head_id()?;
                 eprintln!(
@@ -1034,44 +1050,79 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
         let branch = &self.branch;
         let attached = branch != DETACHED;
         let target = if abort { self.original } else { head };
+        let mut updates = if abort {
+            refs::Updates::new()
+        } else {
+            self.updates()?
+        };
+        updates.retain(|_, (_, id)| !id.is_zero());
+        let mut edits = Vec::new();
         if abort || attached {
             let reference = if attached {
                 Reference::Symbolic(branch.clone())
             } else {
                 Reference::Direct(target)
             };
-            let tx = repo.refs().prepare(&[RefEdit {
+            edits.push(RefEdit {
                 name: "HEAD".into(),
                 expected: head.into(),
                 change: RefChange::Set(reference),
-            }])?;
-            let action = if abort { "abort" } else { "finish" };
-            if abort {
-                if attached && repo.refs().resolve(branch)? != self.original {
-                    return Err("original branch changed during rebase".into());
+            });
+        }
+        if attached {
+            edits.push(RefEdit {
+                name: branch.clone(),
+                expected: self.original.into(),
+                change: if abort {
+                    RefChange::Verify
+                } else {
+                    RefChange::Set(Reference::Direct(head))
+                },
+            });
+        }
+        if !updates.is_empty() {
+            let worktrees = repo.worktree_list()?;
+            for (name, &(old, new)) in &updates {
+                if worktrees.iter().any(|w| w.uses(name)) {
+                    return Err(format!("refusing to update checked out branch '{name}'").into());
                 }
-                // Rebase starts from a clean index or an autostash. On
-                // explicit abort, undo tracked edits left by an exec too,
-                // while still protecting obstructing untracked files.
-                repo.lock_index()?.apply_switch(plan_switch(
-                    repo,
-                    &target,
-                    CheckoutMode::DiscardChanges,
-                )?)?;
-                self.clear_step(true)?;
-            } else {
-                repo.refs()
-                    .update_if(branch, &Reference::Direct(head), &self.original.into())?;
-                if head != self.original {
-                    repo.write_reflog(
-                        branch,
-                        &self.original,
-                        &head,
-                        &format!("{} (finish): {branch} onto {}", self.action(), self.onto),
-                    );
-                }
+                edits.push(RefEdit {
+                    name: name.clone(),
+                    expected: if old.is_zero() {
+                        Expected::Missing
+                    } else {
+                        old.into()
+                    },
+                    change: RefChange::Set(Reference::Direct(new)),
+                });
             }
-            tx.commit()?;
+        }
+        let tx = repo.refs().prepare(&edits)?;
+        if abort {
+            // Rebase starts from a clean index or an autostash. On
+            // explicit abort, undo tracked edits left by an exec too,
+            // while still protecting obstructing untracked files.
+            repo.lock_index()?.apply_switch(plan_switch(
+                repo,
+                &target,
+                CheckoutMode::DiscardChanges,
+            )?)?;
+            self.clear_step(true)?;
+        }
+        tx.commit()?;
+        if !abort && attached && head != self.original {
+            repo.write_reflog_only(
+                branch,
+                &self.original,
+                &head,
+                &format!("{} (finish): {branch} onto {}", self.action(), self.onto),
+            );
+        }
+        for (name, (old, new)) in &updates {
+            repo.write_reflog(name, old, new, "rewritten during rebase");
+        }
+        if abort || attached {
+            let action = if abort { "abort" } else { "finish" };
             let label = if attached {
                 branch.clone()
             } else {
@@ -1090,6 +1141,12 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
         self.cleanup(true)?;
         if !abort && !self.opts.quiet {
             eprintln!("Successfully rebased and updated {branch}.");
+            if !updates.is_empty() {
+                eprintln!("Updated the following refs with --update-refs:");
+                for name in updates.keys() {
+                    eprintln!("\t{name}");
+                }
+            }
         }
         Ok(())
     }
