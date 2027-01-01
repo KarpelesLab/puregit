@@ -72,6 +72,9 @@ matches git's HEAD, history, and checkout exactly).
   refs and grafts, and `Repository::objects()` to read the physical objects.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3 index with `write-tree`; the `.git/config` INI format.
+- **Clone** a branch, tag, mirror, shallow history or filtered object set.
+  `--shared` and `--reference` borrow objects from another local repository.
+  The source must keep those objects for as long as the clone needs them.
 - **Remotes** can be added, renamed, inspected or removed with `remote`.
   Use `branch -u` to set an upstream and `ls-remote` to inspect advertised refs.
   `fetch` supports refspecs, tags, pruning, depth and `FETCH_HEAD`. `pull`

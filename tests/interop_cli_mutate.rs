@@ -662,3 +662,94 @@ fn add_respects_index_lock_and_batches_edits() {
     same_tree(&ctx, &g, &p);
     same_state(&ctx, &g, &p);
 }
+
+#[test]
+fn clone_selection_depth_mirror_and_sharing() {
+    let c = ctx!("clone-more");
+    let src = c.fixture();
+    let url = file_url(src);
+    c.git_ok(src, &["update-ref", "refs/custom/saved", "HEAD"]);
+    let reference = src.to_str().unwrap();
+    for (n, options) in [
+        &["--branch", "feature"][..],
+        &["-b", "feature", "--single-branch"],
+        &["--single-branch", "--branch=v1"],
+        &["--mirror"],
+        &["--no-tags", "--origin", "ours"],
+        &["--bare", "--single-branch", "-b", "feature"],
+        &["--depth", "1"],
+        &["--depth=2", "-b", "feature"],
+        &["--shared"],
+        &["--reference", reference],
+        &["-n", "--single-branch"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let g = c.dir(&format!("git-{n}"));
+        let p = c.dir(&format!("pure-{n}"));
+        let mut args = vec!["clone", "-q"];
+        args.extend_from_slice(options);
+        let local = options.contains(&"--shared") || options.contains(&"--reference");
+        args.extend([if local { reference } else { url.as_str() }, "copy"]);
+        let (git, pure) = c.same(&g, &p, &args);
+        assert!(git.ok() && pure.ok(), "{args:?}\n{}", pure.err());
+        let (g, p) = (g.join("copy"), p.join("copy"));
+        for query in [
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(symref)",
+            ][..],
+            &["rev-parse", "HEAD"],
+            &["rev-parse", "--is-shallow-repository"],
+            &["rev-list", "--count", "HEAD"],
+            &["symbolic-ref", "-q", "HEAD"],
+            &["config", "remote.origin.fetch"],
+            &["config", "branch.feature.merge"],
+            &["config", "remote.origin.mirror"],
+            &["ls-files", "--stage"],
+        ] {
+            let (a, b) = (c.git(&g, query), c.git(&p, query));
+            assert_eq!((a.code, a.out()), (b.code, b.out()), "{args:?} {query:?}");
+        }
+        if local {
+            assert!(p.join(".git/objects/info/alternates").is_file());
+            assert_eq!(read(&g, "a.txt"), read(&p, "a.txt"));
+        }
+        c.git_ok(&p, &["fsck", "--strict"]);
+    }
+}
+
+#[test]
+fn partial_clone_backfills_the_selected_tree_only() {
+    let c = ctx!("clone-partial");
+    let src = c.fixture();
+    c.git_ok(src, &["config", "uploadpack.allowFilter", "true"]);
+    c.git_ok(src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let url = file_url(src);
+    let (g, p) = (c.dir("git"), c.dir("pure"));
+    for filter in ["blob:none", "tree:0"] {
+        let name = filter.replace(':', "-");
+        let args = ["clone", "-q", "--filter", filter, &url, &name];
+        let (_, result) = c.same(&g, &p, &args);
+        assert!(result.ok(), "{}", result.err());
+        let (gd, pd) = (g.join(&name), p.join(&name));
+        assert_eq!(read(&gd, "a.txt"), read(&pd, "a.txt"));
+        assert_eq!(
+            c.git_ok(&gd, &["config", "remote.origin.partialclonefilter"]),
+            c.git_ok(&pd, &["config", "remote.origin.partialclonefilter"])
+        );
+        let repo = puregit::Repository::open(&pd).unwrap();
+        let old = c.git_ok(src, &["rev-parse", "v1:a.txt"]);
+        let old = puregit::ObjectId::from_hex(repo.algo(), old.trim()).unwrap();
+        use puregit::odb::ObjectDatabase;
+        assert!(!repo.objects().contains(&old));
+        assert!(
+            std::fs::read_dir(pd.join(".git/objects/pack"))
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|ext| ext == "promisor"))
+        );
+        c.git_ok(&pd, &["fsck", "--strict"]);
+    }
+}

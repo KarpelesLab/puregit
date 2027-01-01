@@ -136,9 +136,3 @@ pub(super) fn cmd_init(args: &[String]) -> CmdResult {
     }
     Ok(())
 }
-
-/// Creates a bare repository layout at `dir`.
-pub(super) fn init_bare(dir: &Path, algo: HashAlgo) -> CmdResult {
-    Repository::init_at(dir, None, algo)?;
-    Ok(())
-}

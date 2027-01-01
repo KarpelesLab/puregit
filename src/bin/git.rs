@@ -73,7 +73,7 @@ use hash_object::cmd_hash_object;
 use help::cmd_help;
 #[cfg(test)]
 use help::{manpage, roff_escape};
-use init::{cmd_init, init_bare};
+use init::cmd_init;
 use lfs::cmd_lfs;
 use log::cmd_log;
 use ls_files::cmd_ls_files;
@@ -432,7 +432,7 @@ commands:
     pack-objects [--revs] (--stdout | <base-name>)
     unpack-objects [<pack>]     explode a packfile (default: stdin) into objects
     verify-pack <pack>          check a packfile against its .idx
-    clone <url> [<dir>]         clone a repository (local path, file://, http(s), ssh)
+    clone [-b <name>] [--depth <n>] [--filter=<spec>] [--single-branch] [--mirror] <url> [<dir>]
     completion [bash|zsh|fish]           print a shell completion script
     version                     print the puregit version";
 

@@ -80,7 +80,7 @@ fn parse_size(text: &str) -> Option<u64> {
         Some('g') | Some('G') => (&text[..text.len() - 1], 1024 * 1024 * 1024),
         _ => (text, 1),
     };
-    digits.parse::<u64>().ok().map(|n| n * mult)
+    digits.parse::<u64>().ok().and_then(|n| n.checked_mul(mult))
 }
 
 /// Turns an optional filter spec string into an [`ObjectFilter`].

@@ -138,12 +138,17 @@ pub fn fetch_advertised(
     // Request only capabilities the server actually advertised (the negotiated
     // intersection of our preferences with its offer), then echo our
     // object-format so a SHA-256 exchange is unambiguous.
-    req.capabilities = advert.capabilities.negotiate_flags(&[
-        "ofs-delta",
-        "multi_ack",
-        "side-band-64k",
-        "thin-pack",
-    ]);
+    let partial = req.filter.is_some()
+        || repo
+            .config()?
+            .get("extensions", None, "partialclone")
+            .is_some();
+    let flags: &[&str] = if partial {
+        &["ofs-delta", "multi_ack", "side-band-64k"]
+    } else {
+        &["ofs-delta", "multi_ack", "side-band-64k", "thin-pack"]
+    };
+    req.capabilities = advert.capabilities.negotiate_flags(flags);
     // A `filter` line is only legal once the `filter` capability is
     // negotiated; a server that does not offer it cannot filter, so (like
     // git) fall back to an unfiltered fetch rather than send it.
@@ -218,10 +223,11 @@ pub fn fetch_objects(
         haves,
         ..Default::default()
     };
-    req.capabilities =
-        advert
-            .capabilities
-            .negotiate_flags(&["ofs-delta", "side-band-64k", "thin-pack"]);
+    // A promisor clone can lack any tree or blob under the commit tips
+    // it advertises. They are unsafe external delta bases for this request.
+    req.capabilities = advert
+        .capabilities
+        .negotiate_flags(&["ofs-delta", "side-band-64k"]);
     req.capabilities
         .add_value("object-format", repo.algo().name());
 

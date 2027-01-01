@@ -63,8 +63,7 @@ Each item is marked with what there is to build on:
 
 ### Clone, submodules and worktrees
 
-- [ ] `clone` options **[partial]**: `--depth` and `--filter` **[cli]**, `--branch`,
-      `--single-branch`, `--mirror`, `--recurse-submodules`, `--shared`, `--reference`.
+- [ ] `clone --recurse-submodules` **[new]**.
 - [ ] `submodule` **[new]**: init, update, add, sync, status, foreach. Submodules are
       opened and shown in `status`, but never fetched or checked out. `.gitmodules`
       comes from strangers: its names, paths and URLs need git's checks.
@@ -144,7 +143,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 6. Network and server
 
-- [ ] `url.<base>.insteadOf`, `http.proxy`, `http.extraHeader` and the other `http.*`
+- [ ] `http.proxy`, `http.extraHeader` and the other `http.*`
       settings **[new]**.
 - [ ] `~/.ssh/config` **[partial]**: `Include`, `Match`, token expansion, `ProxyJump`.
 - [ ] Push options, signed pushes and `receive.shallowUpdate` **[new]**.

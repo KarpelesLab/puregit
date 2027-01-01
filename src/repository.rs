@@ -795,6 +795,7 @@ impl Repository {
             .unwrap_or("100")
             .parse::<u32>()
             .map_err(|_| Error::Config("invalid unpack limit".into()))?;
+        let promisor = cfg.get("extensions", None, "partialclone").is_some();
         let mut received = alloc::vec::Vec::new();
         while !data.is_empty() {
             let count = data
@@ -802,7 +803,7 @@ impl Repository {
                 .ok_or_else(|| Error::Pack("pack: truncated header".into()))?;
             let count = u32::from_be_bytes(count.try_into().unwrap());
             let resolver = |id: &ObjectId| self.objects().read(id);
-            if count < limit {
+            if count < limit && !promisor {
                 let (objects, n) = crate::pack::explode_pack_prefix(data, self.algo, &resolver)?;
                 for (id, ty, bytes) in objects {
                     if !self.objects().contains(&id) {
@@ -814,6 +815,10 @@ impl Repository {
             } else {
                 let (output, ids, n) =
                     crate::pack::index_pack_prefix(data, self.algo, true, &resolver)?;
+                if promisor {
+                    StdFs::new(self.git_path("objects"))
+                        .write(&alloc::format!("pack/pack-{}.promisor", output.hash), b"")?;
+                }
                 self.objects().install_pack(output)?;
                 received.extend(ids);
                 data = &data[n..];

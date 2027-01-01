@@ -147,6 +147,19 @@ impl WorkDir {
         Ok(Some(content))
     }
 
+    /// Stream a regular file into a new file under another open root.
+    /// Refuse symbolic links, special files and existing destinations. Parent
+    /// directories at the destination must already exist.
+    pub fn copy_new(&self, rel: &[u8], dest: &WorkDir) -> Result<u64> {
+        let rel = check_rel(rel)?;
+        let mut source = self
+            .open_regular(rel)?
+            .ok_or_else(|| Error::Io("not a regular file".into()))?;
+        let opts = OpenOptions::new().write(true).create_new(true).mode(0o666);
+        let handle = dest.root.open_with(rel, &opts).map_err(fs_err)?;
+        Ok(std::io::copy(&mut source, &mut to_std_file(handle))?)
+    }
+
     /// Opens the regular file `rel` for reading, refusing a link at any
     /// component and anything that is not a regular file once opened.
     fn open_regular(&self, rel: &[u8]) -> Result<Option<std::fs::File>> {

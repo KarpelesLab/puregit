@@ -1,42 +1,439 @@
 use super::*;
+use puregit::config::Config;
+use puregit::transport::Service;
+use puregit::vfs::{StdFs, Vfs};
+
+#[derive(Default)]
+struct Options {
+    quiet: bool,
+    bare: bool,
+    mirror: bool,
+    no_checkout: bool,
+    single: Option<bool>,
+    tags: Option<bool>,
+    shared: bool,
+    references: Vec<String>,
+    depth: Option<u32>,
+    filter: Option<String>,
+    branch: Option<String>,
+    origin: String,
+    no_local: bool,
+    positional: Vec<String>,
+}
+
+fn parse(args: &[String]) -> Result<Options, Fail> {
+    const SYN: &str = "[<options>] [--] <repo> [<dir>]";
+    let mut opts = Options {
+        origin: "origin".into(),
+        ..Options::default()
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (key, attached) = arg.split_once('=').unwrap_or((arg, ""));
+        let mut value = || {
+            if !attached.is_empty() {
+                Ok(attached.to_string())
+            } else {
+                args.next().cloned().ok_or_else(|| usage("clone", SYN))
+            }
+        };
+        match key {
+            "-q" | "--quiet" => opts.quiet = true,
+            "--bare" => opts.bare = true,
+            "--mirror" => {
+                opts.mirror = true;
+                opts.bare = true;
+            }
+            "-n" | "--no-checkout" => opts.no_checkout = true,
+            "-s" | "--shared" => opts.shared = true,
+            "--reference" => opts.references.push(value()?),
+            "--no-local" => opts.no_local = true,
+            "--single-branch" => opts.single = Some(true),
+            "--no-single-branch" => opts.single = Some(false),
+            "--no-tags" => opts.tags = Some(false),
+            "--tags" => opts.tags = Some(true),
+            "--depth" => {
+                opts.depth = Some(
+                    value()?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("depth must be a positive number")?,
+                )
+            }
+            "--filter" => {
+                let filter = value()?;
+                if !puregit::object_filter::ObjectFilter::parse(&filter).is_active() {
+                    return Err(format!("invalid filter-spec '{filter}'").into());
+                }
+                opts.filter = Some(filter);
+            }
+            "-b" | "--branch" => opts.branch = Some(value()?),
+            "-o" | "--origin" => opts.origin = value()?,
+            "--" => {
+                opts.positional.extend(args.cloned());
+                break;
+            }
+            _ if arg.starts_with('-') => return Err(unknown_option("clone", arg, SYN)),
+            _ => opts.positional.push(arg.clone()),
+        }
+    }
+    if opts.positional.len() > 2 {
+        return Err(usage("clone", SYN));
+    }
+    if opts.positional.is_empty() {
+        return Err(Fail::Usage(format!(
+            "fatal: You must specify a repository to clone.\n\nusage: git clone {SYN}"
+        )));
+    }
+    if opts.mirror && opts.single == Some(true) {
+        return Err("--mirror cannot be used with --single-branch".into());
+    }
+    if !puregit::refs::is_valid_ref_name(&format!("refs/remotes/{}/HEAD", opts.origin))
+        || opts.origin.starts_with('-')
+    {
+        return Err("invalid origin name".into());
+    }
+    Ok(opts)
+}
+
+fn alternate(path: &Path, algo: HashAlgo) -> Result<String, Fail> {
+    let location = Location::at(path)?.ok_or_else(|| {
+        format!(
+            "reference repository '{}' is not a local repository.",
+            path.display()
+        )
+    })?;
+    check_owner(&location, location.git_dir())?;
+    let repo = Repository::open_at(location)?;
+    if repo.algo() != algo {
+        return Err("reference repository uses a different object format".into());
+    }
+    if !repo.shallow()?.is_empty() {
+        return Err("reference repository is shallow".into());
+    }
+    let objects = repo.git_path("objects").canonicalize()?;
+    let path = objects
+        .to_str()
+        .filter(|p| !p.contains(['\n', '\r']))
+        .ok_or("invalid alternate object path")?;
+    Ok(path.to_owned())
+}
 
 pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
-    const SYN: &str = "clone [<options>] [--] <repo> [<dir>]";
-    let mut quiet = false;
-    let mut bare = false;
-    let mut positional = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-q" | "--quiet" => quiet = true,
-            "--bare" => bare = true,
-            "--" => {}
-            s if s.starts_with('-') => return Err(unknown_option("clone", s, SYN)),
-            s => positional.push(s.to_string()),
+    let opts = parse(args)?;
+    let original = &opts.positional[0];
+    let url = puregit::remote::rewrite_url(&Config::of_user()?, original, false);
+    let dir = opts.positional.get(1).cloned().unwrap_or_else(|| {
+        let name = dir_from_url(original);
+        if opts.bare {
+            format!("{name}.git")
+        } else {
+            name
         }
+    });
+    if dir.is_empty() {
+        return Err("no directory name could be guessed".into());
     }
-    let url = positional.first().ok_or_else(|| {
-        Fail::Usage(format!(
-            "fatal: You must specify a repository to clone.\n\nusage: git {SYN}"
-        ))
-    })?;
-    let dir = match positional.get(1) {
-        Some(d) => d.clone(),
-        None => {
-            let name = dir_from_url(url);
-            if bare { format!("{name}.git") } else { name }
+    let dest = std::env::current_dir()?.join(&dir);
+    if dest.try_exists()?
+        && !WorkDir::open(&dest)
+            .and_then(|d| d.list_root())
+            .is_ok_and(|list| list.is_empty())
+    {
+        return Err(format!(
+            "destination path '{dir}' already exists and is not an empty directory."
+        )
+        .into());
+    }
+    let origin = &opts.origin;
+    let plain = !url.starts_with("file://") && !opts.no_local;
+    let single = opts.single.unwrap_or(opts.depth.is_some());
+    network::connect(&url, HashAlgo::Sha1, |transport, local| {
+        let mut ad = transport.discover(Service::UploadPack)?;
+        let algo = ad.object_format;
+        let mut remote_head = ad
+            .capabilities
+            .get("symref")
+            .and_then(|s| s.strip_prefix("HEAD:"))
+            .map(str::to_owned);
+        if remote_head.is_none()
+            && let Some(source) = local
+            && let Ok(Reference::Symbolic(name)) = source.head()
+        {
+            remote_head = Some(name);
         }
-    };
-
-    if let Some(path) = local_clone_source(url) {
-        return clone_local(url, &path, &dir, bare, quiet);
-    }
-    if url.starts_with("http://") || url.starts_with("https://") {
-        return clone_http(url, &dir);
-    }
-    if url.starts_with("ssh://") || is_scp_like(url) {
-        return clone_ssh(url, &dir);
-    }
-    Err(format!("repository '{url}' does not exist").into())
+        let advertised: BTreeMap<_, _> = ad
+            .refs
+            .iter()
+            .filter(|r| !r.id.is_zero())
+            .map(|r| (r.name.clone(), r.id))
+            .collect();
+        let head_id = advertised.get("HEAD").copied();
+        if remote_head.is_none()
+            && let Some(id) = head_id
+        {
+            remote_head = advertised
+                .iter()
+                .find(|(name, tip)| name.starts_with("refs/heads/") && **tip == id)
+                .map(|(name, _)| name.clone());
+        }
+        let chosen = if let Some(name) = &opts.branch {
+            let branch = format!("refs/heads/{name}");
+            let tag = format!("refs/tags/{name}");
+            if advertised.contains_key(&branch) {
+                Some(branch)
+            } else if advertised.contains_key(&tag) {
+                Some(tag)
+            } else {
+                return Err(format!("Remote branch {name} not found in upstream {origin}").into());
+            }
+        } else {
+            remote_head.clone()
+        };
+        for name in [&chosen, &remote_head].into_iter().flatten() {
+            if !puregit::refs::is_valid_ref_name(name)
+                || !(name.starts_with("refs/heads/") || name.starts_with("refs/tags/"))
+            {
+                return Err("invalid advertised HEAD".into());
+            }
+        }
+        let chosen_id = chosen
+            .as_ref()
+            .and_then(|name| advertised.get(name))
+            .copied()
+            .or(head_id);
+        let branch = chosen
+            .as_deref()
+            .and_then(|s| s.strip_prefix("refs/heads/"));
+        let mut alternates = opts
+            .references
+            .iter()
+            .map(|r| alternate(Path::new(r), algo))
+            .collect::<Result<Vec<_>, Fail>>()?;
+        if opts.shared {
+            let src = local.ok_or("--shared requires a local source")?;
+            alternates.push(alternate(src.git_dir(), algo)?);
+        }
+        let quick = plain && local.is_some();
+        let depth = if quick { None } else { opts.depth };
+        let filter = opts
+            .filter
+            .clone()
+            .filter(|_| !quick && ad.capabilities.has("filter"));
+        let tags = opts.tags.unwrap_or(!opts.mirror);
+        let mut tag_targets = BTreeMap::new();
+        ad.refs.retain(|r| {
+            if r.id.is_zero() {
+                return false;
+            }
+            if r.name == "HEAD" {
+                return chosen.is_none();
+            }
+            if opts.mirror {
+                return r.name.starts_with("refs/");
+            }
+            if r.name.starts_with("refs/heads/") {
+                return !single || Some(&r.name) == chosen.as_ref();
+            }
+            if !r.name.starts_with("refs/tags/") {
+                return false;
+            }
+            if Some(&r.name) == chosen.as_ref() {
+                return true;
+            }
+            if !tags {
+                return false;
+            }
+            if !single && depth.is_none() {
+                return true;
+            }
+            let peeled = local
+                .and_then(|src| peel_tags(src, r.id).ok())
+                .unwrap_or(r.id);
+            tag_targets.insert(r.name.clone(), peeled);
+            false
+        });
+        if !tag_targets.is_empty() {
+            let mut tips: BTreeSet<_> = ad.refs.iter().map(|r| r.id).collect();
+            if let Some(src) = local {
+                // Follow tags into exactly the history being cloned, including
+                // the last commit admitted by a shallow boundary.
+                let mut frontier = tips.iter().copied().collect::<Vec<_>>();
+                let mut left = depth.unwrap_or(u32::MAX);
+                while left > 1 && !frontier.is_empty() {
+                    let mut next = Vec::new();
+                    for id in frontier {
+                        if let Ok(commit) = read_commit(src, &id) {
+                            for p in commit.parents {
+                                if tips.insert(p) {
+                                    next.push(p);
+                                }
+                            }
+                        }
+                    }
+                    frontier = next;
+                    left -= 1;
+                }
+            }
+            for (name, target) in &tag_targets {
+                if tips.contains(target) {
+                    ad.refs.push(puregit::protocol::AdvertisedRef {
+                        name: name.clone(),
+                        id: advertised[name],
+                    });
+                }
+            }
+        }
+        if ad
+            .refs
+            .iter()
+            .any(|r| r.name != "HEAD" && !puregit::refs::is_valid_ref_name(&r.name))
+        {
+            return Err("invalid advertised ref".into());
+        }
+        if !opts.quiet {
+            eprintln!(
+                "Cloning into {}'{dir}'...",
+                if opts.bare { "bare repository " } else { "" }
+            );
+        }
+        let mut repo = if opts.bare {
+            Repository::init_at(&dest, None, algo)?
+        } else {
+            Repository::init_with(&dest, algo)?
+        };
+        print_notices(&mut repo, true);
+        if !alternates.is_empty() {
+            let data = format!("{}\n", alternates.join("\n"));
+            StdFs::new(repo.git_path("objects")).write("info/alternates", data.as_bytes())?;
+            repo.reload_odb()?;
+        }
+        let stored_url = if local.is_some() && plain && original == &url {
+            std::env::current_dir()?
+                .join(original)
+                .display()
+                .to_string()
+        } else {
+            original.clone()
+        };
+        let mut cfg = repo.config()?;
+        cfg.set("remote", Some(origin), "url", &stored_url);
+        if !tags {
+            cfg.set("remote", Some(origin), "tagopt", "--no-tags");
+        }
+        if opts.mirror {
+            cfg.set("remote", Some(origin), "fetch", "+refs/*:refs/*");
+            cfg.set("remote", Some(origin), "mirror", "true");
+        } else if !opts.bare {
+            let rule = if single {
+                if let Some(b) = branch {
+                    format!("+refs/heads/{b}:refs/remotes/{origin}/{b}")
+                } else if let Some(name) = &chosen {
+                    format!("+{name}:{name}")
+                } else {
+                    String::new()
+                }
+            } else {
+                puregit::remote::Remote::default_fetch(origin).to_string_form()
+            };
+            if !rule.is_empty() {
+                cfg.set("remote", Some(origin), "fetch", &rule);
+            }
+            if let Some(b) = branch {
+                cfg.set("branch", Some(b), "remote", origin);
+                cfg.set("branch", Some(b), "merge", &format!("refs/heads/{b}"));
+            }
+        }
+        if let Some(filter) = &filter {
+            cfg.set("core", None, "repositoryformatversion", "1");
+            cfg.set("extensions", None, "partialclone", origin);
+            cfg.set("remote", Some(origin), "promisor", "true");
+            cfg.set("remote", Some(origin), "partialclonefilter", filter);
+        }
+        repo.write_config(&cfg)?;
+        let refs = if opts.shared {
+            ad.refs
+        } else if let Some(source) = local
+            && quick
+            && !source.git_path("objects/info/alternates").exists()
+            && alternates.is_empty()
+        {
+            let objects = source.git_path("objects").canonicalize()?;
+            if repo.git_dir().canonicalize()?.starts_with(&objects) {
+                return Err("cannot clone inside the source object database".into());
+            }
+            copy_tree(&objects, &repo.git_path("objects"))?;
+            repo.reload_odb()?;
+            repo.write_shallow(&source.shallow()?)?;
+            ad.refs
+        } else {
+            puregit::client::fetch_advertised(&mut repo, transport, ad, depth, filter.clone())?.refs
+        };
+        for r in refs {
+            if r.name == "HEAD" {
+                continue;
+            }
+            let target = if !opts.bare
+                && let Some(b) = r.name.strip_prefix("refs/heads/")
+            {
+                format!("refs/remotes/{origin}/{b}")
+            } else {
+                r.name
+            };
+            repo.refs().update(&target, &Reference::Direct(r.id))?;
+        }
+        if !opts.bare
+            && let Some(default) = remote_head
+                .as_deref()
+                .and_then(|s| s.strip_prefix("refs/heads/"))
+        {
+            let target = format!("refs/remotes/{origin}/{default}");
+            if repo.refs().resolve(&target).is_ok() {
+                repo.refs().update(
+                    &format!("refs/remotes/{origin}/HEAD"),
+                    &Reference::Symbolic(target),
+                )?;
+            }
+        }
+        let tip = chosen_id
+            .map(|id| {
+                peel_tags(&repo, id).map_err(|_| Fail::Fatal("cannot peel selected tip".into()))
+            })
+            .transpose()?;
+        if let Some(b) = branch {
+            let name = format!("refs/heads/{b}");
+            repo.refs()
+                .update("HEAD", &Reference::Symbolic(name.clone()))?;
+            if let Some(id) = tip
+                && !opts.bare
+            {
+                repo.refs().update(&name, &Reference::Direct(id))?;
+            }
+        } else if let Some(id) = tip {
+            repo.refs().update("HEAD", &Reference::Direct(id))?;
+        }
+        if !opts.bare
+            && !opts.no_checkout
+            && let Some(id) = tip
+        {
+            let tree = read_commit(&repo, &id)?.tree;
+            if filter.is_some() {
+                puregit::client::backfill_tree(&mut repo, transport, &tree)?;
+            }
+            puregit::worktree::checkout_tree(&repo, &tree, &dest)?;
+            repo.read_tree(&tree)?;
+            #[cfg(feature = "http")]
+            if (url.starts_with("http://") || url.starts_with("https://"))
+                && let Err(Fail::Fatal(e) | Fail::Usage(e) | Fail::Code(_, e)) =
+                    lfs::cmd_lfs_pull(&repo)
+                && !opts.quiet
+            {
+                eprintln!("warning: lfs pull skipped: {e}");
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The local repository path a clone URL names (`file://` or a plain path to
@@ -57,124 +454,41 @@ pub(super) fn local_clone_source(url: &str) -> Option<PathBuf> {
     matches!(Location::at(&path), Ok(Some(_))).then_some(path)
 }
 
-/// Copies every file under `src` into `dst` (creating directories).
-fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for e in std::fs::read_dir(src)? {
-        let e = e?;
-        let to = dst.join(e.file_name());
-        let ty = e.file_type()?;
-        if ty.is_dir() {
-            copy_tree(&e.path(), &to)?;
-        } else if ty.is_file() {
-            std::fs::copy(e.path(), &to)?;
-        }
-    }
-    Ok(())
-}
-
-/// Clones a repository on the local filesystem: copies the object store,
-/// maps the source's branches to `refs/remotes/origin/*` (or mirrors them for
-/// `--bare`), copies tags, records the origin, and checks out the source's
-/// current branch.
-fn clone_local(url: &str, src: &Path, dir: &str, bare: bool, quiet: bool) -> CmdResult {
-    let location = Location::at(src)
-        .map_err(plain)?
-        .ok_or_else(|| format!("repository '{url}' does not exist"))?;
-    check_owner(&location, location.git_dir())?;
-    let source = Repository::open_at(location)?;
-    let dest = std::env::current_dir()?.join(dir);
-    if dest.exists()
-        && std::fs::read_dir(&dest)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(true)
-    {
-        return Err(format!(
-            "destination path '{dir}' already exists and is not an empty directory."
-        )
-        .into());
-    }
-    if !quiet {
-        eprintln!(
-            "Cloning into {}'{dir}'...",
-            if bare { "bare repository " } else { "" }
-        );
-    }
-    let git_dir = if bare {
-        init_bare(&dest, source.algo())?;
-        dest.clone()
-    } else {
-        Repository::init_with(&dest, source.algo())?;
-        dest.join(".git")
-    };
-    copy_tree(&source.git_path("objects"), &git_dir.join("objects"))?;
-    let mut repo = Repository::open(&dest)?;
-    print_notices(&mut repo, true);
-
-    let src_head = match source.refs().lookup("HEAD") {
-        Ok(Reference::Symbolic(t)) => Some(t),
-        _ => None,
-    };
-    let refs = source.refs().list()?;
-    for (name, id) in &refs {
-        let target = if let Some(b) = name.strip_prefix("refs/heads/") {
-            if bare {
-                name.clone()
-            } else {
-                format!("refs/remotes/origin/{b}")
-            }
-        } else if name.starts_with("refs/tags/") {
-            name.clone()
+/// A local object copy still needs confinement on both sides. Stream each
+/// regular file between directory handles and never traverse symbolic links.
+fn copy_tree(src: &Path, dst: &Path) -> CmdResult {
+    let source = WorkDir::open(src)?;
+    let dest = WorkDir::open(dst)?;
+    let mut pending = vec![Vec::new()];
+    while let Some(parent) = pending.pop() {
+        let entries = if parent.is_empty() {
+            source.list_root()?
         } else {
-            continue;
+            source.list_dir(&parent)?
         };
-        repo.refs().update(&target, &Reference::Direct(*id))?;
-    }
-
-    // Like git, record a plain local path as an absolute path. Git for
-    // Windows keeps the platform's `\` separators here.
-    let stored_url = if url.starts_with("file://") {
-        url.to_string()
-    } else {
-        std::env::current_dir()?.join(src).display().to_string()
-    };
-    let mut cfg = repo.config()?;
-    cfg.set("remote", Some("origin"), "url", &stored_url);
-    if !bare {
-        cfg.set(
-            "remote",
-            Some("origin"),
-            "fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        );
-    }
-    let branch = src_head
-        .as_deref()
-        .and_then(|h| h.strip_prefix("refs/heads/"))
-        .filter(|b| refs.contains_key(&format!("refs/heads/{b}")))
-        .map(String::from);
-    if let Some(b) = &branch {
-        std::fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{b}\n"))?;
-        if !bare {
-            cfg.set("branch", Some(b), "remote", "origin");
-            cfg.set("branch", Some(b), "merge", &format!("refs/heads/{b}"));
-            repo.refs().update(
-                "refs/remotes/origin/HEAD",
-                &Reference::Symbolic(format!("refs/remotes/origin/{b}")),
-            )?;
+        for (name, kind) in entries {
+            let mut path = parent.clone();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&name);
+            match kind {
+                FileType::Directory => {
+                    dest.create_dir_all(&path)?;
+                    pending.push(path);
+                }
+                FileType::File if path != b"info/alternates" => {
+                    source.copy_new(&path, &dest)?;
+                }
+                _ => {
+                    return Err(format!(
+                        "refusing to copy unexpected object store entry '{}'",
+                        lossy(&path)
+                    )
+                    .into());
+                }
+            }
         }
-    }
-    repo.write_config(&cfg)?;
-
-    if let Some(b) = &branch
-        && !bare
-    {
-        let id = refs[&format!("refs/heads/{b}")];
-        repo.refs()
-            .update(&format!("refs/heads/{b}"), &Reference::Direct(id))?;
-        let commit = read_commit(&repo, &id)?;
-        puregit::worktree::checkout_tree(&repo, &commit.tree, &dest)?;
-        repo.read_tree(&commit.tree)?;
     }
     Ok(())
 }
@@ -187,87 +501,6 @@ pub(super) fn is_scp_like(url: &str) -> bool {
         (Some(_), None) => true,
         _ => false,
     }
-}
-
-#[cfg(feature = "ssh")]
-fn clone_ssh(url: &str, dir: &str) -> CmdResult {
-    use puregit::transport::ssh::SshTransport;
-    let mut transport = SshTransport::from_url(url, HashAlgo::Sha1)?;
-    if let Ok(pw) = std::env::var("GIT_SSH_PASSWORD") {
-        transport = transport.with_password(pw);
-    } else if let Ok(key) = std::env::var("GIT_SSH_KEY") {
-        transport = transport.with_key(key, std::env::var("GIT_SSH_KEY_PASSPHRASE").ok());
-    }
-    let repo = puregit::client::clone(dir, &mut transport)?;
-    println!(
-        "Cloned into '{}' (HEAD {})",
-        dir,
-        repo.head_id()
-            .map(|h| h.to_hex_short(8))
-            .unwrap_or_else(|_| "unborn".into())
-    );
-    write_origin_config(&repo, url)?;
-    Ok(())
-}
-
-/// Records `[remote "origin"]` (URL + default fetch refspec) in a freshly cloned
-/// repository's config, so later fetches and `git lfs pull` know the origin.
-#[cfg(any(feature = "http", feature = "ssh"))]
-fn write_origin_config(repo: &Repository, url: &str) -> CmdResult {
-    let mut cfg = repo.config()?;
-    cfg.set("remote", Some("origin"), "url", url);
-    cfg.set(
-        "remote",
-        Some("origin"),
-        "fetch",
-        &puregit::remote::Remote::default_fetch("origin").to_string_form(),
-    );
-    // Set the checked-out branch to track origin's matching branch.
-    if let Ok(Reference::Symbolic(head_ref)) = repo.head()
-        && let Some(branch) = head_ref.strip_prefix("refs/heads/")
-    {
-        cfg.set("branch", Some(branch), "remote", "origin");
-        cfg.set("branch", Some(branch), "merge", &head_ref);
-    }
-    repo.write_config(&cfg)?;
-    Ok(())
-}
-
-#[cfg(not(feature = "ssh"))]
-fn clone_ssh(_url: &str, _dir: &str) -> CmdResult {
-    Err("clone: this build lacks the `ssh` feature".into())
-}
-
-#[cfg(feature = "http")]
-fn clone_http(url: &str, dir: &str) -> CmdResult {
-    use puregit::transport::http::HttpTransport;
-    let mut transport = HttpTransport::new(url.to_string(), HashAlgo::Sha1);
-    let repo = puregit::client::clone(dir, &mut transport)?;
-    println!(
-        "Cloned into '{}' (HEAD {})",
-        dir,
-        repo.head_id()
-            .map(|h| h.to_hex_short(8))
-            .unwrap_or_else(|_| "unborn".into())
-    );
-
-    // Record the origin URL + default fetch refspec so `git lfs pull` and
-    // future fetches know the origin.
-    write_origin_config(&repo, url)?;
-
-    // Best-effort: fetch any LFS objects the checkout left as pointers.
-    match lfs::cmd_lfs_pull(&repo) {
-        Ok(()) => {}
-        Err(Fail::Fatal(e) | Fail::Usage(e) | Fail::Code(_, e)) => {
-            eprintln!("warning: lfs pull skipped: {e}")
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "http"))]
-fn clone_http(_url: &str, _dir: &str) -> CmdResult {
-    Err("clone: this build lacks the `http` feature".into())
 }
 
 /// Derives a directory name from a clone URL (last path segment, sans `.git`).

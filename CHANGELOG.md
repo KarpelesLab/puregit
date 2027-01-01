@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Clone options for branches and tags, single-branch and mirror layouts,
+  shallow and filtered transfers, shared objects, reference repositories and
+  skipping checkout. Store promisor packs and backfill without thin bases.
+
 - Fetch selected refs, prune stale tracking refs, merge via `pull`, resolve
   upstream expressions, and push multiple updates with atomic and lease
   checks. Reuse a single traversal of remote history during pack creation.
