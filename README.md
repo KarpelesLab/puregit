@@ -146,7 +146,9 @@ matches git's HEAD, history, and checkout exactly).
   attributes, wherever a file meets a blob; `merge.renormalize` and
   `add --renormalize`.
 - **Linked worktrees, submodules' work trees and separate git directories** — opened
-  as git does. Use `worktree add`, `list`, `move`, `repair`, `remove`, `prune`, `lock` and
+  as git does. `init --separate-git-dir` also moves existing main repositories
+  on the same filesystem and reconnects linked checkouts. Repositories
+  with submodule git directories are refused. Use `worktree add`, `list`, `move`, `repair`, `remove`, `prune`, `lock` and
   `unlock`. New worktrees support `--orphan`, tracking branches from
   remote refs, `--guess-remote` and `worktree.guessRemote`. Add, move and
   repair also accept `--relative-paths` and `--no-relative-paths`.

@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Move an existing repository with `init --separate-git-dir`, including
+  repeated moves and linked worktrees. Check the destination and lock
+  the gitfiles before relocating the repository.
+
 - Move linked worktrees on the same filesystem and repair links after
   relocating a worktree or its main repository. Support relative gitfiles
   on add, move and repair, including `worktree.useRelativePaths`.

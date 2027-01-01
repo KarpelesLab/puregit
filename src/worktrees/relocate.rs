@@ -141,8 +141,17 @@ impl Links {
         path: &Path,
         use_relative: bool,
     ) -> Result<(Option<Update<'a>>, Option<Update<'a>>)> {
-        let front = contents(path, &self.git_dir, b"gitdir: ", use_relative)?;
-        let back = contents(&self.git_dir, &path.join(".git"), b"", use_relative)?;
+        self.prepare_at(path, &self.git_dir, use_relative)
+    }
+
+    fn prepare_at<'a>(
+        &'a self,
+        path: &Path,
+        git_dir: &Path,
+        use_relative: bool,
+    ) -> Result<(Option<Update<'a>>, Option<Update<'a>>)> {
+        let front = contents(path, git_dir, b"gitdir: ", use_relative)?;
+        let back = contents(git_dir, &path.join(".git"), b"", use_relative)?;
         let gitfile = if self.work.read_file(b".git")?.as_ref() != Some(&front) {
             Some(Update::stage(&self.work, b".git", &front)?)
         } else {
@@ -158,6 +167,109 @@ impl Links {
 }
 
 impl Repository {
+    /// Move the main worktree's metadata on the same filesystem and retarget
+    /// its gitfile and linked checkouts. Reopen the repository after the move.
+    pub fn separate_git_dir(self, destination: &Path) -> Result<()> {
+        use oscall::fs::FileType;
+        let invalid = || Error::Io("invalid separate git directory".into());
+        let path = real_path(self.work_tree().ok_or_else(invalid)?)?;
+        let src = real_path(self.git_dir())?;
+        if !same_path(&src, self.common_dir()) {
+            return Err(Error::Io("cannot separate a linked worktree".into()));
+        }
+        let work = WorkDir::open(&path)?;
+        match work.kind(b".git")? {
+            Some(FileType::Directory) if src == path.join(".git") => (),
+            Some(FileType::File) if gitfile(&work, &path)?.is_some_and(|p| same_path(&src, &p)) => {
+            }
+            _ => return Err(invalid()),
+        }
+        let dst = resolve_missing(destination)?;
+        if dst == path.join(".git") || dst.starts_with(&src) && dst != src || path.starts_with(&src)
+        {
+            return Err(invalid());
+        }
+        if src == dst {
+            return Ok(());
+        }
+        let check_modules = |dir: &WorkDir| -> Result<()> {
+            if dir.kind(b"modules")?.is_some() {
+                return Err(Error::Io(
+                    "cannot relocate a repository containing submodule git directories".into(),
+                ));
+            }
+            Ok(())
+        };
+        check_modules(&WorkDir::open(&src)?)?;
+        let source = WorkDir::open(src.parent().ok_or_else(invalid)?)?;
+        let parent = WorkDir::open(dst.parent().ok_or_else(invalid)?)?;
+        let from = path_to_bytes(Path::new(src.file_name().ok_or_else(invalid)?));
+        let to = path_to_bytes(Path::new(dst.file_name().ok_or_else(invalid)?));
+        let existed = parent.kind(&to)?;
+        if existed.is_some()
+            && (existed != Some(FileType::Directory) || !parent.list_dir(&to)?.is_empty())
+        {
+            return Err(Error::Io(format!(
+                "unable to move {} to {}: Directory not empty",
+                src.display(),
+                dst.display()
+            )));
+        }
+        let mut linked = Vec::new();
+        for admin in self.linked_git_dirs()? {
+            let admin = real_path(admin)?;
+            let root = linked_work_tree(&admin).ok_or_else(invalid)?;
+            let links = Links::open(&self, &root, &admin)?;
+            check_modules(&links.admin)?;
+            if !gitfile(&links.work, &root)?.is_some_and(|p| same_path(&p, &admin)) {
+                return Err(Error::Io("worktree links do not agree".into()));
+            }
+            let new_admin = dst.join(admin.strip_prefix(&src).map_err(|_| invalid())?);
+            let relative = links
+                .admin
+                .read_file(b"gitdir")?
+                .is_some_and(|s| path_from_bytes(&s).is_relative());
+            linked.push((links, root, new_admin, relative));
+        }
+        // Acquire all locks before moving any user's directory. The handles
+        // to administrative files remain valid across the directory rename.
+        let main = Update::stage(&work, b".git", &contents(&path, &dst, b"gitdir: ", false)?)?;
+        let mut staged = Vec::new();
+        for (links, root, admin, relative) in &linked {
+            let (front, back) = links.prepare_at(root, admin, *relative)?;
+            for update in [front, back].into_iter().flatten() {
+                let previous = update.dir.read_file(update.file)?.ok_or_else(invalid)?;
+                staged.push((update, previous));
+            }
+        }
+        source
+            .root()
+            .rename(&from[..], parent.root(), &to[..])
+            .map_err(fs_err)?;
+        let mut undo = Vec::new();
+        let result = (|| {
+            for (update, previous) in staged {
+                let restore = (update.dir, update.file, previous);
+                update.publish()?;
+                undo.push(restore);
+            }
+            main.publish()
+        })();
+        if result.is_err() && source.kind(&from)?.is_none() {
+            parent
+                .root()
+                .rename(&to[..], source.root(), &from[..])
+                .map_err(fs_err)?;
+            for (dir, file, data) in undo {
+                dir.write_atomic(file, &data, 0o666)?;
+            }
+            if existed.is_some() {
+                parent.create_dir_all(&to)?;
+            }
+        }
+        result
+    }
+
     /// Move an entire linked worktree on the same filesystem, preserving
     /// staged, unstaged, ignored and untracked files. No checkout takes place.
     pub fn move_worktree(

@@ -64,7 +64,7 @@ pub(super) fn cmd_init(args: &[String]) -> CmdResult {
     // `GIT_DIR` is relative to the directory to initialize.
     let named = env.git_dir.as_ref().filter(|_| !bare || dir.is_none());
     let dot_git = target.join(".git");
-    let git_dir = match (named, &separate) {
+    let mut git_dir = match (named, &separate) {
         (Some(named), _) => target.join(named),
         (None, _) if bare => target.clone(),
         // A `.git` file: this is the work tree of a repository elsewhere. One
@@ -82,10 +82,22 @@ pub(super) fn cmd_init(args: &[String]) -> CmdResult {
     };
 
     if git_dir.join("HEAD").is_file() {
-        if separate.is_some() {
-            return Err(
-                "moving the git directory of an existing repository is not supported".into(),
-            );
+        if let Some(path) = &separate {
+            if named.is_some() {
+                return Err("cannot separate an explicit GIT_DIR".into());
+            }
+            if dot_git.exists() {
+                let location = Location::at(&target)?.ok_or("not a git repository")?;
+                check_owner(&location, &target)?;
+                git_dir = cwd.join(path);
+                Repository::open_at(location)?
+                    .separate_git_dir(&git_dir)
+                    .map_err(plain)?;
+            } else {
+                let location = Location::at(&git_dir)?.ok_or("not a git repository")?;
+                check_owner(&location, &git_dir)?;
+                write_gitfile(&target, &git_dir)?;
+            }
         }
         if !quiet {
             println!(
@@ -125,14 +137,28 @@ pub(super) fn cmd_init(args: &[String]) -> CmdResult {
     let b = branch.unwrap_or_else(|| "main".into());
     std::fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{b}\n"))?;
     if separate.is_some() && named.is_none() {
-        let mut line = b"gitdir: ".to_vec();
-        line.extend_from_slice(&path_bytes(&discovery::real_path(&git_dir)?));
-        line.push(b'\n');
-        std::fs::create_dir_all(&target)?;
-        std::fs::write(&dot_git, line)?;
+        write_gitfile(&target, &git_dir)?;
     }
     if !quiet {
         println!("Initialized empty Git repository in {}", shown(&git_dir));
     }
+    Ok(())
+}
+
+fn write_gitfile(target: &Path, git_dir: &Path) -> CmdResult {
+    let path = path_bytes(&discovery::real_path(git_dir)?);
+    if path.contains(&b'\n') || path.contains(&b'\r') {
+        return Err("invalid separate git directory".into());
+    }
+    std::fs::create_dir_all(target)?;
+    let work = WorkDir::open(target)?;
+    if work.kind(b".git")?.is_some() {
+        return Err("destination .git already exists".into());
+    }
+    work.write_atomic(
+        b".git",
+        &[b"gitdir: ".as_slice(), &path, b"\n"].concat(),
+        0o666,
+    )?;
     Ok(())
 }

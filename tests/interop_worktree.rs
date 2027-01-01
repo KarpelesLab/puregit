@@ -1147,3 +1147,55 @@ fn relative_worktree_links_follow_a_move() {
             .starts_with("gitdir: ")
     );
 }
+
+#[test]
+fn separate_existing_git_directory() {
+    let ctx = ctx!("wt-separate-existing");
+    let pair = Pair::new(&ctx);
+    let all = &["main", "wt"];
+    pair.setup("main", &["worktree", "add", "-q", "../wt"])
+        .write("main/a", "staged\n")
+        .setup("main", &["add", "a"])
+        .write("main/a", "unstaged\n")
+        .write("main/other", "untracked\n")
+        .write("wt/a", "modified\n")
+        .write("busy/keep", "mine\n")
+        .refused(
+            "",
+            &["init", "--separate-git-dir=busy", "main"],
+            "unable to move",
+        )
+        .agree(all);
+    for root in pair.roots() {
+        std::fs::create_dir(root.join("store")).unwrap();
+    }
+    pair.step("", &["init", "--separate-git-dir", "store", "main"], all)
+        .same("wt", &["rev-parse", "--git-dir"])
+        .step("main", &["init", "--separate-git-dir=../store"], all)
+        .step("main", &["init", "--separate-git-dir=../new"], all)
+        .same("wt", &["rev-parse", "--git-dir"])
+        .same("", &["init", "--separate-git-dir=new", "attached"])
+        .same("attached", &["rev-parse", "--git-dir"]);
+    for root in pair.roots() {
+        assert!(!root.join("store").exists());
+        assert!(root.join("new/HEAD").is_file());
+        assert_eq!(std::fs::read(root.join("busy/keep")).unwrap(), b"mine\n");
+    }
+}
+
+#[test]
+fn separating_with_a_busy_link_preserves_every_checkout() {
+    let ctx = ctx!("wt-separate-lock");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../wt"])
+        .write("wt/.git.lock", "busy");
+    let result = ctx.pure(&pair.pure, &["init", "--separate-git-dir=new", "main"]);
+    assert_ne!(result.code, 0);
+    assert!(!pair.pure.join("new").exists());
+    assert!(!pair.pure.join("main/.git.lock").exists());
+    assert_eq!(
+        std::fs::read(pair.pure.join("wt/.git.lock")).unwrap(),
+        b"busy"
+    );
+    pair.agree(&["main", "wt"]);
+}
