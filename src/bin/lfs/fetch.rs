@@ -46,8 +46,7 @@ pub(super) fn run(repo: &Repository, args: &[String]) -> CmdResult {
             .collect();
         repo.prefetch_objects(ids.iter().copied())?;
         for id in ids {
-            let data = repo.history().read_typed(&id, ObjectType::Blob)?;
-            if let Ok(pointer) = Pointer::parse(&data)
+            if let Some(pointer) = read_pointer(repo.history(), &id)?
                 && pointer.size > 0
                 && !store.contains(&pointer.oid)
             {

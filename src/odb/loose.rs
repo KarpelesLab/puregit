@@ -70,6 +70,18 @@ impl<V: Vfs> ObjectDatabase for LooseOdb<V> {
         self.vfs.exists(&self.object_path(id))
     }
 
+    #[cfg(feature = "std")]
+    fn open_stream(&self, id: &ObjectId) -> Result<super::ObjectStream> {
+        let path = self.object_path(id);
+        if !self.vfs.exists(&path) {
+            return Err(Error::NotFound(ObjectKindHint::Object(id.to_hex())));
+        }
+        if let Some(file) = self.vfs.open_loose_file(&path)? {
+            return super::ObjectStream::loose(*id, file);
+        }
+        Ok(super::ObjectStream::buffered(*id, self.read(id)?))
+    }
+
     fn read(&self, id: &ObjectId) -> Result<(ObjectType, Vec<u8>)> {
         let path = self.object_path(id);
         if !self.vfs.exists(&path) {

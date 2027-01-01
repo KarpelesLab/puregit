@@ -151,21 +151,25 @@ impl<'a> Options<'a> {
                 (request, &[][..])
             };
             let object = if let Some(id) = physical {
-                let (ty, payload) = repo.objects().read(&id)?;
-                Some((id, None, ty, payload))
+                Some((id, None, repo.objects().open_stream(&id)?))
             } else {
                 let resolved = std::str::from_utf8(name)
                     .map_err(|_| RevErr::Unknown)
                     .and_then(|spec| resolve_with_mode(&repo, spec));
                 match resolved {
                     Err(RevErr::BadRelativePath(message)) => return Err(Fail::Fatal(message)),
-                    Ok((id, mode)) => read_raw(&repo, &id).ok().map(|(ty, p)| (id, mode, ty, p)),
+                    Ok((id, mode)) => repo
+                        .history()
+                        .open_stream(&id)
+                        .ok()
+                        .map(|stream| (id, mode, stream)),
                     _ => None,
                 }
             };
-            if let Some((id, mode, ty, payload)) = object {
+            if let Some((id, mode, stream)) = object {
+                let ty = stream.object_type();
                 if self.kind.is_some_and(|k| k != ty)
-                    || self.filter.is_some_and(|f| !f.keeps(ty, payload.len()))
+                    || self.filter.is_some_and(|f| !f.keeps(ty, stream.size()))
                 {
                     if physical.is_some() {
                         return Ok(());
@@ -178,7 +182,7 @@ impl<'a> Options<'a> {
                             Atom::Text(s) => out.write_all(s.as_bytes())?,
                             Atom::Rest => out.write_all(rest)?,
                             Atom::Name => write!(out, "{id}")?,
-                            Atom::Size => write!(out, "{}", payload.len())?,
+                            Atom::Size => write!(out, "{}", stream.size())?,
                             Atom::Type => write!(out, "{ty}")?,
                             Atom::Mode => {
                                 if let Some(mode) = mode {
@@ -189,7 +193,7 @@ impl<'a> Options<'a> {
                     }
                     if contents {
                         out.write_all(&end)?;
-                        out.write_all(&payload)?;
+                        stream.copy_to(&mut *out)?;
                     }
                 }
             } else {

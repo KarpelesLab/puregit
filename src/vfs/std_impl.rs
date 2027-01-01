@@ -80,6 +80,10 @@ impl Vfs for StdFs {
         Ok(Some(file))
     }
 
+    fn open_loose_file(&self, path: &str) -> Result<Option<fs::File>> {
+        self.open_pack_file(path)
+    }
+
     fn open_reftable_file(&self, path: &str) -> Result<Option<fs::File>> {
         self.open_pack_file(path)
     }

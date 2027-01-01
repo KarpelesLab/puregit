@@ -13,7 +13,22 @@ pub(super) struct Frame {
     pub body: usize,
 }
 
+#[cfg(feature = "std")]
+impl Pack {
+    pub(crate) fn full_header(&self, offset: usize) -> Result<Option<(ObjectType, usize, usize)>> {
+        self.as_bytes().frame(offset, self.algo).map(Frame::full)
+    }
+}
+
 impl Frame {
+    #[cfg(feature = "std")]
+    fn full(self) -> Option<(ObjectType, usize, usize)> {
+        match self.base {
+            Base::Full(ty) => Some((ty, self.size, self.body)),
+            _ => None,
+        }
+    }
+
     // A prefix of 48 bytes covers both the longest possible size varint
     // and a SHA-256 base id. 'offset' is relative to the start of the pack.
     pub(super) fn parse(prefix: &[u8], offset: usize, algo: HashAlgo) -> Result<Self> {
@@ -115,6 +130,17 @@ pub(crate) mod disk {
     }
 
     impl FilePack {
+        pub(crate) fn full_header(
+            &self,
+            offset: usize,
+        ) -> Result<Option<(ObjectType, usize, usize)>> {
+            self.frame(offset, self.hash.algo()).map(Frame::full)
+        }
+
+        pub(crate) fn read_chunk(&self, pos: usize, buf: &mut [u8]) -> Result<usize> {
+            Ok(self.at(pos)?.read(buf)?)
+        }
+
         pub(crate) fn open(mut file: File, algo: HashAlgo) -> Result<Self> {
             let mut header = [0; 12];
             file.rewind()?;

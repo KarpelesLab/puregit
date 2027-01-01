@@ -185,6 +185,17 @@ impl ObjectDatabase for History {
                     && self.raw.contains(&target))
         })
     }
+    fn open_stream(&self, id: &ObjectId) -> Result<crate::odb::ObjectStream> {
+        let target = self.resolve(*id)?;
+        match self.raw.open_stream(&target) {
+            Err(Error::NotFound(_)) if self.promisor.is_some() => {
+                self.demand(&[target])?;
+                self.raw.open_stream(&target)
+            }
+            result => result,
+        }
+    }
+
     fn read(&self, id: &ObjectId) -> Result<(ObjectType, Vec<u8>)> {
         let target = self.resolve(*id)?;
         match self.raw.read(&target) {

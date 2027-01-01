@@ -57,6 +57,13 @@ pub trait Vfs {
         Ok(None)
     }
 
+    /// Open a compressed loose object for streaming. Backends that only
+    /// support whole-file reads can use the default.
+    #[cfg(feature = "std")]
+    fn open_loose_file(&self, _path: &str) -> Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
     /// Open an immutable reftable for indexed access. Backends without
     /// seekable files return `None` and the caller uses [`Vfs::read`].
     #[cfg(feature = "std")]

@@ -157,8 +157,7 @@ fn outgoing(
             if entry.mode == FileMode::Tree {
                 return Ok(true);
             }
-            let blob = db.read_typed(&entry.id, ObjectType::Blob)?;
-            if let Ok(pointer) = Pointer::parse(&blob)
+            if let Some(pointer) = read_pointer(db, &entry.id)?
                 && pointer.size != 0
             {
                 if let Some(previous) = sizes.insert(pointer.oid.clone(), pointer.size) {

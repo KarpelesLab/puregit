@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream loose and packed objects with size and ID verification. Read
+  metadata directly for `cat-file` queries and skip large non-pointer
+  blobs when scanning for Git LFS objects.
+
 - Upload outgoing LFS objects with `lfs push`, including dry runs,
   full history and explicit object IDs. Validate batch responses,
   stage and check large files, and honor server verification actions.

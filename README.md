@@ -61,6 +61,10 @@ matches git's HEAD, history, and checkout exactly).
   serialize (signed commits and annotated tags round-trip byte-for-byte); the
   combined loose + packed object database with delta resolution across backends,
   nested alternates and `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
+  With `std`, use `ObjectDatabase::open_stream` for type and size lookups
+  and `ObjectStream::copy_to` to check and copy an object. Loose objects
+  and full pack entries stream in bounded memory. Delta reconstruction
+  can still require the complete object. Discard partial output on error.
 - **Packfiles** — read (random access + delta chains, v1/v2 `.idx`), write
   (`PackWriter` + `.idx` generation), and complete and index received thin packs
   (`index_pack_prefix`, `index_pack_file`, `fetch.unpackLimit`). Large existing

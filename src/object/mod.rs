@@ -130,6 +130,19 @@ impl Object {
 /// Parses the `"<type> <size>\0"` header, validates the declared size against
 /// the actual payload length, and returns the type plus a slice of the content.
 pub fn parse_loose(bytes: &[u8]) -> Result<(ObjectType, &[u8])> {
+    let (ty, size, start) = parse_loose_header(bytes)?;
+    let payload = &bytes[start..];
+    if payload.len() != size {
+        use alloc::format;
+        return Err(Error::Parse(format!(
+            "loose object: declared size {size} != payload length {}",
+            payload.len()
+        )));
+    }
+    Ok((ty, payload))
+}
+
+pub(crate) fn parse_loose_header(bytes: &[u8]) -> Result<(ObjectType, usize, usize)> {
     let space = bytes
         .iter()
         .position(|&b| b == b' ')
@@ -152,15 +165,7 @@ pub fn parse_loose(bytes: &[u8]) -> Result<(ObjectType, &[u8])> {
         .parse()
         .map_err(|_| Error::Parse("loose object: invalid size".into()))?;
 
-    let payload = &bytes[nul + 1..];
-    if payload.len() != size {
-        use alloc::format;
-        return Err(Error::Parse(format!(
-            "loose object: declared size {size} != payload length {}",
-            payload.len()
-        )));
-    }
-    Ok((ty, payload))
+    Ok((ty, size, nul + 1))
 }
 
 /// Builds the canonical loose-object bytes (`header || payload`) ready to be

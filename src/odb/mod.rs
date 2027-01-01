@@ -16,6 +16,10 @@
 mod combined;
 mod loose;
 mod memory;
+#[cfg(feature = "std")]
+pub(crate) mod stream;
+#[cfg(feature = "std")]
+pub use stream::ObjectStream;
 
 pub use combined::CombinedOdb;
 #[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
@@ -43,6 +47,13 @@ pub trait ObjectDatabase {
     /// canonical content (the bytes after the loose header / the inflated
     /// packed content). Returns [`Error::NotFound`] if absent.
     fn read(&self, id: &ObjectId) -> Result<(ObjectType, Vec<u8>)>;
+
+    /// Open an object for metadata inspection or verified streaming.
+    /// The default implementation wraps the ordinary buffered read.
+    #[cfg(feature = "std")]
+    fn open_stream(&self, id: &ObjectId) -> Result<ObjectStream> {
+        Ok(ObjectStream::buffered(*id, self.read(id)?))
+    }
 
     /// Stores `payload` as an object of type `ty`, returning its id. Writing an
     /// object that already exists is a no-op that returns the same id.

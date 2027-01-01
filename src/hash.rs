@@ -38,13 +38,25 @@ pub fn hash_object_reader(
     algo: HashAlgo,
     ty: ObjectType,
     len: u64,
+    reader: impl std::io::Read,
+) -> crate::Result<ObjectId> {
+    copy_object_reader(algo, ty, len, reader, &mut std::io::sink())
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn copy_object_reader(
+    algo: HashAlgo,
+    ty: ObjectType,
+    len: u64,
     mut reader: impl std::io::Read,
+    output: &mut impl std::io::Write,
 ) -> crate::Result<ObjectId> {
     fn digest<D: Digest>(
         algo: HashAlgo,
         ty: ObjectType,
         len: u64,
         reader: &mut impl std::io::Read,
+        output: &mut impl std::io::Write,
     ) -> crate::Result<ObjectId> {
         let mut hash = D::new();
         hash.update(alloc::format!("{} {len}\0", ty.as_str()).as_bytes());
@@ -55,6 +67,7 @@ pub fn hash_object_reader(
             match reader.read(&mut buffer[..limit]) {
                 Ok(0) if left == 0 => break,
                 Ok(n) if n > 0 && n as u64 <= left => {
+                    output.write_all(&buffer[..n])?;
                     hash.update(&buffer[..n]);
                     left -= n as u64;
                 }
@@ -66,8 +79,8 @@ pub fn hash_object_reader(
         ObjectId::from_bytes(algo, hash.finalize().as_ref())
     }
     match algo {
-        HashAlgo::Sha1 => digest::<Sha1>(algo, ty, len, &mut reader),
-        HashAlgo::Sha256 => digest::<Sha256>(algo, ty, len, &mut reader),
+        HashAlgo::Sha1 => digest::<Sha1>(algo, ty, len, &mut reader, output),
+        HashAlgo::Sha256 => digest::<Sha256>(algo, ty, len, &mut reader, output),
     }
 }
 

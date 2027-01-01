@@ -136,6 +136,35 @@ enum Storage {
     Disk(crate::pack::FilePack),
 }
 
+// A stream keeps its pack alive through a repack. Lock the shared file
+// cursor for just one read, never while calling the consumer's writer.
+#[cfg(feature = "std")]
+struct PackBody {
+    loaded: Arc<LoadedPack>,
+    pos: usize,
+}
+
+#[cfg(feature = "std")]
+impl std::io::Read for PackBody {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = match &self.loaded.pack {
+            Storage::Disk(pack) => pack
+                .read_chunk(self.pos, buf)
+                .map_err(std::io::Error::other)?,
+            Storage::Memory(pack) => pack
+                .as_bytes()
+                .get(self.pos..)
+                .unwrap_or_default()
+                .read(buf)?,
+        };
+        self.pos = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| std::io::Error::other("pack offset overflow"))?;
+        Ok(n)
+    }
+}
+
 impl LoadedPack {
     fn read(
         &self,
@@ -593,6 +622,39 @@ impl<V: Vfs + Clone> ObjectDatabase for CombinedOdb<V> {
         self.loose.contains(id)
             || self.packed_location(id).is_some()
             || self.alternates.iter().any(|alt| alt.contains(id))
+    }
+
+    #[cfg(feature = "std")]
+    fn open_stream(&self, id: &ObjectId) -> Result<super::ObjectStream> {
+        #[cfg(any(feature = "server", feature = "client"))]
+        if let Some(pending) = self.pending()
+            && let Some(result) = pending.get(id)
+        {
+            return Ok(super::ObjectStream::buffered(*id, result?));
+        }
+        if self.loose.contains(id) {
+            return self.loose.open_stream(id);
+        }
+        if let Some((slot, offset)) = self.packed_location(id) {
+            let loaded = Arc::clone(&self.packs()[slot]);
+            let header = match &loaded.pack {
+                Storage::Disk(pack) => pack.full_header(offset)?,
+                Storage::Memory(pack) => pack.full_header(offset)?,
+            };
+            if let Some((ty, size, pos)) = header {
+                let reader = super::stream::decoder(PackBody { loaded, pos });
+                return Ok(super::ObjectStream::new(*id, ty, size, reader));
+            }
+            let data = loaded.read(offset, &|base| self.read_depth(base, 1))?;
+            return Ok(super::ObjectStream::buffered(*id, data));
+        }
+        for alternate in &self.alternates {
+            match alternate.open_stream(id) {
+                Err(Error::NotFound(_)) => continue,
+                result => return result,
+            }
+        }
+        Err(Error::NotFound(ObjectKindHint::Object(id.to_hex())))
     }
 
     fn read(&self, id: &ObjectId) -> Result<(crate::object::ObjectType, Vec<u8>)> {

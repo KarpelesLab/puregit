@@ -341,6 +341,10 @@ fn random_reads_from_a_large_git_pack() {
         let (ty, bytes) = repo.objects().read(&id).unwrap();
         assert_eq!(ty, ObjectType::Blob);
         assert!(bytes == *want);
+        let stream = repo.objects().open_stream(&id).unwrap();
+        let mut copy = Vec::new();
+        stream.copy_to(&mut copy).unwrap();
+        assert!(copy == *want);
     }
     c.same(&p, &p, &["log", "--oneline"]);
     c.same(&p, &p, &["cat-file", "-s", "HEAD~2:data.bin"]);
@@ -546,5 +550,68 @@ fn hash_multiple_unfiltered_blobs() {
         &["hash-object", "--no-filters", "-w", "a.txt", "b"],
     ] {
         c.same(&d, &d, args);
+    }
+}
+
+#[test]
+fn object_streams_check_loose_and_packed_content() {
+    use puregit::{ObjectId, Repository, object::ObjectType, odb::ObjectDatabase};
+    let Some(c) = Ctx::new("object-stream") else {
+        return;
+    };
+    for format in ["sha1", "sha256"] {
+        let p = c.dir(format);
+        c.git_init(&p, &[&format!("--object-format={format}")]);
+        let bytes = b"binary\0\xff\n".repeat(160_000);
+        std::fs::write(p.join("blob"), &bytes).unwrap();
+        c.git_ok(&p, &["add", "blob"]);
+        c.git_ok(&p, &["commit", "-qm", "stream"]);
+        let name = c.git_ok(&p, &["rev-parse", "HEAD:blob"]);
+        for packed in [false, true] {
+            if packed {
+                c.git_ok(&p, &["repack", "-adf"]);
+                c.git_ok(&p, &["prune-packed"]);
+            }
+            let repo = Repository::open(&p).unwrap();
+            let id = ObjectId::from_hex(repo.algo(), name.trim()).unwrap();
+            let open = || repo.objects().open_stream(&id).unwrap();
+            let mut copied = Vec::new();
+            let stream = open();
+            assert_eq!(stream.id(), id);
+            assert_eq!(stream.object_type(), ObjectType::Blob);
+            assert_eq!(stream.size(), bytes.len());
+            assert!(open().read_if_small(bytes.len() - 1).unwrap().is_none());
+            stream.copy_to(&mut copied).unwrap();
+            assert!(copied == bytes);
+            for option in ["-s", "-t", "-p", "blob"] {
+                c.same(&p, &p, &["cat-file", option, "HEAD:blob"]);
+            }
+            let args = &["cat-file", "--batch"];
+            let (git, pure) = c.both_stdin(&p, &p, args, b"HEAD:blob\nHEAD\n");
+            assert_same(args, &git, &pure);
+        }
+        // A valid zlib stream stored under the wrong name must fail
+        // even if it declares the right type and size.
+        let name = name.trim();
+        let loose = format!(".git/objects/{}/{}", &name[..2], &name[2..]);
+        let parent = p.join(&loose).parent().unwrap().to_owned();
+        std::fs::create_dir_all(parent).unwrap();
+        let repo = Repository::open(&p).unwrap();
+        let id = ObjectId::from_hex(repo.algo(), name).unwrap();
+        for raw in [
+            &b"blob 3\0bad"[..],
+            b"blob 2\0bad",
+            b"blob 4\0bad",
+            b"blob 0",
+            b"blob 8\0",
+        ] {
+            std::fs::write(p.join(&loose), puregit::compress::deflate(raw).unwrap()).unwrap();
+            assert!(
+                repo.objects()
+                    .open_stream(&id)
+                    .and_then(|s| s.copy_to(std::io::sink()))
+                    .is_err()
+            );
+        }
     }
 }

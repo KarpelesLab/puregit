@@ -54,9 +54,11 @@ pub(super) fn cmd_cat_file(args: &[String]) -> CmdResult {
         };
     }
     let id = resolve_object(&repo, spec)?;
-    let (ty, payload) = read_raw(&repo, &id)?;
+    let object = repo.history().open_stream(&id)?;
+    let ty = object.object_type();
     match flag {
         "--filters" | "--textconv" => {
+            let (_, payload) = read_raw(&repo, &id)?;
             let path = path
                 .or_else(|| spec.split_once(':').map(|(_, path)| path))
                 .filter(|path| !path.is_empty())
@@ -70,18 +72,23 @@ pub(super) fn cmd_cat_file(args: &[String]) -> CmdResult {
             }
         }
         "-t" => println!("{ty}"),
-        "-s" => println!("{}", payload.len()),
-        "-p" => match ty {
-            ObjectType::Tree => emit(tree_lines(&Tree::parse(repo.algo(), &payload)?).as_bytes()),
-            _ => emit(&payload),
-        },
+        "-s" => println!("{}", object.size()),
+        "-p" if ty == ObjectType::Tree => {
+            let (_, payload) = read_raw(&repo, &id)?;
+            emit(tree_lines(&Tree::parse(repo.algo(), &payload)?).as_bytes());
+        }
+        "-p" => object.copy_to(std::io::stdout().lock())?,
         want => {
             let want_ty = ObjectType::from_str(want)
                 .map_err(|_| Fail::Fatal(format!("invalid object type \"{want}\"")))?;
-            let peeled = peel_to(&repo, id, want_ty)
-                .map_err(|_| Fail::Fatal(format!("git cat-file {spec}: bad file")))?;
-            let (_, payload) = read_raw(&repo, &peeled)?;
-            emit(&payload);
+            let object = if ty == want_ty {
+                object
+            } else {
+                let peeled = peel_to(&repo, id, want_ty)
+                    .map_err(|_| Fail::Fatal(format!("git cat-file {spec}: bad file")))?;
+                repo.history().open_stream(&peeled)?
+            };
+            object.copy_to(std::io::stdout().lock())?;
         }
     }
     Ok(())

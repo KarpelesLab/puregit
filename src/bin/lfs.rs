@@ -49,8 +49,23 @@ fn configured_endpoint<'a>(
         .or_else(|| cfg.get("remote", Some(remote), "lfsurl"))
 }
 
+fn read_pointer(
+    db: &impl ObjectDatabase,
+    id: &ObjectId,
+) -> puregit::Result<Option<puregit::lfs::Pointer>> {
+    let stream = db.open_stream(id)?;
+    if stream.object_type() != ObjectType::Blob {
+        return Err(puregit::Error::UnexpectedType {
+            expected: ObjectType::Blob,
+            actual: stream.object_type(),
+        });
+    }
+    Ok(stream
+        .read_if_small(puregit::lfs::MAX_POINTER_LEN - 1)?
+        .and_then(|data| puregit::lfs::Pointer::parse(&data).ok()))
+}
+
 pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
-    use puregit::lfs::Pointer;
     let sub = args.first().map(String::as_str).unwrap_or("");
     let repo = open_here()?;
     match sub {
@@ -85,8 +100,7 @@ pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
                 if entry.stage != 0 {
                     continue;
                 }
-                if let Ok((_, blob)) = repo.objects().read(&entry.id)
-                    && let Ok(ptr) = Pointer::parse(&blob)
+                if let Ok(Some(ptr)) = read_pointer(repo.objects(), &entry.id)
                 {
                     println!(
                         "{} * {}",
