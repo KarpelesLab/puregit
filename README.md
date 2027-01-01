@@ -429,7 +429,12 @@ matches git's HEAD, history, and checkout exactly).
   require an explicit filter handler. Use `lfs checkout [<path>...]` to
   expand unchanged pointers from local storage, `lfs pointer --file=<path>`
   to stream a file into a pointer, or `lfs pointer --check --strict --stdin`
-  to check the canonical encoding.
+  to check the canonical encoding. Use `lfs lock <path>`, `lfs locks`
+  and `lfs unlock <path>` with an HTTP(S) endpoint. Listings support
+  pagination, `--verify`, `--limit`, `--json` and path or ID filters.
+  Select a remote with `--remote` or configure `lfs.url` or
+  `remote.<name>.lfsurl`. Explicit locks do not change file permissions
+  or enforce a push policy.
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
   `rev-list`, `cherry`, `range-diff`, `shortlog`, `check-mailmap`, `describe`, `name-rev`, `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),

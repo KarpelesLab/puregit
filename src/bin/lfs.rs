@@ -1,5 +1,27 @@
 use super::*;
 
+#[cfg(feature = "http")]
+mod locks;
+
+#[cfg(feature = "http")]
+fn client(repo: &Repository, remote: &str) -> Result<puregit::lfs::transfer::LfsClient, Fail> {
+    use puregit::lfs::transfer::LfsClient;
+    let cfg = repo.effective_config()?;
+    let endpoint = if let Some(url) = cfg
+        .get("lfs", None, "url")
+        .or_else(|| cfg.get("remote", Some(remote), "lfsurl"))
+    {
+        url.to_owned()
+    } else {
+        let url = network::urls(&cfg, remote, false)
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("lfs: no remote.{remote}.url configured"))?;
+        LfsClient::endpoint_from_remote(&url)
+    };
+    Ok(LfsClient::new(endpoint).with_config(&cfg, Some(remote))?)
+}
+
 pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
     use puregit::lfs::Pointer;
     let sub = args.first().map(String::as_str).unwrap_or("");
@@ -42,8 +64,12 @@ pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
         }
         "pointer" => pointer(&repo, &args[1..]),
         "pull" => cmd_lfs_pull(&repo),
+        #[cfg(feature = "http")]
+        "lock" | "unlock" | "locks" => locks::run(&repo, sub, &args[1..]),
+        #[cfg(not(feature = "http"))]
+        "lock" | "unlock" | "locks" => Err("lfs locking requires the `http` feature".into()),
         other => Err(format!(
-            "lfs: unknown subcommand '{other}' (try track|ls-files|checkout|pointer|pull)"
+            "lfs: unknown subcommand '{other}' (try track|ls-files|checkout|pointer|pull|lock|locks|unlock)"
         )
         .into()),
     }
@@ -52,14 +78,7 @@ pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
 #[cfg(feature = "http")]
 pub(super) fn cmd_lfs_pull(repo: &Repository) -> CmdResult {
     use puregit::lfs::batch::Operation;
-    use puregit::lfs::transfer::LfsClient;
-
-    let url = repo
-        .effective_config()?
-        .get("remote", Some("origin"), "url")
-        .map(String::from)
-        .ok_or("lfs pull: no remote.origin.url configured")?;
-    let client = LfsClient::new(LfsClient::endpoint_from_remote(&url));
+    let client = client(repo, "origin")?;
 
     let n = repo.lfs_smudge_worktree(|p| {
         let results = client.batch(Operation::Download, std::slice::from_ref(p))?;

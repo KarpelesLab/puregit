@@ -60,8 +60,24 @@ impl HttpTransport {
     /// URL-specific sections match whole host components and path prefixes.
     /// A remote's own proxy setting overrides the HTTP default.
     pub fn with_config(mut self, cfg: &Config, remote: Option<&str>) -> Result<Self> {
-        validate_base_url(&self.base_url)?;
-        let target = Url::parse(&self.base_url).map_err(map_rsurl_err)?;
+        let (settings, follow) = Settings::for_url(&self.base_url, cfg, remote)?;
+        self.settings = settings;
+        if let Some(follow) = follow {
+            self.follow_redirects = follow;
+        }
+        Ok(self)
+    }
+}
+
+impl Settings {
+    pub(crate) fn for_url(
+        base_url: &str,
+        cfg: &Config,
+        remote: Option<&str>,
+    ) -> Result<(Self, Option<bool>)> {
+        validate_base_url(base_url)?;
+        let target = Url::parse(base_url).map_err(map_rsurl_err)?;
+        let mut follow = None;
         let mut settings = Settings {
             initial_only: true,
             ..Default::default()
@@ -124,11 +140,13 @@ impl HttpTransport {
                 }
                 "followredirects" => {
                     settings.initial_only = value.eq_ignore_ascii_case("initial");
-                    self.follow_redirects = settings.initial_only
-                        || matches!(
-                            value.to_ascii_lowercase().as_str(),
-                            "true" | "yes" | "on" | "1"
-                        );
+                    follow = Some(
+                        settings.initial_only
+                            || matches!(
+                                value.to_ascii_lowercase().as_str(),
+                                "true" | "yes" | "on" | "1"
+                            ),
+                    );
                 }
                 _ => (),
             }
@@ -143,8 +161,7 @@ impl HttpTransport {
         {
             return Err(Error::Protocol("invalid http.userAgent".into()));
         }
-        self.settings = settings;
-        Ok(self)
+        Ok((settings, follow))
     }
 }
 

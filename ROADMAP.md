@@ -65,8 +65,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
       `CanonicalDomains` and agent-backed `IdentitiesOnly` keys.
 - [ ] Signed pushes **[new]**.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
-- [ ] LFS **[partial]**: locking, `prune`, `migrate` and transfers
-      other than `basic`.
+- [ ] LFS **[partial]**: automatic lock verification on push, lockable
+      file permissions, `prune`, `migrate` and transfers other than `basic`.
 
 ## 5. Signing, library and C interface
 

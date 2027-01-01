@@ -12,8 +12,12 @@ use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
 
+mod locks;
+pub use locks::{FileLock, LockPage, LockQuery};
+
 use super::Pointer;
 use super::batch::{self, Operation};
+use crate::transport::http::config::{Settings, same_origin};
 
 /// Content types the LFS batch API requires.
 const LFS_JSON: &str = "application/vnd.git-lfs+json";
@@ -25,9 +29,16 @@ const LFS_JSON: &str = "application/vnd.git-lfs+json";
 const MAX_OBJECT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// An LFS transfer client bound to a batch endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LfsClient {
     endpoint: String,
+    settings: Settings,
+}
+
+impl core::fmt::Debug for LfsClient {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LfsClient").finish_non_exhaustive()
+    }
 }
 
 impl LfsClient {
@@ -36,14 +47,37 @@ impl LfsClient {
     pub fn new(endpoint: impl Into<String>) -> Self {
         LfsClient {
             endpoint: endpoint.into(),
+            settings: Settings::default(),
         }
     }
 
+    /// Use HTTP settings scoped to this endpoint, including remote-specific
+    /// proxies. Transfer actions on other origins do not receive its headers.
+    pub fn with_config(
+        mut self,
+        config: &crate::config::Config,
+        remote: Option<&str>,
+    ) -> Result<Self> {
+        self.settings = Settings::for_url(&self.endpoint, config, remote)?.0;
+        Ok(self)
+    }
+
+    fn request(&self, method: &str, url: &str) -> Result<rsurl::Request> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(Error::Protocol("LFS requires an HTTP(S) endpoint".into()));
+        }
+        let request = rsurl::Request::new(method, url).map_err(map_err)?;
+        self.settings
+            .apply(request, same_origin(&self.endpoint, url), false)
+    }
+
     /// Derives the LFS endpoint from a git remote URL: for an HTTP(S) remote,
-    /// git-lfs appends `/info/lfs` (and drops a trailing `/`). A `.git` suffix
-    /// is kept, matching git-lfs.
+    /// git-lfs drops the trailing slash, adds a missing `.git` suffix
+    /// and appends `/info/lfs`.
     pub fn endpoint_from_remote(remote_url: &str) -> String {
-        alloc::format!("{}/info/lfs", remote_url.trim_end_matches('/'))
+        let remote = remote_url.trim_end_matches('/');
+        let suffix = if remote.ends_with(".git") { "" } else { ".git" };
+        alloc::format!("{remote}{suffix}/info/lfs")
     }
 
     fn batch_url(&self) -> String {
@@ -58,8 +92,8 @@ impl LfsClient {
         pointers: &[Pointer],
     ) -> Result<Vec<batch::ObjectResult>> {
         let body = batch::build_request(operation, pointers);
-        let response = rsurl::Request::new("POST", &self.batch_url())
-            .map_err(map_err)?
+        let response = self
+            .request("POST", &self.batch_url())?
             .header("Accept", LFS_JSON)
             .header("Content-Type", LFS_JSON)
             .body(body.into_bytes())
@@ -95,7 +129,7 @@ impl LfsClient {
     pub fn download(&self, pointer: &Pointer, action: &batch::Action) -> Result<Vec<u8>> {
         validate_transfer_href(&self.endpoint, &action.href)?;
 
-        let mut req = rsurl::Request::new("GET", &action.href).map_err(map_err)?;
+        let mut req = self.request("GET", &action.href)?;
         for (k, v) in &action.headers {
             req = req.header(k, v);
         }
@@ -129,7 +163,7 @@ impl LfsClient {
         // server-supplied auth headers attached — to an off-origin or
         // non-HTTP(S) href.
         validate_transfer_href(&self.endpoint, &action.href)?;
-        let mut req = rsurl::Request::new("PUT", &action.href).map_err(map_err)?;
+        let mut req = self.request("PUT", &action.href)?;
         for (k, v) in &action.headers {
             req = req.header(k, v);
         }
@@ -273,6 +307,10 @@ mod tests {
     fn endpoint_derivation() {
         assert_eq!(
             LfsClient::endpoint_from_remote("https://host/owner/repo.git"),
+            "https://host/owner/repo.git/info/lfs"
+        );
+        assert_eq!(
+            LfsClient::endpoint_from_remote("https://host/owner/repo/"),
             "https://host/owner/repo.git/info/lfs"
         );
         let c = LfsClient::new("https://host/owner/repo.git/info/lfs");

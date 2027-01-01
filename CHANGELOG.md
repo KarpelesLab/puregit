@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Create, list, verify and release Git LFS locks over HTTP(S). Add
+  paginated queries, JSON output and selection by path or ID. Use scoped
+  HTTP configuration for LFS transfers and explicit LFS endpoints.
+
 - Stream cat-file responses before EOF. Add batch command mode, explicit
   flush, NUL framing, object filters and physical object enumeration.
   Skip inflation for name-only queries over all objects.
