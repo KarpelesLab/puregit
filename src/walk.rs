@@ -671,28 +671,47 @@ pub fn flatten_tree<D: ObjectDatabase>(
     tree_id: &ObjectId,
 ) -> Result<alloc::collections::BTreeMap<alloc::vec::Vec<u8>, (FileMode, ObjectId)>> {
     let mut out = alloc::collections::BTreeMap::new();
-    flatten_into(odb, tree_id, &[], &mut out)?;
+    visit_tree(odb, tree_id, |path, entry| {
+        if entry.mode != FileMode::Tree {
+            out.insert(path.to_vec(), (entry.mode, entry.id));
+        }
+        Ok(true)
+    })?;
     Ok(out)
 }
 
-fn flatten_into<D: ObjectDatabase>(
+/// Visit each entry in tree order. The callback receives the raw, root-relative
+/// path and returns whether to descend into a directory. Sibling entries may
+/// share a subtree. A replacement that makes a tree contain itself is an error.
+/// The stack and path buffer grow with depth without recursion.
+pub fn visit_tree<D: ObjectDatabase>(
     odb: &D,
-    tree_id: &ObjectId,
-    prefix: &[u8],
-    out: &mut alloc::collections::BTreeMap<alloc::vec::Vec<u8>, (FileMode, ObjectId)>,
+    root: &ObjectId,
+    mut visit: impl FnMut(&[u8], &crate::object::TreeEntry) -> Result<bool>,
 ) -> Result<()> {
-    let payload = odb.read_typed(tree_id, ObjectType::Tree)?;
-    let tree = Tree::parse(odb.algo(), &payload)?;
-    for entry in tree.entries {
-        let mut path = prefix.to_vec();
+    let entries = |id: &ObjectId| -> Result<_> {
+        let payload = odb.read_typed(id, ObjectType::Tree)?;
+        Ok(Tree::parse(odb.algo(), &payload)?.entries.into_iter())
+    };
+    let mut path = Vec::new();
+    let mut active = BTreeSet::from([*root]);
+    let mut stack = alloc::vec![(*root, 0usize, entries(root)?)];
+    while let Some((id, len, iter)) = stack.last_mut() {
+        let Some(entry) = iter.next() else {
+            active.remove(id);
+            stack.pop();
+            continue;
+        };
+        path.truncate(*len);
         if !path.is_empty() {
             path.push(b'/');
         }
         path.extend_from_slice(&entry.name);
-        if entry.mode == FileMode::Tree {
-            flatten_into(odb, &entry.id, &path, out)?;
-        } else {
-            out.insert(path, (entry.mode, entry.id));
+        if visit(&path, &entry)? && entry.mode == FileMode::Tree {
+            if !active.insert(entry.id) {
+                return Err(Error::Parse(alloc::format!("cyclic tree at {}", entry.id)));
+            }
+            stack.push((entry.id, path.len(), entries(&entry.id)?));
         }
     }
     Ok(())

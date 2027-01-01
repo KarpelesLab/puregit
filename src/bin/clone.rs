@@ -421,8 +421,7 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
             if filter.is_some() {
                 puregit::client::backfill_tree(&mut repo, transport, &tree)?;
             }
-            puregit::worktree::checkout_tree(&repo, &tree, &dest)?;
-            repo.read_tree(&tree)?;
+            puregit::worktree::checkout_and_index(&repo, &tree)?;
             #[cfg(feature = "http")]
             if (url.starts_with("http://") || url.starts_with("https://"))
                 && let Err(Fail::Fatal(e) | Fail::Usage(e) | Fail::Code(_, e)) =

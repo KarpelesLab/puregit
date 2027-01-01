@@ -1642,7 +1642,7 @@ impl Repository {
 /// the very read whose content was hashed — for a symlink (`is_link`) the
 /// link's own stat, as git records it, not its target's — so no second,
 /// racy, by-path `stat` can describe a different file than the blob.
-fn build_index_entry(
+pub(crate) fn build_index_entry(
     meta: &std::fs::Metadata,
     is_link: bool,
     rel: &[u8],

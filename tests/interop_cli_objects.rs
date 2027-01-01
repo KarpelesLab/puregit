@@ -270,3 +270,39 @@ fn index_and_write_packs_interoperate() {
         c.same(&g, &p, &["index-pack", &format!("{stem}.pack")]);
     }
 }
+
+#[test]
+fn tree_replacement_cycles_are_detected_on_the_active_path() {
+    let Some(c) = Ctx::new("cycle") else { return };
+    let p = c.copy("tree");
+    let root = c.git_ok(&p, &["rev-parse", "HEAD^{tree}"]);
+    let subtree = c.git_ok(&p, &["rev-parse", "HEAD:dir"]);
+    c.git_ok(&p, &["replace", subtree.trim(), root.trim()]);
+    let result = c.pure(&p, &["ls-tree", "-r", "HEAD"]);
+    assert!(!result.ok());
+    assert!(result.err().contains("cyclic tree"), "{}", result.err());
+    let args = ["--no-replace-objects", "ls-tree", "-r", "HEAD"];
+    assert_same(&args, &c.git(&p, &args), &c.pure(&p, &args));
+    let index = std::fs::read(p.join(".git/index")).unwrap();
+    assert!(!c.pure(&p, &["read-tree", "HEAD"]).ok());
+    assert_eq!(std::fs::read(p.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn sibling_paths_can_share_a_subtree() {
+    let Some(c) = Ctx::new("siblings") else {
+        return;
+    };
+    let p = c.copy("siblings");
+    let subtree = c.git_ok(&p, &["rev-parse", "HEAD:dir"]);
+    let tree = format!(
+        "040000 tree {}\tone\n040000 tree {}\ttwo\n",
+        subtree.trim(),
+        subtree.trim()
+    );
+    let result = c.run_full(Tool::Git, &p, &["mktree"], Some(tree.as_bytes()), &[]);
+    assert!(result.ok());
+    let id = result.out();
+    let args = ["ls-tree", "-r", id.trim()];
+    assert_same(&args, &c.git(&p, &args), &c.pure(&p, &args));
+}

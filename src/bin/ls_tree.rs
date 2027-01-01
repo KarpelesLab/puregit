@@ -55,7 +55,7 @@ pub(super) fn cmd_ls_tree(args: &[String]) -> CmdResult {
     let tree = peel_to(&repo, id, ObjectType::Tree)
         .map_err(|_| Fail::Fatal("not a tree object".into()))?;
     let mut out = Vec::new();
-    ls_tree_into(&repo, &tree, b"", &cwd, &opts, &mut out)?;
+    ls_tree_into(&repo, &tree, &cwd, &opts, &mut out)?;
     emit(&out);
     Ok(())
 }
@@ -75,25 +75,20 @@ struct LsTreeOpts {
 fn ls_tree_into(
     repo: &Repository,
     tree: &ObjectId,
-    prefix: &[u8],
     cwd: &Cwd,
     o: &LsTreeOpts,
     out: &mut Vec<u8>,
 ) -> CmdResult {
-    let t = match repo.read_object(tree)? {
-        Object::Tree(t) => t,
-        _ => return Err("not a tree object".into()),
-    };
-    for e in &t.entries {
-        let mut path = prefix.to_vec();
-        path.extend_from_slice(&e.name);
+    puregit::walk::visit_tree(repo.history(), tree, |path, e| {
         let is_tree = e.mode == FileMode::Tree;
-        let matched = selected(&path, &o.specs);
-        let mut sub = path.clone();
-        sub.push(b'/');
+        let matched = selected(path, &o.specs);
         // A spec for something inside this tree leads into it even without
         // `-r` (`dir/` is such a spec, `dir` is not).
-        let leads_in = is_tree && o.specs.iter().any(|s| s.starts_with(&sub));
+        let leads_in = is_tree
+            && o.specs.iter().any(|s| {
+                s.strip_prefix(path)
+                    .is_some_and(|tail| tail.starts_with(b"/"))
+            });
         let descend = leads_in || (is_tree && matched && o.recursive);
         let show = if descend {
             o.show_trees
@@ -107,9 +102,9 @@ fn ls_tree_into(
                 );
             }
             let name = if o.full_name {
-                path
+                path.to_vec()
             } else {
-                cwd.relative(&path)
+                cwd.relative(path)
             };
             if o.nul {
                 out.extend_from_slice(&name);
@@ -119,9 +114,7 @@ fn ls_tree_into(
                 out.push(b'\n');
             }
         }
-        if descend {
-            ls_tree_into(repo, &e.id, &sub, cwd, o, out)?;
-        }
-    }
+        Ok(descend)
+    })?;
     Ok(())
 }

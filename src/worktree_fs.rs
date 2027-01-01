@@ -213,6 +213,17 @@ impl WorkDir {
     /// write fail rather than land elsewhere. `exec` sets the executable bits
     /// (`0777` less the umask, else `0666` less the umask), as git does.
     pub fn write_file(&self, rel: &[u8], content: &[u8], exec: bool) -> Result<()> {
+        self.write_open(rel, content, exec).map(drop)
+    }
+
+    /// Keep the new file open so checkout can collect its stat data without
+    /// resolving the path again.
+    pub(crate) fn write_open(
+        &self,
+        rel: &[u8],
+        content: &[u8],
+        exec: bool,
+    ) -> Result<std::fs::File> {
         let rel = check_rel(rel)?;
         self.prepare_leaf(rel)?;
         let mode = if exec { 0o777 } else { 0o666 };
@@ -225,7 +236,7 @@ impl WorkDir {
             .map_err(fs_err)?;
         let mut file = to_std_file(handle);
         std::io::Write::write_all(&mut file, content)?;
-        Ok(())
+        Ok(file)
     }
 
     /// Creates a symbolic link at `rel` pointing at `target` (the bytes of a

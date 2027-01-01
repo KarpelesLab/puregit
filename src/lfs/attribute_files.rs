@@ -131,30 +131,19 @@ pub(crate) fn for_checkout_with(
     dest: &WorkDir,
 ) -> Result<Attributes> {
     let mut files = Files::new();
-    let mut pending = alloc::vec![(Vec::new(), *tree)];
-    while let Some((dir, id)) = pending.pop() {
-        let tree = match repo.read_object(&id)? {
-            Object::Tree(t) => t,
-            other => {
-                return Err(Error::UnexpectedType {
-                    expected: crate::object::ObjectType::Tree,
-                    actual: other.object_type(),
-                });
-            }
-        };
-        let mut own = None;
-        for entry in tree.entries {
-            match entry.mode {
-                FileMode::Tree => pending.push((join(&dir, &entry.name), entry.id)),
-                FileMode::Gitlink => {}
-                _ if entry.name == NAME => own = Some(read_blob(repo, &entry.id)?),
-                _ => {}
-            }
-        }
-        if let Some(data) = own.or_else(|| read_work(dest, &dir)) {
-            files.insert(dir, data);
-        }
+    if let Some(data) = read_work(dest, b"") {
+        files.insert(Vec::new(), data);
     }
+    crate::walk::visit_tree(repo.history(), tree, |path, entry| {
+        if entry.mode == FileMode::Tree {
+            if let Some(data) = read_work(dest, path) {
+                files.insert(path.to_vec(), data);
+            }
+        } else if entry.mode != FileMode::Gitlink && entry.name == NAME {
+            files.insert(parent(path).to_vec(), read_blob(repo, &entry.id)?);
+        }
+        Ok(true)
+    })?;
     Ok(assemble_with(repo, &Places::current(), config, files))
 }
 

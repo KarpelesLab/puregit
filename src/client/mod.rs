@@ -592,14 +592,8 @@ pub fn clone_with_depth(
             .update("HEAD", &Reference::Symbolic(branch.clone()))?;
         repo.refs().update(&branch, &Reference::Direct(id))?;
 
-        if let Some(work) = repo.work_tree() {
-            let work = work.to_path_buf();
-            if let crate::object::Object::Commit(commit) = repo.read_object(&id)? {
-                crate::worktree::checkout_tree(&repo, &commit.tree, &work)?;
-                // Stage the checked-out tree, so the clone's index matches
-                // HEAD and `status` is clean (as after `git clone`).
-                repo.read_tree(&commit.tree)?;
-            }
+        if let crate::object::Object::Commit(commit) = repo.read_object(&id)? {
+            crate::worktree::checkout_and_index(&repo, &commit.tree)?;
         }
     }
 

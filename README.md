@@ -84,6 +84,8 @@ matches git's HEAD, history, and checkout exactly).
 - **Configuration** includes system, global, local, worktree and command
   settings, including URL-conditional includes. Use `config --show-origin`
   to inspect their sources or `config --file <path> --edit` to open a file.
+- **Tree walks** use `walk::visit_tree` for ordered traversal with optional
+  subtree skipping and detection of cyclic replacement trees.
 - **Batch staging** uses `Repository::stage_paths` to apply many edits in memory.
   Acquire `Repository::lock_index` before reading, then prepare and publish once.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename

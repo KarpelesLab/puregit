@@ -35,9 +35,11 @@ use alloc::vec::Vec;
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::object::Object;
+#[cfg(test)]
+use crate::object::Tree;
 use crate::object::tree::FileMode;
 use crate::object::tree::is_safe_path_component;
-use crate::object::{Object, Tree};
 use crate::oid::ObjectId;
 use crate::repository::Repository;
 use crate::repository::conversion::Converter;
@@ -75,81 +77,60 @@ pub enum FileStatus {
 /// unsafe entry name, or a link / file in the way of a directory, is an error;
 /// entries processed before the error remain on disk.
 pub fn checkout_tree(repo: &Repository, tree_id: &ObjectId, dest: &Path) -> Result<()> {
-    let tree = match repo.read_object(tree_id)? {
-        Object::Tree(t) => t,
-        other => {
-            return Err(Error::UnexpectedType {
-                expected: crate::object::ObjectType::Tree,
-                actual: other.object_type(),
-            });
-        }
-    };
-    // The root path is trusted: create it with plain `std::fs`, then hold it
-    // open so every lookup below is confined beneath this one handle.
-    std::fs::create_dir_all(dest)?;
-    let wd = WorkDir::open(dest)?;
-    let mut prefix = Vec::new();
-    // The tree's own `.gitattributes` say how files are converted.
-    let converter = Converter::for_checkout(repo, tree_id, &wd)?;
-    write_tree(repo, &wd, &converter, &tree, &mut prefix)
+    materialize(repo, tree_id, dest, None)
 }
 
-/// Writes `tree`'s entries beneath the repository-relative directory
-/// `prefix` (empty for the root; no trailing `/`), recursing into subtrees.
-///
-/// `prefix` is a scratch buffer shared across the recursion: each entry's
-/// path is appended for the duration of that entry and truncated back
-/// afterwards, so a deep tree costs one allocation rather than one per level.
-fn write_tree(
+/// Populate a new work tree and its index together. Unlike a subsequent
+/// read-tree, this records the metadata of regular files as they are written.
+/// Intended for freshly initialized clones. Existing files can be replaced.
+pub fn checkout_and_index(repo: &Repository, tree_id: &ObjectId) -> Result<()> {
+    let dest = repo
+        .work_tree()
+        .ok_or_else(|| Error::Unsupported("cannot check out a bare repository".into()))?;
+    let mut lock = repo.lock_index()?;
+    let mut index = crate::index::Index::new(repo.algo());
+    materialize(repo, tree_id, dest, Some(&mut index))?;
+    lock.prepare(&index)?;
+    lock.publish()
+}
+
+fn materialize(
     repo: &Repository,
-    wd: &WorkDir,
-    converter: &Converter<'_>,
-    tree: &Tree,
-    prefix: &mut Vec<u8>,
+    tree_id: &ObjectId,
+    dest: &Path,
+    mut index: Option<&mut crate::index::Index>,
 ) -> Result<()> {
-    for entry in &tree.entries {
-        // The name comes from a possibly hostile remote. Reject anything that
-        // is not a single safe component (traversal, absolute path, `.git`)
-        // *before* it becomes part of a path (D1). `WorkDir` would refuse
-        // `..` and absolute paths on its own, but not `.git` or its aliases.
+    std::fs::create_dir_all(dest)?;
+    let wd = WorkDir::open(dest)?;
+    let converter = Converter::for_checkout(repo, tree_id, &wd)?;
+    crate::walk::visit_tree(repo.history(), tree_id, |path, entry| {
         if !is_safe_path_component(&entry.name) {
             return Err(Error::Unsupported(alloc::format!(
                 "checkout: unsafe tree entry name {:?}",
                 String::from_utf8_lossy(&entry.name)
             )));
         }
-        let base = prefix.len();
-        if base != 0 {
-            prefix.push(b'/');
-        }
-        prefix.extend_from_slice(&entry.name);
-        let result = if entry.mode == FileMode::Tree {
-            write_subtree(repo, wd, converter, &entry.id, prefix)
+        if entry.mode == FileMode::Tree {
+            wd.create_dir_all(path)?;
         } else {
-            write_path(repo, wd, converter, entry.mode, &entry.id, prefix)
-        };
-        prefix.truncate(base);
-        result?;
-    }
-    Ok(())
-}
-
-/// Materializes the subtree `id` at the repository-relative directory `rel`.
-fn write_subtree(
-    repo: &Repository,
-    wd: &WorkDir,
-    converter: &Converter<'_>,
-    id: &ObjectId,
-    rel: &mut Vec<u8>,
-) -> Result<()> {
-    let sub = match repo.read_object(id)? {
-        Object::Tree(t) => t,
-        _ => return Err(Error::Parse("checkout: tree entry is not a tree".into())),
-    };
-    // Create the directory first so that an empty subtree still appears, and
-    // so that a link in the way fails here, up front.
-    wd.create_dir_all(rel)?;
-    write_tree(repo, wd, converter, &sub, rel)
+            let file = write_entry(repo, &wd, &converter, entry.mode, &entry.id, path)?;
+            if let Some(index) = index.as_mut() {
+                let mut staged = match file {
+                    Some(file) => crate::repository::build_index_entry(
+                        &file.metadata()?,
+                        false,
+                        path,
+                        entry.id,
+                    ),
+                    None => crate::checkout::fresh_entry(path, entry.mode, entry.id),
+                };
+                // The tree's mode is authoritative on systems without executable bits.
+                staged.mode = crate::repository::mode_bits(entry.mode);
+                index.entries.push(staged);
+            }
+        }
+        Ok(true)
+    })
 }
 
 /// Materializes one non-tree entry at the repository-relative path `rel`.
@@ -166,6 +147,17 @@ pub(crate) fn write_path(
     id: &ObjectId,
     rel: &[u8],
 ) -> Result<()> {
+    write_entry(repo, wd, converter, mode, id, rel).map(drop)
+}
+
+fn write_entry(
+    repo: &Repository,
+    wd: &WorkDir,
+    converter: &Converter<'_>,
+    mode: FileMode,
+    id: &ObjectId,
+    rel: &[u8],
+) -> Result<Option<std::fs::File>> {
     match mode {
         FileMode::Tree => Err(Error::Parse(
             "checkout: a tree where a file was expected".into(),
@@ -176,20 +168,21 @@ pub(crate) fn write_path(
             // pointer whose object is in the local store is materialized to
             // its real content. Elsewhere, a pointer is an ordinary file.
             let content = converter.smudge(&converter.at(rel)?, rel, blob, id, true)?;
-            wd.write_file(rel, &content, mode == FileMode::Executable)
+            wd.write_open(rel, &content, mode == FileMode::Executable)
+                .map(Some)
         }
         FileMode::Symlink => {
             // A symlink blob's content is the link target. The link is
             // created *at* `rel` (its parents resolved without following any
             // link); its target is never resolved by the checkout.
             let target = read_blob(repo, id)?;
-            wd.write_symlink(rel, &target)
+            wd.write_symlink(rel, &target).map(|()| None)
         }
         FileMode::Gitlink => {
             // A gitlink names a commit in a submodule. A plain checkout does
             // not recurse into the submodule; it just creates the (empty)
             // mount-point directory, leaving population to `submodule update`.
-            wd.create_dir_all(rel)
+            wd.create_dir_all(rel).map(|()| None)
         }
     }
 }

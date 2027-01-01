@@ -933,7 +933,11 @@ fn resolve_base(repo: &Repository, base: &str) -> Result<ObjectId, RevErr> {
 /// Peels `id` until it is an object of type `want` (tags are dereferenced,
 /// commits yield their tree), or fails.
 fn peel_to(repo: &Repository, mut id: ObjectId, want: ObjectType) -> Result<ObjectId, RevErr> {
+    let mut seen = BTreeSet::new();
     loop {
+        if !seen.insert(id) {
+            return Err(RevErr::Unknown);
+        }
         let obj = repo.read_object(&id).map_err(|_| RevErr::Unknown)?;
         if obj.object_type() == want {
             return Ok(id);
@@ -948,7 +952,11 @@ fn peel_to(repo: &Repository, mut id: ObjectId, want: ObjectType) -> Result<Obje
 
 /// Dereferences tags until a non-tag object.
 fn peel_tags(repo: &Repository, mut id: ObjectId) -> Result<ObjectId, RevErr> {
+    let mut seen = BTreeSet::new();
     loop {
+        if !seen.insert(id) {
+            return Err(RevErr::Unknown);
+        }
         match repo.read_object(&id).map_err(|_| RevErr::Unknown)? {
             Object::Tag(t) => id = t.object,
             _ => return Ok(id),
