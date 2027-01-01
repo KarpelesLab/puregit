@@ -52,6 +52,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         # Exec bits and symlinks are only checked where the platform has
         # them; everything else runs everywhere.

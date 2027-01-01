@@ -26,8 +26,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
         # Several feature surfaces ship in the crate. Build & test each on every
         # PR so none rots: the std default, the no_std core (compile-checked —
         # the test harness itself needs std), and the full surface (server +
@@ -43,6 +43,8 @@ jobs:
           - name: no-std
             flags: "--no-default-features"
             test: false
+        # Expand the three systems together for each build.
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v6
 
