@@ -237,7 +237,10 @@ matches git's HEAD, history, and checkout exactly).
   or `diff.algorithm`. Ignore whitespace changes, CRLF differences and blank
   lines, or join nearby hunks with `--inter-hunk-context`. Select function
   headings through `diff=rust`, `diff=python` and other language drivers or
-  configure `diff.<driver>.xfuncname` and `funcname`.
+  configure `diff.<driver>.xfuncname` and `funcname`. Use `--word-diff`
+  (plain, porcelain or color), `--color-words` or `--word-diff-regex` for
+  changes within lines. Patch and diffstat output accept `--color` and
+  `--no-color`.
   `log` and `rev-list` share range, date, parent, author and message filters.
   `rev-list` can count, show parents and enumerate objects. `log` supports
   ASCII graphs, decorations, reverse output, topological and date ordering,

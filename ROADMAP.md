@@ -58,7 +58,6 @@ Each item is marked with what there is to build on:
 
 ### Merge, diff and status
 
-- [ ] `diff` **[partial]**: word diff.
 - [ ] `add -p` and the other interactive modes **[new]**.
 
 ### Plumbing for scripts
@@ -85,7 +84,7 @@ being checked out, and always something a library user has to ask for.
 - [ ] `textconv`, external diff and merge drivers, `difftool` and `mergetool`.
 - [ ] Credential helpers: `credential.helper` and the `credential` protocol. Library
       users can supply a callback.
-- [ ] Aliases, a pager (`core.pager`) and colour.
+- [ ] Aliases, a pager (`core.pager`) and colour outside diff output.
 
 ## 4. Windows
 

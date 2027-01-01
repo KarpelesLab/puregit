@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Render word-level patches, including porcelain, custom word expressions
+  and color output. Honor `diff.wordRegex` and per-driver settings.
+
 - Compare lines with `-w`, `-b`, `--ignore-space-at-eol`, `--ignore-cr-at-eol`
   and `--ignore-blank-lines`. Add inter-hunk context, driver-specific headings
   and a public byte sequence edit script API.

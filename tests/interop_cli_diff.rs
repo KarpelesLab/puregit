@@ -218,6 +218,7 @@ fn settings_and_mistakes() {
     for args in [
         &["diff", "--name-only", "--name-status"][..],
         &["diff", "-w"],
+        &["show", "--word-diff"],
         &["diff", "-Mx"],
         &["diff", "-Ux"],
         &["log", "--bogus"],
@@ -237,7 +238,7 @@ fn settings_and_mistakes() {
     // What is not supported is refused, never ignored.
     for args in [
         &["diff", "--diff-algorithm=unknown"][..],
-        &["show", "--word-diff"],
+        &["show", "--word-diff=unknown"],
     ] {
         let o = ctx.pure(&dir, args);
         assert!(!o.ok() && o.stdout.is_empty(), "{args:?}: {}", o.out());
@@ -782,4 +783,55 @@ fn diff_driver_headings() {
     }
     same(&ctx, &d, &["diff", "-U0"]);
     same(&ctx, &d, &["diff", "-U1"]);
+}
+
+#[test]
+fn word_patches() {
+    let ctx = ctx!("word-patches");
+    let d = repo(&ctx, "work");
+    let examples = [
+        ("one two three", "one three"),
+        ("one two three", "two three"),
+        ("one two three", "one two"),
+        ("one two", "three four"),
+        ("a\nb\nc", "a b c"),
+        ("  a\n  b\n  c\n", " a\n  c\n"),
+        ("a\n  b\n  c\n", "a\n"),
+        ("  a\nb\nc\n", "  a\nx\ny\n"),
+        ("a\n", "a\n\nb\n"),
+        ("a\n\nb\n", "a\nb\n"),
+        ("  abc   def  \n", "   def \n"),
+        ("one\ntwo\nthree\n", "one\nthreeF\n"),
+        ("one\ntwo\nthree\n", "one\nTWO three\n"),
+        ("apple pie\n", "apples pie!\n"),
+        (
+            "Title\nbody\ncontents\nmore\nline here\ndone\n",
+            "Title\nbody\ncontents\nmore\nline there\ndone\n",
+        ),
+    ];
+    for (i, (old, _)) in examples.iter().enumerate() {
+        put(&d, &format!("f{i:02}"), old);
+    }
+    commit(&ctx, &d, "base", 0);
+    for (i, (_, new)) in examples.iter().enumerate() {
+        put(&d, &format!("f{i:02}"), new);
+    }
+    for mode in [
+        "--word-diff",
+        "--word-diff=porcelain",
+        "--word-diff=plain",
+        "--word-diff=none",
+        "--word-diff=color",
+        "--color-words",
+        "--color-words=.",
+        "--word-diff-regex=[a-z]+",
+        "--color=always",
+        "--no-color",
+    ] {
+        same(&ctx, &d, &["diff", mode]);
+    }
+    same(&ctx, &d, &["diff", "--color=always", "--stat"]);
+    commit(&ctx, &d, "second", 1);
+    same(&ctx, &d, &["show", "--word-diff=porcelain"]);
+    same(&ctx, &d, &["log", "-p", "-1", "--word-diff-regex=."]);
 }

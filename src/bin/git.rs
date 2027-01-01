@@ -77,6 +77,7 @@ mod trailers;
 mod unpack_objects;
 mod update_index;
 mod verify_pack;
+mod word_diff;
 mod worktree;
 mod write_tree;
 
@@ -2747,6 +2748,7 @@ struct DiffOpts {
     /// What was asked for; `None` is `-s`, nothing.
     formats: Option<Formats>,
     hunks: puregit::diff::HunkOptions,
+    presentation: word_diff::Presentation,
     /// `-a`: whether to compare binary files as text.
     text: bool,
     /// Whether to look for renames.
@@ -2793,6 +2795,7 @@ impl DiffOpts {
         Ok(DiffOpts {
             formats: Some(Formats::NONE),
             hunks,
+            presentation: word_diff::Presentation::default(),
             text: false,
             renames: false,
             detect,
@@ -2814,6 +2817,7 @@ impl DiffOpts {
         let config = StatusConfig(repo.effective_config()?);
         let mut opts = DiffOpts::plumbing(repo)?;
         opts.full_ids = false;
+        opts.presentation = word_diff::Presentation::new(&config)?;
         if let Some(v) = config.get("diff", None, "context") {
             opts.hunks.context = v
                 .trim()
@@ -2887,6 +2891,7 @@ impl DiffOpts {
             "--patch-with-stat" => formats(self, &|f| (f.patch, f.stat) = (true, true)),
             "--patch-with-raw" => formats(self, &|f| (f.patch, f.raw) = (true, true)),
             "-a" | "--text" => self.text = true,
+            _ if self.presentation.take(arg)? => (),
             "--no-renames" => self.renames = false,
             "--find-copies-harder" => {
                 find(self, "", true)?;
@@ -3557,8 +3562,8 @@ impl<'r> Differ<'r> {
                     if total > 0 {
                         out.push(b' ');
                     }
-                    out.extend(std::iter::repeat_n(b'+', plus));
-                    out.extend(std::iter::repeat_n(b'-', minus));
+                    self.opts.presentation.bar(b'+', plus, out);
+                    self.opts.presentation.bar(b'-', minus, out);
                 }
             }
             out.push(b'\n');
@@ -3845,7 +3850,11 @@ impl<'r> Differ<'r> {
             }
             s.push(b'\n');
         }
-        s.extend(hunks);
+        self.opts.presentation.render(
+            &mut s,
+            &hunks,
+            self.attributes.borrow()[&c.path].word_regex.as_deref(),
+        )?;
         Ok(s)
     }
 }

@@ -5,6 +5,7 @@ use regex::bytes::Regex;
 #[derive(Default)]
 pub(super) struct Driver {
     pub binary: Option<bool>,
+    pub word_regex: Option<String>,
     headings: Vec<(bool, Regex)>,
 }
 
@@ -32,7 +33,11 @@ impl Driver {
             let re = syntax.compile(pattern.trim_start_matches('!'), false)?;
             headings.push((exclude, re));
         }
-        Ok(Self { binary, headings })
+        Ok(Self {
+            binary,
+            headings,
+            word_regex: get("wordregex").map(str::to_owned),
+        })
     }
 
     pub fn hunks(&self, old: &[u8], new: &[u8], options: &puregit::diff::HunkOptions) -> Vec<u8> {
