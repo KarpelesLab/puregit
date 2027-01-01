@@ -407,3 +407,71 @@ fn status_detects_same_size_edits_even_with_restored_mtime() {
     assert_eq!(output, " M a.txt\n");
     assert!(!ctx.pure_ok(&d, &["status", "--porcelain=v2"]).is_empty());
 }
+
+#[test]
+#[cfg(unix)]
+fn cached_untracked_names_follow_index_directories_and_ignore_files() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let ctx = ctx!("st-untracked-cache");
+    let d = repo(&ctx, "cache");
+    let check = || {
+        let plain = [
+            "-c",
+            "core.untrackedCache=false",
+            "status",
+            "--porcelain",
+            "-uall",
+        ];
+        let cached = [
+            "-c",
+            "core.untrackedCache=true",
+            "status",
+            "--porcelain",
+            "-uall",
+        ];
+        let oracle = ctx.git(&d, &plain);
+        for _ in 0..2 {
+            assert_same(&cached, &oracle, &ctx.pure(&d, &cached));
+        }
+    };
+    let cache = d.join(".git/puregit-untracked");
+    write(&d, "dir/nested/first", "one");
+    write(&d, "dir/nested/second", "two");
+    write(&d, "dir/nested/.gitignore", "first\n");
+    let untracked = ["-c", "core.untrackedCache=true", "status", "-s"];
+    ctx.run_full(
+        Tool::Pure,
+        &d,
+        &untracked,
+        None,
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+    );
+    assert!(!cache.exists());
+    check();
+    assert!(cache.exists());
+    // Editing a file in place need not change its directory timestamps.
+    write(&d, "dir/nested/.gitignore", "second\n");
+    check();
+    let sub = d.join("dir/nested");
+    let time = fs::metadata(&sub).unwrap().modified().unwrap();
+    fs::rename(sub.join("first"), sub.join("renamed")).unwrap();
+    fs::File::open(&sub).unwrap().set_modified(time).unwrap();
+    check();
+    ctx.git_ok(&d, &["add", "dir/nested/renamed"]);
+    check();
+    ctx.git_ok(&d, &["rm", "-q", "--cached", "dir/nested/renamed"]);
+    check();
+    // Neither incomplete cache data nor another writer can block status.
+    let lock = cache.with_extension("lock");
+    fs::write(&cache, b"PGUC").unwrap();
+    fs::write(&lock, b"mine").unwrap();
+    check();
+    assert_eq!(fs::read(&lock).unwrap(), b"mine");
+    assert_eq!(fs::read(&cache).unwrap(), b"PGUC");
+    fs::remove_file(lock).unwrap();
+    check();
+    fs::remove_dir_all(&sub).unwrap();
+    symlink(ctx.root(), &sub).unwrap();
+    check();
+}

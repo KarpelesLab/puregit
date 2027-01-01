@@ -25,6 +25,8 @@
 //!   and untracked directories collapsed to one entry. [`StatusOptions`]
 //!   selects what is looked for.
 
+mod cache;
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use std::path::Path;
@@ -76,7 +78,7 @@ impl Status {
 /// untracked file is named individually. See [`status_with`] for all that.
 pub fn status(repo: &Repository) -> Result<Status> {
     // Submodules are left out below, so there is no need to look into them.
-    let c = compare(repo, true, Some(IgnoreSubmodules::None), None, false)?;
+    let c = compare(repo, true, Some(IgnoreSubmodules::None), None, None)?;
     // The plain lists predate type changes and submodule checks; keep to what
     // they have always held. A staged deletion with an intent-to-add entry
     // put back in its place is not in them either.
@@ -206,6 +208,9 @@ pub struct StatusOptions {
     /// CLI enables this for reporting only. Off by default so callers that
     /// plan to change files continue comparing their full contents.
     pub trust_stat: bool,
+    /// Cache directory listings under the worktree's git directory for
+    /// reporting. Other operations always walk the tree afresh.
+    pub untracked_cache: bool,
     /// How to detect renames; `None` turns detection off, so a moved file is a
     /// deletion plus an addition.
     pub renames: Option<RenameOptions>,
@@ -228,6 +233,7 @@ impl Default for StatusOptions {
     fn default() -> Self {
         StatusOptions {
             trust_stat: false,
+            untracked_cache: false,
             renames: Some(RenameOptions::default()),
             untracked: UntrackedFiles::default(),
             ignore_submodules: None,
@@ -300,7 +306,7 @@ pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusR
         options.untracked != UntrackedFiles::No,
         options.ignore_submodules,
         Some(options.submodule_default),
-        options.trust_stat,
+        Some(options),
     )?;
     if options.ignore_submodules == Some(IgnoreSubmodules::All) {
         // Not even what is staged. A file in the place of a submodule is not
@@ -417,6 +423,9 @@ fn list_untracked(
     tracked: &BTreeSet<Vec<u8>>,
     mode: UntrackedFiles,
 ) -> Vec<Vec<u8>> {
+    if found.files.is_empty() && found.repositories.is_empty() {
+        return Vec::new();
+    }
     /// The directories leading to `path`, outermost first, without the `/`.
     fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
         path.iter()
@@ -490,13 +499,13 @@ struct Comparison<'r> {
 /// to look for files that are not in the index. What is overlooked in
 /// submodules is as in [`StatusOptions`]; without a default for that, they are
 /// not looked into at all.
-fn compare(
-    repo: &Repository,
+fn compare<'r>(
+    repo: &'r Repository,
     walk: bool,
     ignore_submodules: Option<IgnoreSubmodules>,
     submodule_default: Option<IgnoreSubmodules>,
-    trust_stat: bool,
-) -> Result<Comparison<'_>> {
+    options: Option<&StatusOptions>,
+) -> Result<Comparison<'r>> {
     let work = repo
         .work_tree()
         .ok_or_else(|| Error::Io("status: bare repository has no work tree".into()))?
@@ -507,6 +516,13 @@ fn compare(
     // directory must still be compared file by file.
     let wd = crate::worktree_fs::WorkDir::open(&work)?;
     let (mut index, written) = repo.disk_index()?;
+    let trust_stat = options.is_some_and(|o| o.trust_stat);
+    let mut cache =
+        if walk && trust_stat && options.is_some_and(|o| o.untracked_cache) && !index.is_sparse() {
+            cache::Cache::open(repo, index.source_checksum)
+        } else {
+            None
+        };
     let mut omitted = BTreeSet::new();
     // HEAD tree, flattened to path → (mode, id) (empty on an unborn branch).
     let head_map: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = match repo.head_id() {
@@ -633,7 +649,17 @@ fn compare(
     let mut found = Found::default();
     if walk {
         let mut ignore = base_ignore(repo, &work, ExcludesFile::Default)?;
-        walk_worktree(&wd, &mut ignore, &mut Some(&mut found))?;
+        walk_dir(
+            wd.root(),
+            Vec::new(),
+            &mut ignore,
+            &mut Some(&mut found),
+            Some(&tracked),
+            &mut cache,
+        )?;
+        if let Some(cache) = cache {
+            cache.save();
+        }
     }
     // Unstaged: index vs working tree. (Tracked paths are compared straight
     // from the index, so an ignore rule never hides a change to them.)
@@ -883,7 +909,14 @@ pub fn load_ignore_with(
     };
     let mut ignore = base_ignore(repo, &work, excludes)?;
     let wd = crate::worktree_fs::WorkDir::open(&work)?;
-    walk_worktree(&wd, &mut ignore, &mut None)?;
+    walk_dir(
+        wd.root(),
+        Vec::new(),
+        &mut ignore,
+        &mut None,
+        None,
+        &mut None,
+    )?;
     Ok(ignore)
 }
 
@@ -914,33 +947,10 @@ fn base_ignore(
     Ok(ignore)
 }
 
-/// Walks the working tree held open by `work`, skipping `.git`.
-///
-/// On entering each directory it adds that directory's `.gitignore` to
-/// `ignore` (so parents are always added before their children, as the
-/// last-match-wins order requires), then skips ignored entries — an ignored
-/// directory is not descended into. Non-ignored regular files and symbolic
-/// links go to `out`, when given (as git, other file types are not listed), and
-/// so do the directories that are repositories of their own.
-///
-/// The walk is race-free ([`toctou`]): each directory is held open and every
-/// entry is looked up from that handle, beneath it, with symbolic links
-/// refused. A directory swapped for a link while the walk runs therefore
-/// fails to open (and is skipped) instead of leading the walk — or the
-/// `.gitignore` read — outside the work tree. As in git (since 2.32), a
-/// `.gitignore` that is itself a symbolic link is not followed.
-fn walk_worktree(
-    work: &crate::worktree_fs::WorkDir,
-    ignore: &mut crate::ignore::Ignore,
-    out: &mut Option<&mut Found>,
-) -> Result<()> {
-    walk_dir(work.root(), Vec::new(), ignore, out)
-}
-
-/// What [`walk_worktree`] found, as repository-relative paths.
+/// What [`walk_dir`] found, as repository-relative paths.
 #[derive(Default)]
 struct Found {
-    /// Every file and symbolic link that is not ignored.
+    /// Every untracked file and symbolic link that is not ignored.
     files: BTreeSet<Vec<u8>>,
     /// The directories below the root holding a repository of their own (a
     /// checked-out submodule, or just a clone inside the work tree). Their
@@ -976,42 +986,35 @@ fn is_repository(dir: &toctou::Dir) -> bool {
     }
 }
 
-/// One directory of [`walk_worktree`]: `dir` is open on the work-tree
-/// directory `rel_dir` (repository-relative, empty for the root).
+/// Walks the working tree held open by `dir`, skipping `.git`.
+///
+/// On entering each directory it adds that directory's `.gitignore` to
+/// `ignore` (so parents are always added before their children, as the
+/// last-match-wins order requires), then skips ignored entries — an ignored
+/// directory is not descended into. Non-ignored regular files and symbolic
+/// links go to `out`, when given (as git, other file types are not listed), and
+/// so do the directories that are repositories of their own.
+///
+/// The walk is race-free ([`toctou`]): each directory is held open and every
+/// entry is looked up from that handle, beneath it, with symbolic links
+/// refused. A directory swapped for a link while the walk runs therefore
+/// fails to open (and is skipped) instead of leading the walk — or the
+/// `.gitignore` read — outside the work tree. As in git (since 2.32), a
+/// `.gitignore` that is itself a symbolic link is not followed.
 fn walk_dir(
     dir: &toctou::Dir,
     rel_dir: Vec<u8>,
     ignore: &mut crate::ignore::Ignore,
     out: &mut Option<&mut Found>,
+    tracked: Option<&BTreeSet<Vec<u8>>>,
+    cache: &mut Option<cache::Cache>,
 ) -> Result<()> {
     use toctou::oscall::fs::FileType;
 
     if let Ok(handle) = dir.open_file(".gitignore") {
         ignore.add_bytes_in(&rel_dir, &read_handle(&handle)?);
     }
-    // Collect the entries first: the listing borrows from its handle, and the
-    // recursion below opens further handles.
-    let mut entries: Vec<(Vec<u8>, Option<FileType>)> = Vec::new();
-    let mut list = dir.list().map_err(crate::worktree_fs::fs_err)?;
-    while let Some(entry) = list
-        .next()
-        .map_err(|e| crate::worktree_fs::fs_err(e.into()))?
-    {
-        if entry.name() != b".git" {
-            entries.push((entry.name().to_vec(), entry.file_type()));
-        }
-    }
-    drop(list);
-
-    for (name, file_type) in entries {
-        let file_type = match file_type {
-            Some(t) if t != FileType::Unknown => t,
-            // The system did not say while listing: ask, without following.
-            _ => match dir.symlink_metadata(&name[..]) {
-                Ok(m) => m.file_type(),
-                Err(_) => continue, // gone since the listing
-            },
-        };
+    for (name, file_type) in cache::entries(dir, &rel_dir, tracked, cache)? {
         let mut rel = rel_dir.clone();
         if !rel.is_empty() {
             rel.push(b'/');
@@ -1030,7 +1033,7 @@ fn walk_dir(
                     {
                         out.repositories.insert(rel.clone());
                     }
-                    walk_dir(&sub, rel, ignore, out)?;
+                    walk_dir(&sub, rel, ignore, out, tracked, cache)?;
                 }
             }
             FileType::File | FileType::Symlink => {

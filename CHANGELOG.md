@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Cache untracked names per worktree on Unix when requested. Skip
+  inserting tracked files into the untracked set on every platform.
+
 - Sign pushes with the configured signing program or a library callback.
   Encode and parse Git push certificates in the alloc-only core.
   Verify incoming certificates, bind them to the repository, nonce, ref

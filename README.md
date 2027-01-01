@@ -167,6 +167,11 @@ matches git's HEAD, history, and checkout exactly).
   and `--get-colorbool` in scripts. Porcelain status stays uncolored.
 - **Tree walks** use `walk::visit_tree` for ordered traversal with optional
   subtree skipping and detection of cyclic replacement trees.
+- **Untracked cache** — set `core.untrackedCache=true` to let `status`
+  reuse listings for unchanged directories on Unix. The cache lives in
+  the worktree's Git directory as `puregit-untracked`. It checks the
+  index checksum, directory identity and both timestamps. Ignore files
+  are read on every scan. `GIT_OPTIONAL_LOCKS=0` prevents cache writes.
 - **Worktree diffs** read the index once and skip regular file contents
   when exact, non-racy stat data matches. Status, diffs and index refresh
   can check large unconverted files and basic LFS files in a fixed-size

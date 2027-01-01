@@ -114,6 +114,9 @@ pub struct Index {
     /// however often the index has been written in the meantime.
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) read_from: Option<u32>,
+    /// Checksum of the original on-disk snapshot. Never describes edits.
+    #[cfg(feature = "std")]
+    pub(crate) source_checksum: Option<ObjectId>,
 }
 
 impl Index {
@@ -126,6 +129,8 @@ impl Index {
             extensions: Vec::new(),
             shared: None,
             parsed: None,
+            #[cfg(feature = "std")]
+            source_checksum: None,
             read_from: None,
         }
     }
@@ -246,6 +251,10 @@ impl Index {
             extensions,
             shared: None,
             parsed: Some((version, body[12..pos].to_vec())),
+            #[cfg(feature = "std")]
+            source_checksum: ObjectId::from_bytes(algo, stored)
+                .ok()
+                .filter(|id| !id.is_zero()),
             read_from: None,
         })
     }
