@@ -32,6 +32,7 @@ mod diff;
 mod diff_driver;
 mod diff_tree;
 mod editor;
+mod external;
 mod fast;
 mod fetch;
 mod format_patch;
@@ -81,6 +82,7 @@ mod search;
 mod serve;
 mod shortlog;
 mod show;
+mod signing;
 mod sparse;
 mod stash;
 mod status;
@@ -412,6 +414,7 @@ fn main() -> ExitCode {
         "pack-objects" => packs::pack_objects(rest),
         "index-pack" => packs::index_pack(rest),
         "unpack-objects" => cmd_unpack_objects(rest),
+        "verify-commit" | "verify-tag" => signing::verify(command, rest),
         "verify-pack" => cmd_verify_pack(rest),
         "clone" => cmd_clone(rest),
         "completion" => cmd_completion(rest),
@@ -506,7 +509,7 @@ commands:
     mktree                      read `ls-tree` lines from stdin, write a tree
     commit-tree <tree> [-p <parent>]... [-m <msg>]
                                 create a commit object, print its id
-    commit [--amend] [-as] [-m <msg>|-F <file>] [--] [<pathspec>...]
+    commit [--amend] [-as] [-S[<key>]] [-m <msg>|-F <file>] [--] [<pathspec>...]
                                 commit the index or selected paths
     grep [-inw] [--cached] <pattern> [<tree>...] [-- <path>...]
     describe [--tags] [<rev>]    describe a commit using a reachable tag
@@ -577,7 +580,7 @@ commands:
     lfs track <pattern>         track a path pattern with Git LFS
     lfs ls-files                list LFS-pointer files in the index
     lfs pull                    download LFS objects for the current checkout
-    tag [-a] [-m <msg>] [-d] <name> [<commit>]
+    tag [-a|-s|-v] [-m <msg>] [-d] <name> [<commit>]
                                 create, delete, or list tags
     ls-tree [-r] [-t] [-d] [--name-only] <tree-ish> [<path>...]
                                 list the entries of a tree
@@ -594,6 +597,8 @@ commands:
     upload-pack <directory>     serve a fetch (server feature)
     receive-pack <directory>    accept a push (server feature)
     unpack-objects [<pack>]     explode a packfile (default: stdin) into objects
+    verify-commit [-v] [--raw] <commit>...  check commit signatures
+    verify-tag [-v] [--raw] <tag>...  check tag signatures
     verify-pack <pack>          check a packfile against its .idx
     submodule [status|init|sync|update|add|foreach] [<options>] [<path>...]
     clone [--recurse-submodules] [-b <name>] [--depth <n>] [--filter=<spec>] [--single-branch] [--mirror] <url> [<dir>]
@@ -704,6 +709,8 @@ const SUBCOMMANDS: &[&str] = &[
     #[cfg(feature = "server")]
     "receive-pack",
     "unpack-objects",
+    "verify-commit",
+    "verify-tag",
     "verify-pack",
     "clone",
     "submodule",

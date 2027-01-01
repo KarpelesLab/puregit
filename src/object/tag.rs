@@ -128,14 +128,22 @@ fn find_double_newline(data: &[u8]) -> Option<usize> {
 /// The byte offset in a tag message where a trailing signature block begins
 /// (`-----BEGIN SSH SIGNATURE-----` or the PGP equivalent), if any.
 fn signature_start(message: &[u8]) -> Option<usize> {
-    const MARKERS: [&[u8]; 2] = [
+    const MARKERS: [&[u8]; 3] = [
         b"-----BEGIN SSH SIGNATURE-----",
         b"-----BEGIN PGP SIGNATURE-----",
+        b"-----BEGIN SIGNED MESSAGE-----",
     ];
-    MARKERS
-        .iter()
-        .filter_map(|m| message.windows(m.len()).position(|w| &w == m))
-        .min()
+    let mut offset = 0;
+    for line in message.split_inclusive(|&b| b == b'\n') {
+        if MARKERS
+            .iter()
+            .any(|marker| line.trim_ascii_end() == *marker)
+        {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
 }
 
 #[cfg(test)]

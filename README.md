@@ -14,7 +14,7 @@ puregit is built on the same first-party, no-C-toolchain foundation as its
 sibling crates:
 
 - **[`purecrypto`](https://crates.io/crates/purecrypto)** — SHA-1 / SHA-256 for
-  object names (and, later, commit/tag signing).
+  object names and native commit and tag signatures.
 - **[`compcol`](https://crates.io/crates/compcol)** — zlib for loose objects and
   packfiles.
 - **[`charcode`](https://crates.io/crates/charcode)** — character set conversion.
@@ -327,6 +327,14 @@ matches git's HEAD, history, and checkout exactly).
   The CGI handler uses `GIT_PROJECT_ROOT` and the same marker unless
   `GIT_HTTP_EXPORT_ALL` is set. Pushes require the web server to provide
   `REMOTE_USER` unless `http.receivepack` overrides the default.
+- **Signatures** — use `commit -S`, `commit-tree -S` and `tag -s` with
+  `user.signingKey` and `gpg.format`. The CLI runs the configured OpenPGP,
+  SSH or X.509 program. Check objects with `verify-commit`, `verify-tag`
+  or `tag -v`. SSH checks use `gpg.ssh.allowedSignersFile`, the signature
+  timestamp and optional `gpg.ssh.revocationFile`. The Rust library can
+  use an explicit signer via `Repository::commit_snapshot_with_signer`.
+  The optional `signing` feature supplies native Ed25519 SSH and OpenPGP
+  signing and verification with caller-supplied keys.
 - **Git LFS** — pointer format, the local `.git/lfs/objects` store, clean/smudge
   filters wired into `add`/checkout, `.gitattributes` tracking, and the batch
   API + object transfer over HTTP — with a dependency-free JSON reader. The

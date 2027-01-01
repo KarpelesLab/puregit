@@ -1,0 +1,208 @@
+//! All signing keys here are freshly generated in the fixture directory.
+#![cfg(all(feature = "std", feature = "client"))]
+#[path = "interop_cli_support/mod.rs"]
+mod support;
+use support::Ctx;
+
+#[test]
+fn unsigned_and_wrong_object_types() {
+    let Some(c) = Ctx::new("unsigned") else {
+        return;
+    };
+    let d = c.copy("r");
+    for args in [
+        &["verify-commit", "HEAD"][..],
+        &["verify-commit", "-v", "v2"],
+        &["verify-tag", "-v", "v2"],
+        &["verify-tag", "HEAD"],
+        &["verify-tag", "missing"],
+        &["tag", "-v", "v2"],
+    ] {
+        c.same_err(&d, &d, args);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_sign_and_verify_both_directions() {
+    use std::{fs, process::Command};
+    use support::{Tool, write};
+    let Some(c) = Ctx::new("signssh") else { return };
+    for (key_type, algo) in [("ed25519", "sha1"), ("ecdsa", "sha256")] {
+        let d = c.dir(algo);
+        c.git_init(&d, &[&format!("--object-format={algo}")]);
+        let key = c.root().join(key_type);
+        let Ok(status) = Command::new("ssh-keygen")
+            .args(["-q", "-t", key_type, "-N", "", "-f"])
+            .arg(&key)
+            .status()
+        else {
+            return;
+        };
+        assert!(status.success());
+        let allowed = c.root().join("signers");
+        let public = fs::read_to_string(key.with_extension("pub")).unwrap();
+        fs::write(
+            &allowed,
+            format!("test@example.org namespaces=\"git\",valid-before=\"20240101\" {public}"),
+        )
+        .unwrap();
+        c.git_ok(&d, &["config", "user.signingKey", key.to_str().unwrap()]);
+        c.git_ok(&d, &["config", "gpg.format", "ssh"]);
+        c.git_ok(
+            &d,
+            &[
+                "config",
+                "gpg.ssh.allowedSignersFile",
+                allowed.to_str().unwrap(),
+            ],
+        );
+        c.pure_ok(&d, &["commit", "--allow-empty", "-qS", "-m", "signed"]);
+        c.pure_ok(&d, &["tag", "-s", "-m", "message", "pure"]);
+        c.git_ok(&d, &["commit", "--allow-empty", "-qS", "-m", "other"]);
+        c.git_ok(&d, &["tag", "-s", "-m", "another", "real"]);
+        for args in [
+            &["verify-commit", "-v", "HEAD", "HEAD^"][..],
+            &["verify-tag", "-v", "pure", "real"],
+            &["tag", "-v", "pure"],
+        ] {
+            let (git, pure) = c.same_err(&d, &d, args);
+            assert!(git.ok(), "{} {}", git.err(), pure.err());
+        }
+        let tree = c.pure_ok(&d, &["commit-tree", "-S", "HEAD^{tree}", "-m", "test"]);
+        c.git_ok(&d, &["verify-commit", tree.trim()]);
+        c.pure_ok(
+            &d,
+            &[
+                "-c",
+                "commit.gpgSign=true",
+                "commit",
+                "--amend",
+                "--allow-empty",
+                "-m",
+                "amended",
+            ],
+        );
+        c.git_ok(&d, &["verify-commit", "HEAD"]);
+        let before = c.git_ok(&d, &["rev-parse", "HEAD"]);
+        let mut changed = c.git_ok(&d, &["cat-file", "commit", "HEAD"]);
+        changed.push_str("different message\n");
+        let bad = c.run_full(
+            Tool::Git,
+            &d,
+            &["hash-object", "-w", "-t", "commit", "--stdin"],
+            Some(changed.as_bytes()),
+            &[],
+        );
+        assert!(bad.ok());
+        assert!(!c.same(&d, &d, &["verify-commit", bad.out().trim()]).1.ok());
+        let revoked = format!("gpg.ssh.revocationFile={}.pub", key.display());
+        assert!(
+            !c.same(&d, &d, &["-c", &revoked, "verify-commit", "HEAD"])
+                .1
+                .ok()
+        );
+        fs::write(&allowed, "").unwrap();
+        assert!(!c.same(&d, &d, &["verify-tag", "real"]).1.ok());
+        write(&d, "tracked", "content");
+        c.git_ok(&d, &["add", "tracked"]);
+        let index = fs::read(d.join(".git/index")).unwrap();
+        write(&d, "tracked", "changed");
+        assert!(
+            !c.pure(
+                &d,
+                &[
+                    "-c",
+                    "gpg.ssh.program=no-such-signer",
+                    "commit",
+                    "-aS",
+                    "-m",
+                    "fail"
+                ]
+            )
+            .ok()
+        );
+        assert_eq!(before, c.git_ok(&d, &["rev-parse", "HEAD"]));
+        assert_eq!(index, fs::read(d.join(".git/index")).unwrap());
+        assert!(!d.join(".git/index.lock").exists());
+        c.pure_ok(
+            &d,
+            &[
+                "-c",
+                "commit.gpgSign=true",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "off",
+            ],
+        );
+        assert!(!c.git(&d, &["verify-commit", "HEAD"]).ok());
+        assert!(!fs::read_dir(d.join(".git")).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("puregit-tmp-")
+        }));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn openpgp_with_a_disposable_home() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    use support::Tool;
+    let Some(c) = Ctx::new("pgp") else { return };
+    let d = c.copy("r");
+    let home = c.dir("gpg");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let Ok(key) = Command::new("gpg")
+        .env("GNUPGHOME", &home)
+        .args([
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+            "A U Thor <author@example.com>",
+            "ed25519",
+            "sign",
+            "1d",
+        ])
+        .output()
+    else {
+        return;
+    };
+    if !key.status.success() {
+        eprintln!(
+            "skipping disposable GnuPG key: {}",
+            String::from_utf8_lossy(&key.stderr)
+        );
+        return;
+    }
+    let env = [("GNUPGHOME", home.to_str().unwrap())];
+    let run = |tool, args: &[&str]| {
+        let out = c.run_full(tool, &d, args, None, &env);
+        assert!(out.ok(), "{tool:?} {args:?}: {}", out.err());
+        out
+    };
+    c.git_ok(&d, &["config", "user.signingKey", "author@example.com"]);
+    run(
+        Tool::Pure,
+        &["commit", "-S", "--allow-empty", "-m", "signed"],
+    );
+    run(Tool::Git, &["verify-commit", "HEAD"]);
+    run(Tool::Git, &["tag", "-s", "-m", "signed", "release"]);
+    run(Tool::Pure, &["verify-tag", "release"]);
+    run(
+        Tool::Pure,
+        &["-c", "tag.gpgSign=true", "tag", "-m", "signed", "another"],
+    );
+    run(Tool::Git, &["verify-tag", "another"]);
+    let out = run(Tool::Pure, &["verify-commit", "--raw", "HEAD"]);
+    assert!(out.err().contains("[GNUPG:] VALIDSIG"));
+    let _ = Command::new("gpgconf")
+        .env("GNUPGHOME", &home)
+        .args(["--kill", "gpg-agent"])
+        .status();
+}

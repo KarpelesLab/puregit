@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) fn cmd_tag(args: &[String]) -> CmdResult {
     const SYN: &str = "tag [-a] [-f] [-m <msg>] <tagname> [<commit>]\n   or: git tag -d <tagname>...\n   or: git tag -l [<pattern>...]";
+    let mut signing = signing::Request::Configured;
+    let mut verify = false;
     let mut annotate = false;
     let mut delete = false;
     let mut force = false;
@@ -24,6 +26,16 @@ pub(super) fn cmd_tag(args: &[String]) -> CmdResult {
                 list = true;
             }
             "-a" | "--annotate" => annotate = true,
+            "-s" | "--sign" => signing = signing::Request::Sign(String::new()),
+            "--no-sign" => signing = signing::Request::Off,
+            "-u" | "--local-user" => {
+                i += 1;
+                signing =
+                    signing::Request::Sign(args.get(i).ok_or_else(|| usage("tag", SYN))?.clone());
+            }
+            s if s.starts_with("--local-user=") => signing = signing::Request::Sign(s[13..].into()),
+            s if s.starts_with("-u") => signing = signing::Request::Sign(s[2..].into()),
+            "-v" | "--verify" => verify = true,
             "-d" | "--delete" => delete = true,
             "-f" | "--force" => force = true,
             "-l" | "--list" => list = true,
@@ -35,6 +47,12 @@ pub(super) fn cmd_tag(args: &[String]) -> CmdResult {
             s => positional.push(s.to_string()),
         }
         i += 1;
+    }
+    if verify {
+        if list || delete || annotate || !messages.is_empty() || force {
+            return Err(usage("tag", SYN));
+        }
+        return signing::verify("tag", &positional);
     }
     if delete {
         let mut out = String::new();
@@ -100,19 +118,48 @@ pub(super) fn cmd_tag(args: &[String]) -> CmdResult {
             .head_id()
             .map_err(|_| Fail::Fatal("Failed to resolve 'HEAD' as a valid ref.".into()))?,
     };
-    let id = if annotate || !messages.is_empty() {
-        if messages.is_empty() {
-            return Err("puregit tag -a requires -m <message>".into());
-        }
+    let cfg = repo.effective_config()?;
+    if matches!(signing, signing::Request::Configured)
+        && (annotate || !messages.is_empty())
+        && cfg.get_bool("tag", None, "forceSignAnnotated") == Some(true)
+    {
+        signing = signing::Request::Sign(String::new());
+    }
+    let key = signing.key(&cfg, "tag")?;
+    let id = if annotate || !messages.is_empty() || key.is_some() {
+        let message = if messages.is_empty() {
+            let dir = WorkDir::open(repo.git_dir())?;
+            dir.write_file(
+                b"TAG_EDITMSG",
+                b"\n# Enter a tag message. Lines beginning with '#' are ignored.\n",
+                false,
+            )?;
+            editor::run(Some(&repo), &repo.git_dir().join("TAG_EDITMSG"))?;
+            let text = dir
+                .read_file(b"TAG_EDITMSG")?
+                .ok_or("tag message file missing")?;
+            let text = clean_prepared(&text, true);
+            if text.is_empty() {
+                return Err("no tag message?".into());
+            }
+            text
+        } else {
+            clean_message(&messages)
+        };
         let (ty, _) = read_raw(&repo, &target)?;
         let tag = Tag {
             object: target,
             object_type: ty,
             name: name.as_bytes().to_vec(),
             tagger: Some(ident(&repo, "COMMITTER")?),
-            message: clean_message(&messages),
+            message,
         };
-        repo.write_object(ObjectType::Tag, &tag.serialize())?
+        let mut data = tag.serialize();
+        if let Some(key) = key {
+            let signature = signing::sign(&repo, &cfg, &key, tag.tagger.as_ref().unwrap(), &data)?;
+            data.extend(signature);
+        }
+        repo.write_object(ObjectType::Tag, &data)?
     } else {
         target
     };

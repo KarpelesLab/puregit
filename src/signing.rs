@@ -203,23 +203,9 @@ pub fn sign_ssh_ed25519(message: &[u8], seed: &[u8; 32]) -> Vec<u8> {
 pub fn sign_commit_ssh(commit: &crate::object::Commit, seed: &[u8; 32]) -> crate::object::Commit {
     let armor = sign_ssh_ed25519(&commit.serialize(), seed);
 
-    // Append a `gpgsig` header: the first armor line after `gpgsig `, each
-    // following line indented by one space (git's multi-line header form).
-    let mut extra = commit.extra_headers.clone();
-    for (i, line) in armor
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty())
-        .enumerate()
-    {
-        extra.extend_from_slice(if i == 0 { b"gpgsig " } else { b" " });
-        extra.extend_from_slice(line);
-        extra.push(b'\n');
-    }
-
-    crate::object::Commit {
-        extra_headers: extra,
-        ..commit.clone()
-    }
+    let mut signed = commit.clone();
+    signed.append_signature(&armor);
+    signed
 }
 
 /// Signs `message` as an OpenPGP **EdDSA (Ed25519)** binary-document signature,
@@ -310,25 +296,9 @@ pub fn sign_commit_pgp_ed25519(
 ) -> crate::object::Commit {
     let armor = sign_pgp_ed25519(&commit.serialize(), seed, created, issuer);
 
-    // Append a `gpgsig` header. Unlike SSH armor, a PGP block has a blank line
-    // after the header, which git stores as an empty continuation line — so we
-    // keep interior blank lines (only the trailing one from the final newline is
-    // dropped).
-    let mut lines: Vec<&[u8]> = armor.split(|&b| b == b'\n').collect();
-    if lines.last() == Some(&&b""[..]) {
-        lines.pop();
-    }
-    let mut extra = commit.extra_headers.clone();
-    for (i, line) in lines.iter().enumerate() {
-        extra.extend_from_slice(if i == 0 { b"gpgsig " } else { b" " });
-        extra.extend_from_slice(line);
-        extra.push(b'\n');
-    }
-
-    crate::object::Commit {
-        extra_headers: extra,
-        ..commit.clone()
-    }
+    let mut signed = commit.clone();
+    signed.append_signature(&armor);
+    signed
 }
 
 /// Appends `bytes` as an OpenPGP MPI (2-byte bit length + minimal big-endian

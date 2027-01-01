@@ -20,6 +20,7 @@ struct Options {
     no_verify: bool,
     reset_author: bool,
     signoff: bool,
+    signing: signing::Request,
     include: bool,
     only: bool,
     paths: Vec<Vec<u8>>,
@@ -64,6 +65,11 @@ fn parse(args: &[Vec<u8>]) -> Result<Options, Fail> {
             "--no-verify" => opt.no_verify = true,
             "--verify" => opt.no_verify = false,
             "--no-post-rewrite" => opt.no_post_rewrite = true,
+            "--gpg-sign" => opt.signing = signing::Request::Sign(String::new()),
+            "--no-gpg-sign" => opt.signing = signing::Request::Off,
+            s if s.starts_with("--gpg-sign=") => {
+                opt.signing = signing::Request::Sign(s[11..].into())
+            }
             "--signoff" => opt.signoff = true,
             "--no-signoff" => opt.signoff = false,
             "--reset-author" => opt.reset_author = true,
@@ -79,6 +85,10 @@ fn parse(args: &[Vec<u8>]) -> Result<Options, Fail> {
                         'p' => opt.patch = true,
                         'q' => opt.quiet = true,
                         's' => opt.signoff = true,
+                        'S' => {
+                            opt.signing = signing::Request::Sign(s[pos + 1..].into());
+                            break;
+                        }
                         'e' => opt.edit = Some(true),
                         'i' => opt.include = true,
                         'o' => opt.only = true,
@@ -520,15 +530,21 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
         &committer,
         opt.date.is_some() || (opt.amend || picking.is_some()) && !opt.reset_author,
     )?;
+    let cfg = repo.effective_config()?;
+    let key = opt.signing.key(&cfg, "commit")?;
     let id = rerere::commit(&repo, || {
-        Ok(repo.commit_snapshot(
+        repo.commit_snapshot_with_signer(
             tree,
             parent,
             opt.amend,
             &message,
-            author,
-            committer.signature,
-        )?)
+            (author, committer.signature),
+            |commit| {
+                key.as_ref()
+                    .map(|k| signing::sign(&repo, &cfg, k, &commit.committer, &commit.serialize()))
+                    .transpose()
+            },
+        )
     })?;
     if let Some(lock) = lock {
         lock.publish()?;

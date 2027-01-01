@@ -322,6 +322,19 @@ impl WorkDir {
         self.create_new(rel, content, exec)
     }
 
+    /// Exclusively create a temporary file with owner-only Unix permissions.
+    /// As with [`Self::create_new`], no component may be a symlink.
+    pub fn create_private(&self, rel: &[u8]) -> Result<std::fs::File> {
+        let handle = self
+            .root
+            .open_with(
+                check_rel(rel)?,
+                &OpenOptions::new().write(true).create_new(true).mode(0o600),
+            )
+            .map_err(fs_err)?;
+        Ok(to_std_file(handle))
+    }
+
     /// Create a regular file without replacing an existing entry. Parent
     /// directories must already exist. No component may be a symlink.
     pub fn create_new(&self, rel: &[u8], content: &[u8], exec: bool) -> Result<std::fs::File> {

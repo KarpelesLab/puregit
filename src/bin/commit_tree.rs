@@ -8,12 +8,25 @@ pub(super) fn cmd_commit_tree(args: &[String]) -> CmdResult {
     use std::io::Read;
     const SYN: &str = "commit-tree <tree> [(-p <parent>)...] [(-m <message>)...]";
 
+    let mut signing = signing::Request::Off;
     let mut tree_arg = None;
     let mut parents_spec = Vec::new();
     let mut messages = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--no-gpg-sign" => {
+                signing = signing::Request::Off;
+                i += 1;
+            }
+            s if s.starts_with("-S") || s == "--gpg-sign" || s.starts_with("--gpg-sign=") => {
+                let key = s
+                    .strip_prefix("-S")
+                    .or_else(|| s.strip_prefix("--gpg-sign="))
+                    .unwrap_or("");
+                signing = signing::Request::Sign(key.into());
+                i += 1;
+            }
             "-p" => {
                 let p = args.get(i + 1).ok_or_else(|| usage("commit-tree", SYN))?;
                 parents_spec.push(p.clone());
@@ -55,7 +68,7 @@ pub(super) fn cmd_commit_tree(args: &[String]) -> CmdResult {
         message.push('\n');
     }
 
-    let commit = Commit {
+    let mut commit = Commit {
         tree,
         parents,
         author: ident(&repo, "AUTHOR")?,
@@ -63,6 +76,11 @@ pub(super) fn cmd_commit_tree(args: &[String]) -> CmdResult {
         extra_headers: Vec::new(),
         message: message.into_bytes(),
     };
+    let cfg = repo.effective_config()?;
+    if let Some(key) = signing.key(&cfg, "commit")? {
+        let armor = signing::sign(&repo, &cfg, &key, &commit.committer, &commit.serialize())?;
+        commit.append_signature(&armor);
+    }
     let id = repo.write_object(ObjectType::Commit, &commit.serialize())?;
     println!("{id}");
     Ok(())

@@ -69,9 +69,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 5. Signing, library and C interface
 
-- [ ] `commit -S`, `tag -s`, `verify-commit`, `verify-tag` and the `gpg.*` and
-      `user.signingKey` settings **[cli]**.
-- [ ] SSH signatures with keys other than Ed25519, and the allowed signers file **[new]**.
+- [ ] Native SSH signatures with keys other than Ed25519 and native
+      allowed signers checks **[partial]**. The CLI uses OpenSSH for both.
 - [ ] C interface **[partial]**: reads repositories, references, commits and blobs. Add
       trees, the index, diff, status, writing and remotes.
 

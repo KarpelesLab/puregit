@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Sign commits, commit trees and tags with configured OpenPGP, SSH or
+  X.509 programs. Verify original object bytes, respect SSH signer validity
+  and revocation, and use the SHA-256 signature header where applicable.
+  Offer an opt-in Rust signing callback before publishing a commit.
+
 - Color status, branches, grep matches and decorated commit headers.
   Support pretty format color directives and Git config color queries.
 

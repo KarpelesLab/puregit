@@ -116,6 +116,39 @@ impl Commit {
         out
     }
 
+    fn signature_header(algo: HashAlgo) -> &'static [u8] {
+        match algo {
+            HashAlgo::Sha1 => b"gpgsig ",
+            HashAlgo::Sha256 => b"gpgsig-sha256 ",
+        }
+    }
+
+    /// Append an armored signature to an unsigned commit. Preserve blank
+    /// lines in OpenPGP armor as empty continuation lines.
+    pub fn append_signature(&mut self, armor: &[u8]) {
+        self.extra_headers
+            .extend_from_slice(Self::signature_header(self.tree.algo()));
+        for (i, line) in armor.split_inclusive(|&b| b == b'\n').enumerate() {
+            if i > 0 {
+                self.extra_headers.push(b' ');
+            }
+            self.extra_headers.extend_from_slice(line);
+        }
+        if !armor.ends_with(b"\n") {
+            self.extra_headers.push(b'\n');
+        }
+    }
+
+    /// Extract the signed payload and signature from raw commit bytes.
+    /// Verification must preserve even noncanonical headers byte for byte.
+    /// Reject ambiguous signatures and never inspect the message for headers.
+    pub fn signature_from_raw(algo: HashAlgo, raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let end = find_double_newline(raw)? + 1;
+        let (mut payload, signature) = Self::split_headers(algo, &raw[..end])?;
+        payload.extend_from_slice(&raw[end..]);
+        Some((payload, signature))
+    }
+
     /// The signature armor from the `gpgsig` header, de-indented (its
     /// continuation lines un-prefixed), if this commit is signed. The armor is
     /// the PEM-like block a signer produced (`-----BEGIN … SIGNATURE-----` … );
@@ -138,11 +171,15 @@ impl Commit {
     /// Splits `extra_headers` into `(headers_without_gpgsig, de-indented
     /// signature)`, or `None` if there is no `gpgsig` header.
     fn split_signature(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        Self::split_headers(self.tree.algo(), &self.extra_headers)
+    }
+
+    fn split_headers(algo: HashAlgo, headers: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         let mut without = Vec::new();
         let mut signature = None;
-        let mut lines = physical_lines(&self.extra_headers).peekable();
+        let mut lines = physical_lines(headers).peekable();
         while let Some(line) = lines.next() {
-            let Some(first) = line.strip_prefix(b"gpgsig ") else {
+            let Some(first) = line.strip_prefix(Self::signature_header(algo)) else {
                 without.extend_from_slice(line);
                 continue;
             };
@@ -156,7 +193,9 @@ impl Commit {
                 value.extend_from_slice(rest);
                 lines.next();
             }
-            signature = Some(value);
+            if signature.replace(value).is_some() {
+                return None;
+            }
         }
         signature.map(|sig| (without, sig))
     }

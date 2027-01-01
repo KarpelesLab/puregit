@@ -1485,14 +1485,35 @@ impl Repository {
         author: crate::object::Signature,
         committer: crate::object::Signature,
     ) -> Result<ObjectId> {
+        self.commit_snapshot_with_signer(tree, old, amend, message, (author, committer), |_| {
+            Ok(None)
+        })
+    }
+
+    /// Like [`Self::commit_snapshot`], with an optional signature supplied by
+    /// the caller after resolving all parents. Return an armored signature or
+    /// None for an unsigned commit. A signing error leaves HEAD and merge
+    /// state untouched. This method never launches an external program.
+    pub fn commit_snapshot_with_signer<E: From<Error>>(
+        &self,
+        tree: ObjectId,
+        old: Option<ObjectId>,
+        amend: bool,
+        message: &[u8],
+        identities: (crate::object::Signature, crate::object::Signature),
+        sign: impl FnOnce(
+            &crate::object::Commit,
+        ) -> core::result::Result<Option<alloc::vec::Vec<u8>>, E>,
+    ) -> core::result::Result<ObjectId, E> {
+        let (author, committer) = identities;
         let merging = self.merge_state()?;
         let mut parents: alloc::vec::Vec<ObjectId> = if amend {
             if merging.is_some() {
-                return Err(Error::Reference("cannot amend during a merge".into()));
+                return Err(Error::Reference("cannot amend during a merge".into()).into());
             }
             let id = old.ok_or_else(|| Error::Reference("nothing to amend".into()))?;
             let Object::Commit(previous) = self.read_object(&id)? else {
-                return Err(Error::Reference("HEAD is not a commit".into()));
+                return Err(Error::Reference("HEAD is not a commit".into()).into());
             };
             previous.parents
         } else {
@@ -1521,7 +1542,7 @@ impl Repository {
             }
         }
 
-        let commit = crate::object::Commit {
+        let mut commit = crate::object::Commit {
             tree,
             parents,
             author,
@@ -1529,6 +1550,9 @@ impl Repository {
             extra_headers: alloc::vec::Vec::new(),
             message: message.to_vec(),
         };
+        if let Some(armor) = sign(&commit)? {
+            commit.append_signature(&armor);
+        }
         let id = self.odb.write(ObjectType::Commit, &commit.serialize())?;
         // Reflog: "commit: <summary>" on the branch (mirrored to HEAD).
         let kind = match (&old, &merging) {
