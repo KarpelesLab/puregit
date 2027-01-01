@@ -721,3 +721,44 @@ impl FileFilter<'_> {
         Ok(hits.into_iter().map(|at| changes[at].clone()).collect())
     }
 }
+
+/// Explicit picks keep argument order. A range selects a single walk,
+/// oldest first for a pick and newest first for a revert.
+pub(super) fn replay_order(
+    repo: &Repository,
+    names: &[String],
+    reverse: bool,
+) -> Result<Vec<ObjectId>, Fail> {
+    let mut revs = Revisions::default();
+    let mut walk = false;
+    for spec in names {
+        let negative = spec.starts_with('^');
+        let name = spec.strip_prefix('^').unwrap_or(spec);
+        if name.contains("..") {
+            revs.range(repo, name, negative)?;
+            walk = true;
+        } else {
+            let id = resolve_commit(repo, name)
+                .map_err(|_| Fail::Fatal(format!("bad revision '{name}'")))?;
+            revs.add(id, negative);
+            walk |= negative;
+        }
+    }
+    if !walk {
+        let mut seen = BTreeSet::new();
+        revs.tips.retain(|id| seen.insert(*id));
+        return Ok(revs.tips);
+    }
+    let excluded = ancestors(repo, &revs.exclude)?;
+    let mut walk = LogWalk::new(repo, &revs.tips, &Pathspec::default())?;
+    walk.seen.extend(&excluded);
+    walk.pending.retain(|id, _| !excluded.contains(id));
+    let mut result = Vec::new();
+    while let Some((id, _)) = walk.next()? {
+        result.push(id);
+    }
+    if reverse {
+        result.reverse();
+    }
+    Ok(result)
+}

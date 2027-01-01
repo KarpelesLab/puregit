@@ -1576,6 +1576,7 @@ impl Repository {
             (None, _) => " (initial)",
             (_, Some(_)) => " (merge)",
             _ if amend => " (amend)",
+            _ if self.read_state_file("CHERRY_PICK_HEAD")?.is_some() => " (cherry-pick)",
             _ => "",
         };
         let summary = String::from_utf8_lossy(commit_summary(message));

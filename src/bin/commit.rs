@@ -243,12 +243,13 @@ pub(super) fn signoff(message: &mut Vec<u8>, who: &Signature) {
         .rsplit(|b| *b == b'\n')
         .next()
         .is_some_and(|last| {
-            last.iter().position(|b| *b == b':').is_some_and(|i| {
-                let (key, value) = (&last[..i], &last[i + 1..]);
-                !key.is_empty()
-                    && key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-                    && value.starts_with(b" ")
-            })
+            last.starts_with(b"(cherry picked from commit ")
+                || last.iter().position(|b| *b == b':').is_some_and(|i| {
+                    let (key, value) = (&last[..i], &last[i + 1..]);
+                    !key.is_empty()
+                        && key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                        && value.starts_with(b" ")
+                })
         });
     if !trailer && !message.is_empty() {
         message.push(b'\n');
@@ -297,7 +298,10 @@ fn message(
             .or(gitdir.read_file(b"SQUASH_MSG")?)
             .unwrap_or_default()
     };
-    let mut message = clean_prepared(&raw, false);
+    let replay = opt.messages.is_empty()
+        && opt.file.is_none()
+        && (gitdir.kind(b"CHERRY_PICK_HEAD")?.is_some() || gitdir.kind(b"REVERT_HEAD")?.is_some());
+    let mut message = clean_prepared(&raw, replay);
     if opt.signoff {
         signoff(&mut message, committer);
     }
@@ -329,6 +333,16 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
     let repo = open_here()?;
     work_tree(&repo, "commit")?;
     let merging = repo.merge_state()?.is_some();
+    let picking = WorkDir::open(repo.git_dir())?
+        .read_file(b"CHERRY_PICK_HEAD")?
+        .map(|data| ObjectId::from_hex(repo.algo(), lossy(&data).trim()))
+        .transpose()?;
+    if picking.is_some() && opt.amend {
+        return Err("You are in the middle of a cherry-pick -- cannot amend.".into());
+    }
+    if picking.is_some() && !opt.paths.is_empty() && !opt.include {
+        return Err("cannot do a partial commit during a cherry-pick.".into());
+    }
     if merging && opt.amend {
         return Err("You are in the middle of a merge -- cannot amend.".into());
     }
@@ -353,7 +367,20 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
     if opt.amend && tip.is_none() {
         return Err("You have nothing to amend.".into());
     }
-    let author = author(&repo, &opt, tip.as_ref())?;
+    let mut author = author(&repo, &opt, tip.as_ref())?;
+    if let Some(id) = picking
+        && !opt.reset_author
+    {
+        let original = read_commit(&repo, &id)?.author;
+        if opt.author.is_none() {
+            author.name = original.name;
+            author.email = original.email;
+        }
+        if opt.date.is_none() {
+            author.time = original.time;
+            author.tz = original.tz;
+        }
+    }
     let committer = repo.identity(Role::Committer)?;
     let mut index = repo.index()?;
     let selected = select(&repo, &opt, tip.as_ref(), &mut index)?;
@@ -385,7 +412,7 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
         &repo,
         &author,
         &committer,
-        opt.date.is_some() || opt.amend && !opt.reset_author,
+        opt.date.is_some() || (opt.amend || picking.is_some()) && !opt.reset_author,
     )?;
     if let Some(lock) = lock.as_mut() {
         lock.prepare(&index)?;
@@ -402,28 +429,49 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
         lock.publish()?;
     }
     if !opt.quiet {
-        let label = match head_branch(&repo) {
-            Some(b) => b.strip_prefix("refs/heads/").unwrap_or(&b).to_string(),
-            None => "detached HEAD".to_string(),
-        };
-        let root = if parent.is_none() {
-            " (root-commit)"
-        } else {
-            ""
-        };
-        let subject = subject_of(&message);
-        let mut out = format!("[{label}{root} {}] {subject}\n", abbrev(&repo, &id)).into_bytes();
-        out.extend_from_slice(&who);
-        if !multiple {
-            let formats = Formats {
-                shortstat: true,
-                summary: true,
-                ..Formats::NONE
-            };
-            out.extend(tree_stat(&repo, parent_tree.as_ref(), &tree, formats)?);
-        }
-        emit(&out);
+        summary(
+            &repo,
+            &id,
+            parent_tree.as_ref(),
+            &tree,
+            &message,
+            &who,
+            multiple,
+        )?;
     }
+    Ok(())
+}
+
+pub(super) fn summary(
+    repo: &Repository,
+    id: &ObjectId,
+    parent_tree: Option<&ObjectId>,
+    tree: &ObjectId,
+    message: &[u8],
+    who: &[u8],
+    multiple: bool,
+) -> CmdResult {
+    let label = match head_branch(repo) {
+        Some(b) => b.strip_prefix("refs/heads/").unwrap_or(&b).to_string(),
+        None => "detached HEAD".to_string(),
+    };
+    let root = if parent_tree.is_none() {
+        " (root-commit)"
+    } else {
+        ""
+    };
+    let subject = subject_of(message);
+    let mut out = format!("[{label}{root} {}] {subject}\n", abbrev(repo, id)).into_bytes();
+    out.extend_from_slice(who);
+    if !multiple {
+        let formats = Formats {
+            shortstat: true,
+            summary: true,
+            ..Formats::NONE
+        };
+        out.extend(tree_stat(repo, parent_tree, tree, formats)?);
+    }
+    emit(&out);
     Ok(())
 }
 
@@ -446,7 +494,7 @@ fn refuse_unmerged(repo: &Repository) -> CmdResult {
 /// What `commit` says about who made the commit: the author if that is not the
 /// committer, and the committer if nobody has configured one, with the advice to
 /// do so.
-fn identity_notes(
+pub(super) fn identity_notes(
     repo: &Repository,
     author: &Signature,
     committer: &puregit::repository::identity::Identity,

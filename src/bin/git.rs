@@ -47,6 +47,7 @@ mod ref_commands;
 mod reflog;
 mod remote;
 mod replace;
+mod replay;
 mod reset;
 mod restore;
 mod rev_parse;
@@ -306,6 +307,8 @@ fn main() -> ExitCode {
         "merge-tree" => merge_tree::run(rest),
         "merge-file" => merge_file::run(rest),
         "merge-base" => cmd_merge_base(rest),
+        "cherry-pick" => replay::run(rest, puregit::merge::ReplayKind::Pick),
+        "revert" => replay::run(rest, puregit::merge::ReplayKind::Revert),
         "merge" => cmd_merge(rest),
         "lfs" => cmd_lfs(rest),
         "tag" => cmd_tag(rest),
@@ -443,6 +446,8 @@ commands:
     merge-file <ours> <base> <theirs>
                                 perform a three-way file merge
     merge-base <a> <b>...       find the best common ancestors of commits
+    cherry-pick <commit>...     apply changes from existing commits
+    revert <commit>...          reverse changes made by existing commits
     merge <branch>...           merge branches into the current branch
     lfs track <pattern>         track a path pattern with Git LFS
     lfs ls-files                list LFS-pointer files in the index
@@ -514,6 +519,8 @@ const SUBCOMMANDS: &[&str] = &[
     "merge-tree",
     "merge-file",
     "merge-base",
+    "cherry-pick",
+    "revert",
     "merge",
     "lfs",
     "tag",

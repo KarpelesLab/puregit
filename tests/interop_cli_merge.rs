@@ -176,6 +176,11 @@ fn git_dir_state(d: &Path) -> String {
         "AUTO_MERGE",
         "SQUASH_MSG",
         "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer/head",
+        "sequencer/todo",
+        "sequencer/abort-safety",
+        "sequencer/opts",
     ] {
         if name == "AUTO_MERGE" && !merging {
             continue;
@@ -1417,4 +1422,185 @@ fn tree_plumbing() {
         support::assert_same(&args, &git, &pure);
     }
     assert_eq!(before, (ctx.state(&d), files(&d), git_dir_state(&d)));
+}
+
+fn replay_fixture(ctx: &Ctx) -> PathBuf {
+    let d = repo(ctx, &[], &[W("f1", TEN_A)], &[W("side", "on side\n")]);
+    ctx.git_ok(&d, &["switch", "-q", "side"]);
+    ctx.git_ok(&d, &["tag", "first"]);
+    write(&d, "f1", TEN_B);
+    ctx.git_ok(
+        &d,
+        &[
+            "commit",
+            "-qam",
+            "second",
+            "--author=Second Person <second@foo.test>",
+            "--date=1680000000 +0900",
+        ],
+    );
+    ctx.git_ok(&d, &["tag", "second"]);
+    write(&d, "third", "more\n");
+    ctx.git_ok(&d, &["add", "third"]);
+    ctx.git_ok(&d, &["commit", "-qm", "third"]);
+    ctx.git_ok(&d, &["switch", "-q", "main"]);
+    d
+}
+
+#[test]
+fn replay_clean() {
+    let ctx = ctx!("replay-clean");
+    let d = replay_fixture(&ctx);
+    for steps in [
+        &[Run(&["cherry-pick", "first"])][..],
+        &[Run(&["cherry-pick", "-s", "-x", "first", "side"])],
+        &[Run(&["cherry-pick", "-n", "first", "side"])],
+        &[Run(&["cherry-pick", "-Xtheirs", "first^..side"])],
+        &[Run(&[
+            "cherry-pick",
+            "-Xours",
+            "--keep-redundant-commits",
+            "second",
+        ])],
+        &[
+            Run(&["cherry-pick", "first"]),
+            Run(&["revert", "--no-edit", "HEAD"]),
+        ],
+        &[Run(&["revert", "-n", "start"])],
+        &[
+            Run(&["revert", "--no-edit", "start"]),
+            Run(&["revert", "--no-edit", "HEAD"]),
+        ],
+        &[
+            Git(&["reset", "--hard", "start^"]),
+            Run(&["cherry-pick", "--ff", "first"]),
+        ],
+        &[
+            Git(&["reset", "--hard", "start^"]),
+            Run(&["cherry-pick", "first^..side"]),
+            Run(&["revert", "--no-edit", "first^..side"]),
+        ],
+    ] {
+        assert_eq!(case(&ctx, &d, "clean replay", steps), 0);
+    }
+}
+
+#[test]
+fn replay_conflicts() {
+    let ctx = ctx!("replay-conflict");
+    let d = replay_fixture(&ctx);
+    for (cmd, revision) in [("cherry-pick", "second"), ("revert", "second")] {
+        let begin = if cmd == "cherry-pick" {
+            Run(&["cherry-pick", "second"])
+        } else {
+            Run(&["revert", "--no-edit", "second"])
+        };
+        let abort = if cmd == "cherry-pick" {
+            Run(&["cherry-pick", "--abort"])
+        } else {
+            Run(&["revert", "--abort"])
+        };
+        let finish = if cmd == "cherry-pick" {
+            Run(&["cherry-pick", "--continue"])
+        } else {
+            Run(&["revert", "--continue"])
+        };
+        assert_eq!(
+            case(&ctx, &d, revision, &[W("keep", "local\n"), begin, abort]),
+            0
+        );
+        assert_eq!(
+            case(
+                &ctx,
+                &d,
+                cmd,
+                &[
+                    Git(&["config", "merge.conflictStyle", "diff3"]),
+                    begin,
+                    W("f1", "resolved\n"),
+                    Run(&["add", "f1"]),
+                    finish
+                ]
+            ),
+            0
+        );
+    }
+    let begin = Run(&["cherry-pick", "-s", "-x", "first", "second", "side"]);
+    for steps in [
+        &[begin, Run(&["cherry-pick", "--skip"])][..],
+        &[begin, Run(&["cherry-pick", "--abort"])],
+        &[begin, Run(&["cherry-pick", "--quit"])],
+        &[
+            begin,
+            W("f1", "done\n"),
+            Run(&["add", "f1"]),
+            Run(&["cherry-pick", "--continue"]),
+        ],
+    ] {
+        assert_eq!(case(&ctx, &d, "sequence", steps), 0);
+    }
+}
+
+#[test]
+fn replay_refusals() {
+    let ctx = ctx!("replay-refuse");
+    let d = replay_fixture(&ctx);
+    for steps in [
+        &[Run(&["cherry-pick", "--abort"])][..],
+        &[Run(&["revert", "--continue"])],
+        &[Run(&["cherry-pick", "unknown-name"])],
+        &[Run(&["cherry-pick", "-m", "2", "first"])],
+        &[W("f1", "local\n"), Run(&["cherry-pick", "second"])],
+        &[
+            W("keep", "local\n"),
+            Git(&["add", "keep"]),
+            Run(&["cherry-pick", "first"]),
+        ],
+        &[W("side", "my copy\n"), Run(&["cherry-pick", "first"])],
+    ] {
+        assert_ne!(case(&ctx, &d, "refused replay", steps), 0);
+    }
+}
+
+#[test]
+fn replay_cross_tool_and_staged_abort() {
+    let ctx = ctx!("replay-cross");
+    let base = replay_fixture(&ctx);
+    let [a, b] = ["a", "b"].map(|name| {
+        let d = ctx.dir(name);
+        copy_dir(&base, &d);
+        ctx.git_ok(&d, &["reset", "--hard", "HEAD"]);
+        d
+    });
+    let args = ["cherry-pick", "-x", "-s", "first", "second", "side"];
+    let (ga, gb) = ctx.same(&a, &b, &args);
+    assert_eq!((ga.code, gb.code), (1, 1));
+    for dir in [&a, &b] {
+        write(dir, "f1", "resolved\n");
+        ctx.git_ok(dir, &["add", "f1"]);
+    }
+    let args = ["cherry-pick", "--continue"];
+    let env = [("GIT_EDITOR", ":")];
+    let git = ctx.run_full(Tool::Git, &b, &args, None, &env);
+    let pure = ctx.run_full(Tool::Pure, &a, &args, None, &env);
+    support::assert_same(&args, &git, &pure);
+    assert!(pure.ok(), "{}", pure.err());
+    assert_eq!(ctx.state(&a), ctx.state(&b));
+    assert_eq!(git_dir_state(&a), git_dir_state(&b));
+    for d in [&a, &b] {
+        assert!(!d.join(".git/sequencer").exists());
+        ctx.git_ok(d, &["fsck", "--strict"]);
+    }
+    write(&base, "keep", "precious\n");
+    ctx.git_ok(&base, &["add", "keep"]);
+    let before = ctx.state(&base);
+    assert_eq!(
+        ctx.pure(&base, &["cherry-pick", "-n", "first", "second", "side"])
+            .code,
+        1
+    );
+    assert!(ctx.pure(&base, &["cherry-pick", "--abort"]).ok());
+    assert_eq!(ctx.state(&base), before);
+    assert_eq!(std::fs::read(base.join("keep")).unwrap(), b"precious\n");
+    assert!(!ctx.pure(&base, &args).ok());
 }

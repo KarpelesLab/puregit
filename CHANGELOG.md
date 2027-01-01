@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `cherry-pick`, `revert` and an on-disk sequencer interoperable with Git.
+  Preserve original authors, conflict stages and prepared messages across
+  invocations. Restore pre-existing staged changes when aborting a multi-commit
+  `--no-commit` sequence.
+
 - `reset --merge` with local change checks. Acquire the index lock before
   checkout edits files and finish the index update before moving a reset ref.
 

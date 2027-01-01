@@ -40,6 +40,8 @@ use crate::repository::conversion::Converter;
 use crate::walk;
 
 mod directories;
+mod replay;
+pub use replay::{ReplayKind, ReplayOptions, ReplayStep};
 mod tree;
 
 pub use tree::{
