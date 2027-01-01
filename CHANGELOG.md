@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compare equivalent patches with `cherry`, `log` and `rev-list`, including
+  side markers, counts and the `%m` format. Skip upstream changes during
+  rebase and preserve originally empty commits in the rebase plan.
+
 - Summarize contributor activity with `shortlog`, including trailer and
   format groups, and resolve canonical identities with `check-mailmap`.
   Support mailmap rules and pretty placeholders in `log` and `show`.

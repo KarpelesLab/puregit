@@ -36,7 +36,7 @@ Each item is marked with what there is to build on:
 
 ### Rewriting and moving work
 
-- [ ] `rebase` **[partial]**: skipping equivalent patches, `--rebase-merges`
+- [ ] `rebase` **[partial]**: `--rebase-merges`
       and the remaining interactive commands (exec, label, reset, merge and update-ref).
 - [ ] `apply`, `am` and `format-patch` **[new]**.
 
@@ -44,7 +44,6 @@ Each item is marked with what there is to build on:
 
 - [ ] `blame` **[new]**.
 - [ ] `bisect` **[new]**.
-- [ ] `cherry` **[new]**.
 - [ ] `notes`, `range-diff` and `rerere` **[new]**.
 
 ### Clone, submodules and worktrees

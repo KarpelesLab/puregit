@@ -2144,3 +2144,43 @@ fn rebase_editor_recovery() {
         "3"
     );
 }
+
+#[test]
+fn rebase_equivalent_changes() {
+    let ctx = ctx!("rebase-skip-equivalent");
+    let d = ctx.copy("divergent");
+    for step in [
+        Git(&["checkout", "-qb", "upstream"]),
+        W("landed", "foo bar\n"),
+        Git(&["add", "landed"]),
+        Git(&["commit", "-m", "already applied"]),
+        W("landed", "later\n"),
+        Git(&["commit", "-am", "upstream follow-up"]),
+        Git(&["checkout", "-q", "main"]),
+        W("landed", "foobar\n"),
+        Git(&["add", "landed"]),
+        Git(&["commit", "-m", "same change"]),
+        Git(&["commit", "--allow-empty", "-m", "empty"]),
+        W("extra", "unrelated\n"),
+        Git(&["add", "extra"]),
+        Git(&["commit", "-m", "different"]),
+    ] {
+        apply(&ctx, &d, step);
+    }
+    for steps in [
+        &[Run(&["rebase", "upstream"])][..],
+        &[Run(&["rebase", "--quiet", "upstream"])],
+        &[Run(&[
+            "rebase",
+            "--no-reapply-cherry-picks",
+            "--no-keep-empty",
+            "upstream",
+        ])],
+        &[
+            Run(&["rebase", "--reapply-cherry-picks", "upstream"]),
+            Run(&["rebase", "--abort"]),
+        ],
+    ] {
+        assert_eq!(case(&ctx, &d, "skip cherry picks", steps), 0);
+    }
+}

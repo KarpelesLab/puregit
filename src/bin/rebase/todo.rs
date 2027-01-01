@@ -43,6 +43,7 @@ pub(super) struct Instruction {
     pub(super) action: Action,
     pub(super) id: ObjectId,
     pub(super) subject: String,
+    pub(super) empty: bool,
 }
 
 impl Instruction {
@@ -57,7 +58,8 @@ impl Instruction {
             Action::FixupReplace => " -C",
             _ => "",
         };
-        format!("{name}{flag} {id} # {}\n", self.subject)
+        let suffix = if self.empty { " # empty" } else { "" };
+        format!("{name}{flag} {id} # {}{suffix}\n", self.subject)
     }
 }
 
@@ -181,6 +183,7 @@ impl Rebase<'_> {
                 action,
                 id,
                 subject,
+                empty: line.ends_with(" # empty"),
             });
         }
         Ok(todo)

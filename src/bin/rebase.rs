@@ -83,6 +83,7 @@ pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResul
         ..Options::default()
     };
     let mut onto = None;
+    let mut reapply = false;
     let mut names = Vec::new();
     let mut rest = args.iter().map(String::as_str);
     let usage = || usage("rebase", SYN);
@@ -101,6 +102,8 @@ pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResul
             "--onto" => onto = Some(rest.next().ok_or_else(usage)?),
             s if s.starts_with("--onto=") => onto = Some(&s[7..]),
             "-i" | "--interactive" => opts.interactive = true,
+            "--reapply-cherry-picks" => reapply = true,
+            "--no-reapply-cherry-picks" => reapply = false,
             "--autosquash" => opts.autosquash = Some(true),
             "--no-autosquash" => opts.autosquash = Some(false),
             "-q" | "--quiet" => opts.quiet = true,
@@ -213,22 +216,53 @@ If you wish to set tracking information for this branch you can do so with:
             || commits
                 .first()
                 .is_some_and(|(_, c)| c.parents.first() == Some(&base)));
+    let skipped = if reapply || current {
+        BTreeSet::new()
+    } else {
+        cherry::upstream_matches(&repo, base, original, &commits)?
+    };
+    let trees: BTreeMap<_, _> = commits.iter().map(|(id, c)| (*id, c.tree)).collect();
+    let mut warned = false;
     let mut todo = Vec::new();
     for (id, c) in commits {
         if c.parents.len() > 1 {
             continue;
         }
-        if !opts.keep_empty
-            && let Some(p) = c.parents.first()
-            && read_commit(&repo, p)?.tree == c.tree
-        {
+        let empty = if let Some(p) = c.parents.first() {
+            let parent = match trees.get(p) {
+                Some(tree) => *tree,
+                None => read_commit(&repo, p)?.tree,
+            };
+            parent == c.tree
+        } else {
+            c.tree == puregit::hash::hash_object(repo.algo(), ObjectType::Tree, b"")
+        };
+        if empty {
+            if !opts.keep_empty {
+                continue;
+            }
+        } else if skipped.contains(&id) {
+            warned = true;
+            if !opts.quiet {
+                eprintln!(
+                    "warning: skipped previously applied commit {}",
+                    abbrev(&repo, &id)
+                );
+            }
             continue;
         }
         todo.push(Instruction {
             action: Action::Pick,
+            empty,
             id,
             subject: subject_of(&c.message),
         });
+    }
+    if warned && advice(&repo, "skippedCherryPicks")? {
+        eprintln!("hint: use --reapply-cherry-picks to include skipped commits");
+        eprintln!(
+            "hint: Disable this message with \"git config set advice.skippedCherryPicks false\""
+        );
     }
     if autosquash {
         todo::autosquash(&mut todo);

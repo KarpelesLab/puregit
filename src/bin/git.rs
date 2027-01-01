@@ -12,6 +12,7 @@ mod cat_file;
 mod check_attr;
 mod check_ignore;
 mod checkout;
+mod cherry;
 mod clean;
 mod clone;
 mod commit;
@@ -294,6 +295,7 @@ fn main() -> ExitCode {
         "commit-tree" => cmd_commit_tree(rest),
         "log" => cmd_log(rest),
         "describe" => names::describe(rest),
+        "cherry" => cherry::run(rest),
         "shortlog" => shortlog::command(rest),
         "check-mailmap" => mailmap::check(rest),
         "name-rev" => names::name_rev(rest),
@@ -420,6 +422,7 @@ commands:
                                 commit the index or selected paths
     grep [-inw] [--cached] <pattern> [<tree>...] [-- <path>...]
     describe [--tags] [<rev>]    describe a commit using a reachable tag
+    cherry [-v] [<upstream>]     find changes missing upstream
     shortlog [-sne] [<range>]    summarize commits by contributor
     check-mailmap <contact>...   resolve canonical identities
     name-rev [--tags] <rev>...   name commits relative to refs
@@ -520,6 +523,7 @@ const SUBCOMMANDS: &[&str] = &[
     "commit",
     "log",
     "describe",
+    "cherry",
     "shortlog",
     "check-mailmap",
     "name-rev",
@@ -1803,6 +1807,7 @@ fn expand_format(
     template: &str,
     decor: &Decorations,
     map: &puregit::mailmap::Mailmap,
+    side: u8,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     let ids = |ids: &[ObjectId], show: &dyn Fn(&ObjectId) -> String| {
@@ -1861,6 +1866,7 @@ fn expand_format(
                     .unwrap_or_default()
                     .to_vec(),
             ),
+            (None, Some(b'm')) => Some(vec![side]),
             (None, Some(b'%')) => Some(b"%".to_vec()),
             (None, Some(b'n')) => Some(b"\n".to_vec()),
             (None, Some(b'H')) => Some(id.to_hex().into()),
@@ -2091,6 +2097,8 @@ struct CommitPrinter<'r> {
     spec: Pathspec,
     decor: Decorations,
     identities: &'r mailmap::Identities,
+    side: u8,
+    mark: Option<u8>,
     parent_ids: bool,
     abbreviation: Option<usize>,
     first_parent: bool,
@@ -2134,6 +2142,8 @@ impl<'r> CommitPrinter<'r> {
     ) -> Result<Self, Fail> {
         Ok(CommitPrinter {
             identities,
+            side: b'>',
+            mark: None,
             formats: opts.formats(default)?,
             differ: Differ::new(repo, opts),
             parent_ids: false,
@@ -2160,11 +2170,22 @@ impl<'r> CommitPrinter<'r> {
     fn header(&self, id: &ObjectId, c: &Commit) -> Vec<u8> {
         let repo = self.differ.repo;
         if let Pretty::Format { template, .. } = &self.pretty {
-            return expand_format(repo, id, c, template, &self.decor, &self.identities.map);
+            return expand_format(
+                repo,
+                id,
+                c,
+                template,
+                &self.decor,
+                &self.identities.map,
+                self.side,
+            );
         }
         let mut title = self
             .abbreviation
             .map_or_else(|| id.to_hex(), |n| abbrev_len(repo, id, n));
+        if let Some(mark) = self.mark {
+            title = format!("{} {title}", mark as char);
+        }
         if self.parent_ids {
             for parent in &c.parents {
                 title.push(' ');

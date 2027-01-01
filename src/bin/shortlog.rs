@@ -140,7 +140,15 @@ impl Shortlog {
         let c = commit_in_utf8(c);
         let map = &printer.identities.map;
         let format = |template: &str| {
-            expand_format(printer.differ.repo, id, &c, template, &printer.decor, map)
+            expand_format(
+                printer.differ.repo,
+                id,
+                &c,
+                template,
+                &printer.decor,
+                map,
+                printer.side,
+            )
         };
         let mut keys = BTreeSet::new();
         for group in &self.groups {

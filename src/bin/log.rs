@@ -212,6 +212,8 @@ struct Listing {
     timestamp: bool,
     parents: bool,
     count: bool,
+    cherry_mark: bool,
+    cherry_pick: bool,
     left_right: bool,
     left_only: bool,
     right_only: bool,
@@ -314,6 +316,13 @@ pub(super) fn run(
             "--no-commit-header" if plumbing => listing.no_commits = true,
             "--timestamp" if plumbing => listing.timestamp = true,
             "--parents" => listing.parents = true,
+            "--cherry-mark" => listing.cherry_mark = true,
+            "--cherry-pick" => listing.cherry_pick = true,
+            "--cherry" => {
+                listing.cherry_mark = true;
+                listing.right_only = true;
+                filter.max_parents = Some(1);
+            }
             "--left-right" => listing.left_right = true,
             "--left-only" => listing.left_only = true,
             "--right-only" => listing.right_only = true,
@@ -372,6 +381,9 @@ pub(super) fn run(
         })?;
         revisions.add(id, false);
     }
+    if listing.cherry_pick && listing.cherry_mark {
+        return Err("options '--cherry-mark' and '--cherry-pick' cannot be used together".into());
+    }
     if listing.left_only && listing.right_only {
         return Err("--left-only and --right-only are incompatible".into());
     }
@@ -429,11 +441,8 @@ pub(super) fn run(
     let excluded = ancestors(&repo, &revisions.exclude)?;
     walk.seen.extend(&excluded);
     walk.pending.retain(|id, _| !excluded.contains(id));
-    let left = if listing.left_right || listing.left_only || listing.right_only {
-        ancestors(&repo, &revisions.left)?
-    } else {
-        BTreeSet::new()
-    };
+    let left = ancestors(&repo, &revisions.left)?;
+    let compare = (listing.cherry_pick || listing.cherry_mark) && !left.is_empty();
     if graph && reverse {
         return Err("options '--reverse' and '--graph' cannot be used together".into());
     }
@@ -441,23 +450,41 @@ pub(super) fn run(
         order = Some(Order::Topo);
     }
     let mut child_map = graph::Children::new();
-    let mut ordered = if children || order.is_some() {
+    let mut ordered = if children || order.is_some() || compare {
         Some(graph::ordered(&mut walk, order, &mut child_map)?.into_iter())
     } else {
         None
+    };
+    let same = if compare {
+        cherry::equivalent(
+            &repo,
+            ordered
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .map(|(id, c)| (left.contains(id), *id, c)),
+        )?
+    } else {
+        BTreeSet::new()
+    };
+    let keep = |id: &ObjectId| {
+        !(listing.cherry_pick && same.contains(id)
+            || listing.left_only && !left.contains(id)
+            || listing.right_only && left.contains(id))
     };
     let visible: BTreeSet<_> = ordered
         .as_ref()
         .filter(|_| graph)
         .into_iter()
         .flat_map(|commits| commits.as_slice())
-        .filter(|(_, c)| filter.matches(c, &identities))
+        .filter(|(id, c)| keep(id) && filter.matches(c, &identities))
         .map(|(id, _)| *id)
         .collect();
     let mut drawing = graph::Graph::default();
     let mut deferred = Vec::new();
     let mut trees = Vec::new();
-    let (mut count, mut left_count) = (0, 0);
+    let (mut count, mut left_count, mut same_count) = (0, 0, 0);
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut output = |id: ObjectId, c: Commit, selected: Option<Vec<Change>>| -> CmdResult {
         if let Some(log) = &mut short {
@@ -465,8 +492,10 @@ pub(super) fn run(
             return Ok(());
         }
         let is_left = left.contains(&id);
-        count += 1;
-        left_count += usize::from(is_left);
+        let equal = listing.cherry_mark && same.contains(&id);
+        same_count += usize::from(equal);
+        count += usize::from(!equal);
+        left_count += usize::from(is_left && !equal);
         if listing.objects {
             trees.push(c.tree);
         }
@@ -477,14 +506,30 @@ pub(super) fn run(
         if listing.timestamp {
             write!(buf, "{} ", c.committer.time)?;
         }
-        let mark = if !listing.left_right {
-            b'*'
+        printer.side = if equal {
+            b'='
         } else if is_left {
             b'<'
         } else {
             b'>'
         };
-        if listing.left_right && !graph {
+        let mark = if equal || listing.left_right {
+            printer.side
+        } else if listing.cherry_mark {
+            b'+'
+        } else {
+            b'*'
+        };
+        let prefix = (mark != b'*' && !graph).then_some(mark);
+        printer.mark = prefix.filter(|_| !plumbing);
+        if plumbing
+            && !raw
+            && !listing.no_commits
+            && matches!(printer.pretty, Pretty::Format { .. })
+        {
+            write!(buf, "commit ")?;
+        }
+        if plumbing && let Some(mark) = prefix {
             buf.push(mark);
         }
         let hash = |id: &ObjectId| {
@@ -517,7 +562,7 @@ pub(super) fn run(
             writeln!(buf)?;
         } else {
             if plumbing && !listing.no_commits && matches!(printer.pretty, Pretty::Format { .. }) {
-                writeln!(buf, "commit {}", hash(&id))?;
+                writeln!(buf, "{}", hash(&id))?;
             }
             printer.selected_commit(&id, c, selected.as_deref(), &mut buf)?;
         }
@@ -552,10 +597,7 @@ pub(super) fn run(
         } else {
             None
         };
-        if !filter.matches(&c, &identities)
-            || (listing.left_only && !left.contains(&id))
-            || (listing.right_only && left.contains(&id))
-        {
+        if !filter.matches(&c, &identities) || !keep(&id) {
             continue;
         }
         if skip > 0 {
@@ -588,10 +630,14 @@ pub(super) fn run(
     }
     if listing.count {
         if listing.left_right {
-            writeln!(out, "{left_count}\t{}", count - left_count)?;
+            write!(out, "{left_count}\t{}", count - left_count)?;
         } else {
-            writeln!(out, "{count}")?;
+            write!(out, "{count}")?;
         }
+        if listing.cherry_mark {
+            write!(out, "\t{same_count}")?;
+        }
+        writeln!(out)?;
     }
     out.flush()?;
     Ok(())

@@ -380,3 +380,48 @@ fn contributor_summaries() {
         support::assert_same(args, &a, &b);
     }
 }
+
+#[test]
+fn equivalent_patches() {
+    let Some(c) = Ctx::new("cherry") else { return };
+    let p = &c.copy("patches");
+    c.git_ok(p, &["checkout", "-qb", "topic"]);
+    let commit = |file: &str, data: &[u8], msg: &str| {
+        std::fs::write(p.join(file), data).unwrap();
+        c.git_ok(p, &["add", file]);
+        c.git_ok(p, &["commit", "-m", msg]);
+    };
+    commit("x", b"spaced out\n", "topic same");
+    commit("binary", b"x\0yes", "topic binary");
+    commit("y", b"a\n", "topic only");
+    c.git_ok(p, &["checkout", "-q", "main"]);
+    commit("binary", b"x\0no", "different binary");
+    commit("x", b"spacedout\n", "upstream same");
+    commit("z", b"three\n", "upstream only");
+    c.git_ok(p, &["branch", "--set-upstream-to=topic"]);
+    for args in [
+        &["cherry"][..],
+        &["cherry", "-v", "main", "topic"],
+        &["cherry", "--abbrev=9", "topic"],
+        &["cherry", "--verbose", "main", "topic", "topic~2"],
+        &["cherry", "main"],
+        &["cherry", "missing"],
+        &["cherry", "main", "absent"],
+    ] {
+        c.same_err(p, p, args);
+    }
+    for mode in ["--cherry-mark", "--cherry-pick", "--cherry"] {
+        for args in [
+            &["log", "--oneline", mode, "topic...main"][..],
+            &["log", "--format=%m %s", mode, "main...topic"],
+            &["log", "--left-right", mode, "main...topic"],
+            &["rev-list", "--count", mode, "topic...main"],
+            &["rev-list", "--count", "--left-right", mode, "topic...main"],
+            &["rev-list", "--oneline", mode, "main...topic"],
+            &["rev-list", "--left-right", mode, "main...topic"],
+            &["rev-list", "--format=%s", mode, "main...topic"],
+        ] {
+            c.same(p, p, args);
+        }
+    }
+}
