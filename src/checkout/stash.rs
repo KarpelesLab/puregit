@@ -59,8 +59,16 @@ fn parse_log(repo: &Repository, data: &[u8]) -> Result<Vec<StashEntry>> {
 impl Repository {
     /// Read the stash reflog of the common repository.
     pub fn stashes(&self) -> Result<Vec<StashEntry>> {
-        let dir = WorkDir::open(self.common_dir())?;
-        parse_log(self, &dir.read_file(LOG)?.unwrap_or_default())
+        parse_log(self, &self.stash_bytes()?)
+    }
+
+    fn stash_bytes(&self) -> Result<Vec<u8>> {
+        if self.refs().is_reftable() {
+            return Ok(self.refs().table_logs()?.remove(REF).unwrap_or_default());
+        }
+        Ok(WorkDir::open(self.common_dir())?
+            .read_file(LOG)?
+            .unwrap_or_default())
     }
 
     /// Record a stash commit under `refs/stash`. Take the ref lock before
@@ -73,10 +81,12 @@ impl Repository {
             return Err(invalid());
         }
         let who = self.reflog_identity()?;
-        let lock = self.refs().lock(REF, Some(&Reference::Direct(*id)))?;
-        let dir = WorkDir::open(self.common_dir())?;
-        dir.create_dir_all(b"logs/refs")?;
-        let mut bytes = dir.read_file(LOG)?.unwrap_or_default();
+        let lock = if self.refs().is_reftable() {
+            None
+        } else {
+            Some(self.refs().lock(REF, Some(&Reference::Direct(*id)))?)
+        };
+        let mut bytes = self.stash_bytes()?;
         let old = match self.refs().lookup(REF) {
             Ok(Reference::Direct(old)) => old,
             Err(Error::NotFound(_)) if bytes.is_empty() => ObjectId::zero(self.algo()),
@@ -97,6 +107,17 @@ impl Repository {
                 .as_bytes(),
         );
         bytes.push(b'\n');
+        let Some(lock) = lock else {
+            let entries: Vec<_> = bytes.split_inclusive(|&b| b == b'\n').map(Some).collect();
+            return self.refs().edit_table_log(
+                REF,
+                &bytes[..previous],
+                &entries,
+                Some((old, Some(*id))),
+            );
+        };
+        let dir = WorkDir::open(self.common_dir())?;
+        dir.create_dir_all(b"logs/refs")?;
         dir.write_atomic(LOG, &bytes, 0o666)?;
         if let Err(e) = lock.commit() {
             dir.write_atomic(LOG, &bytes[..previous], 0o666)?;
@@ -108,8 +129,7 @@ impl Repository {
     /// Drop the numbered entry if it still names `expected`. With `None`,
     /// remove the whole stash stack. Reconnect the remaining reflog entries.
     pub fn drop_stash(&self, selection: Option<(usize, ObjectId)>) -> Result<()> {
-        let dir = WorkDir::open(self.common_dir())?;
-        let data = dir.read_file(LOG)?.unwrap_or_default();
+        let data = self.stash_bytes()?;
         let entries = parse_log(self, &data)?;
         let Some(first) = entries.first() else {
             return if selection.is_none() {
@@ -138,6 +158,25 @@ impl Repository {
                 previous = entry.id;
             }
         }
+        if self.refs().is_reftable() {
+            let mut kept = remaining.split_inclusive(|&b| b == b'\n');
+            let updated: Vec<_> = (0..entries.len())
+                .map(|i| {
+                    if selection.is_none_or(|(n, _)| i == entries.len() - 1 - n) {
+                        None
+                    } else {
+                        kept.next()
+                    }
+                })
+                .collect();
+            return self.refs().edit_table_log(
+                REF,
+                &data,
+                &updated,
+                Some((first.id, (!remaining.is_empty()).then_some(previous))),
+            );
+        }
+        let dir = WorkDir::open(self.common_dir())?;
         let next = (!remaining.is_empty()).then_some(Reference::Direct(previous));
         let lock = self.refs().lock(REF, next.as_ref())?;
         lock.check(&Expected::from(first.id))?;

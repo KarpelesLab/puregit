@@ -203,3 +203,38 @@ fn clone_and_push_reftable() {
     c.same(&d, &d, &["show-ref"]);
     c.git_ok(&d, &["fsck", "--strict"]);
 }
+
+#[test]
+fn stash_relinks_and_expires_table_records() {
+    let Some(c) = context("table-stash") else {
+        return;
+    };
+    let d = c.dir("stash");
+    c.git_ok(&d, &["init", "-q", "-b", "main", "--ref-format=reftable"]);
+    write(&d, "a", "base\n");
+    c.git_ok(&d, &["add", "a"]);
+    c.git_ok(&d, &["commit", "-qm", "base"]);
+    for text in ["one", "two", "three"] {
+        write(&d, "a", text);
+        c.pure_ok(&d, &["stash", "push", "-m", text]);
+        c.same(&d, &d, &["stash", "list"]);
+    }
+    c.pure_ok(&d, &["stash", "drop", "stash@{1}"]);
+    c.same(&d, &d, &["stash", "list"]);
+    assert_eq!(c.git_ok(&d, &["show", "stash@{1}:a"]), "one");
+    c.pure_ok(&d, &["pack-refs", "--all"]);
+    c.git_ok(&d, &["stash", "pop", "-q"]);
+    assert_eq!(std::fs::read(d.join("a")).unwrap(), b"three");
+    c.same(&d, &d, &["stash", "list"]);
+    c.pure_ok(&d, &["stash", "clear"]);
+    assert!(c.git_ok(&d, &["stash", "list"]).is_empty());
+    assert!(!c.git_ok(&d, &["reflog"]).is_empty());
+    c.pure_ok(
+        &d,
+        &["reflog", "expire", "--dry-run", "--expire=now", "--all"],
+    );
+    assert!(!c.git_ok(&d, &["reflog"]).is_empty());
+    c.pure_ok(&d, &["reflog", "expire", "--expire=now", "--all"]);
+    assert!(c.git_ok(&d, &["reflog"]).is_empty());
+    c.git_ok(&d, &["fsck", "--strict"]);
+}

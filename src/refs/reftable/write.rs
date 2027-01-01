@@ -311,13 +311,95 @@ impl<'a, V: Vfs> Update<'a, V> {
             .max
             .checked_add(1)
             .ok_or_else(invalid)?;
-        let mut parts = line.splitn(3, |&b| b == b' ');
         let mut block = Block::default();
+        block.log_entry(algo, key, index, Some(line), header(algo))?;
+        tx.stage(&encode(algo, index, index, Block::default(), block)?, false)?;
+        tx.commit()
+    }
+
+    /// Compare the old log under the same lock as the ref update. A removed
+    /// record gets a tombstone with its original key. Updated records keep
+    /// their transaction numbers, including when relinking stash entries.
+    #[cfg(feature = "std")]
+    pub fn edit_log(
+        fs: &'a V,
+        algo: HashAlgo,
+        key: &str,
+        expected: &[u8],
+        entries: &[Option<&[u8]>],
+        tip: Option<(ObjectId, Option<ObjectId>)>,
+    ) -> Result<()> {
+        if !is_valid_ref_name(key) {
+            return Err(invalid());
+        }
+        let mut tx = Self::acquire(fs)?;
+        let stack = Stack::load(fs, algo, true)?;
+        let index = stack.max.checked_add(1).ok_or_else(invalid)?;
+        let previous: Vec<_> = stack
+            .logs
+            .iter()
+            .filter(|((name, _), _)| name == key)
+            .collect();
+        if !previous
+            .iter()
+            .flat_map(|(_, line)| line.iter())
+            .eq(expected.iter())
+            || !(previous.len()..=previous.len() + 1).contains(&entries.len())
+        {
+            return Err(Error::Reference("reflog changed during update".into()));
+        }
+        let mut refs = Block::default();
+        if let Some((old, new)) = tip {
+            let current = stack.refs.get(key);
+            if !(old.is_zero() && current.is_none() || current == Some(&Reference::Direct(old))) {
+                return Err(Error::Reference("ref changed during reflog update".into()));
+            }
+            refs.key(key.as_bytes(), u8::from(new.is_some()), header(algo))?;
+            number(&mut refs.records, 0);
+            if let Some(next) = new {
+                if next.algo() != algo || next.is_zero() {
+                    return Err(invalid());
+                }
+                refs.records.extend_from_slice(next.as_bytes());
+            }
+        }
+        let mut logs = Block::default();
+        let h = if tip.is_some() { 0 } else { header(algo) };
+        for (i, line) in entries.iter().enumerate().rev() {
+            let sequence = if let Some(((_, sequence), before)) = previous.get(i) {
+                if *line == Some(before.as_slice()) {
+                    continue;
+                }
+                *sequence
+            } else {
+                index
+            };
+            logs.log_entry(algo, key, sequence, *line, h)?;
+        }
+        if refs.count > 0 || logs.count > 0 {
+            tx.stage(&encode(algo, index, index, refs, logs)?, false)?;
+        }
+        tx.commit()
+    }
+}
+
+#[cfg(feature = "std")]
+impl Block {
+    fn log_entry(
+        &mut self,
+        algo: HashAlgo,
+        key: &str,
+        index: u64,
+        line: Option<&[u8]>,
+        prefix: usize,
+    ) -> Result<()> {
         let mut log_key = key.as_bytes().to_vec();
         log_key.push(0);
         log_key.extend_from_slice(&(!index).to_be_bytes());
-        block.key(&log_key, 1, header(algo))?;
-        let out = &mut block.records;
+        self.key(&log_key, u8::from(line.is_some()), prefix)?;
+        let Some(line) = line else { return Ok(()) };
+        let mut parts = line.splitn(3, |&b| b == b' ');
+        let out = &mut self.records;
         for _ in 0..2 {
             let hex =
                 core::str::from_utf8(parts.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
@@ -337,7 +419,6 @@ impl<'a, V: Vfs> Update<'a, V> {
         let minutes = (zone / 100) * 60 + zone % 100;
         out.extend_from_slice(&minutes.to_be_bytes());
         string(out, fields.next().unwrap_or_default());
-        tx.stage(&encode(algo, index, index, Block::default(), block)?, false)?;
-        tx.commit()
+        Ok(())
     }
 }

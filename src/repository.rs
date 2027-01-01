@@ -1674,9 +1674,13 @@ impl Repository {
     pub fn reflog_expire(&self, refname: &str, expire_before: i64) -> Result<usize> {
         let path = self.reflog_path(refname);
         // As bytes: names in there need not be UTF-8.
-        let content = match std::fs::read(&path) {
-            Ok(c) => c,
-            Err(_) => return Ok(0),
+        let content = if self.refs.is_reftable() {
+            self.refs.table_logs()?.remove(refname).unwrap_or_default()
+        } else {
+            match std::fs::read(&path) {
+                Ok(c) => c,
+                Err(_) => return Ok(0),
+            }
         };
         let mut kept = alloc::vec::Vec::new();
         let mut removed = 0usize;
@@ -1689,13 +1693,19 @@ impl Repository {
                 .and_then(|(meta, _)| meta.rsplit(' ').nth(1))
                 .and_then(|t| t.parse::<i64>().ok())
                 .unwrap_or(i64::MAX); // unparseable → keep (fail safe)
-            if time >= expire_before {
-                kept.extend_from_slice(raw);
-            } else {
+            kept.push((time >= expire_before).then_some(raw));
+            if time < expire_before {
                 removed += 1;
             }
         }
-        std::fs::write(&path, kept).map_err(|e| Error::Io(e.to_string()))?;
+        if self.refs.is_reftable() {
+            if removed > 0 {
+                self.refs.edit_table_log(refname, &content, &kept, None)?;
+            }
+        } else {
+            let data: alloc::vec::Vec<u8> = kept.into_iter().flatten().flatten().copied().collect();
+            std::fs::write(&path, data).map_err(|e| Error::Io(e.to_string()))?;
+        }
         Ok(removed)
     }
 

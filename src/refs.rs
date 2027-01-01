@@ -654,6 +654,18 @@ impl<V: Vfs> RefStore<V> {
         reftable::Update::log(fs, self.algo, path, line)
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn edit_table_log(
+        &self,
+        name: &str,
+        expected: &[u8],
+        entries: &[Option<&[u8]>],
+        tip: Option<(ObjectId, Option<ObjectId>)>,
+    ) -> Result<()> {
+        let (fs, path) = self.place(name);
+        reftable::Update::edit_log(fs, self.algo, path, expected, entries, tip)
+    }
+
     /// The directory with the refs all worktrees share.
     fn common(&self) -> &V {
         self.common.as_ref().unwrap_or(&self.vfs)

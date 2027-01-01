@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Store, drop and clear stashes in reftable repositories with atomic ref
+  and log changes. Apply the same age, reachability and dry-run rules to
+  reftable and file reflogs during expiry.
+
 - Compact reftable stacks with `pack-refs`. Verify the new table against
   the live records before replacing the list. Preserve raw reflog messages,
   peeled tags and transaction numbers.

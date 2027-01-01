@@ -376,8 +376,87 @@ impl Repository {
         let mut tips: Vec<_> = self.refs.list()?.into_values().collect();
         tips.extend(self.worktree_list()?.into_iter().filter_map(|w| w.head));
         let mut heads = None;
+        let selected = |name: &str, root: &Path| {
+            if !refs.is_empty()
+                && (!refs.iter().any(|r| r == name)
+                    || (crate::refs::is_per_worktree_ref(name) && root != self.git_dir()))
+            {
+                return false;
+            }
+            let (before, unreachable) = policy.for_ref(name);
+            before.is_some() || unreachable.is_some()
+        };
+        let mut keep_lines = |name: &str, bytes: &[u8]| -> Result<Vec<bool>> {
+            let mut branch = None;
+            let mut keep = Vec::new();
+            let (before, unreachable) = policy.for_ref(name);
+            for line in bytes.split_inclusive(|&b| b == b'\n') {
+                let first = line.split(|&b| b == b'\t').next().unwrap_or_default();
+                let timestamp = first
+                    .rsplit(|&b| b == b' ')
+                    .nth(1)
+                    .and_then(|s| core::str::from_utf8(s).ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .and_then(|t| UNIX_EPOCH.checked_add(Duration::from_secs(t)));
+                // Only traverse history when the entry is old
+                // enough for the unreachable-only policy.
+                let mut expired = timestamp.is_some_and(|t| before.is_some_and(|b| t < b));
+                if !expired && timestamp.is_some_and(|t| unreachable.is_some_and(|b| t < b)) {
+                    let reachable = if name == "HEAD" {
+                        heads.get_or_insert_with(|| crate::walk::history_of(self.objects(), &tips))
+                    } else {
+                        let Ok(tip) = self.refs.resolve(name) else {
+                            keep.push(true);
+                            continue;
+                        };
+                        branch
+                            .get_or_insert_with(|| crate::walk::history_of(self.objects(), &[tip]))
+                    };
+                    for hex in first.split(|&c| c == b' ').take(2) {
+                        let Ok(id) = ObjectId::from_hex(
+                            self.algo,
+                            core::str::from_utf8(hex).unwrap_or_default(),
+                        ) else {
+                            continue;
+                        };
+                        if !id.is_zero()
+                            && !reachable.contains(&id)
+                            && matches!(self.objects().read(&id)?, (ObjectType::Commit, _))
+                        {
+                            expired = true;
+                            break;
+                        }
+                    }
+                }
+                keep.push(!expired);
+            }
+
+            Ok(keep)
+        };
         for root in self.git_dirs()? {
             let fs = StdFs::new(&root);
+            if self.refs().is_reftable() {
+                let store = RefStore::new(fs.clone(), self.algo);
+                for (name, bytes) in store.table_logs()? {
+                    if !selected(&name, &root) {
+                        continue;
+                    }
+                    let keep = keep_lines(&name, &bytes)?;
+                    if keep.iter().all(|&v| v) {
+                        continue;
+                    }
+                    changed = true;
+                    if !dry_run {
+                        let entries: Vec<_> = bytes
+                            .split_inclusive(|&b| b == b'\n')
+                            .zip(keep)
+                            .map(|(l, k)| k.then_some(l))
+                            .collect();
+                        store.edit_table_log(&name, &bytes, &entries, None)?;
+                    }
+                }
+                continue;
+            }
             if !fs.exists("logs") {
                 continue;
             }
@@ -395,14 +474,7 @@ impl Repository {
                     {
                         continue;
                     }
-                    if !refs.is_empty()
-                        && (!refs.iter().any(|r| r == name)
-                            || (crate::refs::is_per_worktree_ref(name) && root != self.git_dir()))
-                    {
-                        continue;
-                    }
-                    let (before, unreachable) = policy.for_ref(name);
-                    if before.is_none() && unreachable.is_none() {
+                    if !selected(name, &root) {
                         continue;
                     }
                     let lock = alloc::format!("{name}.lock");
@@ -410,65 +482,19 @@ impl Repository {
                         continue;
                     }
                     let mut update = || -> Result<bool> {
-                        let mut branch = None;
                         let bytes = fs.read(&path)?;
-                        let mut keep = Vec::with_capacity(bytes.len());
-                        for line in bytes.split_inclusive(|&b| b == b'\n') {
-                            let first = line.split(|&b| b == b'\t').next().unwrap_or_default();
-                            let timestamp = first
-                                .rsplit(|&b| b == b' ')
-                                .nth(1)
-                                .and_then(|s| core::str::from_utf8(s).ok())
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .and_then(|t| UNIX_EPOCH.checked_add(Duration::from_secs(t)));
-                            // Only traverse history when the entry is old
-                            // enough for the unreachable-only policy.
-                            let mut expired =
-                                timestamp.is_some_and(|t| before.is_some_and(|b| t < b));
-                            if !expired
-                                && timestamp.is_some_and(|t| unreachable.is_some_and(|b| t < b))
-                            {
-                                let reachable = if name == "HEAD" {
-                                    heads.get_or_insert_with(|| {
-                                        crate::walk::history_of(self.objects(), &tips)
-                                    })
-                                } else {
-                                    let Ok(tip) = self.refs.resolve(name) else {
-                                        keep.extend_from_slice(line);
-                                        continue;
-                                    };
-                                    branch.get_or_insert_with(|| {
-                                        crate::walk::history_of(self.objects(), &[tip])
-                                    })
-                                };
-                                for hex in first.split(|&c| c == b' ').take(2) {
-                                    let Ok(id) = ObjectId::from_hex(
-                                        self.algo,
-                                        core::str::from_utf8(hex).unwrap_or_default(),
-                                    ) else {
-                                        continue;
-                                    };
-                                    if !id.is_zero()
-                                        && !reachable.contains(&id)
-                                        && matches!(
-                                            self.objects().read(&id)?,
-                                            (ObjectType::Commit, _)
-                                        )
-                                    {
-                                        expired = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !expired {
-                                keep.extend_from_slice(line);
-                            }
-                        }
-                        if keep.len() == bytes.len() {
+                        let keep = keep_lines(name, &bytes)?;
+                        if keep.iter().all(|&v| v) {
                             return Ok(false);
                         }
                         if !dry_run {
-                            fs.write(&path, &keep)?;
+                            let mut kept = Vec::with_capacity(bytes.len());
+                            for (line, retain) in bytes.split_inclusive(|&b| b == b'\n').zip(keep) {
+                                if retain {
+                                    kept.extend_from_slice(line);
+                                }
+                            }
+                            fs.write(&path, &kept)?;
                         }
                         Ok(true)
                     };
