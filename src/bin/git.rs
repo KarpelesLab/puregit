@@ -7,6 +7,7 @@
 //! rather than silently ignored.
 
 mod add;
+mod archive;
 mod branch;
 mod bundle;
 mod cat_file;
@@ -294,6 +295,8 @@ fn main() -> ExitCode {
         "var" => info::var(rest),
         "count-objects" => info::count(rest),
         "bundle" => bundle::run(rest),
+        "archive" => archive::run(rest),
+        "get-tar-commit-id" => archive::tar_commit(rest),
         "interpret-trailers" => trailers::run(rest),
         "submodule" => submodule::run(rest),
         "hash-object" => cmd_hash_object(rest),
@@ -415,6 +418,8 @@ commands:
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
     interpret-trailers [--parse] [--trailer <key>=<value>]... [<file>...]
+    archive [--format=<fmt>] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]
+    get-tar-commit-id         read the commit ID from a Git tar archive
     bundle (create|verify|list-heads|unbundle) [<options>] <file> [<rev>...]
     var (-l | <variable>)      show a Git logical variable
     count-objects [-v] [-H]    report object storage usage
@@ -531,6 +536,8 @@ const SUBCOMMANDS: &[&str] = &[
     "var",
     "count-objects",
     "bundle",
+    "archive",
+    "get-tar-commit-id",
     "interpret-trailers",
     "hash-object",
     "cat-file",

@@ -43,7 +43,7 @@ default = ["std", "client"]
 # entries up beneath it with symbolic links refused, so a directory swapped for
 # a link mid-walk cannot send `status` (or the ignore loader) outside the work
 # tree.
-std = ["purecrypto/std", "compcol/std", "dep:toctou", "dep:oscall", "dep:regex"]
+std = ["purecrypto/std", "compcol/std", "compcol/gzip", "dep:toctou", "dep:oscall", "dep:regex"]
 
 # Client-side porcelain/plumbing that does not require a network stack:
 # `clone`/`fetch`/`push` orchestration against a pluggable `Transport`, plus

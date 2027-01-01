@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream tar, gzip and ZIP exports with `archive`, including path selection,
+  prefixes, extra files, export attributes, mode bits, symlinks, long
+  tar names and commit metadata. Add `get-tar-commit-id`.
+
 - Create, inspect, verify and import v2 and v3 Git bundles. Stream local
   bundle clones and fetches, checking prerequisite commits before receiving
   data and object connectivity before updating references.

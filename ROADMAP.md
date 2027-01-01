@@ -66,7 +66,7 @@ Each item is marked with what there is to build on:
 - [ ] `merge-tree -z` **[partial]**: report all associated paths for complex
       rename and directory messages. Only the primary path is included.
 
-- [ ] `archive`, `fast-export` and `fast-import` **[new]**.
+- [ ] `fast-export` and `fast-import` **[new]**.
 
 ## 3. Hooks and external programs
 
