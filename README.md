@@ -103,7 +103,8 @@ matches git's HEAD, history, and checkout exactly).
   a link cannot redirect a read or a write outside it.
 - **Ignore rules and attributes** — nested `.gitignore` and `.gitattributes`,
   `info/exclude`, `core.excludesFile`, `core.ignoreCase`; configuration from the
-  system, user and repository files with includes.
+  system, user and repository files with includes. Inspect attribute values
+  with `check-attr` in the work tree, the index or a chosen tree.
 - **Line endings and encodings** — `core.autocrlf`, `core.eol`, `core.safecrlf` and
   the `text`, `eol`, `ident` and `working-tree-encoding` (UTF-16 in its variants)
   attributes, wherever a file meets a blob; `merge.renormalize` and

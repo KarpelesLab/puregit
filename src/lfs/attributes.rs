@@ -68,6 +68,8 @@ pub struct Attributes {
     /// wherever it stands relative to the lines using it.
     macros: BTreeMap<Vec<u8>, Assignments>,
     case: Case,
+    /// First mention of each attribute, for the order of check-attr --all.
+    order: BTreeMap<Vec<u8>, usize>,
 }
 
 /// One meaningful line of an attributes file.
@@ -151,6 +153,7 @@ impl Attributes {
         match kind {
             Line::Macro(name) => {
                 if base.is_empty() && is_valid_name(name) {
+                    self.record(Some(name), &assignments);
                     self.macros.insert(name.to_vec(), assignments);
                 }
             }
@@ -158,10 +161,50 @@ impl Attributes {
                 if pattern.first() != Some(&b'!')
                     && let Some(pattern) = PathPattern::compile(base, pattern)
                 {
+                    self.record(None, &assignments);
                     self.rules.push((pattern, assignments));
                 }
             }
         }
+    }
+
+    fn record(&mut self, name: Option<&[u8]>, assignments: &Assignments) {
+        for key in name
+            .into_iter()
+            .chain(assignments.iter().map(|(key, _)| key.as_slice()))
+        {
+            if !self.order.contains_key(key)
+                && !matches!(key, b"binary" | b"diff" | b"merge" | b"text")
+            {
+                self.order.insert(key.to_vec(), self.order.len());
+            }
+        }
+    }
+
+    /// Attribute names in Git's declaration order, including those of the
+    /// built-in binary macro. For `check-attr --all`, skip names whose value
+    /// is unspecified for the path.
+    pub fn names(&self) -> Vec<&str> {
+        let mut names = alloc::vec!["binary", "diff", "merge", "text"];
+        names.resize(4 + self.order.len(), "");
+        for (key, &i) in &self.order {
+            names[4 + i] = core::str::from_utf8(key).expect("validated ASCII attribute name");
+        }
+        names
+    }
+
+    /// Look up an arbitrary number of attributes in a single rule traversal.
+    /// Results follow the input order, including duplicate names.
+    pub fn get_many(&self, path: &[u8], names: &[&str]) -> Vec<AttributeValue> {
+        let decided = self.decide(path, names);
+        names
+            .iter()
+            .map(|name| {
+                decided
+                    .get(name.as_bytes())
+                    .map_or(AttributeValue::Unspecified, |v| (*v).clone())
+            })
+            .collect()
     }
 
     /// Whether no rule has any bearing on LFS (none mentions `filter`), so
@@ -205,13 +248,21 @@ impl Attributes {
         path: &[u8],
         names: [&str; N],
     ) -> [AttributeValue; N] {
+        let decided = self.decide(path, &names);
+        names.map(|name| match decided.get(name.as_bytes()) {
+            Some(value) => (*value).clone(),
+            None => AttributeValue::Unspecified,
+        })
+    }
+
+    fn decide(&self, path: &[u8], names: &[&str]) -> BTreeMap<&[u8], &AttributeValue> {
         let comps: Vec<&[u8]> = components(path).collect();
         // From the highest precedence down, the first mention of an attribute
         // decides it. Attributes other than `names` matter too: whether a macro
         // is expanded depends on whether something already decided the macro's
         // own attribute (a later `-m` cancels an earlier `m`).
         let mut decided: BTreeMap<&[u8], &AttributeValue> = BTreeMap::new();
-        let mut missing = N;
+        let mut missing = names.len();
         'rules: for (pattern, assignments) in self.rules.iter().rev() {
             if !pattern.matches(&comps, false, self.case) {
                 continue;
@@ -248,10 +299,7 @@ impl Attributes {
                 }
             }
         }
-        names.map(|name| match decided.get(name.as_bytes()) {
-            Some(value) => (*value).clone(),
-            None => AttributeValue::Unspecified,
-        })
+        decided
     }
 }
 
@@ -304,7 +352,7 @@ fn parse_assignments(mut rest: &[u8]) -> Option<Assignments> {
 
 /// Whether `name` may name an attribute: letters, digits, `-`, `.` and `_`, not
 /// starting with `-`, and outside git's reserved `builtin_` namespace.
-fn is_valid_name(name: &[u8]) -> bool {
+pub fn is_valid_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name[0] != b'-'
         && !name.starts_with(b"builtin_")
@@ -316,7 +364,7 @@ fn is_valid_name(name: &[u8]) -> bool {
 /// Decodes the C-style quoted string `s` starts with, returning it and what
 /// follows the closing quote. `None` if `s` does not start with a well-formed
 /// one (an unknown escape, no closing quote).
-pub(crate) fn unquote_c(s: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+pub fn unquote_c(s: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let mut out = Vec::new();
     let mut i = 1;
     if s.first() != Some(&b'"') {

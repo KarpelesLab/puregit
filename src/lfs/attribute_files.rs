@@ -63,17 +63,7 @@ pub(crate) fn for_paths_with<'a>(
 ) -> Result<Attributes> {
     let mut files = Files::new();
     if let Some(work) = repo.work_tree() {
-        let mut dirs: BTreeSet<&[u8]> = BTreeSet::new();
-        for path in paths {
-            // Upwards, until a directory already seen (then so are its parents).
-            let mut dir = path;
-            while !dir.is_empty() {
-                dir = parent(dir);
-                if !dirs.insert(dir) {
-                    break;
-                }
-            }
-        }
+        let dirs = directories(paths);
         let wd = WorkDir::open(work)?;
         let mut missing = BTreeSet::new();
         for dir in dirs {
@@ -95,6 +85,47 @@ pub(crate) fn for_paths_with<'a>(
         }
     }
     Ok(assemble_with(repo, &Places::current(), config, files))
+}
+
+fn directories<'a>(paths: impl IntoIterator<Item = &'a [u8]>) -> BTreeSet<&'a [u8]> {
+    let mut dirs: BTreeSet<&[u8]> = BTreeSet::new();
+    for path in paths {
+        // Upwards, until a directory already seen (then so are its parents).
+        let mut dir = path;
+        while !dir.is_empty() {
+            dir = parent(dir);
+            if !dirs.insert(dir) {
+                break;
+            }
+        }
+    }
+    dirs
+}
+
+/// Load only the requested directories from the index or an explicit tree,
+/// without falling back to work tree files.
+pub(crate) fn for_snapshot<'a>(
+    repo: &Repository,
+    tree: Option<&ObjectId>,
+    paths: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<Attributes> {
+    let wanted = directories(paths);
+    let mut files = Files::new();
+    if let Some(tree) = tree {
+        crate::walk::visit_tree(repo.history(), tree, |path, entry| {
+            if entry.mode == FileMode::Tree {
+                return Ok(wanted.contains(path));
+            }
+            if entry.name == NAME && matches!(entry.mode, FileMode::Regular | FileMode::Executable)
+            {
+                files.insert(parent(path).to_vec(), read_blob(repo, &entry.id)?);
+            }
+            Ok(false)
+        })?;
+    } else {
+        add_from_index(repo, &repo.index()?, &mut files, |dir| wanted.contains(dir))?;
+    }
+    assemble(repo, &Places::current(), files)
 }
 
 /// The rules for any path of the repository, from the work tree with the index
@@ -196,6 +227,9 @@ fn add_from_index(
     wanted: impl Fn(&[u8]) -> bool,
 ) -> Result<()> {
     for entry in &index.entries {
+        if !entry.path.ends_with(NAME) {
+            continue;
+        }
         let dir = parent(&entry.path);
         let name_at = if dir.is_empty() { 0 } else { dir.len() + 1 };
         if entry.stage == 0 && &entry.path[name_at..] == NAME && wanted(dir) {

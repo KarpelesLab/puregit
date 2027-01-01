@@ -9,6 +9,7 @@
 mod add;
 mod branch;
 mod cat_file;
+mod check_attr;
 mod check_ignore;
 mod checkout;
 mod clone;
@@ -251,6 +252,7 @@ fn main() -> ExitCode {
         "rm" => Some(cmd_rm),
         "mv" => Some(cmd_mv),
         "status" => Some(cmd_status),
+        "check-attr" => Some(check_attr::run),
         "check-ignore" => Some(cmd_check_ignore),
         "ls-files" => Some(cmd_ls_files),
         _ => None,
@@ -402,6 +404,7 @@ commands:
                                 show a commit (with patch), tag, tree, or blob
     status [--porcelain] [--] [<pathspec>...]
                                 show working-tree status
+    check-attr <attr> <path>... report the attributes of paths
     check-ignore <path>...      print the paths the ignore rules exclude
     fetch [--prune] [--tags] [<remote> [<refspec>...]]
     pull [--ff-only] [<remote> [<branch>]]
@@ -482,6 +485,7 @@ const SUBCOMMANDS: &[&str] = &[
     "reflog",
     "show",
     "status",
+    "check-attr",
     "check-ignore",
     "branch",
     "check-ref-format",

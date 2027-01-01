@@ -1126,6 +1126,17 @@ impl Repository {
         crate::lfs::attribute_files::for_paths(self, paths)
     }
 
+    /// Check attributes for the requested paths using a tree's attribute
+    /// files, or those of the index when `tree` is absent. System, user and
+    /// info attributes still apply. Work tree files are never consulted.
+    pub fn snapshot_attributes<'a>(
+        &self,
+        tree: Option<&ObjectId>,
+        paths: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<crate::lfs::attributes::Attributes> {
+        crate::lfs::attribute_files::for_snapshot(self, tree, paths)
+    }
+
     /// Loads the attribute rules that govern checking out `tree` into the
     /// directory `dest`, which must exist. As git does, they come from the
     /// `.gitattributes` files of the tree being checked out rather than from

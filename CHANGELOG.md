@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `check-attr` with `--all`, `--stdin`, `-z`, `--cached` and `--source`.
+  Query multiple attributes in one pass and skip unrelated subtrees.
+
 - `merge-tree` and `Repository::merge_histories` for computing merged trees
   without moving refs or updating the checkout. Report conflicted stages,
   accept batches on stdin and support explicit base trees.

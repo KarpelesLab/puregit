@@ -817,3 +817,84 @@ fn shell_completions_cover_commands() {
     }
     assert!(!ctx.pure(ctx.root(), &["completion", "invalid"]).ok());
 }
+
+#[test]
+fn check_attributes() {
+    let ctx = ctx!("check-attr");
+    let d = ctx.dir("attributes");
+    ctx.git_init(&d, &[]);
+    write(
+        &d,
+        ".gitattributes",
+        "[attr]docs text -merge lang=en\n*.txt docs diff=old\n*.jpg binary\n",
+    );
+    write(&d, "sub/.gitattributes", "*.txt lang=nested\n");
+    write(&d, "sub/one.txt", "test\n");
+    ctx.git_ok(&d, &["add", "-A"]);
+    ctx.git_ok(&d, &["commit", "-qm", "attrs"]);
+    write(&d, ".gitattributes", "*.txt diff=staged text tag=staged\n");
+    ctx.git_ok(&d, &["add", ".gitattributes"]);
+    write(
+        &d,
+        ".gitattributes",
+        "[attr]docs -merge text lang=english\n*.txt docs lang=eng diff=rust\n*.jpg binary\n*.txt yyy !lang -zzz\n",
+    );
+    write(&d, ".git/info/attributes", "sub/one.txt -tag\n");
+    for args in [
+        &[
+            "check-attr",
+            "--all",
+            "sub/one.txt",
+            "foo.txt",
+            "other.jpg",
+            "other.rs",
+        ][..],
+        &["check-attr", "-a", "-z", "sub/one.txt", "foo.txt"],
+        &["check-attr", "--cached", "-a", "sub/one.txt", "foo.txt"],
+        &["check-attr", "diff", "./sub/one.txt", "foo.txt"],
+        &[
+            "check-attr",
+            "lang",
+            "tag",
+            "diff",
+            "unknown",
+            "lang",
+            "--",
+            "sub/one.txt",
+            "foo.txt",
+        ],
+        &[
+            "check-attr",
+            "--source=HEAD",
+            "--all",
+            "sub/one.txt",
+            "foo.jpg",
+        ],
+        &["check-attr", "--source=HEAD", "diff", "--", "foo.txt"],
+        &["check-attr", "aa-b?", "--", "foo"],
+        &["check-attr", "--all"],
+    ] {
+        let git = ctx.git(&d, args);
+        if git.code != 129 || !args[1].starts_with("--source") {
+            ctx.same_err(&d, &d, args);
+        }
+    }
+    ctx.same(
+        &d.join("sub"),
+        &d.join("sub"),
+        &["check-attr", "--all", "one.txt", "../foo.txt"],
+    );
+    for (args, stdin) in [
+        (
+            &["check-attr", "--stdin", "-z", "--all"][..],
+            &b"sub/one.txt\0x\nt.txt\0other.jpg\0"[..],
+        ),
+        (
+            &["check-attr", "--stdin", "diff", "lang"],
+            b"sub/one.txt\n\"x\\nt.txt\"\n",
+        ),
+    ] {
+        let (a, b) = ctx.both_stdin(&d, &d, args, stdin);
+        support::assert_same(args, &a, &b);
+    }
+}
