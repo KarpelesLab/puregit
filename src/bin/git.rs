@@ -69,6 +69,7 @@ mod submodule;
 mod switch;
 mod tag;
 mod unpack_objects;
+mod update_index;
 mod verify_pack;
 mod worktree;
 mod write_tree;
@@ -267,6 +268,7 @@ fn main() -> ExitCode {
         "check-attr" => Some(check_attr::run),
         "check-ignore" => Some(cmd_check_ignore),
         "ls-files" => Some(cmd_ls_files),
+        "update-index" => Some(update_index::run),
         _ => None,
     };
     if let Some(run) = by_name {
@@ -417,6 +419,7 @@ commands:
     mv [-f] [-k] [-n] [-v] <source>... <dest>
                                 move/rename tracked files and directories
     write-tree                  write the index out as a tree, print its id
+    update-index [--add] [--remove] [--refresh] [--cacheinfo <mode>,<id>,<path>] [<file>...]
     read-tree <tree-ish>        load a tree into the index (replacing it)
     mktree                      read `ls-tree` lines from stdin, write a tree
     commit-tree <tree> [-p <parent>]... [-m <msg>]
@@ -523,6 +526,7 @@ const SUBCOMMANDS: &[&str] = &[
     "mv",
     "write-tree",
     "read-tree",
+    "update-index",
     "rebase",
     "mktree",
     "commit-tree",

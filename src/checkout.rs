@@ -1221,7 +1221,7 @@ fn entry_value(e: &IndexEntry) -> Result<Option<(FileMode, ObjectId)>> {
 
 /// An index entry for a path just taken from a tree. Its stat fields are zero,
 /// which makes git (and `status`) compare the content.
-pub(crate) fn fresh_entry(path: &[u8], mode: FileMode, id: ObjectId) -> IndexEntry {
+pub fn fresh_entry(path: &[u8], mode: FileMode, id: ObjectId) -> IndexEntry {
     IndexEntry {
         ctime: (0, 0),
         mtime: (0, 0),

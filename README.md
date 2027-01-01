@@ -109,6 +109,9 @@ matches git's HEAD, history, and checkout exactly).
 - **Worktree diffs** read the index once and skip regular file contents
   when exact, non-racy stat data matches. The raw and name formats
   support `-z` and patches accept `--abbrev` and `--full-index`.
+- **Index plumbing** includes `update-index` with batch stdin and index-info
+  records, cache entries, refresh, chmod, assume-unchanged, skip-worktree,
+  add and remove. Inspect stages and flags with `ls-files -sv`.
 - **Batch staging** uses `Repository::stage_paths` to apply many edits in memory.
   Acquire `Repository::lock_index` before reading, then prepare and publish once.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename

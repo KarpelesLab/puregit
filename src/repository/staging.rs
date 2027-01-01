@@ -194,3 +194,83 @@ impl Repository {
         Ok(())
     }
 }
+
+impl Repository {
+    /// Refresh cached metadata for files matching the supplied index.
+    /// Return the paths requiring attention, without staging content or
+    /// writing the index. With `really`, recheck assume-unchanged entries.
+    pub fn refresh_index(
+        &self,
+        index: &mut Index,
+        really: bool,
+        ignore_missing: bool,
+        allow_unmerged: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        use crate::checkout::WorkCompare;
+        use crate::index::{EXT_INTENT_TO_ADD, EXT_SKIP_WORKTREE};
+        let wd = self.work_dir("cannot refresh a bare repository")?;
+        let check = WorkCompare::new(self)?;
+        let mut dirty = Vec::new();
+        for e in &mut index.entries {
+            if e.stage != 0 {
+                if !allow_unmerged && dirty.last() != Some(&e.path) {
+                    dirty.push(e.path.clone());
+                }
+                continue;
+            }
+            if e.extended_flags & EXT_SKIP_WORKTREE != 0 || e.assume_valid && !really {
+                continue;
+            }
+            if e.mode == 0o160000 {
+                if wd.kind(&e.path)? == Some(oscall::fs::FileType::Directory) {
+                    if self
+                        .submodule(&e.path)
+                        .and_then(|r| r.head_id().ok())
+                        .is_some_and(|id| id != e.id)
+                    {
+                        dirty.push(e.path.clone());
+                    }
+                } else if !ignore_missing {
+                    dirty.push(e.path.clone());
+                }
+                continue;
+            }
+            use crate::worktree_fs::WorkRead;
+            let written = index
+                .read_from
+                .map(|t| std::time::Duration::from_secs(u64::from(t)));
+            let file = match wd.read_unless(&e.path, |meta| {
+                crate::status::trusted_stat(e, written, meta)
+            })? {
+                WorkRead::Unchanged => continue,
+                WorkRead::Entry(file) => file,
+                WorkRead::Missing => {
+                    if !ignore_missing {
+                        dirty.push(e.path.clone());
+                    }
+                    continue;
+                }
+            };
+            if e.extended_flags & EXT_INTENT_TO_ADD == 0
+                && check.entry_matches(index.read_from, e, &file)?
+            {
+                let mut fresh = build_index_entry(
+                    &file.metadata,
+                    file.mode == FileMode::Symlink,
+                    &e.path,
+                    e.id,
+                );
+                fresh.mode = e.mode;
+                fresh.assume_valid = e.assume_valid;
+                fresh.extended_flags = e.extended_flags;
+                *e = fresh;
+            } else {
+                if really {
+                    e.assume_valid = false;
+                }
+                dirty.push(e.path.clone());
+            }
+        }
+        Ok(dirty)
+    }
+}

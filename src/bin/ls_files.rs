@@ -6,15 +6,27 @@ use super::*;
 pub(super) fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
     const SYN: &str = "ls-files [<options>] [<file>...]";
     let mut stage = false;
+    let (mut tagged, mut lower, mut unmerged, mut deduplicate) = (false, false, false, false);
     let mut nul = false;
     let mut full_name = false;
     let mut only_paths = false;
     let mut paths = Vec::new();
-    for a in args {
+    let expanded = split_flags(args, "stvzuc");
+    for a in &expanded {
         match &lossy(a)[..] {
             _ if only_paths => paths.push(&a[..]),
             "-s" | "--stage" => stage = true,
             "-z" => nul = true,
+            "-v" => {
+                tagged = true;
+                lower = true;
+            }
+            "-t" => tagged = true,
+            "-u" | "--unmerged" => {
+                stage = true;
+                unmerged = true;
+            }
+            "--deduplicate" => deduplicate = true,
             "-c" | "--cached" => {}
             "--full-name" => full_name = true,
             "--" => only_paths = true,
@@ -30,7 +42,27 @@ pub(super) fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
         .entries
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
     let mut out = Vec::new();
+    let mut last = None;
     for e in index.entries.iter().filter(|e| spec.matches(&e.path)) {
+        if unmerged && e.stage == 0 || deduplicate && !stage && !tagged && last == Some(&e.path) {
+            continue;
+        }
+        last = Some(&e.path);
+        if tagged {
+            let tag = if e.stage != 0 {
+                b'M'
+            } else if e.extended_flags & puregit::index::EXT_SKIP_WORKTREE != 0 {
+                b'S'
+            } else {
+                b'H'
+            };
+            out.push(if lower && e.assume_valid {
+                tag.to_ascii_lowercase()
+            } else {
+                tag
+            });
+            out.push(b' ');
+        }
         if stage {
             out.extend_from_slice(format!("{:06o} {} {}\t", e.mode, e.id, e.stage).as_bytes());
         }

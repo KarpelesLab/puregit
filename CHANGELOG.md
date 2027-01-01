@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Update the index atomically with `update-index`, including staged
+  conflicts from `--index-info`, raw NUL-delimited paths, metadata refresh
+  and index versions. Add `ls-files -t`, `-v`, `-u` and `--deduplicate`.
+
 - Implement `diff-files` and `diff-index`, NUL-terminated diff formats,
   `--abbrev` and `--full-index`. Reuse a single index snapshot and
   skip rereading unchanged files in reporting commands.
