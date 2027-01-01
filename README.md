@@ -72,6 +72,9 @@ matches git's HEAD, history, and checkout exactly).
   refs and grafts, and `Repository::objects()` to read the physical objects.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3 index with `write-tree`; the `.git/config` INI format.
+- **Configuration** includes system, global, local, worktree and command
+  settings, including URL-conditional includes. Use `config --show-origin`
+  to inspect their sources or `config --file <path> --edit` to open a file.
 - **Batch staging** uses `Repository::stage_paths` to apply many edits in memory.
   Acquire `Repository::lock_index` before reading, then prepare and publish once.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename

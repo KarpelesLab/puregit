@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Configuration scopes, file editing, listing, source attribution and repeated
+  keys. Read command-scope settings from `GIT_CONFIG_COUNT` and follow
+  `hasconfig:remote.*.url` includes. Preserve unrelated text and file modes.
+- Match anchored ignore patterns without allocating a full match matrix.
+
 - `commit --amend`, `--reset-author`, `--author`, `--date`, `-s`, `-F`,
   editor messages, partial commits and `--include`. Failed editing leaves
   the original index intact.

@@ -387,7 +387,7 @@ commands:
                                 switch branches
     reset [--soft|--mixed|--hard] [<commit>]
                                 move HEAD (and index/work tree) to a commit
-    config <key> [<value>]      get or set a repository config value
+    config [--global|--system|--local|--worktree|--file <path>] [--show-origin] <key> [<value>]
     ls-files [-s] [--full-name] [<pathspec>...]
                                 list the files in the index
     gc [--auto] [--prune=<date>]   collect loose objects and consolidate packs

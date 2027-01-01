@@ -306,7 +306,7 @@ fn message(
     }
     gitdir.write_file(b"COMMIT_EDITMSG", &message, false)?;
     if editing {
-        super::editor::run(repo, &repo.git_dir().join("COMMIT_EDITMSG"))?;
+        super::editor::run(Some(repo), &repo.git_dir().join("COMMIT_EDITMSG"))?;
         let edited = gitdir
             .read_file(b"COMMIT_EDITMSG")?
             .ok_or("commit message file missing")?;

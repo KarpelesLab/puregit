@@ -95,7 +95,6 @@ Each item is marked with what there is to build on:
 - [ ] `check-attr`, `merge-file`, `merge-tree` **[cli]**; `check-ref-format`, `var`,
       `count-objects`, `interpret-trailers` **[new]**.
 - [ ] `archive`, `bundle`, `fast-export` and `fast-import` **[new]**.
-- [ ] `config` **[partial]**: `--global`, `--system`, `--file`, `--show-origin`, editing.
 
 ## 3. Hooks and external programs
 
@@ -166,8 +165,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] SSH signatures with keys other than Ed25519, and the allowed signers file **[new]**.
 - [ ] C interface **[partial]**: reads repositories, references, commits and blobs. Add
       trees, the index, diff, status, writing and remotes.
-- [ ] Configuration: `GIT_CONFIG_COUNT`, `includeIf "hasconfig:"`, `config --worktree`
-      **[new]**.
 - [ ] `fsck` **[partial]**: git's per-check settings.
 
 ## 8. Quality

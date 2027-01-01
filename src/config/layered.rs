@@ -18,7 +18,7 @@
 //!
 //! `include.path` puts another file in place of the setting naming it, and
 //! `includeIf.<condition>.path` does so if the condition holds: `gitdir:`,
-//! `gitdir/i:` and `onbranch:` are known, any other condition is false.
+//! `gitdir/i:`, `hasconfig:remote.*.url:` and `onbranch:` are known, any other condition is false.
 //!
 //! A file that is missing, cannot be read or does not parse is skipped, except
 //! that the repository's own must parse. Git refuses to run on a malformed
@@ -53,6 +53,39 @@ pub(crate) struct Places {
     global: Vec<PathBuf>,
     /// The system attributes file, unless turned off.
     system_attributes: Option<PathBuf>,
+}
+
+impl Config {
+    /// Load settings together with one source per entry in iteration order.
+    /// Command-scope settings have no file name.
+    pub fn with_origins(repo: Option<&Repository>) -> Result<(Self, Vec<Option<PathBuf>>)> {
+        Places::current().load(repo, true)
+    }
+
+    /// The user config file to edit. Prefer an existing XDG file if the
+    /// traditional file does not exist.
+    pub fn global_file() -> Option<PathBuf> {
+        let places = Places::current();
+        places
+            .global
+            .iter()
+            .rev()
+            .find(|p| p.exists())
+            .or(places.global.last())
+            .cloned()
+    }
+
+    /// The system config selected for explicit reads and edits.
+    pub fn system_file() -> Option<PathBuf> {
+        Places::from_vars(|key| {
+            if key == "GIT_CONFIG_NOSYSTEM" {
+                None
+            } else {
+                std::env::var_os(key)
+            }
+        })
+        .system
+    }
 }
 
 impl Places {
@@ -125,41 +158,66 @@ impl Places {
 
     /// Chains all the configuration that applies to `repo`.
     pub(crate) fn config(&self, repo: &Repository) -> Result<Config> {
-        let mut loader = Loader {
-            places: self,
-            git_dirs: git_dirs(repo),
-            branch: match repo.head() {
-                Ok(Reference::Symbolic(name)) => {
-                    name.strip_prefix("refs/heads/").map(str::to_string)
-                }
-                _ => None,
-            },
-            out: Config::new(),
-        };
-        for file in self.system.iter().chain(&self.global) {
-            loader.file(file, 0)?;
-        }
-        let own = repo.config()?;
-        let per_worktree = own.get_bool("extensions", None, "worktreeconfig") == Some(true);
-        loader.entries(own, &repo.common_dir().join("config"), 0)?;
-        if per_worktree {
-            loader.file(&repo.git_dir().join("config.worktree"), 0)?;
-        }
-        Ok(loader.out)
+        Ok(self.load(Some(repo), false)?.0)
     }
 
     /// Chains the files outside any repository.
     pub(crate) fn user_config(&self) -> Result<Config> {
+        Ok(self.load(None, false)?.0)
+    }
+
+    fn load(
+        &self,
+        repo: Option<&Repository>,
+        trace: bool,
+    ) -> Result<(Config, Vec<Option<PathBuf>>)> {
         let mut loader = Loader {
             places: self,
-            git_dirs: Vec::new(),
-            branch: None,
+            git_dirs: repo.map_or_else(Vec::new, git_dirs),
+            branch: repo.and_then(|r| match r.head() {
+                Ok(Reference::Symbolic(name)) => {
+                    name.strip_prefix("refs/heads/").map(str::to_string)
+                }
+                _ => None,
+            }),
             out: Config::new(),
+            origins: trace.then(Vec::new),
+            urls: None,
+            conditional: false,
+            needs_urls: false,
         };
-        for file in self.system.iter().chain(&self.global) {
-            loader.file(file, 0)?;
+        // Only repositories using hasconfig need a second pass. They can
+        // match a URL defined *later* in the file or in a higher scope.
+        loop {
+            for file in self.system.iter().chain(&self.global) {
+                loader.file(file, 0)?;
+            }
+            if let Some(repo) = repo {
+                let own = repo.config()?;
+                let per_worktree = own.get_bool("extensions", None, "worktreeconfig") == Some(true);
+                loader.entries(own, &repo.common_dir().join("config"), 0)?;
+                if per_worktree {
+                    loader.file(&repo.git_dir().join("config.worktree"), 0)?;
+                }
+            }
+            loader.command_settings()?;
+            if !loader.needs_urls || loader.urls.is_some() {
+                break;
+            }
+            loader.urls = Some(
+                loader
+                    .out
+                    .iter()
+                    .filter(|(s, sub, n, _)| *s == "remote" && sub.is_some() && *n == "url")
+                    .map(|(_, _, _, v)| v.to_string())
+                    .collect(),
+            );
+            loader.out = Config::new();
+            if let Some(origins) = loader.origins.as_mut() {
+                origins.clear();
+            }
         }
-        Ok(loader.out)
+        Ok((loader.out, loader.origins.unwrap_or_default()))
     }
 
     /// The per-user file that the `core.<key>` setting of `config` names,
@@ -215,9 +273,42 @@ struct Loader<'a> {
     /// The branch checked out, for `onbranch:`.
     branch: Option<String>,
     out: Config,
+    origins: Option<Vec<Option<PathBuf>>>,
+    urls: Option<Vec<String>>,
+    conditional: bool,
+    needs_urls: bool,
 }
 
 impl Loader<'_> {
+    fn command_settings(&mut self) -> Result<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let Ok(count) = std::env::var("GIT_CONFIG_COUNT") else {
+            return Ok(());
+        };
+        let count = count
+            .parse::<u32>()
+            .map_err(|_| Error::Config("bogus count in GIT_CONFIG_COUNT".into()))?;
+        for i in 0..count {
+            let read = |what: &str| {
+                std::env::var(alloc::format!("GIT_CONFIG_{what}_{i}")).map_err(|_| {
+                    Error::Config(alloc::format!(
+                        "missing config {} GIT_CONFIG_{what}_{i}",
+                        what.to_ascii_lowercase()
+                    ))
+                })
+            };
+            let key = read("KEY")?;
+            let (section, sub, name) = Config::split_key(&key)?;
+            self.out.add(section, sub, name, &read("VALUE")?);
+            if let Some(origins) = self.origins.as_mut() {
+                origins.push(None);
+            }
+        }
+        Ok(())
+    }
+
     /// Appends the settings of `file`, skipping one that is of no use.
     fn file(&mut self, file: &Path, depth: usize) -> Result<()> {
         if depth > MAX_INCLUDE_DEPTH {
@@ -240,6 +331,23 @@ impl Loader<'_> {
     /// right after the setting that says so.
     fn entries(&mut self, config: Config, file: &Path, depth: usize) -> Result<()> {
         for (key, value) in config.entries {
+            if self.conditional
+                && key.section == "remote"
+                && key.subsection.is_some()
+                && key.name == "url"
+            {
+                return Err(Error::Config("remote URLs cannot be configured in files directly or indirectly included by includeIf.hasconfig:remote.*.url".into()));
+            }
+            let conditional = key.section == "includeif"
+                && key.name == "path"
+                && key
+                    .subsection
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("hasconfig:remote.*.url:"));
+            self.needs_urls |= conditional;
+            if let Some(origins) = self.origins.as_mut() {
+                origins.push(Some(file.to_path_buf()));
+            }
             let included = self
                 .includes(&key, file)
                 .then(|| {
@@ -249,7 +357,10 @@ impl Loader<'_> {
                 .flatten();
             self.out.entries.push((key, value));
             if let Some(path) = included {
+                let was_conditional = self.conditional;
+                self.conditional |= conditional;
                 self.file(&path, depth + 1)?;
+                self.conditional = was_conditional;
             }
         }
         Ok(())
@@ -263,6 +374,15 @@ impl Loader<'_> {
         match (&key.section[..], &key.subsection) {
             ("include", None) => true,
             ("includeif", Some(condition)) => match condition.split_once(':') {
+                Some(("hasconfig", rule)) => {
+                    rule.strip_prefix("remote.*.url:").is_some_and(|pattern| {
+                        self.urls.as_ref().is_some_and(|urls| {
+                            urls.iter().any(|url| {
+                                crate::ignore::glob_url(pattern.as_bytes(), url.as_bytes())
+                            })
+                        })
+                    })
+                }
                 Some(("gitdir", pattern)) => self.in_git_dir(pattern, file, false),
                 Some(("gitdir/i", pattern)) => self.in_git_dir(pattern, file, true),
                 Some(("onbranch", pattern)) => self.branch.as_ref().is_some_and(|branch| {

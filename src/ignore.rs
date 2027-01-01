@@ -266,6 +266,18 @@ pub(crate) fn glob_path(pattern: &[u8], path: &[u8], fold: bool) -> bool {
     pattern.match_anchored(&components(path).collect::<Vec<_>>(), fold)
 }
 
+/// Match a URL, preserving empty fields such as the one after `https:`.
+#[cfg(feature = "std")]
+pub(crate) fn glob_url(pattern: &[u8], url: &[u8]) -> bool {
+    PathPattern {
+        dir_only: false,
+        anchored: true,
+        base: Vec::new(),
+        toks: split_tokens(pattern),
+    }
+    .match_anchored(&url.split(|&b| b == b'/').collect::<Vec<_>>(), false)
+}
+
 impl PathPattern {
     /// Compiles one pattern (already stripped of comments, surrounding blanks
     /// and any `!`) found in the file of directory `base`. `None` if nothing
@@ -325,30 +337,38 @@ impl PathPattern {
         } else {
             &self.toks[..]
         };
-        let t = toks.len();
         let c = comps.len();
-        let width = c + 1;
-        let mut reach = alloc::vec![false; (t + 1) * width];
-        reach[0] = true; // reach[0][0]
-        for i in 0..t {
-            for j in 0..=c {
-                if !reach[i * width + j] {
-                    continue;
+        if !toks.iter().any(|token| is_double_star(token)) {
+            return (if trailing {
+                toks.len() < c
+            } else {
+                toks.len() == c
+            }) && toks
+                .iter()
+                .zip(comps)
+                .all(|(token, part)| glob_seg(token, part, fold));
+        }
+        // One row suffices. Each ordinary token advances exactly one step,
+        // so a reverse scan reads each previous state before replacing it.
+        let mut reach = alloc::vec![false; c + 1];
+        reach[0] = true;
+        for token in toks {
+            if is_double_star(token) {
+                let Some(first) = reach.iter().position(|&r| r) else {
+                    return false;
+                };
+                reach[first..].fill(true);
+            } else {
+                for j in (0..c).rev() {
+                    reach[j + 1] = reach[j] && glob_seg(token, comps[j], fold);
                 }
-                if is_double_star(&toks[i]) {
-                    // `**` matches zero components, or keeps consuming.
-                    for k in j..=c {
-                        reach[(i + 1) * width + k] = true;
-                    }
-                } else if j < c && glob_seg(&toks[i], comps[j], fold) {
-                    reach[(i + 1) * width + (j + 1)] = true;
-                }
+                reach[0] = false;
             }
         }
         if trailing {
-            (0..c).any(|j| reach[t * width + j])
+            reach[..c].contains(&true)
         } else {
-            reach[t * width + c]
+            reach[c]
         }
     }
 }

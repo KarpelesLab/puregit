@@ -37,9 +37,12 @@ fn words(text: &str) -> Result<Vec<String>, Fail> {
     Ok(words)
 }
 
-pub(super) fn run(repo: &Repository, file: &Path) -> CmdResult {
+pub(super) fn run(repo: Option<&Repository>, file: &Path) -> CmdResult {
     use std::io::IsTerminal;
-    let config = repo.effective_config()?;
+    let config = match repo {
+        Some(repo) => repo.effective_config()?,
+        None => puregit::config::Config::of_user()?,
+    };
     let value = std::env::var("GIT_EDITOR")
         .ok()
         .or_else(|| config.get("core", None, "editor").map(str::to_owned))
@@ -56,7 +59,7 @@ pub(super) fn run(repo: &Repository, file: &Path) -> CmdResult {
     let program = find_program_vec(name.as_str(), search.as_os_str())
         .map_err(|_| format!("cannot run {name}: No such file or directory"))?;
     let path = os_path(&program).canonicalize()?;
-    if let Some(root) = repo.work_tree()
+    if let Some(root) = repo.and_then(Repository::work_tree)
         && path.starts_with(root.canonicalize()?)
     {
         return Err("refusing to run an editor from the work tree".into());

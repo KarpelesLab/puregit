@@ -1,147 +1,282 @@
 use super::*;
+use puregit::config::Config;
+use puregit::vfs::{StdFs, Vfs};
 
-/// Splits `section[.subsection].name` into its parts.
-fn split_key(key: &str) -> Result<(String, Option<String>, String), Fail> {
-    let first = key.find('.');
-    let last = key.rfind('.');
-    match (first, last) {
-        (Some(f), Some(l)) if f > 0 && l + 1 < key.len() => {
-            let section = key[..f].to_string();
-            let name = key[l + 1..].to_string();
-            let sub = if f == l {
-                None
-            } else {
-                Some(key[f + 1..l].to_string())
-            };
-            Ok((section, sub, name))
-        }
-        _ => Err(Fail::Code(
-            1,
-            format!("error: key does not contain a section: {key}"),
-        )),
+const SYN: &str =
+    "[--global|--system|--local|--worktree|--file <path>] [--show-origin] <name> [<value>]";
+
+fn origin(path: Option<&Path>, repo: Option<&Repository>) -> String {
+    let Some(path) = path else {
+        return "command line:".into();
+    };
+    if let Some(repo) = repo
+        && let Some(root) = repo.work_tree()
+        && std::env::current_dir().is_ok_and(|cwd| cwd == root)
+        && let Ok(short) = path.strip_prefix(root)
+        && short.starts_with(".git")
+    {
+        return format!("file:{}", short.display().to_string().replace('\\', "/"));
     }
+    format!("file:{}", path.display())
+}
+
+fn read(path: &Path) -> Result<String, Fail> {
+    if !path.try_exists()? {
+        return Ok(String::new());
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let file = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid config path")?;
+    Ok(String::from_utf8(StdFs::new(parent).read(file)?).map_err(|_| "invalid config encoding")?)
+}
+
+fn write(path: &Path, before: &str, after: &str) -> CmdResult {
+    let resolved = if path.is_symlink() {
+        path.canonicalize()?
+    } else {
+        path.to_owned()
+    };
+    let parent = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid config path")?;
+    let lock = format!("{file}.lock");
+    let dir = toctou::Dir::open(parent).map_err(|e| e.to_string())?;
+    let opts = toctou::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600);
+    let handle = dir
+        .open_with(lock.as_str(), &opts)
+        .map_err(|e| format!("could not lock config file {}: {e}", path.display()))?;
+    let result = (move || -> CmdResult {
+        if read(path)? != before {
+            return Err("configuration changed during edit".into());
+        }
+        #[cfg(unix)]
+        if let Ok(meta) = oscall::fs::metadata(path) {
+            oscall::fs::set_handle_permissions(&handle, meta.permissions())
+                .map_err(|e| e.to_string())?;
+        }
+        let mut bytes = after.as_bytes();
+        while !bytes.is_empty() {
+            let written = oscall::io::write(&handle, bytes).map_err(|e| e.to_string())?;
+            if written == 0 {
+                return Err("could not write config lock".into());
+            }
+            bytes = &bytes[written..];
+        }
+        Ok(())
+    })();
+    let result = result.and_then(|()| {
+        dir.rename(lock.as_str(), &dir, file)
+            .map_err(|e| Fail::Fatal(e.to_string()))
+    });
+    if result.is_err() {
+        let _ = dir.remove_file(lock.as_str());
+    }
+    result
 }
 
 pub(super) fn cmd_config(args: &[String]) -> CmdResult {
-    const SYN: &str = "config [<options>] <name> [<value>]";
     let mut action = "auto";
-    let mut local = false;
+    let mut scope = None;
+    let mut file = None;
     let mut positional = Vec::new();
-    for a in args {
-        match a.as_str() {
+    let (mut show_origin, mut null, mut names, mut boolean) = (false, false, false, false);
+    let mut args = args.iter();
+    let bad = || usage("config", SYN);
+    while let Some(arg) = args.next() {
+        let s = arg.as_str();
+        match s {
             "--get" => action = "get",
             "--get-all" => action = "get-all",
             "--unset" => action = "unset",
+            "--unset-all" => action = "unset-all",
+            "--replace-all" => action = "replace-all",
             "--add" => action = "add",
-            "--local" => local = true,
-            s if s.starts_with('-') => return Err(unknown_option("config", s, SYN)),
-            s => positional.push(s.to_string()),
-        }
-    }
-    let repo = open_here()?;
-    let mut cfg = repo.config()?;
-    let key = positional.first().ok_or_else(|| usage("config", SYN))?;
-    let (section, sub, name) = split_key(key)?;
-    let action = match (action, positional.len()) {
-        ("auto", 1) => "get",
-        ("auto", 2) => "set",
-        (a, _) => a,
-    };
-    match action {
-        "get" | "get-all" => {
-            // Reading takes the user's and the system's files into account;
-            // writing is always about the repository's.
-            if !local {
-                cfg = repo.effective_config()?;
-            }
-            let values = cfg.get_all(&section, sub.as_deref(), &name);
-            if values.is_empty() {
-                return Err(Fail::Code(1, String::new()));
-            }
-            let mut out = String::new();
-            if action == "get" {
-                out.push_str(values[values.len() - 1]);
-                out.push('\n');
-            } else {
-                for v in values {
-                    out.push_str(v);
-                    out.push('\n');
+            "--list" | "-l" => action = "list",
+            "--edit" | "-e" => action = "edit",
+            "--show-origin" => show_origin = true,
+            "--null" | "-z" => null = true,
+            "--name-only" => names = true,
+            "--bool" | "--type=bool" => boolean = true,
+            "--local" | "--system" | "--global" | "--worktree" | "-f" | "--file" => {
+                if scope.replace(s).is_some() {
+                    return Err(bad());
+                }
+                if matches!(s, "-f" | "--file") {
+                    file = Some(PathBuf::from(args.next().ok_or_else(bad)?));
                 }
             }
-            emit(out.as_bytes());
-            Ok(())
+            s if s.starts_with("--file=") => {
+                if scope.replace("--file").is_some() {
+                    return Err(bad());
+                }
+                file = Some(PathBuf::from(&s[7..]));
+            }
+            "get" | "set" | "unset" | "list" | "edit"
+                if positional.is_empty() && action == "auto" =>
+            {
+                action = s
+            }
+            "--" => {
+                positional.extend(args.map(String::as_str));
+                break;
+            }
+            s if s.starts_with('-') && positional.is_empty() => {
+                return Err(unknown_option("config", s, SYN));
+            }
+            s => positional.push(s),
         }
-        "set" => {
-            let value = positional.get(1).ok_or_else(|| usage("config", SYN))?;
-            cfg.set(&section, sub.as_deref(), &name, value);
-            repo.write_config(&cfg)?;
-            Ok(())
+    }
+    if action == "auto" {
+        action = match positional.len() {
+            1 => "get",
+            2 => "set",
+            _ => return Err(bad()),
+        };
+    }
+    let reading = matches!(action, "get" | "get-all" | "list");
+    let repo = if matches!(scope, Some("--global" | "--system" | "--file" | "-f"))
+        && action != "edit"
+    {
+        None
+    } else if Location::from_environment(&std::env::current_dir()?, &Environment::from_process())?
+        .is_some()
+    {
+        Some(open_here()?)
+    } else {
+        None
+    };
+    let path = match scope {
+        Some("--global") => Some(Config::global_file().ok_or("$HOME not set")?),
+        Some("--system") => Some(Config::system_file().ok_or("no system config file")?),
+        Some("-f" | "--file") => file,
+        None if reading => None,
+        other => {
+            let r = repo.as_ref().ok_or("not in a git directory")?;
+            if other == Some("--worktree")
+                && r.config()?.get_bool("extensions", None, "worktreeConfig") == Some(true)
+            {
+                Some(r.git_dir().join("config.worktree"))
+            } else {
+                if other == Some("--worktree") && r.worktree_list()?.len() > 1 {
+                    return Err("--worktree cannot be used with multiple working trees unless extensions.worktreeConfig is enabled".into());
+                }
+                Some(r.common_dir().join("config"))
+            }
         }
-        "unset" => {
-            if cfg.get(&section, sub.as_deref(), &name).is_none() {
+    };
+    if action == "edit" {
+        let path = path.as_deref().ok_or_else(bad)?;
+        if !path.exists() {
+            write(path, "", "")?;
+        }
+        return editor::run(repo.as_ref(), path);
+    }
+    let mut original = String::new();
+    let (mut cfg, origins) = if let Some(path) = path.as_deref() {
+        original = read(path)?;
+        (Config::parse(&original)?, Vec::new())
+    } else {
+        Config::with_origins(repo.as_ref())?
+    };
+    let (section, sub, name) = if action == "list" {
+        ("", None, "")
+    } else {
+        Config::split_key(positional.first().ok_or_else(bad)?)
+            .map_err(|e| Fail::Code(1, format!("error: {e}")))?
+    };
+    if reading {
+        let mut out = String::new();
+        let mut found = false;
+        for (i, (s, ss, n, v)) in cfg.iter().enumerate() {
+            if action != "list"
+                && !(s.eq_ignore_ascii_case(section) && ss == sub && n.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            found = true;
+            if action == "get" {
+                out.clear();
+            }
+            if show_origin {
+                out.push_str(&origin(
+                    path.as_deref()
+                        .or_else(|| origins.get(i).and_then(Option::as_deref)),
+                    repo.as_ref(),
+                ));
+                out.push(if null { '\0' } else { '\t' });
+            }
+            if action == "list" || names {
+                out.push_str(s);
+                out.push('.');
+                if let Some(sub) = ss {
+                    out.push_str(sub);
+                    out.push('.');
+                }
+                out.push_str(n);
+                if !names {
+                    out.push(if null { '\n' } else { '=' });
+                }
+            }
+            if !names {
+                out.push_str(if boolean {
+                    match status_bool(v) {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => {
+                            return Err(
+                                format!("bad boolean config value '{v}' for '{s}.{n}'").into()
+                            );
+                        }
+                    }
+                } else {
+                    v
+                });
+            }
+            out.push(if null { '\0' } else { '\n' });
+        }
+        emit(out.as_bytes());
+        return if found || action == "list" {
+            Ok(())
+        } else {
+            Err(Fail::Code(1, String::new()))
+        };
+    }
+    let count = cfg.get_all(section, sub, name).len();
+    if count > 1 && matches!(action, "set" | "unset") {
+        return Err(Fail::Code(
+            5,
+            format!("warning: {} has multiple values", positional[0]),
+        ));
+    }
+    match action {
+        "set" | "replace-all" | "add" if positional.len() == 2 => {
+            if action == "add" {
+                cfg.add(section, sub, name, positional[1]);
+            } else {
+                cfg.set(section, sub, name, positional[1]);
+            }
+        }
+        "unset" | "unset-all" if positional.len() == 1 => {
+            if count == 0 {
                 return Err(Fail::Code(5, String::new()));
             }
-            // Rebuild without the key (Config has no removal API).
-            let text = cfg.serialize();
-            let mut kept = puregit::config::Config::new();
-            for (s, ss, n, v) in config_entries(&text) {
-                let same = s.eq_ignore_ascii_case(&section)
-                    && ss.as_deref() == sub.as_deref()
-                    && n.eq_ignore_ascii_case(&name);
-                if !same {
-                    kept_push(&mut kept, &s, ss.as_deref(), &n, &v);
-                }
-            }
-            repo.write_config(&kept)?;
-            Ok(())
+            cfg.unset(section, sub, name);
         }
-        _ => Err(usage("config", SYN)),
+        _ => return Err(bad()),
     }
-}
-
-/// Appends a value to a config without replacing existing ones.
-fn kept_push(cfg: &mut puregit::config::Config, s: &str, ss: Option<&str>, n: &str, v: &str) {
-    let existing: Vec<String> = cfg
-        .get_all(s, ss, n)
-        .into_iter()
-        .map(String::from)
-        .collect();
-    if existing.is_empty() {
-        cfg.set(s, ss, n, v);
-    } else {
-        // Multi-valued: re-set by serializing through text.
-        let mut text = cfg.serialize();
-        let header = match ss {
-            Some(sub) => format!("[{s} \"{sub}\"]\n"),
-            None => format!("[{s}]\n"),
-        };
-        text.push_str(&header);
-        text.push_str(&format!("\t{n} = {v}\n"));
-        if let Ok(c) = puregit::config::Config::parse(&text) {
-            *cfg = c;
-        }
-    }
-}
-
-/// The `(section, subsection, name, value)` entries of serialized config text.
-fn config_entries(text: &str) -> Vec<(String, Option<String>, String, String)> {
-    let mut out = Vec::new();
-    let mut cur: Option<(String, Option<String>)> = None;
-    for line in text.lines() {
-        let l = line.trim();
-        if let Some(h) = l.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-            cur = Some(match h.split_once(' ') {
-                Some((s, ss)) => (s.to_string(), Some(ss.trim().trim_matches('"').to_string())),
-                None => (h.to_string(), None),
-            });
-        } else if let (Some((s, ss)), Some((n, v))) = (&cur, l.split_once('=')) {
-            out.push((
-                s.clone(),
-                ss.clone(),
-                n.trim().to_string(),
-                v.trim().to_string(),
-            ));
-        }
-    }
-    out
+    write(
+        path.as_deref().ok_or_else(bad)?,
+        &original,
+        &cfg.edit_text(&original, positional[0])?,
+    )
 }

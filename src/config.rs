@@ -75,6 +75,10 @@ impl Config {
     /// space (a tab must be quoted or escaped to survive); a bare `name` (no
     /// `=`) is the boolean `true`.
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_spans(text, |_, _, _| {})
+    }
+
+    fn parse_spans(text: &str, mut record: impl FnMut(&Key, usize, usize)) -> Result<Self> {
         let mut cfg = Config::new();
         let mut p = Parser {
             b: text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes(),
@@ -95,6 +99,7 @@ impl Config {
                     let (sec, subsec) = section.as_ref().ok_or_else(|| {
                         Error::Config(format!("line {}: entry before any section", p.line))
                     })?;
+                    let start = p.i;
                     let name = p.key_name();
                     p.skip_blanks();
                     let value = if p.peek() == Some(b'=') {
@@ -111,8 +116,10 @@ impl Config {
                             }
                         }
                     };
-                    cfg.entries
-                        .push((Key::new(sec, subsec.as_deref(), &name), value));
+                    let key = Key::new(sec, subsec.as_deref(), &name);
+                    let base = text.len() - p.b.len();
+                    record(&key, base + start, base + p.i);
+                    cfg.entries.push((key, value));
                 }
                 _ => {
                     return Err(Error::Config(format!("line {}: bad config line", p.line)));
@@ -156,9 +163,98 @@ impl Config {
         self.entries.push((key, value.to_string()));
     }
 
+    /// Append a value even if the key already has one.
+    pub fn add(&mut self, section: &str, subsection: Option<&str>, name: &str, value: &str) {
+        self.entries
+            .push((Key::new(section, subsection, name), value.to_string()));
+    }
+
+    /// Settings in input order, including repeated values.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Option<&str>, &str, &str)> {
+        self.entries
+            .iter()
+            .map(|(k, v)| (&*k.section, k.subsection.as_deref(), &*k.name, &**v))
+    }
+
+    /// Rename an entire subsection while preserving unknown settings, ordering
+    /// and duplicate keys. With no new name, remove that subsection.
+    pub fn rename_subsection(&mut self, section: &str, old: &str, new: Option<&str>) {
+        self.entries.retain_mut(|(key, _)| {
+            if key.section.eq_ignore_ascii_case(section) && key.subsection.as_deref() == Some(old) {
+                key.subsection = new.map(str::to_string);
+                new.is_some()
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Parse a dotted section[.subsection].key and validate its names.
+    pub fn split_key(key: &str) -> Result<(&str, Option<&str>, &str)> {
+        let (section, rest) = key
+            .split_once('.')
+            .ok_or_else(|| Error::Config(format!("key does not contain a section: {key}")))?;
+        let (subsection, name) = rest
+            .rsplit_once('.')
+            .map_or((None, rest), |(s, n)| (Some(s), n));
+        let valid = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if section.is_empty()
+            || !valid(section)
+            || !valid(name)
+            || !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || key.contains(['\r', '\n', '\0'])
+        {
+            return Err(Error::Config(format!("invalid key: {key}")));
+        }
+        Ok((section, subsection, name))
+    }
+
+    /// Apply the values of one key to the original file, preserving comments,
+    /// whitespace, includes and unrelated settings. Existing values stay in
+    /// their original positions relative to includes.
+    pub fn edit_text(&self, text: &str, key: &str) -> Result<String> {
+        let (section, sub, name) = Self::split_key(key)?;
+        let wanted = Key::new(section, sub, name);
+        let mut spans = Vec::new();
+        let old = Self::parse_spans(text, |k, start, end| {
+            if k == &wanted {
+                spans.push((start, end));
+            }
+        })?;
+        let before = old.get_all(section, sub, name);
+        let values = self.get_all(section, sub, name);
+        let mut result = String::new();
+        let mut pos = 0;
+        for (i, (start, end)) in spans.iter().copied().enumerate() {
+            if values.get(i) == before.get(i) {
+                continue;
+            }
+            result.push_str(&text[pos..start]);
+            if let Some(value) = values.get(i) {
+                result.push_str(&format!("{name} = {}", quote_value(value)));
+                if text[start..end].ends_with('\n') {
+                    result.push('\n');
+                }
+            }
+            pos = end;
+        }
+        result.push_str(&text[pos..]);
+        if values.len() > spans.len() {
+            let mut appended = Config::new();
+            for value in &values[spans.len()..] {
+                appended.add(section, sub, name, value);
+            }
+            if !result.is_empty() && !result.ends_with('\n') {
+                result.push('\n');
+            }
+            result.push_str(&appended.serialize());
+        }
+        Ok(result)
+    }
+
     /// The subsections of `section` there are, in order and each once.
     #[cfg(feature = "std")]
-    pub(crate) fn subsections(&self, section: &str) -> Vec<&str> {
+    pub fn subsections(&self, section: &str) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         for (key, _) in &self.entries {
             if key.section.eq_ignore_ascii_case(section)
@@ -179,7 +275,7 @@ impl Config {
 
     /// Removes every value of a key.
     #[cfg(feature = "std")]
-    pub(crate) fn unset(&mut self, section: &str, subsection: Option<&str>, name: &str) {
+    pub fn unset(&mut self, section: &str, subsection: Option<&str>, name: &str) {
         let key = Key::new(section, subsection, name);
         self.entries.retain(|(k, _)| *k != key);
     }
