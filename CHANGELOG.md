@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `rev-list`, revision ranges, negative tips, history filters, decorations and
+  additional pretty formats. Respect shallow boundaries even with borrowed
+  parent objects. Buffer history output and skip reading queued parents twice.
+
 - Reference plumbing, batch transactions and ref name validation. Filter,
   sort and format branches and tags, list remote branches, show verbose
   branch details and rename branches with their tracking settings.

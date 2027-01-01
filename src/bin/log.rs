@@ -1,80 +1,523 @@
+//! Shared revision selection for log and rev-list.
 use super::*;
+use regex::bytes::Regex;
+use search::Syntax;
 
-/// `log [<options>] [<rev>...] [--] [<path>...]`. `-p` and the other diff
-/// options add each commit's changes; a merge has none unless `--cc` or `-c`
-/// asks for its combined diff, as in git. Paths limit both the changes and the
-/// commits (see [`LogWalk`]).
 pub(super) fn cmd_log(args: &[String]) -> CmdResult {
+    run(args, false)
+}
+
+pub(super) fn rev_list(args: &[String]) -> CmdResult {
+    run(args, true)
+}
+
+#[derive(Default)]
+struct Revisions {
+    tips: Vec<ObjectId>,
+    exclude: Vec<ObjectId>,
+    left: Vec<ObjectId>,
+    extra: Vec<(ObjectId, Vec<u8>)>,
+    specified: bool,
+}
+
+impl Revisions {
+    fn add(&mut self, id: ObjectId, negative: bool) {
+        if negative {
+            self.exclude.push(id);
+        } else {
+            self.tips.push(id);
+        }
+        self.specified = true;
+    }
+
+    fn object(&mut self, repo: &Repository, mut id: ObjectId, negative: bool) -> CmdResult {
+        self.specified = true;
+        let mut seen = BTreeSet::new();
+        while seen.insert(id) {
+            match repo.read_object(&id)? {
+                Object::Commit(_) => {
+                    self.add(id, negative);
+                    return Ok(());
+                }
+                Object::Tag(tag) => {
+                    if !negative {
+                        self.extra.push((id, tag.name));
+                    }
+                    id = tag.object;
+                }
+                _ => {
+                    if !negative {
+                        self.extra.push((id, Vec::new()));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err("tag cycle".into())
+    }
+
+    fn range(&mut self, repo: &Repository, text: &str, negative: bool) -> CmdResult {
+        let (a, b) = text.split_once("..").unwrap();
+        let symmetric = b.starts_with('.');
+        let b = b.strip_prefix('.').unwrap_or(b);
+        let commit = |s: &str| resolve_commit(repo, if s.is_empty() { "HEAD" } else { s });
+        let (a, b) = (commit(a)?, commit(b)?);
+        if symmetric {
+            self.left.push(a);
+            self.add(a, negative);
+            for base in puregit::walk::merge_bases(repo.history(), &a, &b)? {
+                self.add(base, !negative);
+            }
+        } else {
+            self.add(a, !negative);
+        }
+        self.add(b, negative);
+        Ok(())
+    }
+
+    fn refs(
+        &mut self,
+        repo: &Repository,
+        kind: &str,
+        pattern: Option<&str>,
+        negative: bool,
+    ) -> CmdResult {
+        self.specified = true;
+        let prefix = match kind {
+            "--branches" => "refs/heads/",
+            "--tags" => "refs/tags/",
+            "--remotes" => "refs/remotes/",
+            _ => "refs/",
+        };
+        let pattern = pattern.map(|p| {
+            let p = if kind == "--glob" {
+                p.strip_prefix("refs/").unwrap_or(p)
+            } else {
+                p
+            };
+            if p.contains(['*', '?', '[']) {
+                p.to_string()
+            } else {
+                format!("{}/*", p.trim_end_matches('/'))
+            }
+        });
+        for (name, id) in repo.refs().list()? {
+            let Some(short) = name.strip_prefix(prefix) else {
+                continue;
+            };
+            if pattern
+                .as_ref()
+                .is_none_or(|p| puregit::ignore::glob_seg(p.as_bytes(), short.as_bytes(), false))
+            {
+                self.object(repo, id, negative)?;
+            }
+        }
+        if kind == "--all"
+            && let Ok(id) = repo.head_id()
+        {
+            self.add(id, negative);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Filter {
+    authors: Vec<Regex>,
+    committers: Vec<Regex>,
+    messages: Vec<Regex>,
+    all_match: bool,
+    invert: bool,
+    min_parents: usize,
+    max_parents: Option<usize>,
+    since: Option<i64>,
+    until: Option<i64>,
+}
+
+impl Filter {
+    fn matches(&self, c: &Commit) -> bool {
+        if c.parents.len() < self.min_parents
+            || self.max_parents.is_some_and(|n| c.parents.len() > n)
+            || self.since.is_some_and(|n| c.committer.time < n)
+            || self.until.is_some_and(|n| c.committer.time > n)
+        {
+            return false;
+        }
+        let matches = |patterns: &[Regex], id: &Signature| {
+            if patterns.is_empty() {
+                return true;
+            }
+            let text = person(id);
+            patterns.iter().any(|r| r.is_match(&text))
+        };
+        if !matches(&self.authors, &c.author) || !matches(&self.committers, &c.committer) {
+            return false;
+        }
+        if self.messages.is_empty() {
+            return true;
+        }
+        let hit = |r: &Regex| r.is_match(&c.message);
+        self.invert
+            != if self.all_match {
+                self.messages.iter().all(hit)
+            } else {
+                self.messages.iter().any(hit)
+            }
+    }
+}
+
+fn date(text: &str) -> Result<i64, Fail> {
+    use puregit::repository::identity::parse_git_date;
+    if let Some((time, _)) = parse_git_date(text) {
+        return Ok(time);
+    }
+    if text.len() == 10
+        && let Some((time, _)) = parse_git_date(&format!("{text} 00:00:00"))
+    {
+        return Ok(time);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    match text {
+        "now" | "today" => return Ok(now),
+        "yesterday" => return Ok(now - 86400),
+        _ => (),
+    }
+    let parts: Vec<_> = text.split([' ', '.']).filter(|s| !s.is_empty()).collect();
+    if let [n, unit, "ago"] | [n, unit] = parts.as_slice()
+        && let Ok(n) = n.parse::<i64>()
+    {
+        let scale = match unit.trim_end_matches('s') {
+            "second" => 1,
+            "minute" => 60,
+            "hour" => 3600,
+            "day" => 86400,
+            "week" => 604800,
+            "month" => 2592000,
+            "year" => 31536000,
+            _ => return Err(format!("invalid date: {text}").into()),
+        };
+        return Ok(now.saturating_sub(n.saturating_mul(scale)));
+    }
+    Err(format!("invalid date: {text}").into())
+}
+
+#[derive(Default)]
+struct Listing {
+    timestamp: bool,
+    parents: bool,
+    count: bool,
+    left_right: bool,
+    left_only: bool,
+    right_only: bool,
+    objects: bool,
+    no_names: bool,
+    no_commits: bool,
+    abbrev: Option<usize>,
+    quiet: bool,
+}
+
+fn run(args: &[String], plumbing: bool) -> CmdResult {
     let repo = open_here()?;
     let mut opts = DiffOpts::porcelain(&repo)?;
     let mut pretty = Pretty::Medium;
     let mut merges = MergeDiff::Omit;
-    let mut max: Option<usize> = None;
+    let mut revisions = Revisions::default();
+    let mut filter = Filter::default();
+    let mut listing = Listing::default();
+    let (mut skip, mut max) = (0, usize::MAX);
+    let (mut reverse, mut negative, mut first_parent) = (false, false, false);
+    let mut decoration = None;
+    let mut raw = plumbing;
+    let mut abbrev = 7;
+    let mut show_short = None;
+    let mut patterns = Vec::new();
+    let (mut syntax, mut insensitive) = (Syntax::Basic, false);
     let mut before = Vec::new();
-    // A negative number is no limit.
-    let count = |v: &str| -> Result<Option<usize>, Fail> {
-        match v.parse::<i64>() {
-            Ok(n) => Ok(usize::try_from(n).ok()),
-            Err(_) => Err(Fail::Fatal(format!("'{v}': not an integer"))),
-        }
-    };
     let dashes = args.iter().position(|a| a == "--");
     let mut given = args[..dashes.unwrap_or(args.len())].iter();
     while let Some(a) = given.next() {
         let a = a.as_str();
-        let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
-        if a == "-n" || a == "--max-count" {
-            let v = given
-                .next()
-                .ok_or_else(|| Fail::Code(128, format!("error: {a} requires an argument")))?;
-            max = count(v)?;
-        } else if let Some(v) = a.strip_prefix("--max-count=") {
-            max = count(v)?;
-        } else if let Some(v) = a.strip_prefix('-').filter(|v| digits(v)) {
-            max = count(v)?;
-        } else if let Some(v) = a.strip_prefix("-n") {
-            max = count(v)?;
-        } else if !a.starts_with('-') {
-            before.push(a.to_string());
-        } else if !CommitPrinter::take(a, &mut opts, &mut pretty, &mut merges)? {
-            return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
+        let (key, attached) = a.split_once('=').map_or((a, None), |(k, v)| (k, Some(v)));
+        let mut value = || {
+            attached
+                .or_else(|| given.next().map(String::as_str))
+                .ok_or_else(|| Fail::Code(128, format!("error: {key} requires an argument")))
+        };
+        let number = |s: &str| {
+            s.parse::<i64>()
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                .map_err(|_| Fail::Fatal(format!("'{s}': not an integer")))
+        };
+        match key {
+            "--max-count" | "-n" => max = number(value()?)?,
+            "--skip" => skip = number(value()?)?,
+            "--reverse" => reverse = true,
+            "--first-parent" => first_parent = true,
+            "--merges" => filter.min_parents = 2,
+            "--no-merges" => filter.max_parents = Some(1),
+            "--min-parents" => filter.min_parents = number(value()?)?,
+            "--max-parents" => filter.max_parents = Some(number(value()?)?),
+            "--no-min-parents" => filter.min_parents = 0,
+            "--no-max-parents" => filter.max_parents = None,
+            "--author" | "--committer" | "--grep" => patterns.push((key, value()?)),
+            "--all-match" => filter.all_match = true,
+            "--invert-grep" => filter.invert = true,
+            "-i" | "--regexp-ignore-case" => insensitive = true,
+            "-F" | "--fixed-strings" => syntax = Syntax::Fixed,
+            "-E" | "--extended-regexp" => syntax = Syntax::Extended,
+            "--basic-regexp" => syntax = Syntax::Basic,
+            "--since" | "--since-as-filter" | "--after" => filter.since = Some(date(value()?)?),
+            "--until" | "--before" => filter.until = Some(date(value()?)?),
+            "--decorate" => {
+                decoration = match attached {
+                    Some("no" | "auto") => None,
+                    Some("full") => Some(true),
+                    None | Some("short") => Some(false),
+                    _ => return Err("invalid decoration style".into()),
+                }
+            }
+            "--no-decorate" => decoration = None,
+            "--all" | "--branches" | "--remotes" | "--tags" | "--glob" => {
+                revisions.refs(&repo, key, attached, negative)?
+            }
+            "--not" => negative = !negative,
+            "--count" if plumbing => listing.count = true,
+            "--objects" if plumbing => listing.objects = true,
+            "--no-object-names" if plumbing => listing.no_names = true,
+            "--no-commit-header" if plumbing => listing.no_commits = true,
+            "--timestamp" if plumbing => listing.timestamp = true,
+            "--parents" => listing.parents = true,
+            "--left-right" => listing.left_right = true,
+            "--left-only" => listing.left_only = true,
+            "--right-only" => listing.right_only = true,
+            "--quiet" if plumbing => listing.quiet = true,
+            "--abbrev-commit" => show_short = Some(true),
+            "--no-abbrev-commit" => show_short = Some(false),
+            "--abbrev" => abbrev = number(attached.unwrap_or("7"))?,
+            s if s.starts_with('-')
+                && s.len() > 1
+                && s[1..].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                max = number(&s[1..])?
+            }
+            s if s.starts_with("-n") && s.len() > 2 => max = number(&s[2..])?,
+            _ if a.starts_with('-') => {
+                if !CommitPrinter::take(a, &mut opts, &mut pretty, &mut merges)? {
+                    return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
+                }
+                raw = false;
+            }
+            _ if a.contains("..") && !a.contains(':') => revisions.range(&repo, a, negative)?,
+            _ if a.starts_with('^') => revisions.add(resolve_commit(&repo, &a[1..])?, !negative),
+            _ if negative => revisions.add(resolve_commit(&repo, a)?, true),
+            _ => before.push(a.to_owned()),
+        }
+    }
+    for (key, pattern) in patterns {
+        let matcher = syntax.compile(pattern, insensitive)?;
+        match key {
+            "--author" => filter.authors.push(matcher),
+            "--committer" => filter.committers.push(matcher),
+            _ => filter.messages.push(matcher),
         }
     }
     let cwd = Cwd::of(&repo)?;
-    let (revs, spec) =
-        split_revs_and_paths(&repo, &cwd, &before, dashes.map(|at| &args[at + 1..]))?;
-    let mut tips = Vec::new();
-    if revs.is_empty() {
-        match repo.head_id() {
-            Ok(h) => tips.push(h),
-            Err(_) => {
-                let b = head_branch(&repo).unwrap_or_else(|| "HEAD".into());
-                return Err(format!(
-                    "your current branch '{}' does not have any commits yet",
-                    shorten_ref(&b)
-                )
-                .into());
-            }
+    let (revs, spec) = split_revs_and_paths(&repo, &cwd, &before, dashes.map(|n| &args[n + 1..]))?;
+    for name in revs {
+        let id = resolve_rev(&repo, &name)?;
+        if listing.objects {
+            revisions.object(&repo, id, false)?;
+        } else {
+            revisions.add(resolve_commit(&repo, &name)?, false);
         }
     }
-    for r in &revs {
-        tips.push(resolve_commit(&repo, r)?);
+    if !revisions.specified {
+        if plumbing {
+            return Err(usage("rev-list", "[<options>] <commit>... [-- <paths>...]"));
+        }
+        let id = repo.head_id().map_err(|_| {
+            let branch = head_branch(&repo).unwrap_or_else(|| "HEAD".into());
+            Fail::Fatal(format!(
+                "your current branch '{}' does not have any commits yet",
+                shorten_ref(&branch)
+            ))
+        })?;
+        revisions.add(id, false);
     }
-    // `--cc` and `-c` ask for patches unless something else is asked for.
+    if listing.left_only && listing.right_only {
+        return Err("--left-only and --right-only are incompatible".into());
+    }
     let default = Formats {
         patch: merges != MergeDiff::Omit,
         ..Formats::NONE
     };
-    let mut walk = LogWalk::new(&repo, &tips, &spec)?;
     let mut printer = CommitPrinter::new(&repo, opts, pretty, merges, default, spec.clone())?;
-    let mut left = max.unwrap_or(usize::MAX);
-    while left > 0
+    listing.abbrev = show_short
+        .unwrap_or(matches!(printer.pretty, Pretty::Oneline))
+        .then_some(abbrev);
+    printer.abbreviation = listing.abbrev;
+    printer.parent_ids = listing.parents && !plumbing;
+    printer.first_parent = first_parent && merges == MergeDiff::Omit;
+    if let Some(full) = decoration {
+        printer.decor = Decorations::load(&repo, full);
+    }
+    let mut walk = LogWalk::new(&repo, &revisions.tips, &spec)?;
+    walk.first_parent = first_parent;
+    let excluded = ancestors(&repo, &revisions.exclude)?;
+    walk.seen.extend(&excluded);
+    walk.pending.retain(|id, _| !excluded.contains(id));
+    let left = if listing.left_right || listing.left_only || listing.right_only {
+        ancestors(&repo, &revisions.left)?
+    } else {
+        BTreeSet::new()
+    };
+    let mut deferred = Vec::new();
+    let mut trees = Vec::new();
+    let (mut count, mut left_count) = (0, 0);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut output = |id: ObjectId, c: Commit| -> CmdResult {
+        let is_left = left.contains(&id);
+        count += 1;
+        left_count += usize::from(is_left);
+        if listing.objects {
+            trees.push(c.tree);
+        }
+        if listing.count || listing.quiet {
+            return Ok(());
+        }
+        if listing.timestamp {
+            write!(out, "{} ", c.committer.time)?;
+        }
+        if listing.left_right {
+            write!(out, "{}", if is_left { '<' } else { '>' })?;
+        }
+        let hash = |id: &ObjectId| {
+            listing
+                .abbrev
+                .map_or_else(|| id.to_hex(), |n| abbrev_len(&repo, id, n))
+        };
+        if raw {
+            if !listing.no_commits {
+                write!(out, "{}", hash(&id))?;
+                if listing.parents {
+                    for p in &c.parents {
+                        write!(out, " {}", hash(p))?;
+                    }
+                }
+                writeln!(out)?;
+            }
+        } else {
+            if plumbing && !listing.no_commits && matches!(printer.pretty, Pretty::Format { .. }) {
+                writeln!(out, "commit {}", hash(&id))?;
+            }
+            let mut buf = Vec::new();
+            printer.commit(&id, c, &mut buf)?;
+            out.write_all(&buf)?;
+        }
+        Ok(())
+    };
+    while max > 0
         && let Some((id, c)) = walk.next()?
     {
-        left -= 1;
-        let mut out = Vec::new();
-        printer.commit(&id, c, &mut out)?;
-        emit(&out);
+        if !filter.matches(&c)
+            || (listing.left_only && !left.contains(&id))
+            || (listing.right_only && left.contains(&id))
+        {
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        max -= 1;
+        if reverse {
+            deferred.push((id, c));
+        } else {
+            output(id, c)?;
+        }
     }
+    for (id, c) in deferred.into_iter().rev() {
+        output(id, c)?;
+    }
+    if listing.objects && !listing.quiet {
+        count += list_objects(&repo, &revisions, &trees, &spec, &listing, &mut out)?;
+    }
+    if listing.count {
+        if listing.left_right {
+            writeln!(out, "{left_count}\t{}", count - left_count)?;
+        } else {
+            writeln!(out, "{count}")?;
+        }
+    }
+    out.flush()?;
     Ok(())
+}
+
+fn ancestors(repo: &Repository, tips: &[ObjectId]) -> Result<BTreeSet<ObjectId>, Fail> {
+    let mut seen = BTreeSet::new();
+    if !tips.is_empty() {
+        let mut walk = LogWalk::new(repo, tips, &Pathspec::default())?;
+        while let Some((id, _)) = walk.next()? {
+            seen.insert(id);
+        }
+    }
+    Ok(seen)
+}
+
+fn list_objects(
+    repo: &Repository,
+    revs: &Revisions,
+    trees: &[ObjectId],
+    spec: &Pathspec,
+    listing: &Listing,
+    out: &mut impl Write,
+) -> Result<usize, Fail> {
+    let mut count = 0;
+    let mut seen = puregit::walk::reachable_objects(repo.history(), &revs.exclude)?;
+    let mut pending: Vec<_> = trees
+        .iter()
+        .rev()
+        .map(|id| (*id, Vec::new(), true))
+        .collect();
+    for (id, name) in revs.extra.iter().rev() {
+        pending.push((
+            *id,
+            name.clone(),
+            matches!(repo.read_object(id)?, Object::Tree(_)),
+        ));
+    }
+    while let Some((id, path, tree)) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        count += 1;
+        if !listing.count {
+            write!(out, "{id}")?;
+            if !listing.no_names {
+                out.write_all(b" ")?;
+                out.write_all(path.split(|&b| b == b'\n').next().unwrap_or_default())?;
+            }
+            writeln!(out)?;
+        }
+        if tree && let Object::Tree(t) = repo.read_object(&id)? {
+            for entry in t.entries.into_iter().rev() {
+                if entry.mode == FileMode::Gitlink {
+                    continue;
+                }
+                let mut child = path.clone();
+                if !child.is_empty() {
+                    child.push(b'/');
+                }
+                child.extend(entry.name);
+                let dir = entry.mode == FileMode::Tree;
+                if spec.matches(&child) || dir && spec.may_match_beneath(&child) {
+                    pending.push((entry.id, child, dir));
+                }
+            }
+        }
+    }
+    Ok(count)
 }

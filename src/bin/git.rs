@@ -47,6 +47,7 @@ mod reset;
 mod restore;
 mod rev_parse;
 mod rm;
+mod search;
 mod show;
 mod status;
 mod switch;
@@ -270,6 +271,7 @@ fn main() -> ExitCode {
         "mktree" => cmd_mktree(rest),
         "commit-tree" => cmd_commit_tree(rest),
         "log" => cmd_log(rest),
+        "rev-list" => log::rev_list(rest),
         "reflog" => cmd_reflog(rest),
         "show" => cmd_show(rest),
         "branch" => cmd_branch(rest),
@@ -384,6 +386,7 @@ commands:
                                 create a commit object, print its id
     commit [--amend] [-as] [-m <msg>|-F <file>] [--] [<pathspec>...]
                                 commit the index or selected paths
+    rev-list [--count] [--parents] [--objects] <rev>... [-- <path>...]
     log [<rev>] [-n <n>] [--oneline] [--format=<fmt>] [-p|--cc|-c] [--] [<path>...]
                                 show commit history
     replace [-f] <old> <new>    replace an object, or use -l, -d or --graft
@@ -464,6 +467,7 @@ const SUBCOMMANDS: &[&str] = &[
     "commit-tree",
     "commit",
     "log",
+    "rev-list",
     "reflog",
     "show",
     "status",
@@ -1645,7 +1649,7 @@ struct Decorations {
 }
 
 impl Decorations {
-    fn load(repo: &Repository) -> Decorations {
+    fn load(repo: &Repository, full: bool) -> Decorations {
         let mut by_id: BTreeMap<ObjectId, Vec<String>> = BTreeMap::new();
         let head = repo.refs().lookup("HEAD").ok();
         let head_branch = match &head {
@@ -1668,10 +1672,20 @@ impl Decorations {
             } else {
                 (name.clone(), false)
             };
+            let label = if full && is_tag {
+                format!("tag: {name}")
+            } else if full {
+                name.clone()
+            } else {
+                label
+            };
             by_id.entry(*id).or_default().push(label.clone());
             if is_tag {
                 let mut cur = *id;
-                while let Ok(Object::Tag(t)) = repo.read_object(&cur) {
+                let mut seen = BTreeSet::new();
+                while seen.insert(cur)
+                    && let Ok(Object::Tag(t)) = repo.read_object(&cur)
+                {
                     cur = t.object;
                     by_id.entry(cur).or_default().push(label.clone());
                 }
@@ -1679,6 +1693,7 @@ impl Decorations {
         }
         if let Ok(head_id) = repo.head_id() {
             let label = match &head_branch {
+                Some(b) if full => format!("HEAD -> {b}"),
                 Some(b) => format!("HEAD -> {}", shorten_ref(b)),
                 None => "HEAD".to_string(),
             };
@@ -1694,6 +1709,9 @@ impl Decorations {
 
 /// A `log`/`show` output format.
 enum Pretty {
+    Short,
+    Full,
+    Fuller,
     Medium,
     Oneline,
     /// `--pretty=oneline`: full hash and subject.
@@ -1721,6 +1739,13 @@ fn expand_format(
     while let Some(at) = rest.find('%') {
         out.extend(rest[..at].bytes());
         rest = &rest[at + 1..];
+        if let Some(hex) = rest.strip_prefix('x').and_then(|s| s.get(..2))
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            rest = &rest[3..];
+            continue;
+        }
         let who = match rest.as_bytes().first() {
             Some(b'a') => Some(&c.author),
             Some(b'c') => Some(&c.committer),
@@ -1733,6 +1758,25 @@ fn expand_format(
             (Some(who), Some(b't')) => Some(who.time.to_string().into()),
             (Some(who), Some(b'd')) => Some(fmt_date(who).into()),
             (Some(who), Some(b'i')) => Some(fmt_date_iso(who).into()),
+            (Some(who), Some(b's')) => Some(fmt_date_iso(who).as_bytes()[..10].to_vec()),
+            (Some(who), Some(b'I')) => {
+                let iso = fmt_date_iso(who);
+                let (date, tz) = iso.rsplit_once(' ').unwrap();
+                let mut tz = tz.to_owned();
+                if tz == "+0000" {
+                    tz = "Z".into();
+                } else if tz.len() == 5 && tz.is_ascii() {
+                    tz.insert(3, ':');
+                }
+                Some(format!("{}{tz}", date.replace(' ', "T")).into())
+            }
+            (Some(who), Some(b'l')) => Some(
+                who.email
+                    .split(|b| *b == b'@')
+                    .next()
+                    .unwrap_or_default()
+                    .to_vec(),
+            ),
             (None, Some(b'%')) => Some(b"%".to_vec()),
             (None, Some(b'n')) => Some(b"\n".to_vec()),
             (None, Some(b'H')) => Some(id.to_hex().into()),
@@ -1818,7 +1862,9 @@ fn indent_message(msg: &[u8]) -> Vec<u8> {
 /// is left out this way. Commits are read as they are needed.
 struct LogWalk<'r> {
     repo: &'r Repository,
-    spec: &'r Pathspec,
+    spec: Pathspec,
+    first_parent: bool,
+    shallow: BTreeSet<ObjectId>,
     queue: std::collections::BinaryHeap<(i64, std::cmp::Reverse<u64>, ObjectId)>,
     /// The commits in `queue`.
     pending: BTreeMap<ObjectId, Commit>,
@@ -1826,10 +1872,12 @@ struct LogWalk<'r> {
 }
 
 impl<'r> LogWalk<'r> {
-    fn new(repo: &'r Repository, tips: &[ObjectId], spec: &'r Pathspec) -> Result<Self, Fail> {
+    fn new(repo: &'r Repository, tips: &[ObjectId], spec: &Pathspec) -> Result<Self, Fail> {
         let mut walk = LogWalk {
             repo,
-            spec,
+            spec: spec.clone(),
+            shallow: repo.shallow()?.into_iter().collect(),
+            first_parent: false,
             queue: Default::default(),
             pending: BTreeMap::new(),
             seen: BTreeSet::new(),
@@ -1840,8 +1888,11 @@ impl<'r> LogWalk<'r> {
         Ok(walk)
     }
 
-    fn push(&mut self, id: ObjectId, c: Commit) {
+    fn push(&mut self, id: ObjectId, mut c: Commit) {
         if self.seen.insert(id) {
+            if self.shallow.contains(&id) {
+                c.parents.clear();
+            }
             let order = std::cmp::Reverse(self.seen.len() as u64);
             self.queue.push((c.committer.time, order, id));
             self.pending.insert(id, c);
@@ -1857,7 +1908,11 @@ impl<'r> LogWalk<'r> {
             // A missing parent (at the boundary of a shallow clone) ends that
             // line of history.
             let mut parents = Vec::new();
-            for p in &c.parents {
+            let limit = if self.first_parent { 1 } else { usize::MAX };
+            for p in c.parents.iter().take(limit) {
+                if self.spec.is_empty() && self.seen.contains(p) {
+                    continue;
+                }
                 match self.pending.get(p) {
                     Some(pc) => parents.push((*p, pc.clone())),
                     None => {
@@ -1871,7 +1926,7 @@ impl<'r> LogWalk<'r> {
             if !self.spec.is_empty() {
                 let same = |old: Option<ObjectId>| -> Result<bool, Fail> {
                     let new = Some(c.tree);
-                    Ok(tree_changes(self.repo, old, new, self.spec, Depth::First)?.is_empty())
+                    Ok(tree_changes(self.repo, old, new, &self.spec, Depth::First)?.is_empty())
                 };
                 if parents.is_empty() {
                     show = !same(None)?;
@@ -1918,6 +1973,9 @@ fn parse_pretty(v: &str, is_format_flag: bool) -> Result<Pretty, Fail> {
     }
     match v {
         "medium" => Ok(Pretty::Medium),
+        "short" => Ok(Pretty::Short),
+        "full" => Ok(Pretty::Full),
+        "fuller" => Ok(Pretty::Fuller),
         "oneline" => Ok(Pretty::FullOneline),
         _ if v.contains('%') || (is_format_flag && v.is_empty()) => Ok(Pretty::Format {
             template: v.to_string(),
@@ -1948,6 +2006,9 @@ struct CommitPrinter<'r> {
     /// The paths whose changes to print.
     spec: Pathspec,
     decor: Decorations,
+    parent_ids: bool,
+    abbreviation: Option<usize>,
+    first_parent: bool,
     /// Whether something was printed that the next commit is set off from.
     shown: bool,
 }
@@ -1988,8 +2049,15 @@ impl<'r> CommitPrinter<'r> {
         Ok(CommitPrinter {
             formats: opts.formats(default)?,
             differ: Differ::new(repo, opts),
+            parent_ids: false,
+            abbreviation: matches!(pretty, Pretty::Oneline).then_some(7),
+            first_parent: false,
             decor: match pretty {
-                Pretty::Format { .. } => Decorations::load(repo),
+                Pretty::Format { ref template, .. }
+                    if template.contains("%d") || template.contains("%D") =>
+                {
+                    Decorations::load(repo, false)
+                }
                 _ => Decorations {
                     by_id: BTreeMap::new(),
                 },
@@ -2004,30 +2072,69 @@ impl<'r> CommitPrinter<'r> {
     /// The commit without its changes, in the chosen format.
     fn header(&self, id: &ObjectId, c: &Commit) -> Vec<u8> {
         let repo = self.differ.repo;
+        if let Pretty::Format { template, .. } = &self.pretty {
+            return expand_format(repo, id, c, template, &self.decor);
+        }
+        let mut title = self
+            .abbreviation
+            .map_or_else(|| id.to_hex(), |n| abbrev_len(repo, id, n));
+        if self.parent_ids {
+            for parent in &c.parents {
+                title.push(' ');
+                title.push_str(
+                    &self
+                        .abbreviation
+                        .map_or_else(|| parent.to_hex(), |n| abbrev_len(repo, parent, n)),
+                );
+            }
+        }
+        if let Some(names) = self.decor.get(id) {
+            title.push_str(&format!(" ({names})"));
+        }
         match &self.pretty {
-            Pretty::Oneline => {
-                let mut s = format!("{} ", abbrev(repo, id)).into_bytes();
+            Pretty::Oneline | Pretty::FullOneline => {
+                let mut s = format!("{title} ").into_bytes();
                 s.extend(subject_bytes(&c.message));
                 s.push(b'\n');
                 s
             }
-            Pretty::FullOneline => {
-                let mut s = format!("{id} ").into_bytes();
-                s.extend(subject_bytes(&c.message));
-                s.push(b'\n');
-                s
-            }
-            Pretty::Format { template, .. } => expand_format(repo, id, c, template, &self.decor),
-            Pretty::Medium => {
-                let mut s = format!("commit {id}\n").into_bytes();
+            Pretty::Format { .. } => unreachable!(),
+            Pretty::Medium | Pretty::Full | Pretty::Fuller | Pretty::Short => {
+                let mut s = format!("commit {title}\n").into_bytes();
                 if c.parents.len() > 1 {
                     let ps: Vec<String> = c.parents.iter().map(|p| abbrev(repo, p)).collect();
                     s.extend(format!("Merge: {}\n", ps.join(" ")).bytes());
                 }
-                s.extend(b"Author: ");
+                let fuller = matches!(self.pretty, Pretty::Fuller);
+                s.extend_from_slice(if fuller { b"Author:     " } else { b"Author: " });
                 s.extend(person(&c.author));
-                s.extend(format!("\nDate:   {}\n\n", fmt_date(&c.author)).bytes());
-                s.extend(indent_message(&c.message));
+                if fuller {
+                    s.extend(format!("\nAuthorDate: {}", fmt_date(&c.author)).bytes());
+                } else if matches!(self.pretty, Pretty::Medium) {
+                    s.extend(format!("\nDate:   {}", fmt_date(&c.author)).bytes());
+                }
+                if matches!(self.pretty, Pretty::Full | Pretty::Fuller) {
+                    s.extend_from_slice(if fuller {
+                        b"\nCommit:     "
+                    } else {
+                        b"\nCommit: "
+                    });
+                    s.extend(person(&c.committer));
+                    if fuller {
+                        s.extend(format!("\nCommitDate: {}", fmt_date(&c.committer)).bytes());
+                    }
+                }
+                s.extend(b"\n\n");
+                let message = if matches!(self.pretty, Pretty::Short) {
+                    let mut lines = c
+                        .message
+                        .split(|b| *b == b'\n')
+                        .skip_while(|l| l.trim_ascii().is_empty());
+                    lines.next().unwrap_or_default()
+                } else {
+                    &c.message
+                };
+                s.extend(indent_message(message));
                 s
             }
         }
@@ -2041,12 +2148,16 @@ impl<'r> CommitPrinter<'r> {
     /// diff.
     fn changes(&self, c: &Commit, out: &mut Vec<u8>) -> Result<bool, Fail> {
         let repo = self.differ.repo;
-        let combined = c.parents.len() > 1;
+        let combined = c.parents.len() > 1 && !self.first_parent;
         if self.formats == Formats::NONE || (combined && self.merges == MergeDiff::Omit) {
             return Ok(false);
         }
         let mut against = Vec::new();
-        for p in &c.parents {
+        for p in c
+            .parents
+            .iter()
+            .take(if self.first_parent { 1 } else { usize::MAX })
+        {
             // As in the walk: beyond the boundary of a shallow clone there is
             // nothing.
             let parent = match repo.read_object(p) {
@@ -2099,7 +2210,7 @@ impl<'r> CommitPrinter<'r> {
         }
         let mut changes = Vec::new();
         let set_off = self.changes(&c, &mut changes)?;
-        let combined = c.parents.len() > 1;
+        let combined = c.parents.len() > 1 && !self.first_parent;
         if set_off && !silent && (combined || !one_line) {
             if self.formats.stat && self.formats.patch && !one_line && !combined {
                 out.extend(b"---");
@@ -2122,9 +2233,16 @@ impl<'r> CommitPrinter<'r> {
                 out.extend(&t.name);
                 out.push(b'\n');
                 if let Some(tagger) = &t.tagger {
-                    out.extend(b"Tagger: ");
+                    let fuller = matches!(self.pretty, Pretty::Fuller);
+                    out.extend_from_slice(if fuller { b"Tagger:     " } else { b"Tagger: " });
                     out.extend(person(tagger));
-                    out.extend(format!("\nDate:   {}\n", fmt_date(tagger)).bytes());
+                    if fuller {
+                        out.extend(format!("\nTaggerDate: {}\n", fmt_date(tagger)).bytes());
+                    } else if matches!(self.pretty, Pretty::Full | Pretty::Short) {
+                        out.push(b'\n');
+                    } else {
+                        out.extend(format!("\nDate:   {}\n", fmt_date(tagger)).bytes());
+                    }
                 }
                 out.push(b'\n');
                 out.extend(&t.message);

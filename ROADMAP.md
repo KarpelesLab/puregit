@@ -48,14 +48,11 @@ Each item is marked with what there is to build on:
 
 ### History and search
 
-- [ ] `log` **[partial]**: `--graph`, `--author`, `--grep`, `--since`/`--until`,
-      `--follow`, `--first-parent`, `--merges`, `--reverse`, `--decorate`, and the
-      `short`, `full` and `fuller` formats.
+- [ ] `log` **[partial]**: `--graph` and `--follow`.
 - [ ] `blame` **[new]**.
 - [ ] `grep` **[new]**, and `log -S`/`-G`.
 - [ ] `bisect` **[new]**.
 - [ ] `describe`, `name-rev`, `shortlog` and `cherry` **[new]**, with `.mailmap`.
-- [ ] `rev-list` **[cli]**: scripts depend on it.
 - [ ] `notes`, `range-diff` and `rerere` **[new]**.
 
 ### Clone, submodules and worktrees

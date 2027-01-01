@@ -220,6 +220,7 @@ fn settings_and_mistakes() {
         &["diff", "-Mx"],
         &["diff", "-Ux"],
         &["log", "--bogus"],
+        &["log", "--author=x"],
         &["log", "--max-count=x"],
         &["log", "--name-only", "--name-status"],
         &["show", "--bogus"],
@@ -234,7 +235,6 @@ fn settings_and_mistakes() {
     // What is not supported is refused, never ignored.
     for args in [
         &["log", "--graph"][..],
-        &["log", "--author=x"],
         &["diff", "-w"],
         &["diff", "--diff-algorithm=patience"],
         &["show", "--word-diff"],
