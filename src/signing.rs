@@ -23,6 +23,8 @@
 
 #[cfg(feature = "std")]
 mod allowed;
+#[cfg(feature = "ssh")]
+pub use allowed::SshRevocationList;
 mod ssh;
 pub use ssh::SshSigningKey;
 
@@ -43,7 +45,7 @@ pub struct SshSigner {
     /// The SSH key type, e.g. `"ssh-ed25519"`.
     pub key_type: String,
     /// The 32-byte Ed25519 key, or the SSH wire fields following the
-    /// algorithm name for RSA and ECDSA keys.
+    /// algorithm name for RSA keys, ECDSA keys and SSH certificates.
     pub public_key: Vec<u8>,
 }
 
@@ -52,17 +54,20 @@ impl SshSigner {
     /// (`<type> <base64-of-the-full-key-blob>`), the form used in an
     /// `allowed_signers` file.
     pub fn openssh_line(&self) -> String {
-        // The base64 covers the full SSH key blob (string keytype + key), which
-        // we rebuild from the parsed parts.
-        let mut blob = Vec::new();
-        write_ssh_string(&mut blob, self.key_type.as_bytes());
-        if self.key_type == "ssh-ed25519" {
-            write_ssh_string(&mut blob, &self.public_key);
-        } else {
-            blob.extend_from_slice(&self.public_key);
-        }
+        let blob = ssh_key_blob(&self.key_type, &self.public_key);
         alloc::format!("{} {}", self.key_type, base64_encode(&blob))
     }
+}
+
+fn ssh_key_blob(kind: &str, key: &[u8]) -> Vec<u8> {
+    let mut blob = Vec::new();
+    write_ssh_string(&mut blob, kind.as_bytes());
+    if kind == "ssh-ed25519" {
+        write_ssh_string(&mut blob, key);
+    } else {
+        blob.extend_from_slice(key);
+    }
+    blob
 }
 
 /// Which signing scheme an armor block uses.

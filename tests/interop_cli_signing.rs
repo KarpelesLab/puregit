@@ -351,3 +351,133 @@ fn git_accepts_native_rsa_and_ecdsa_commits_and_tags() {
         c.git_ok(&d, &["verify-tag", &id.to_hex()]);
     }
 }
+
+#[cfg(all(unix, feature = "ssh", feature = "signing"))]
+#[test]
+fn native_certificate_trust_and_revocation_agree_with_git() {
+    use puregit::{
+        Repository,
+        object::{Commit, ObjectType},
+        signing::{SshRevocationList, verify_ssh},
+    };
+    use puressh::{
+        cert::Certificate,
+        key::PrivateKey,
+        sshsig::{HashAlg, Signature},
+    };
+    use std::{fs, process::Command};
+    let Some(c) = Ctx::new("cert-signing") else {
+        return;
+    };
+    let d = c.copy("repo");
+    let keygen = |args: &[&str]| {
+        Command::new("ssh-keygen")
+            .current_dir(c.root())
+            .args(args)
+            .status()
+    };
+    for name in ["authority", "signer"] {
+        let Ok(status) = keygen(&["-q", "-t", "ed25519", "-N", "", "-f", name]) else {
+            return;
+        };
+        assert!(status.success());
+    }
+    let principal = "test@example.org";
+    assert!(
+        keygen(&[
+            "-q",
+            "-s",
+            "authority",
+            "-I",
+            "git-test",
+            "-z",
+            "42",
+            "-n",
+            principal,
+            "-V",
+            "20200101:20300101",
+            "signer.pub"
+        ])
+        .unwrap()
+        .success()
+    );
+    let read = |path| fs::read_to_string(c.root().join(path)).unwrap();
+    let cert_line = read("signer-cert.pub");
+    let cert = Certificate::parse_openssh_line(&cert_line).unwrap();
+    let key = PrivateKey::parse_openssh_pem(&read("signer"), None)
+        .unwrap()
+        .into_host_key()
+        .unwrap();
+    let repo = Repository::open(&d).unwrap();
+    let raw = c.git(&d, &["cat-file", "commit", "HEAD"]).stdout;
+    let mut commit = Commit::parse(repo.algo(), &raw).unwrap();
+    let time = commit.committer.time;
+    let hash = HashAlg::Sha512;
+    let digest = hash.digest(&raw);
+    let sig = Signature::create(cert.raw.clone(), "git", hash, &digest, |message| {
+        key.sign(message)
+    })
+    .unwrap();
+    let armor = sig.to_armored();
+    let signer = verify_ssh(&raw, armor.as_bytes()).unwrap();
+    assert!(cert_line.starts_with(&signer.openssh_line()));
+    let ca = read("authority.pub");
+    let allowed = format!("*@example.org cert-authority,namespaces=\"git\" {ca}");
+    assert!(signer.is_allowed(&allowed, principal, time));
+    assert!(!signer.is_allowed(&allowed, principal, cert.valid_before as i64));
+    assert!(!signer.is_allowed(&allowed, principal, cert.valid_after as i64 - 1));
+    assert!(!signer.is_allowed(&allowed, "other@example.org", time));
+    assert!(!signer.is_allowed(&format!("* {ca}"), principal, time));
+    assert!(!signer.is_allowed(&allowed.replace("git", "file"), principal, time));
+    assert!(!signer.is_allowed(
+        &format!("* cert-authority {}", read("signer.pub")),
+        principal,
+        time
+    ));
+    assert!(verify_ssh(b"other", armor.as_bytes()).is_err());
+    let mut bad = sig.clone();
+    *bad.public_key.last_mut().unwrap() ^= 1;
+    assert!(verify_ssh(&raw, bad.to_armored().as_bytes()).is_err());
+
+    commit.append_signature(armor.as_bytes());
+    let id = repo
+        .write_object(ObjectType::Commit, &commit.serialize())
+        .unwrap()
+        .to_hex();
+    fs::write(c.root().join("allowed"), &allowed).unwrap();
+    c.git_ok(
+        &d,
+        &[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            c.root().join("allowed").to_str().unwrap(),
+        ],
+    );
+    c.git_ok(&d, &["verify-commit", &id]);
+    let empty = SshRevocationList::parse(b"# empty\n").unwrap();
+    assert!(signer.is_allowed_with_revocations(&allowed, principal, time, &empty));
+    assert!(SshRevocationList::parse(b"malformed").is_err());
+    assert!(
+        keygen(&[
+            "-q",
+            "-k",
+            "-f",
+            "revoked",
+            "-s",
+            "authority.pub",
+            "signer-cert.pub"
+        ])
+        .unwrap()
+        .success()
+    );
+    for file in ["revoked", "authority.pub", "signer.pub"] {
+        let path = c.root().join(file);
+        let revoked = SshRevocationList::parse(&fs::read(&path).unwrap()).unwrap();
+        assert!(!signer.is_allowed_with_revocations(&allowed, principal, time, &revoked));
+        c.git_ok(
+            &d,
+            &["config", "gpg.ssh.revocationFile", path.to_str().unwrap()],
+        );
+        assert!(!c.git(&d, &["verify-commit", &id]).ok(), "{file}");
+    }
+}

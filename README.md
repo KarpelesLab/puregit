@@ -402,7 +402,12 @@ matches git's HEAD, history, and checkout exactly).
   With `std`, check a verified SSH key against
   an OpenSSH allowed signers file using `SshSigner::is_allowed` with
   the principal and signature time. It supports plain keys, pattern
-  lists, namespaces and validity windows. Callers handle revocation.
+  lists, namespaces and validity windows. Enable `ssh` alongside `signing`
+  for user certificates signed by trusted `cert-authority` keys.
+  Parse binary OpenSSH KRLs or public key lists with
+  `SshRevocationList::parse` and check them with
+  `SshSigner::is_allowed_with_revocations`. Certificates with critical
+  options are refused because the library cannot enforce login restrictions.
 - **Windows checkouts** record file times in the index. Set
   `core.symlinks=true` to create native links with Developer Mode or
   the appropriate privilege. With `core.symlinks=false`, edits to link

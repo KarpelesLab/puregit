@@ -26,10 +26,47 @@ impl<'a> SshReader<'a> {
     }
 }
 
+#[cfg(feature = "ssh")]
+const CERT_ALGORITHMS: &[&str] = &[
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-256",
+    "rsa-sha2-512",
+];
+
+/// Check the issuer's signature here. Trust in that issuer, the time
+/// window and the principal are separate allowed-signers decisions.
+#[cfg(feature = "ssh")]
+pub(super) fn certificate(kind: &str, key: &[u8]) -> Result<puressh::cert::Certificate> {
+    use puressh::cert::{CertType, Certificate};
+    let invalid = |_| Error::Protocol("ssh signature: invalid user certificate".into());
+    let cert = Certificate::parse(&ssh_key_blob(kind, key)).map_err(invalid)?;
+    cert.check_type(CertType::User).map_err(invalid)?;
+    cert.verify_ca_signature(CERT_ALGORITHMS).map_err(invalid)?;
+    Ok(cert)
+}
+
 impl SshSig {
     pub(super) fn verify(&self, message: &[u8]) -> Result<()> {
         let invalid = || Error::Protocol("ssh signature: verification failed".into());
         match (self.key_type.as_str(), self.signature_type.as_slice()) {
+            #[cfg(feature = "ssh")]
+            (name, algorithm) if name.ends_with("-cert-v01@openssh.com") => {
+                if !CERT_ALGORITHMS
+                    .contains(&core::str::from_utf8(algorithm).map_err(|_| invalid())?)
+                {
+                    return Err(invalid());
+                }
+                let cert = certificate(name, &self.public_key)?;
+                let mut signature = Vec::new();
+                write_ssh_string(&mut signature, algorithm);
+                write_ssh_string(&mut signature, &self.signature);
+                cert.embedded_verifier(&signature)
+                    .and_then(|key| key.verify(message, &signature))
+                    .map_err(|_| invalid())
+            }
             ("ssh-ed25519", b"ssh-ed25519") => {
                 let key = self
                     .public_key

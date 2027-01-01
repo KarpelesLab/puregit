@@ -1,22 +1,98 @@
-//! OpenSSH allowed signers for ordinary public keys in the git namespace.
+//! OpenSSH allowed signers for keys and user certificates in the git namespace.
 use super::{GIT_NAMESPACE, SshSigner};
 use crate::ssh_patterns::patterns;
 use crate::tz::{Zone, days_from_civil};
 
+/// A parsed OpenSSH key revocation list. Reuse it for all signatures
+/// checked against the same revocation file.
+#[cfg(feature = "ssh")]
+#[derive(Debug)]
+pub struct SshRevocationList(puressh::known_hosts::RevokedHostKeys);
+
+#[cfg(feature = "ssh")]
+impl SshRevocationList {
+    /// Accept a binary KRL or a text file of OpenSSH public keys.
+    /// Treat an unreadable or invalid revocation file as a verification error.
+    pub fn parse(bytes: &[u8]) -> crate::Result<Self> {
+        puressh::known_hosts::RevokedHostKeys::parse(bytes)
+            .map(Self)
+            .map_err(|_| crate::Error::Protocol("invalid SSH revocation file".into()))
+    }
+
+    /// Check a verified key, including the subject, issuer, serial number
+    /// and key ID of a certificate. Reject malformed certificates.
+    pub fn is_revoked(&self, signer: &SshSigner) -> bool {
+        let blob = super::ssh_key_blob(&signer.key_type, &signer.public_key);
+        if signer.key_type.ends_with("-cert-v01@openssh.com") {
+            return match puressh::cert::Certificate::parse(&blob) {
+                Ok(cert) => self.0.is_revoked_cert(&cert),
+                Err(_) => true,
+            };
+        }
+        self.0.is_revoked_key(&blob)
+    }
+}
+
 impl SshSigner {
+    /// Apply both the allowed signers and revocation files for a Git signature.
+    #[cfg(feature = "ssh")]
+    pub fn is_allowed_with_revocations(
+        &self,
+        allowed: &str,
+        principal: &str,
+        timestamp: i64,
+        revoked: &SshRevocationList,
+    ) -> bool {
+        !revoked.is_revoked(self) && self.is_allowed(allowed, principal, timestamp)
+    }
+
     /// Check this verified signer against the text of an OpenSSH allowed
     /// signers file for `principal` at the supplied Unix timestamp.
     ///
     /// Supports plain keys, principal and namespace pattern lists, and
     /// `valid-after` / `valid-before` dates. Dates without a UTC suffix use
-    /// the local zone. Unknown options, certificates and CA entries never
-    /// authorize a key. Callers are responsible for any revocation policy.
+    /// the local zone. With the `ssh` feature, user certificates require a
+    /// trusted `cert-authority`, a valid time window and the named principal.
+    /// Use `is_allowed_with_revocations` to enforce a revocation file too.
     /// Use the result of [`super::verify_ssh`] and the signed object's time.
     pub fn is_allowed(&self, allowed: &str, principal: &str, timestamp: i64) -> bool {
         if principal.is_empty() || principal.bytes().any(|b| b.is_ascii_whitespace() || b == 0) {
             return false;
         }
-        let line = self.openssh_line();
+        let ca = self.key_type.ends_with("-cert-v01@openssh.com");
+        let line = if ca {
+            #[cfg(not(feature = "ssh"))]
+            return false;
+            #[cfg(feature = "ssh")]
+            {
+                let Ok(cert) = super::ssh::certificate(&self.key_type, &self.public_key) else {
+                    return false;
+                };
+                let Ok(now) = timestamp.try_into() else {
+                    return false;
+                };
+                if !cert.critical_options.is_empty()
+                    || cert.check_validity(now).is_err()
+                    || cert.check_principal(principal).is_err()
+                {
+                    return false;
+                }
+                let mut reader = super::SshReader::new(&cert.signature_key_blob);
+                let Ok(kind) = reader.string() else {
+                    return false;
+                };
+                let Ok(kind) = core::str::from_utf8(kind) else {
+                    return false;
+                };
+                format!(
+                    "{} {}",
+                    kind,
+                    super::base64_encode(&cert.signature_key_blob)
+                )
+            }
+        } else {
+            self.openssh_line()
+        };
         let Some((kind, key)) = line.split_once(' ') else {
             return false;
         };
@@ -43,14 +119,27 @@ impl SshSigner {
                 return false;
             };
             fields.next() == Some(key)
-                && options.is_none_or(|s| options_allow(s, timestamp) == Some(true))
+                && options.map_or(!ca, |s| options_allow(s, timestamp, ca) == Some(true))
         })
     }
 }
 
-fn options_allow(mut input: &str, timestamp: i64) -> Option<bool> {
+fn options_allow(mut input: &str, timestamp: i64, ca: bool) -> Option<bool> {
+    let mut authority = false;
     let (mut after, mut before, mut namespaces) = (None, None, None);
     loop {
+        let (token, tail) = input.split_once(',').unwrap_or((input, ""));
+        if token.eq_ignore_ascii_case("cert-authority") {
+            if authority {
+                return None;
+            }
+            authority = true;
+            if token == input {
+                break;
+            }
+            input = tail;
+            continue;
+        }
         let (name, rest) = input.split_once("=\"")?;
         let (value, rest) = rest.split_once('"')?;
         match name.to_ascii_lowercase().as_str() {
@@ -65,7 +154,8 @@ fn options_allow(mut input: &str, timestamp: i64) -> Option<bool> {
         input = rest.strip_prefix(',')?;
     }
     Some(
-        after.is_none_or(|a| timestamp >= a)
+        ca == authority
+            && after.is_none_or(|a| timestamp >= a)
             && before.is_none_or(|b| timestamp <= b)
             && namespaces.is_none_or(|list| patterns(list.split(','), GIT_NAMESPACE, false)),
     )

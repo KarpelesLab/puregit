@@ -62,12 +62,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] LFS **[partial]**: automatic lock verification on push, lockable
       file permissions, `prune`, `migrate` and transfers other than `basic`.
 
-## 5. Signing, library and C interface
-
-- [ ] Native SSH trust checks **[partial]**. Support SSH certificates and
-      revocation lists in allowed signer checks. The CLI uses OpenSSH.
-
-## 6. Quality
+## 5. Quality
 
 - [ ] Fuzzing of everything that parses untrusted bytes: packs, pkt-lines, the index,
       trees, patterns, configuration and signatures.

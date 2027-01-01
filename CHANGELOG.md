@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Verify SSH user certificate signatures and check CA trust, principals,
+  validity and namespaces with `signing` and `ssh`. Check OpenSSH binary
+  revocation lists and plain key files with `SshRevocationList`.
+
 - Resolve SSH canonical domains before the final configuration pass.
   Respect proxy routing, dot limits and local fallback. Select agent
   identities by public key for `IdentitiesOnly` and avoid duplicate offers.
