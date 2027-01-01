@@ -696,6 +696,12 @@ checks the merged files, parents and work tree after each run. Pass
 `--files`, `--commits` and `--samples` to change the workload. Times are
 wall-clock medians on the same filesystem and are sensitive to cache state.
 
+To compare large objects on Unix, run
+`python3 benchmarks/streams.py target/release/puregit`. Supply several
+builds for a before-and-after comparison. The benchmark measures staging,
+loose and packed reads, pack creation and indexing with a compressible
+64 MiB blob. Adjust `--mib` and `--samples` as needed. Peak memory includes
+the process startup cost and can include the parent's memory before exec.
 
 For a single edit in a wide directory, run
 `python3 benchmarks/tree_diff.py target/release/puregit` on Unix. Pass
