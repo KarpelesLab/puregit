@@ -390,7 +390,7 @@ pub fn check_connected<D: ObjectDatabase>(
 }
 
 /// All commits and tags that can be reached from `tips`, as far as they exist.
-fn history_of<D: ObjectDatabase>(odb: &D, tips: &[ObjectId]) -> BTreeSet<ObjectId> {
+pub(crate) fn history_of<D: ObjectDatabase>(odb: &D, tips: &[ObjectId]) -> BTreeSet<ObjectId> {
     let mut seen = BTreeSet::new();
     let mut stack = tips.to_vec();
     while let Some(id) = stack.pop() {

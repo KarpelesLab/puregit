@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Match per-ref reflog expiry policies in GC and `reflog expire`, including
+  dry runs and unreachable-only expiry. Avoid traversing trees and blobs when
+  testing reflog reachability.
+
 - Iterative tree traversal with cycle checks for replacements. Clones record
   file metadata while checking out and avoid a separate read-tree pass.
 

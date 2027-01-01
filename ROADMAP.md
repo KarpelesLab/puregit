@@ -25,8 +25,7 @@ Each item is marked with what there is to build on:
 - [ ] Streaming fetch and receive **[partial]**: fetch keeps packs according to
       `fetch.unpackLimit` and receive uses `receive.unpackLimit`. Stream to disk as
       data arrives and bound memory use when resolving deltas.
-- [ ] `gc` **[partial]**: per-ref reflog expiry patterns (logs with a
-      custom policy are preserved), incremental multi-pack-index maintenance
+- [ ] `gc` **[partial]**: incremental multi-pack-index maintenance
       and cruft-pack generation. The default grace period uses file times.
 
 ### Everyday commands

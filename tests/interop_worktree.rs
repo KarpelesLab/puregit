@@ -836,6 +836,10 @@ fn branches_of_other_worktrees_are_left_alone() {
 fn maintenance_keeps_what_any_worktree_needs() {
     let ctx = ctx!("wt-gc");
     let pair = Pair::new(&ctx);
+    // These commits have fixed, historical timestamps. Keep the logs that
+    // pin the detached commits across gc, just as in the untouched control.
+    pair.setup("main", &["config", "gc.reflogExpire", "never"]);
+    pair.setup("main", &["config", "gc.reflogExpireUnreachable", "never"]);
     pair.setup("main", &["worktree", "add", "-q", "--detach", "../wt"]);
     // On no branch: a commit, one only the reflog still has, and something
     // that is just staged.

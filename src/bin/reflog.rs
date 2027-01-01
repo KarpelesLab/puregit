@@ -1,11 +1,15 @@
 use super::*;
 
-/// `reflog [<ref>]` — print a ref's update log; `reflog expire [--expire=<secs>]
-/// [<ref>]` — drop entries older than `<secs>` ago (default 90 days).
+/// Display or expire one or more reflogs.
 pub(super) fn cmd_reflog(args: &[String]) -> CmdResult {
     if args.first().map(String::as_str) == Some("expire") {
         return cmd_reflog_expire(&args[1..]);
     }
+    let args = if args.first().is_some_and(|s| s == "show") {
+        &args[1..]
+    } else {
+        args
+    };
     let refname = args.first().map(String::as_str).unwrap_or("HEAD");
     let repo = open_here()?;
     let full = if refname == "HEAD" {
@@ -36,30 +40,31 @@ pub(super) fn cmd_reflog(args: &[String]) -> CmdResult {
     Ok(())
 }
 
-/// `reflog expire [--expire=<seconds>] [<ref>]` — drop entries in `logs/<ref>`
-/// older than `<seconds>` ago (default 90 days), matching `git reflog expire`.
 fn cmd_reflog_expire(args: &[String]) -> CmdResult {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let mut seconds: i64 = 90 * 24 * 60 * 60; // 90 days
-    let mut refname = "HEAD".to_string();
+    let repo = open_here()?;
+    let (mut expire, mut unreachable) = (None, None);
+    let (mut dry, mut all) = (false, false);
+    let mut refs = Vec::new();
     for arg in args {
-        if let Some(v) = arg.strip_prefix("--expire=") {
-            seconds = v
-                .parse()
-                .map_err(|_| format!("reflog expire: bad --expire value {v:?}"))?;
-        } else {
-            refname = arg.clone();
+        match arg.as_str() {
+            "--all" => all = true,
+            "-n" | "--dry-run" => dry = true,
+            s if s.starts_with("--expire=") => expire = Some(&s[9..]),
+            s if s.starts_with("--expire-unreachable=") => unreachable = Some(&s[21..]),
+            s if s.starts_with('-') => {
+                return Err(usage(
+                    "reflog",
+                    "expire [--all] [--expire=<time>] [<ref>...]",
+                ));
+            }
+            "HEAD" => refs.push("HEAD".to_owned()),
+            s => {
+                refs.push(dwim_ref_name(&repo, s).ok_or_else(|| format!("invalid ref name '{s}'"))?)
+            }
         }
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let repo = open_here()?;
-    let removed = repo.reflog_expire(&refname, now - seconds)?;
-    eprintln!(
-        "reflog expire: dropped {removed} entr{}",
-        if removed == 1 { "y" } else { "ies" }
-    );
+    if all || !refs.is_empty() {
+        repo.expire_reflogs(if all { &[] } else { &refs }, expire, unreachable, dry)?;
+    }
     Ok(())
 }

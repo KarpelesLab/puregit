@@ -159,3 +159,89 @@ fn gc_respects_reflog_retention_and_the_stash() {
     assert_eq!(c.git_ok(&p, &["stash", "list"]), stash);
     c.fsck_clean(&p);
 }
+
+#[test]
+fn gc_matches_reflog_expiration_patterns_and_defaults() {
+    let Some(c) = Ctx::new("gc-ref-policy") else {
+        return;
+    };
+    for (i, settings) in [
+        vec![],
+        vec![
+            ("gc.reflogExpire", "never"),
+            ("gc.reflogExpireUnreachable", "never"),
+            ("gc.refs/heads/tmp/*.reflogExpire", "now"),
+        ],
+        vec![
+            ("gc.reflogExpire", "now"),
+            ("gc.refs/heads/tmp/*.reflogExpire", "never"),
+            ("gc.refs/heads/tmp/*.reflogExpireUnreachable", "never"),
+        ],
+        vec![
+            ("gc.reflogExpire", "never"),
+            ("gc.reflogExpireUnreachable", "now"),
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (g, p) = c.pair(&format!("gc-policy-{i}"));
+        for dir in [&g, &p] {
+            c.git_ok(dir, &["branch", "tmp/deep/one", "main"]);
+            c.git_ok(
+                dir,
+                &[
+                    "update-ref",
+                    "-m",
+                    "reset",
+                    "refs/heads/tmp/deep/one",
+                    "feature",
+                ],
+            );
+            for (key, value) in &settings {
+                c.git_ok(dir, &["config", key, value]);
+            }
+        }
+        c.git_ok(&g, &["gc", "-q"]);
+        c.pure_ok(&p, &["gc", "-q"]);
+        for name in [
+            "HEAD",
+            "refs/heads/main",
+            "refs/heads/feature",
+            "refs/heads/tmp/deep/one",
+        ] {
+            let args = ["reflog", "show", name];
+            assert_eq!(
+                c.git_ok(&g, &args),
+                c.git_ok(&p, &args),
+                "{name} with {settings:?}"
+            );
+        }
+        c.fsck_clean(&p);
+    }
+}
+
+#[test]
+fn expire_selected_reflogs_and_dry_run() {
+    let Some(c) = Ctx::new("reflog-expire") else {
+        return;
+    };
+    let (g, p) = c.pair("selected");
+    for d in [&g, &p] {
+        c.git_ok(d, &["config", "gc.reflogExpire", "never"]);
+        c.git_ok(d, &["config", "gc.reflogExpireUnreachable", "never"]);
+        c.git_ok(d, &["config", "gc.refs/heads/*.reflogExpire", "now"]);
+    }
+    for args in [
+        &["reflog", "expire", "--dry-run", "--expire=now", "--all"][..],
+        &["reflog", "expire", "--expire-unreachable=now", "HEAD"],
+        &["reflog", "expire", "--expire=now", "main"],
+        &["reflog", "expire", "--all"],
+    ] {
+        c.same(&g, &p, args);
+        for name in ["HEAD", "main", "feature"] {
+            let args = ["reflog", "show", name];
+            assert_eq!(c.git_ok(&g, &args), c.git_ok(&p, &args));
+        }
+    }
+}

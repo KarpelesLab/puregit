@@ -198,11 +198,7 @@ impl Repository {
                 .or_else(|| value("pruneExpire"))
                 .unwrap_or("2.weeks.ago"),
         )?;
-        let logs = cutoff_time(now, value("reflogExpire").unwrap_or("90.days.ago"))?;
-        let unreachable_logs = cutoff_time(
-            now,
-            value("reflogExpireUnreachable").unwrap_or("30.days.ago"),
-        )?;
+        let logs = LogExpiry::read(&cfg, now)?;
         let dir = StdFs::new(self.common_dir());
         dir.create_new(
             "gc.pid",
@@ -227,9 +223,7 @@ impl Repository {
             let mut extra = inventory.protected.clone();
             extra.append(&mut inventory.recent);
             let mut unreachable = check(self, &extra)?;
-            if (logs.is_some() || unreachable_logs.is_some())
-                && self.expire_logs(&cfg, logs, unreachable_logs)?
-            {
+            if logs.default != (None, None) && self.expire_logs(&logs, &[], false)? {
                 unreachable = check(self, &extra)?;
             }
             if cutoff.is_some() {
@@ -248,19 +242,34 @@ impl Repository {
         result
     }
 
-    fn expire_logs(
+    /// Apply the configured reflog retention policies to fully qualified
+    /// refs in this checkout. An empty selection means all logs, including
+    /// other worktrees. Explicit cutoffs override the configuration.
+    /// Returns whether any log was (or would be) changed.
+    pub fn expire_reflogs(
         &self,
-        cfg: &Config,
-        before: Option<SystemTime>,
-        unreachable: Option<SystemTime>,
+        refs: &[String],
+        expire: Option<&str>,
+        unreachable: Option<&str>,
+        dry_run: bool,
     ) -> Result<bool> {
+        let cfg = self.effective_config()?;
+        let now = SystemTime::now();
+        let mut policy = LogExpiry::read(&cfg, now)?;
+        policy.explicit = (
+            expire.map(|v| cutoff_time(now, v)).transpose()?,
+            unreachable.map(|v| cutoff_time(now, v)).transpose()?,
+        );
+        self.expire_logs(&policy, refs, dry_run)
+    }
+
+    fn expire_logs(&self, policy: &LogExpiry<'_>, refs: &[String], dry_run: bool) -> Result<bool> {
         let mut changed = false;
-        let patterns = cfg.subsections("gc");
         let mut tips: Vec<_> = self.refs.list()?.into_values().collect();
         tips.extend(self.worktree_list()?.into_iter().filter_map(|w| w.head));
-        let reachable = crate::walk::reachable_objects(self.objects(), &tips)?;
-        for dir in self.git_dirs()? {
-            let fs = StdFs::new(&dir);
+        let mut heads = None;
+        for root in self.git_dirs()? {
+            let fs = StdFs::new(&root);
             if !fs.exists("logs") {
                 continue;
             }
@@ -278,21 +287,22 @@ impl Repository {
                     {
                         continue;
                     }
-                    // Stash entries have no expiry by default. Leave custom
-                    // retention policies alone when gc has per-ref overrides.
-                    if name == "refs/stash"
-                        || patterns.iter().any(|p| {
-                            crate::pathspec::Pathspec::parse(b"", [p.as_bytes()])
-                                .is_ok_and(|spec| spec.matches(name.as_bytes()))
-                        })
+                    if !refs.is_empty()
+                        && (!refs.iter().any(|r| r == name)
+                            || (crate::refs::is_per_worktree_ref(name) && root != self.git_dir()))
                     {
+                        continue;
+                    }
+                    let (before, unreachable) = policy.for_ref(name);
+                    if before.is_none() && unreachable.is_none() {
                         continue;
                     }
                     let lock = alloc::format!("{name}.lock");
                     if fs.create_new(&lock, b"").is_err() {
                         continue;
                     }
-                    let update = || -> Result<bool> {
+                    let mut update = || -> Result<bool> {
+                        let mut branch = None;
                         let bytes = fs.read(&path)?;
                         let mut keep = Vec::with_capacity(bytes.len());
                         for line in bytes.split_inclusive(|&b| b == b'\n') {
@@ -303,18 +313,45 @@ impl Repository {
                                 .and_then(|s| core::str::from_utf8(s).ok())
                                 .and_then(|s| s.parse::<u64>().ok())
                                 .and_then(|t| UNIX_EPOCH.checked_add(Duration::from_secs(t)));
-                            let hidden = first
-                                .split(|&c| c == b' ')
-                                .take(2)
-                                .filter_map(|hex| {
-                                    ObjectId::from_hex(self.algo, core::str::from_utf8(hex).ok()?)
-                                        .ok()
-                                })
-                                .any(|id| !id.is_zero() && !reachable.contains(&id));
-                            let expired = timestamp.is_some_and(|t| {
-                                before.is_some_and(|b| t < b)
-                                    || (hidden && unreachable.is_some_and(|b| t < b))
-                            });
+                            // Only traverse history when the entry is old
+                            // enough for the unreachable-only policy.
+                            let mut expired =
+                                timestamp.is_some_and(|t| before.is_some_and(|b| t < b));
+                            if !expired
+                                && timestamp.is_some_and(|t| unreachable.is_some_and(|b| t < b))
+                            {
+                                let reachable = if name == "HEAD" {
+                                    heads.get_or_insert_with(|| {
+                                        crate::walk::history_of(self.objects(), &tips)
+                                    })
+                                } else {
+                                    let Ok(tip) = self.refs.resolve(name) else {
+                                        keep.extend_from_slice(line);
+                                        continue;
+                                    };
+                                    branch.get_or_insert_with(|| {
+                                        crate::walk::history_of(self.objects(), &[tip])
+                                    })
+                                };
+                                for hex in first.split(|&c| c == b' ').take(2) {
+                                    let Ok(id) = ObjectId::from_hex(
+                                        self.algo,
+                                        core::str::from_utf8(hex).unwrap_or_default(),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if !id.is_zero()
+                                        && !reachable.contains(&id)
+                                        && matches!(
+                                            self.objects().read(&id)?,
+                                            (ObjectType::Commit, _)
+                                        )
+                                    {
+                                        expired = true;
+                                        break;
+                                    }
+                                }
+                            }
                             if !expired {
                                 keep.extend_from_slice(line);
                             }
@@ -322,7 +359,9 @@ impl Repository {
                         if keep.len() == bytes.len() {
                             return Ok(false);
                         }
-                        fs.write(&path, &keep)?;
+                        if !dry_run {
+                            fs.write(&path, &keep)?;
+                        }
                         Ok(true)
                     };
                     let result = update();
@@ -332,6 +371,67 @@ impl Repository {
             }
         }
         Ok(changed)
+    }
+}
+
+type Expiration = (Option<SystemTime>, Option<SystemTime>);
+
+struct LogExpiry<'a> {
+    default: Expiration,
+    explicit: (Option<Option<SystemTime>>, Option<Option<SystemTime>>),
+    overrides: Vec<(&'a str, Expiration)>,
+}
+
+impl<'a> LogExpiry<'a> {
+    // Validate all policies before rewriting even the first log. The first
+    // matching glob takes precedence, and missing fields inherit the defaults.
+    fn read(cfg: &'a Config, now: SystemTime) -> Result<Self> {
+        let get = |sub, key| {
+            cfg.get("gc", sub, key)
+                .map(|s| cutoff_time(now, s))
+                .transpose()
+        };
+        let default = (
+            get(None, "reflogExpire")?.unwrap_or(cutoff_time(now, "90.days.ago")?),
+            get(None, "reflogExpireUnreachable")?.unwrap_or(cutoff_time(now, "30.days.ago")?),
+        );
+        let mut overrides = Vec::new();
+        for pattern in cfg.subsections("gc") {
+            let all = get(Some(pattern), "reflogExpire")?;
+            let lost = get(Some(pattern), "reflogExpireUnreachable")?;
+            if all.is_some() || lost.is_some() {
+                overrides.push((
+                    pattern,
+                    (all.unwrap_or(default.0), lost.unwrap_or(default.1)),
+                ));
+            }
+        }
+        Ok(Self {
+            default,
+            overrides,
+            explicit: (None, None),
+        })
+    }
+
+    fn for_ref(&self, name: &str) -> Expiration {
+        let (all, lost) = self.configured(name);
+        (
+            self.explicit.0.unwrap_or(all),
+            self.explicit.1.unwrap_or(lost),
+        )
+    }
+
+    fn configured(&self, name: &str) -> Expiration {
+        for (pattern, policy) in &self.overrides {
+            if crate::ignore::glob_seg(pattern.as_bytes(), name.as_bytes(), false) {
+                return *policy;
+            }
+        }
+        if name == "refs/stash" {
+            (None, None)
+        } else {
+            self.default
+        }
     }
 }
 
