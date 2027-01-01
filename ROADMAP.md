@@ -57,8 +57,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 - [ ] `http.*` **[partial]**: cookie files, low-speed limits, encrypted
       client key prompts and remaining TLS and proxy options.
-- [ ] SSH configuration **[partial]**. Support DNS suffix searches for
-      `CanonicalDomains` and agent-backed `IdentitiesOnly` keys.
 - [ ] Signed pushes **[new]**.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
 - [ ] LFS **[partial]**: automatic lock verification on push, lockable

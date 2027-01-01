@@ -9,6 +9,7 @@
 //! Resolve global defaults and conditional sections in order. The transport
 //! also reads user configuration includes. No shell command is evaluated.
 
+use crate::error::{Error, Result};
 use crate::ssh_patterns::{glob_match, patterns};
 use crate::vfs::{StdFs, Vfs};
 use alloc::string::{String, ToString};
@@ -45,6 +46,13 @@ pub(super) struct Route {
     pub identities_only: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Canonicalize {
+    No,
+    Direct,
+    Always,
+}
+
 /// Evaluate the connection settings against the explicit URL fields.
 /// File includes are enabled only when a home directory is supplied.
 pub(super) struct Resolver<'a> {
@@ -55,7 +63,10 @@ pub(super) struct Resolver<'a> {
     jump: Option<String>,
     identities: Vec<String>,
     identities_only: Option<bool>,
-    canonical: Option<bool>,
+    canonical: Option<Canonicalize>,
+    domains: Option<Vec<String>>,
+    max_dots: Option<usize>,
+    fallback: Option<bool>,
     wants_final: bool,
     final_pass: bool,
     remaining: usize,
@@ -84,6 +95,9 @@ impl<'a> Resolver<'a> {
             identities: Vec::new(),
             identities_only: None,
             canonical: None,
+            domains: None,
+            max_dots: None,
+            fallback: None,
             wants_final: false,
             final_pass: false,
         }
@@ -251,6 +265,10 @@ impl<'a> Resolver<'a> {
                 }
                 continue;
             }
+            if key == "canonicaldomains" && self.domains.is_none() && !fields.is_empty() {
+                self.domains = Some(fields);
+                continue;
+            }
             let [value] = fields.as_slice() else { continue };
             match key.as_str() {
                 "hostname" if !self.final_pass && self.settings.hostname.is_none() => {
@@ -271,25 +289,117 @@ impl<'a> Resolver<'a> {
                 }
                 "canonicalizehostname" if self.canonical.is_none() => {
                     self.canonical = if value.eq_ignore_ascii_case("always") {
-                        Some(true)
+                        Some(Canonicalize::Always)
                     } else {
-                        yes_no(value)
+                        yes_no(value).map(|yes| {
+                            if yes {
+                                Canonicalize::Direct
+                            } else {
+                                Canonicalize::No
+                            }
+                        })
                     }
+                }
+                "canonicalizemaxdots" if self.max_dots.is_none() => {
+                    self.max_dots = value.parse().ok()
+                }
+                "canonicalizefallbacklocal" if self.fallback.is_none() => {
+                    self.fallback = yes_no(value)
                 }
                 _ => (),
             }
         }
     }
 
-    pub fn resolve(self, text: &str) -> HostConfig {
-        self.resolve_route(text).config
+    // The public text parser must not perform DNS or depend on connectivity.
+    pub fn resolve(mut self, text: &str) -> HostConfig {
+        self.parse(text, 0);
+        self.finish(text).config
     }
 
-    pub fn resolve_route(mut self, text: &str) -> Route {
+    pub fn resolve_route(self, text: &str) -> Result<Route> {
+        self.resolve_with(text, |name, port| {
+            oscall::net::resolve_vec(name, port, oscall::net::IpVersion::Any)
+                .is_ok_and(|addresses| !addresses.is_empty())
+        })
+    }
+
+    fn resolve_with(
+        mut self,
+        text: &str,
+        mut lookup: impl FnMut(&str, u16) -> bool,
+    ) -> Result<Route> {
         self.parse(text, 0);
+        let indirect = self
+            .jump
+            .as_deref()
+            .is_some_and(|j| !j.eq_ignore_ascii_case("none"));
+        if self.canonical == Some(Canonicalize::Always)
+            || self.canonical == Some(Canonicalize::Direct) && !indirect
+        {
+            self.canonicalize(&mut lookup)?;
+        }
+        Ok(self.finish(text))
+    }
+
+    fn canonicalize(&mut self, lookup: &mut impl FnMut(&str, u16) -> bool) -> Result<()> {
+        let host = self.settings.hostname.as_deref().unwrap_or(self.alias);
+        super::ssh::validate_host(host)?;
+        if host.parse::<std::net::IpAddr>().is_ok()
+            || host.contains(':')
+            || host.bytes().filter(|&b| b == b'.').count() > self.max_dots.unwrap_or(1)
+        {
+            return Ok(());
+        }
+        // An absolute query must not pick up another local search suffix.
+        // Keep the unqualified final dot out of Match and known_hosts.
+        let port = self.settings.port.unwrap_or(22);
+        if let Some(absolute) = host.strip_suffix('.') {
+            if !absolute.is_empty() && lookup(host, port) {
+                self.settings.hostname = Some(absolute.to_ascii_lowercase());
+                return Ok(());
+            }
+        } else {
+            for suffix in self.domains.iter().flatten() {
+                if suffix.eq_ignore_ascii_case("none") {
+                    break;
+                }
+                let suffix = suffix.strip_suffix('.').unwrap_or(suffix);
+                if suffix.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) {
+                    return Err(Error::Config("invalid SSH CanonicalDomains suffix".into()));
+                }
+                let candidate = format!("{host}.{suffix}").to_ascii_lowercase();
+                if candidate.len() <= 253 && lookup(&format!("{candidate}."), port) {
+                    self.settings.hostname = Some(candidate);
+                    return Ok(());
+                }
+            }
+        }
+        if self.fallback == Some(false) {
+            return Err(Error::Protocol(format!(
+                "ssh: could not resolve host \"{host}\""
+            )));
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, text: &str) -> Route {
         // OpenSSH re-reads the config with the resolved name. Values
         // obtained on the first pass, including URL overrides, still win.
-        if self.wants_final || self.canonical == Some(true) {
+        if self.wants_final
+            || matches!(
+                self.canonical,
+                Some(Canonicalize::Direct | Canonicalize::Always)
+            )
+        {
             self.final_pass = true;
             self.remaining = 256;
             self.parse(text, 0);
@@ -538,7 +648,9 @@ Host *
     #[test]
     fn final_pass_matches_resolved_host_and_preserves_precedence() {
         let text = "Host build\n HostName %h.example.org\n IdentityFile /one\nHost build.example.org\n Port 33\n IdentityFile /two\nMatch final originalhost build host build.example.org\n User last\n IdentityFile /last-%r-%p\n IdentityFile /one\n";
-        let route = Resolver::new("build", None, None, None).resolve_route(text);
+        let route = Resolver::new("build", None, None, None)
+            .resolve_route(text)
+            .unwrap();
         assert_eq!(route.config.port, Some(33));
         assert_eq!(route.config.user.as_deref(), Some("last"));
         assert_eq!(route.identities.unwrap(), ["/one", "/two", "/last-last-33"]);
@@ -566,8 +678,78 @@ Host *
     }
 
     #[test]
+    fn canonical_search_precedes_final_matching_and_identity_expansion() {
+        let text = "CanonicalizeHostname yes
+CanonicalDomains missing.example WORK.example
+CanonicalDomains ignored.example
+IdentityFile /keys/%n/%h
+Host build.work.example
+ User release
+Match canonical host build.work.example originalhost build
+ Port 4200";
+        let mut queries = Vec::new();
+        let route = Resolver::new("build", None, None, None)
+            .resolve_with(text, |name, port| {
+                queries.push((name.to_owned(), port));
+                name == "build.work.example."
+            })
+            .unwrap();
+        assert_eq!(
+            queries,
+            [
+                ("build.missing.example.".into(), 22),
+                ("build.work.example.".into(), 22)
+            ]
+        );
+        assert_eq!(route.config.hostname.as_deref(), Some("build.work.example"));
+        assert_eq!(route.config.user.as_deref(), Some("release"));
+        assert_eq!(route.config.port, Some(4200));
+        assert_eq!(
+            route.config.identity_file.as_deref(),
+            Some("/keys/build/build.work.example")
+        );
+        assert!(resolve(text, "build").hostname.is_none());
+    }
+
+    #[test]
+    fn canonicalization_respects_jumps_literals_dot_limits_and_fallback() {
+        let run = |host, mode, extra, expect_query| {
+            let text =
+                format!("CanonicalizeHostname {mode}\nCanonicalDomains example.org\n{extra}");
+            let mut queried = false;
+            let result = Resolver::new(host, None, None, None).resolve_with(&text, |_, _| {
+                queried = true;
+                false
+            });
+            assert_eq!(queried, expect_query, "{host} {mode} {extra}");
+            result
+        };
+        let strict = "CanonicalizeFallbackLocal no";
+        for host in ["127.0.0.1", "::1", "host.sub.domain"] {
+            assert!(run(host, "yes", strict, false).is_ok());
+        }
+        assert!(run("host.net", "yes", "CanonicalizeMaxDots 0", false).is_ok());
+        assert!(run("host", "yes", strict, true).is_err());
+        assert!(run("host", "no", strict, false).is_ok());
+        assert!(run("host", "yes", "ProxyJump gate", false).is_ok());
+        assert!(run("host", "always", "ProxyJump gate", true).is_ok());
+        assert!(run("host", "yes", "ProxyJump none", true).is_ok());
+        assert!(run("host", "yes", "HostName bad/host", false).is_err());
+        let route = Resolver::new("HOST.", None, None, Some(2200))
+            .resolve_with("CanonicalizeHostname yes", |name, port| {
+                (name, port) == ("HOST.", 2200)
+            })
+            .unwrap();
+        assert_eq!(route.config.hostname.as_deref(), Some("host"));
+    }
+
+    #[test]
     fn explicit_identity_lists_disable_defaults() {
-        let route = |s| Resolver::new("alias", None, None, None).resolve_route(s);
+        let route = |s| {
+            Resolver::new("alias", None, None, None)
+                .resolve_route(s)
+                .unwrap()
+        };
         assert_eq!(route("").identities, None);
         let none = route("IdentityFile none\nIdentitiesOnly yes\nIdentitiesOnly no");
         assert!(none.identities_only);

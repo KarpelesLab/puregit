@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Resolve SSH canonical domains before the final configuration pass.
+  Respect proxy routing, dot limits and local fallback. Select agent
+  identities by public key for `IdentitiesOnly` and avoid duplicate offers.
+
 - Stream large plain and LFS file comparisons for status, diffs and
   index refresh, including same-second checks when publishing an index.
   Add `hash::hash_object_reader` for SHA-1 and SHA-256. Process multiple

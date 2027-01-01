@@ -131,7 +131,7 @@ impl SshTransport {
             explicit_user.then_some(self.user.as_str()),
             explicit_port.then_some(self.port),
         )
-        .resolve_route(text);
+        .resolve_route(text)?;
         let cfg = route.config;
         if let Some(hostname) = cfg.hostname {
             validate_host(&hostname)?;
@@ -271,7 +271,9 @@ impl SshTransport {
                 .authenticate_password(&self.user, pw)
                 .map_err(map_ssh_err)?;
         } else {
-            let mut creds = if self.identities_only {
+            let mut creds = if self.identities_only
+                && (self.key.is_some() || self.identities.as_ref().is_some_and(Vec::is_empty))
+            {
                 Vec::new()
             } else {
                 agent_credentials()
@@ -298,6 +300,9 @@ impl SshTransport {
     fn add_file_keys(&self, creds: &mut Vec<puressh::auth::ClientCredential>) -> Result<()> {
         use puressh::auth::ClientCredential::PublicKey;
         if let Some((path, passphrase)) = &self.key {
+            if self.identities_only {
+                creds.clear();
+            }
             let pem = super::ssh_config::read(path)
                 .ok_or_else(|| Error::Io(alloc::format!("reading ssh key {}", path.display())))?;
             let key = PrivateKey::parse_openssh_pem(&pem, passphrase.as_deref().map(str::as_bytes))
@@ -305,12 +310,34 @@ impl SshTransport {
             creds.push(PublicKey(key.into_host_key().map_err(map_ssh_err)?));
             return Ok(());
         }
+        // Prefer agent keys corresponding to named identities in config
+        // order. Compare public wire blobs, never agent-provided comments.
+        let mut agent = std::mem::take(creds);
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut files = Vec::new();
         let mut add = |path: &std::path::Path| {
-            if let Some(pem) = super::ssh_config::read(path)
+            let pem = super::ssh_config::read(path);
+            if !agent.is_empty()
+                && let Some(blob) = identity_blob(path, pem.as_deref())
+            {
+                if seen.contains(&blob) {
+                    return;
+                }
+                if let Some(i) = agent
+                    .iter()
+                    .position(|c| matches!(c, PublicKey(key) if key.public_blob() == blob))
+                {
+                    seen.insert(blob);
+                    creds.push(agent.remove(i));
+                    return;
+                }
+            }
+            if let Some(pem) = pem
                 && let Ok(key) = PrivateKey::parse_openssh_pem(&pem, None)
                 && let Ok(hk) = key.into_host_key()
+                && seen.insert(hk.public_blob())
             {
-                creds.push(PublicKey(hk));
+                files.push(PublicKey(hk));
             }
         };
         if let Some(paths) = &self.identities {
@@ -322,6 +349,16 @@ impl SshTransport {
                 add(&home.join(".ssh").join(name));
             }
         }
+        if !self.identities_only {
+            for credential in agent {
+                if let PublicKey(key) = &credential
+                    && seen.insert(key.public_blob())
+                {
+                    creds.push(credential);
+                }
+            }
+        }
+        creds.extend(files);
         Ok(())
     }
 
@@ -408,7 +445,7 @@ fn shell_single_quote(s: &str) -> String {
 /// downstream tools could treat as an option), and free of whitespace, control
 /// characters, and NUL. This is deliberately conservative rather than a full
 /// RFC 1123 / IP-literal grammar.
-fn validate_host(host: &str) -> Result<()> {
+pub(super) fn validate_host(host: &str) -> Result<()> {
     if host.is_empty() {
         return Err(Error::Protocol("ssh url: empty host".into()));
     }
@@ -471,8 +508,21 @@ fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parses an SSH git URL into `(user, host, port, path)`, validating the host,
-/// user, and path (findings B4/B5) before returning them.
+/// An IdentityFile can name a public key, a private key (even when
+/// encrypted), or the stem of a standalone .pub file.
+fn identity_blob(path: &std::path::Path, text: Option<&str>) -> Option<Vec<u8>> {
+    use puressh::key::PublicKey;
+    let public = |s: &str| PublicKey::parse_authorized_keys_line(s).ok();
+    if let Some(s) = text {
+        return public(s)
+            .or_else(|| PrivateKey::public_key_from_pem(s).ok())
+            .map(|key| key.wire_blob());
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".pub");
+    public(&super::ssh_config::read(name.as_ref())?).map(|key| key.wire_blob())
+}
+
 /// Collects public-key credentials from the running ssh-agent (via
 /// `$SSH_AUTH_SOCK`), one per identity it holds. Returns an empty vector when no
 /// agent is reachable — the caller then falls back to key files.
@@ -667,7 +717,28 @@ mod tests {
         let mut keys = Vec::new();
         t.add_file_keys(&mut keys).unwrap();
         assert_eq!(keys.len(), 2);
-        keys.clear();
+        // Treat these disposable keys as simulated agent responses. Only
+        // the configured public key survives, with no private file present.
+        let public = std::fs::read_to_string(tmp.join("one.pub")).unwrap();
+        let expected = identity_blob(&tmp.join("one.pub"), Some(&public)).unwrap();
+        std::fs::remove_file(tmp.join("one")).unwrap();
+        for path in ["one.pub", "one"] {
+            let mut supplied = Vec::new();
+            t.identities = Some(vec![tmp.join("two")]);
+            t.add_file_keys(&mut supplied).unwrap();
+            supplied.append(&mut keys);
+            t.identities = Some(vec![tmp.join(path)]);
+            t.add_file_keys(&mut supplied).unwrap();
+            assert_eq!(supplied.len(), 1);
+            let puressh::auth::ClientCredential::PublicKey(key) = &supplied[0] else {
+                panic!()
+            };
+            assert_eq!(key.public_blob(), expected);
+            keys = supplied;
+        }
+        t.identities = Some(Vec::new());
+        t.add_file_keys(&mut keys).unwrap();
+        assert!(keys.is_empty());
         t.with_key(tmp.join("two"), None)
             .add_file_keys(&mut keys)
             .unwrap();

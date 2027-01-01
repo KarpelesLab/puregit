@@ -350,9 +350,12 @@ matches git's HEAD, history, and checkout exactly).
   handler and a `git://` daemon. SSH resolves aliases, ordered `Include`
   files, `Match` conditions on hosts and users, final and canonical matching
   passes, identity path substitutions and `ProxyJump` chains from
-  `~/.ssh/config`. Multiple `IdentityFile` entries are tried in order,
-  skipping missing or encrypted files. `IdentitiesOnly yes` disables
-  agent discovery. Each jump checks its own host key. No shell commands
+  `~/.ssh/config`. The transport applies `CanonicalDomains` in order,
+  with `CanonicalizeMaxDots`, `CanonicalizeFallbackLocal` and
+  `CanonicalizeHostname always` for proxied connections. The text-only
+  config parser skips DNS. `IdentitiesOnly yes` restricts the agent to
+  configured or default identities. An `IdentityFile` can name a public
+  key whose private key stays in the agent. Each jump checks its own host key. No shell commands
   are run from SSH configuration.
   Smart HTTP fetches stream packs to disk,
   including shallow and filtered protocol v2 responses and HTTPS
