@@ -55,6 +55,7 @@ mod rev_parse;
 mod rm;
 mod search;
 mod show;
+mod stash;
 mod status;
 mod switch;
 mod tag;
@@ -311,6 +312,7 @@ fn main() -> ExitCode {
         "merge-base" => cmd_merge_base(rest),
         "cherry-pick" => replay::run(rest, puregit::merge::ReplayKind::Pick),
         "revert" => replay::run(rest, puregit::merge::ReplayKind::Revert),
+        "stash" => stash::run(rest),
         "merge" => cmd_merge(rest),
         "lfs" => cmd_lfs(rest),
         "tag" => cmd_tag(rest),
@@ -409,6 +411,8 @@ commands:
                                 show a commit (with patch), tag, tree, or blob
     status [--porcelain] [--] [<pathspec>...]
                                 show working-tree status
+    stash [push|list|show|apply|pop|drop|clear]
+                                save or restore local changes
     clean [-ndfxX] [<path>...]  remove untracked files
     check-attr <attr> <path>... report the attributes of paths
     check-ignore <path>...      print the paths the ignore rules exclude
@@ -493,6 +497,7 @@ const SUBCOMMANDS: &[&str] = &[
     "reflog",
     "show",
     "status",
+    "stash",
     "clean",
     "check-attr",
     "check-ignore",

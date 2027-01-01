@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Git-compatible stash commits, shared reflog management and three-way
+  restoration. Include untracked files, preserve staged changes and retain
+  the stash on conflicts or failed writes.
+
 - `clean` with dry runs, pathspecs, exclusions, ignore modes and protection
   for tracked paths and nested repositories.
 

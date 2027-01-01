@@ -98,6 +98,9 @@ matches git's HEAD, history, and checkout exactly).
   `--all` and `--independent`.
   Use `-Xours` or `-Xtheirs` to resolve conflicting regions, `-s ours` to keep
   the current tree, `--signoff` for a trailer and `--squash` to stage the result.
+  Save and restore local work with `stash push`, `list`, `show`, `apply`,
+  `pop`, `drop` and `clear`. Use `-u` to save untracked files, `-k` to keep
+  staged changes and `--index` to restore staging on apply or pop.
   Preview untracked file removal with `clean -n`. Use `-d` to include
   directories, `-x` to include ignored files and `-X` for ignored files only.
   `reset --merge` unwinds a merge while keeping unrelated local edits.
@@ -161,7 +164,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
 - **Commands not there yet** —
-  `rebase`, `stash`, `bisect`,
+  `rebase`, `bisect`,
   and the `submodule` command.
 - **Formats** — a split index (`core.splitIndex`) is refused with an error.
 - **Hooks and external programs** — on-disk hooks, clean/smudge filters other than

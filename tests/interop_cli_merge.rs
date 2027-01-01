@@ -1604,3 +1604,110 @@ fn replay_cross_tool_and_staged_abort() {
     assert_eq!(std::fs::read(base.join("keep")).unwrap(), b"precious\n");
     assert!(!ctx.pure(&base, &args).ok());
 }
+
+#[test]
+fn stash_roundtrip() {
+    let ctx = ctx!("stash-roundtrip");
+    let d = repo(&ctx, &[], &[W("f1", TEN_A)], &[W("f1", TEN_B)]);
+    let dirty = [
+        W("f1", "staged\n"),
+        W("added", "new\n"),
+        Git(&["add", "f1", "added"]),
+        A("f1", "extra\n"),
+        W("f2", "other\n"),
+        W("loose/sub", "untracked\n"),
+    ];
+    for steps in [
+        &[
+            Run(&["stash", "push", "-u", "-m", "all"]),
+            Run(&["stash", "list"]),
+            Run(&["stash", "show"]),
+            Run(&["stash", "show", "--name-only"]),
+            Run(&["stash", "show", "-p"]),
+            Run(&["stash", "pop", "--index"]),
+        ][..],
+        &[
+            Run(&["stash"]),
+            Run(&["stash", "apply"]),
+            Run(&["stash", "drop"]),
+        ],
+        &[
+            Run(&["stash", "push", "-q", "--keep-index"]),
+            Run(&["stash", "show", "--stat"]),
+        ],
+        &[
+            Run(&["stash", "push", "-u"]),
+            Run(&["stash", "show", "--include-untracked"]),
+            Run(&["stash", "pop"]),
+        ],
+        &[Run(&["stash", "create", "test"])],
+        &[
+            Run(&["stash", "push", "-m", "one"]),
+            W("f2", "second\n"),
+            Run(&["stash", "push", "-m", "two"]),
+            Run(&["stash", "list"]),
+            Run(&["stash", "drop", "1"]),
+            Run(&["stash", "list"]),
+            Run(&["stash", "clear"]),
+        ],
+    ] {
+        assert_eq!(
+            case(&ctx, &d, "stashing", &[dirty.as_slice(), steps].concat()),
+            0
+        );
+    }
+    for args in [
+        &["stash", "list"][..],
+        &["stash"],
+        &["stash", "pop"],
+        &["stash", "show"],
+        &["stash", "drop"],
+    ] {
+        case(&ctx, &d, "empty stack", &[Run(args)]);
+    }
+}
+
+#[test]
+fn stash_conflicts() {
+    let ctx = ctx!("stash-conflict");
+    let d = repo(&ctx, &[], &[W("f1", TEN_A)], &[W("f1", TEN_B)]);
+    assert_eq!(
+        case(
+            &ctx,
+            &d,
+            "stash conflict",
+            &[
+                W("f1", "saved\n"),
+                Run(&["stash", "push"]),
+                Git(&["switch", "-q", "side"]),
+                Run(&["stash", "pop"]),
+            ]
+        ),
+        1
+    );
+}
+
+#[test]
+fn stash_protects_untracked() {
+    let ctx = ctx!("stash-protection");
+    let d = repo(&ctx, &[], &[W("f1", TEN_A)], &[W("f1", TEN_B)]);
+    write(&d, "loose", "saved\n");
+    write(&d, "f1", "edited\n");
+    let out = ctx.pure(&d, &["stash", "push", "-u"]);
+    assert!(out.ok(), "{}", out.err());
+    let id = ctx.git_ok(&d, &["rev-parse", "refs/stash"]);
+    write(&d, "loose", "new work\n");
+    let before = ctx.state(&d);
+    assert!(!ctx.pure(&d, &["stash", "pop"]).ok());
+    assert_eq!(ctx.state(&d), before);
+    assert_eq!(std::fs::read(d.join("loose")).unwrap(), b"new work\n");
+    assert_eq!(ctx.git_ok(&d, &["rev-parse", "refs/stash"]), id);
+    std::fs::remove_file(d.join("loose")).unwrap();
+    ctx.git_ok(&d, &["stash", "pop"]);
+    assert_eq!(std::fs::read(d.join("loose")).unwrap(), b"saved\n");
+    assert_eq!(std::fs::read(d.join("f1")).unwrap(), b"edited\n");
+    ctx.git_ok(&d, &["stash", "push", "-u"]);
+    assert!(ctx.pure(&d, &["stash", "pop", "--index"]).ok());
+    assert_eq!(std::fs::read(d.join("loose")).unwrap(), b"saved\n");
+    ctx.git_ok(&d, &["fsck", "--strict"]);
+}

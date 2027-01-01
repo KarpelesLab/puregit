@@ -39,7 +39,9 @@
 //! symbolic links refused.
 
 mod restore;
+mod stash;
 pub use restore::{RestoreOptions, RestoreSource};
+pub use stash::{StashEntry, StashOptions};
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
