@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Export history with `fast-export`, including path filtering, reference
+  mapping, marks, parent links, tags and signature handling. Keep newly
+  created children when a directory replaces a file in a stream.
+
 - Import Git history with `fast-import`, including incremental marks,
   notes, annotated tags and live queries. Check expected branch tips and
   prepare reference updates together. Edit trees incrementally with

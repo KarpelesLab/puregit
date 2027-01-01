@@ -34,13 +34,7 @@ Each item is marked with what there is to build on:
 - [ ] `fetch`, `pull`, `push` and `ls-remote` **[partial]**: improve progress
       and rejection messages.
 
-## 2. Commands
-
-### Plumbing for scripts
-
-- [ ] `fast-export` **[new]**.
-
-## 3. Hooks and external programs
+## 2. Hooks and external programs
 
 The CLI can run an editor. Running programs named by a repository is a security decision:
 only what git itself would run, after the `safe.directory` check, never from a tree
@@ -59,7 +53,7 @@ being checked out, and always something a library user has to ask for.
       users can supply a callback.
 - [ ] Aliases, a pager (`core.pager`) and colour outside diff output.
 
-## 4. Windows
+## 3. Windows
 
 CI builds and tests on Windows, and everyday commands work. Missing:
 
@@ -79,13 +73,13 @@ CI builds and tests on Windows, and everyday commands work. Missing:
 On macOS, the host name is not available for guessing an e-mail address, and file
 names are not converted between Unicode forms (`core.precomposeUnicode`).
 
-## 5. Formats and storage
+## 4. Formats and storage
 
 - [ ] Reftable **[new]**.
 - [ ] Untracked cache and file system monitor **[new]**.
 - [ ] Encodings other than UTF-8 and UTF-16 for `working-tree-encoding` **[new]**.
 
-## 6. Network and server
+## 5. Network and server
 
 - [ ] `http.*` **[partial]**: cookie files, low-speed limits, client
       certificates and remaining TLS and proxy options.
@@ -98,7 +92,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] LFS **[partial]**: locking, `prune`, `migrate`, pointer extensions, and transfers
       other than `basic`.
 
-## 7. Signing, library and C interface
+## 6. Signing, library and C interface
 
 - [ ] `commit -S`, `tag -s`, `verify-commit`, `verify-tag` and the `gpg.*` and
       `user.signingKey` settings **[cli]**.
@@ -106,7 +100,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] C interface **[partial]**: reads repositories, references, commits and blobs. Add
       trees, the index, diff, status, writing and remotes.
 
-## 8. Quality
+## 7. Quality
 
 - [ ] Fuzzing of everything that parses untrusted bytes: packs, pkt-lines, the index,
       trees, patterns, configuration and signatures.

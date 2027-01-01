@@ -946,11 +946,27 @@ pub(super) fn range_commits(
     head: ObjectId,
     exclude: &[ObjectId],
 ) -> Result<Vec<(ObjectId, Commit)>, Fail> {
-    let mut walk = LogWalk::new(repo, &[head], &Pathspec::default())?;
+    topo_commits(repo, &[head], exclude, false, |_, _| {})
+}
+
+pub(super) fn topo_commits(
+    repo: &Repository,
+    tips: &[ObjectId],
+    exclude: &[ObjectId],
+    first_parent: bool,
+    visit: impl FnMut(ObjectId, &Commit),
+) -> Result<Vec<(ObjectId, Commit)>, Fail> {
+    let mut walk = LogWalk::new(repo, tips, &Pathspec::default())?;
+    walk.first_parent = first_parent;
     let excluded = ancestors(repo, exclude)?;
-    walk.seen.extend(&excluded);
     walk.pending.retain(|id, _| !excluded.contains(id));
-    let mut commits = graph::ordered(&mut walk, Some(Order::Topo), &mut graph::Children::new())?;
+    walk.seen.extend(excluded);
+    let mut commits = graph::ordered_with(
+        &mut walk,
+        Some(Order::Topo),
+        &mut graph::Children::new(),
+        visit,
+    )?;
     commits.reverse();
     Ok(commits)
 }

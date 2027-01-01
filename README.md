@@ -319,6 +319,12 @@ matches git's HEAD, history, and checkout exactly).
   `range-diff old...new` or two explicit ranges. Include merge commits
   with `--diff-merges=first-parent`, `--diff-merges=separate` or
   `--remerge-diff`. Use `--creation-factor` to adjust patch pairing.
+  Export branches, ranges and tags with `fast-export`. Use `--all`
+  for all refs, `--full-tree` to emit complete snapshots or `--no-data`
+  when the destination already has the blobs. Use `--export-marks` and
+  `--import-marks` for incremental transfers. Commit signatures are
+  stripped by default. Select `--signed-commits=verbatim` to carry them
+  through an unchanged history.
   Import Git object streams with `fast-import`. It handles counted and
   delimited binary data, inline content, marks files, branch and tag
   updates, notes, checkpoints, copies, renames and interactive queries.

@@ -2,9 +2,11 @@
 //! unless a marks file is explicitly supplied by the caller.
 use super::*;
 use std::io::{BufRead, BufReader};
+mod export;
 mod import;
 mod stream;
 
+pub(super) use export::run as export_stream;
 pub(super) use import::run as import_stream;
 
 type Marks = BTreeMap<u64, ObjectId>;

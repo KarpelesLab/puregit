@@ -325,6 +325,26 @@ impl<R: BufRead> Import<'_, R> {
             .ok_or("Expected committer")?;
         let committer = self.signature(&raw)?;
         let mut extra_headers = Vec::new();
+        let mut signatures = BTreeSet::new();
+        while let Some(kind) = self.input.field(b"gpgsig ")? {
+            let (algo, _format) = split(&kind)?;
+            let header = match algo {
+                b"sha1" => b"gpgsig ".as_slice(),
+                b"sha256" => b"gpgsig-sha256 ",
+                _ => return Err("unknown signature algorithm".into()),
+            };
+            let data = self.input.data()?;
+            if signatures.insert(header) {
+                extra_headers.extend(header);
+                for &byte in &data {
+                    extra_headers.push(byte);
+                    if byte == b'\n' {
+                        extra_headers.push(b' ');
+                    }
+                }
+                extra_headers.push(b'\n');
+            }
+        }
         if let Some(encoding) = self.input.field(b"encoding ")? {
             extra_headers.extend(b"encoding ");
             extra_headers.extend(encoding);

@@ -366,6 +366,7 @@ fn main() -> ExitCode {
         "for-each-ref" => ref_commands::each(rest),
         "remote" => remote::run(rest),
         "push" => push::run(rest),
+        "fast-export" => fast::export_stream(rest),
         "fast-import" => fast::import_stream(rest),
         "fetch" => fetch::run(rest, false),
         "pull" => fetch::run(rest, true),
@@ -497,6 +498,7 @@ commands:
     grep [-inw] [--cached] <pattern> [<tree>...] [-- <path>...]
     describe [--tags] [<rev>]    describe a commit using a reachable tag
     rerere [status|diff|forget]  reuse recorded conflict resolutions
+    fast-export [<revisions>]    export branches and tags as a Git stream
     fast-import [<options>]      import a stream of Git objects and refs
     range-diff <old> <new>       compare two versions of a patch series
     cherry [-v] [<upstream>]     find changes missing upstream
@@ -644,6 +646,7 @@ const SUBCOMMANDS: &[&str] = &[
     "for-each-ref",
     "remote",
     "push",
+    "fast-export",
     "fast-import",
     "fetch",
     "pull",

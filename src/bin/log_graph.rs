@@ -18,8 +18,18 @@ pub(super) fn ordered(
     order: Option<Order>,
     children: &mut Children,
 ) -> Result<Vec<(ObjectId, Commit)>, Fail> {
+    ordered_with(walk, order, children, |_, _| {})
+}
+
+pub(super) fn ordered_with(
+    walk: &mut LogWalk<'_>,
+    order: Option<Order>,
+    children: &mut Children,
+    mut visit: impl FnMut(ObjectId, &Commit),
+) -> Result<Vec<(ObjectId, Commit)>, Fail> {
     let mut commits = Vec::new();
     while let Some((id, c)) = walk.next()? {
+        visit(id, &c);
         for p in c
             .parents
             .iter()

@@ -207,3 +207,139 @@ fn import_git_export() {
         ctx.git_ok(&dir, &["fsck", "--strict"]);
     }
 }
+
+#[test]
+fn compare_export_streams_and_round_trip() {
+    let Some(ctx) = Ctx::new("fast-export") else {
+        return;
+    };
+    let g = ctx.fixture();
+    for args in [
+        &["main"][..],
+        &["HEAD", "--show-original-ids", "--use-done-feature"],
+        &["--all"],
+        &["--branches", "--tags", "--progress=2", "--full-tree"],
+        &["--tags", "--no-data"],
+        &["--first-parent", "main"],
+        &["v1..main"],
+        &["feature..main", "--reference-excluded-parents"],
+        &["--refspec=refs/heads/*:refs/heads/copy/*", "--branches"],
+        &["main", "--", "a.txt"],
+        &["main", "--", "dir"],
+        &["--all", "--tag-of-filtered-object=rewrite", "--", "dir"],
+    ] {
+        let args = [&["fast-export"][..], args].concat();
+        let (_, p) = ctx.same(g, g, &args);
+        assert!(p.ok(), "{}", p.err());
+    }
+    let stream = ctx.run(
+        Tool::Pure,
+        g,
+        &["fast-export", "--all", "--use-done-feature"],
+    );
+    let d = init(&ctx, "round-trip");
+    let imported = ctx.run_full(
+        Tool::Git,
+        &d,
+        &["fast-import", "--quiet"],
+        Some(&stream.stdout),
+        &[],
+    );
+    assert!(imported.ok(), "{}", imported.err());
+    verify(&ctx, g, &d);
+}
+
+#[test]
+fn incremental_export_marks() {
+    let Some(ctx) = Ctx::new("fast-marks") else {
+        return;
+    };
+    let g = ctx.fixture();
+    let git = ctx.run(
+        Tool::Git,
+        g,
+        &["fast-export", "--export-marks=git-marks", "feature"],
+    );
+    let p = ctx.run(
+        Tool::Pure,
+        g,
+        &["fast-export", "--export-marks=pure-marks", "feature"],
+    );
+    assert_same(&["fast-export"], &git, &p);
+    let marks = |file: &str| {
+        let bytes = std::fs::read_to_string(g.join(file)).unwrap();
+        let mut lines = bytes.lines().map(String::from).collect::<Vec<_>>();
+        lines.sort();
+        lines
+    };
+    assert_eq!(marks("git-marks"), marks("pure-marks"));
+    ctx.same(
+        g,
+        g,
+        &["fast-export", "--import-marks=git-marks", "--branches"],
+    );
+}
+
+#[test]
+fn file_directory_replacements_keep_every_child() {
+    let Some(ctx) = Ctx::new("fast-replace") else {
+        return;
+    };
+    let src = init(&ctx, "src");
+    for n in 0..3 {
+        if n > 0 {
+            ctx.git_ok(&src, &["rm", "-qr", "a"]);
+        }
+        write(
+            &src,
+            if n == 1 { "a" } else { "a/child" },
+            &format!("new {n}\n"),
+        );
+        write(&src, "a-", &format!("other {n}\n"));
+        ctx.git_ok(&src, &["add", "."]);
+        ctx.git_ok(&src, &["commit", "-qm", "replace"]);
+    }
+    let stream = ctx.run(Tool::Pure, &src, &["fast-export", "main"]);
+    for tool in [Tool::Pure, Tool::Git] {
+        let d = init(&ctx, "dest");
+        let imported = ctx.run_full(
+            tool,
+            &d,
+            &["fast-import", "--quiet"],
+            Some(&stream.stdout),
+            &[],
+        );
+        assert!(imported.ok(), "{}", imported.err());
+        verify(&ctx, &src, &d);
+        assert_eq!(ctx.git_ok(&d, &["show", "main:a/child"]), "new 2\n");
+    }
+}
+
+#[test]
+fn preserve_signature_headers_when_requested() {
+    let Some(ctx) = Ctx::new("fast-signatures") else {
+        return;
+    };
+    let g = init(&ctx, "signed");
+    let p = init(&ctx, "import");
+    // Opaque fixture text exercises folding and transport, not verification.
+    let stream=b"commit refs/heads/main\nmark :1\ncommitter Test <test@example.com> 1700000000 +0000\ngpgsig sha1 ssh\ndata <<END\n-----BEGIN SSH SIGNATURE-----\nexample\n-----END SSH SIGNATURE-----\nEND\ndata 3\nhi\n\n";
+    let args = ["fast-import", "--quiet"];
+    let git = ctx.run_full(Tool::Git, &g, &args, Some(stream), &[]);
+    if !git.ok() {
+        return;
+    }
+    let out = ctx.run_full(Tool::Pure, &p, &args, Some(stream), &[]);
+    assert!(out.ok(), "{}", out.err());
+    assert_eq!(
+        ctx.git_ok(&g, &["rev-parse", "HEAD"]),
+        ctx.git_ok(&p, &["rev-parse", "HEAD"])
+    );
+    for opt in [
+        "--signed-commits=verbatim",
+        "--signed-commits=warn-strip",
+        "--signed-commits=abort",
+    ] {
+        ctx.same_err(&g, &p, &["fast-export", opt, "main"]);
+    }
+}
