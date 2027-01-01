@@ -178,21 +178,7 @@ pub(super) fn describe(args: &[String]) -> CmdResult {
         }
         return Ok(());
     }
-    let mut labels = BTreeMap::new();
-    let mut ignored = BTreeSet::new();
-    let rank = |t: &Tip| (t.tag && t.id != t.commit, t.tag, t.tagger);
-    for t in tips(&repo, !opt.all, &opt.selection, true)? {
-        if !opt.all && !opt.tags && t.id == t.commit {
-            ignored.insert(t.commit);
-            continue;
-        }
-        if labels
-            .get(&t.commit)
-            .is_none_or(|prev| rank(&t) > rank(prev))
-        {
-            labels.insert(t.commit, t);
-        }
-    }
+    let (labels, ignored) = labels(&repo, &opt)?;
     if labels.is_empty() && ignored.is_empty() && !opt.always {
         return Err("No names found, cannot describe anything.".into());
     }
@@ -213,6 +199,52 @@ pub(super) fn describe(args: &[String]) -> CmdResult {
         println!("{name}{suffix}");
     }
     Ok(())
+}
+
+fn labels(
+    repo: &Repository,
+    opt: &Describe,
+) -> Result<(BTreeMap<ObjectId, Tip>, BTreeSet<ObjectId>), Fail> {
+    let mut labels = BTreeMap::new();
+    let mut ignored = BTreeSet::new();
+    let rank = |t: &Tip| (t.tag && t.id != t.commit, t.tag, t.tagger);
+    for t in tips(repo, !opt.all, &opt.selection, true)? {
+        if !opt.all && !opt.tags && t.id == t.commit {
+            ignored.insert(t.commit);
+            continue;
+        }
+        if labels
+            .get(&t.commit)
+            .is_none_or(|prev| rank(&t) > rank(prev))
+        {
+            labels.insert(t.commit, t);
+        }
+    }
+    Ok((labels, ignored))
+}
+
+pub(super) fn module_description(repo: &Repository, id: ObjectId) -> Option<String> {
+    for (all, tags, candidates) in [
+        (false, false, 10),
+        (false, true, 10),
+        (true, false, 0),
+        (true, false, 10),
+    ] {
+        let opt = Describe {
+            all,
+            tags,
+            candidates,
+            abbrev: 7,
+            ..Default::default()
+        };
+        let (labels, ignored) = labels(repo, &opt).ok()?;
+        if !labels.is_empty()
+            && let Ok(name) = opt.find(repo, id, &labels, &ignored)
+        {
+            return Some(name);
+        }
+    }
+    None
 }
 
 impl Describe {

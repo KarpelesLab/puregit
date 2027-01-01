@@ -155,6 +155,12 @@ matches git's HEAD, history, and checkout exactly).
   `unlock`. New worktrees support `--orphan`, tracking branches from
   remote refs, `--guess-remote` and `worktree.guessRemote`. Add, move and
   repair also accept `--relative-paths` and `--no-relative-paths`.
+- **Submodules** support `init`, `add`, `sync`, `status`, checkout-based
+  `update` and `foreach` with a shell on PATH. Use `clone --recurse-submodules`
+  or `submodule update --init --recursive` for nested projects. Checkout
+  checks local edits before switching commits. Local transfers require
+  explicit permission, for example `-c protocol.file.allow=always` for a
+  trusted project.
 - **Networking** — native `git://` over TCP, smart HTTP(S) over `rsurl` and SSH over
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP

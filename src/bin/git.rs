@@ -65,6 +65,7 @@ mod shortlog;
 mod show;
 mod stash;
 mod status;
+mod submodule;
 mod switch;
 mod tag;
 mod unpack_objects;
@@ -285,6 +286,7 @@ fn main() -> ExitCode {
         #[cfg(feature = "server")]
         "http-backend" => serve::http_backend(rest),
         "init" => cmd_init(rest),
+        "submodule" => submodule::run(rest),
         "hash-object" => cmd_hash_object(rest),
         "cat-file" => cmd_cat_file(rest),
         "replace" => replace::run(rest),
@@ -500,7 +502,8 @@ commands:
     receive-pack <directory>    accept a push (server feature)
     unpack-objects [<pack>]     explode a packfile (default: stdin) into objects
     verify-pack <pack>          check a packfile against its .idx
-    clone [-b <name>] [--depth <n>] [--filter=<spec>] [--single-branch] [--mirror] <url> [<dir>]
+    submodule [status|init|sync|update|add|foreach] [<options>] [<path>...]
+    clone [--recurse-submodules] [-b <name>] [--depth <n>] [--filter=<spec>] [--single-branch] [--mirror] <url> [<dir>]
     completion [bash|zsh|fish]           print a shell completion script
     version                     print the puregit version";
 
@@ -584,6 +587,7 @@ const SUBCOMMANDS: &[&str] = &[
     "unpack-objects",
     "verify-pack",
     "clone",
+    "submodule",
     "completion",
     "version",
 ];

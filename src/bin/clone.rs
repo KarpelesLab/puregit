@@ -9,6 +9,8 @@ struct Options {
     bare: bool,
     mirror: bool,
     no_checkout: bool,
+    recurse: bool,
+    paths: Vec<String>,
     single: Option<bool>,
     tags: Option<bool>,
     shared: bool,
@@ -45,6 +47,13 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
                 opts.bare = true;
             }
             "-n" | "--no-checkout" => opts.no_checkout = true,
+            "--recurse-submodules" | "--recursive" => {
+                opts.recurse = true;
+                if !attached.is_empty() {
+                    opts.paths.push(attached.to_owned());
+                }
+            }
+            "--no-recurse-submodules" => opts.recurse = false,
             "-s" | "--shared" => opts.shared = true,
             "--reference" => opts.references.push(value()?),
             "--no-local" => opts.no_local = true,
@@ -121,7 +130,31 @@ fn alternate(path: &Path, algo: HashAlgo) -> Result<String, Fail> {
 }
 
 pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
-    let opts = parse(args)?;
+    run(parse(args)?, None)
+}
+
+pub(super) fn module(
+    url: &str,
+    dest: &Path,
+    admin: &Path,
+    branch: Option<String>,
+    quiet: bool,
+) -> CmdResult {
+    let opts = Options {
+        positional: vec![
+            url.into(),
+            dest.to_str().ok_or("invalid submodule path")?.into(),
+        ],
+        quiet,
+        branch,
+        no_checkout: true,
+        origin: "origin".into(),
+        ..Options::default()
+    };
+    run(opts, Some(admin))
+}
+
+fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
     let original = &opts.positional[0];
     let config = Config::of_user()?;
     let url = puregit::remote::rewrite_url(&config, original, false);
@@ -306,7 +339,9 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
                 if opts.bare { "bare repository " } else { "" }
             );
         }
-        let mut repo = if opts.bare {
+        let mut repo = if let Some(admin) = admin {
+            Repository::init_at(admin, Some(dest.clone()), algo)?
+        } else if opts.bare {
             Repository::init_at(&dest, None, algo)?
         } else {
             Repository::init_with(&dest, algo)?
@@ -326,6 +361,14 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
             original.clone()
         };
         let mut cfg = repo.config()?;
+        if let Some(admin) = admin {
+            cfg.set(
+                "core",
+                None,
+                "worktree",
+                &submodule::relative(admin, &dest)?,
+            );
+        }
         cfg.set("remote", Some(origin), "url", &stored_url);
         if !tags {
             cfg.set("remote", Some(origin), "tagopt", "--no-tags");
@@ -441,6 +484,9 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
                 puregit::client::backfill_tree(&mut repo, transport, &tree)?;
             }
             puregit::worktree::checkout_and_index(&repo, &tree)?;
+            if opts.recurse {
+                submodule::recurse_clone(&repo, &opts.paths, opts.quiet)?;
+            }
             #[cfg(feature = "http")]
             if (url.starts_with("http://") || url.starts_with("https://"))
                 && let Err(Fail::Fatal(e) | Fail::Usage(e) | Fail::Code(_, e)) =
@@ -522,7 +568,7 @@ pub(super) fn is_scp_like(url: &str) -> bool {
 }
 
 /// Derives a directory name from a clone URL (last path segment, sans `.git`).
-fn dir_from_url(url: &str) -> String {
+pub(super) fn dir_from_url(url: &str) -> String {
     let trimmed = url.trim_end_matches(['/', '\\']);
     let trimmed = trimmed.strip_suffix("/.git").unwrap_or(trimmed);
     let last = trimmed.rsplit(['/', '\\']).next().unwrap_or("repo");

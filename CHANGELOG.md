@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Add `clone --recurse-submodules`, `submodule add`, `init`, `status`, `sync`,
+  `foreach` and checkout-based `update`. Check module names, worktree paths,
+  repository ownership, update strategies and allowed transports before use.
+
 - Handle global `-C`, `-c`, `--config-env`, `--bare`, `--git-dir` and
   `--work-tree` options before dispatching commands.
 

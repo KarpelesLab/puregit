@@ -1333,3 +1333,177 @@ fn command_line_directory_and_config_options() {
         )
         .same("main", &["config", "--get", "demo.key"]);
 }
+
+#[test]
+fn submodule_lifecycle() {
+    let ctx = ctx!("wt-submodule-commands");
+    let pair = Pair::new(&ctx);
+    for root in pair.roots() {
+        let sup = root.join("sup");
+        std::fs::create_dir(&sup).unwrap();
+        ctx.git_init(&sup, &[]);
+    }
+    let allow = "protocol.file.allow=always";
+    pair.same(
+        "sup",
+        &[
+            "-c",
+            allow,
+            "submodule",
+            "add",
+            "--name",
+            "lib",
+            "../main",
+            "deps/lib",
+        ],
+    )
+    .same("sup", &["submodule", "status"])
+    .same("sup", &["diff", "--cached"])
+    .setup("sup", &["commit", "-qm", "added"])
+    .setup("", &["clone", "-q", "sup", "copy"])
+    .same("copy", &["submodule"])
+    .same("copy", &["submodule", "init"])
+    .same("copy", &["config", "--get", "submodule.lib.url"])
+    .same("copy", &["submodule", "sync"])
+    .same("copy", &["-c", allow, "submodule", "update"])
+    .same("copy", &["submodule", "status", "--cached"])
+    .same("copy", &["submodule", "status", "--recursive"])
+    .same("copy/deps/lib", &["rev-parse", "--show-toplevel"])
+    .same("copy/deps/lib", &["status", "--porcelain", "--branch"])
+    .same("copy", &["submodule", "sync", "--recursive"]);
+    #[cfg(unix)]
+    pair.same(
+        "copy",
+        &[
+            "submodule",
+            "foreach",
+            "echo \"$name:$sm_path:$displaypath:$sha1:$toplevel:$path:$PWD\"",
+        ],
+    )
+    .same(
+        "copy",
+        &["submodule", "--quiet", "foreach", "echo", "one two"],
+    );
+    pair.setup("copy/deps/lib", &["checkout", "-q", "HEAD~1"])
+        .same("copy", &["submodule", "status"])
+        .same("copy", &["submodule", "status", "--cached"])
+        .write("copy/deps/lib/a", "local\n");
+    for root in pair.roots() {
+        let tool = if root == pair.git {
+            Tool::Git
+        } else {
+            Tool::Pure
+        };
+        let result = ctx.run(tool, &root.join("copy"), &["submodule", "update"]);
+        assert_ne!(result.code, 0);
+        assert_eq!(
+            std::fs::read(root.join("copy/deps/lib/a")).unwrap(),
+            b"local\n"
+        );
+    }
+    pair.same("copy", &["submodule", "update", "--force"])
+        .same("copy", &["submodule", "status"]);
+}
+
+#[test]
+fn submodule_recursive_clone_and_transport_policy() {
+    let ctx = ctx!("wt-submodule-clone");
+    let pair = with_named_submodule(&ctx);
+    let allow = "protocol.file.allow=always";
+    pair.setup("", &["clone", "-q", "sup", "copy"])
+        .same("copy", &["submodule", "init"]);
+    let result = ctx.pure(&pair.pure.join("copy"), &["submodule", "update"]);
+    assert_ne!(result.code, 0);
+    assert!(
+        result.err().contains("transport 'file' not allowed"),
+        "{}",
+        result.err()
+    );
+    assert!(!pair.pure.join("copy/sm/.git").exists());
+    pair.same(
+        "",
+        &[
+            "-c",
+            allow,
+            "clone",
+            "-q",
+            "--recurse-submodules",
+            "sup",
+            "full",
+        ],
+    )
+    .same("full", &["submodule", "status", "--recursive"])
+    .same("full/sm", &["rev-parse", "HEAD"])
+    .same("full/sm", &["status", "--porcelain"]);
+}
+
+#[test]
+fn recursive_modules_and_new_remote_commits() {
+    let ctx = ctx!("wt-sub-deep");
+    let pair = with_named_submodule(&ctx);
+    let allow = "protocol.file.allow=always";
+    for root in pair.roots() {
+        let top = root.join("top");
+        std::fs::create_dir(&top).unwrap();
+        ctx.git_init(&top, &[]);
+    }
+    pair.setup(
+        "top",
+        &["-c", allow, "submodule", "add", "-q", "../sup", "component"],
+    )
+    .setup("top", &["commit", "-qm", "include"])
+    .same(
+        "",
+        &["-c", allow, "clone", "-q", "--recursive", "top", "deep"],
+    )
+    .same("deep", &["submodule", "status", "--recursive"])
+    .same("deep/component/sm", &["rev-parse", "HEAD"])
+    .same("deep", &["config", "--get", "submodule.active"])
+    .write("main/a", "new version\n")
+    .setup("main", &["commit", "-qam", "new version"]);
+    for root in pair.roots() {
+        let id = ctx.git_ok(&root.join("main"), &["rev-parse", "HEAD"]);
+        ctx.git_ok(
+            &root.join("deep/component"),
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{},sm", id.trim()),
+            ],
+        );
+    }
+    pair.same(
+        "deep/component",
+        &["-c", allow, "submodule", "update", "sm"],
+    )
+    .same("deep/component/sm", &["rev-parse", "HEAD"])
+    .same("deep", &["submodule", "status", "--recursive"]);
+}
+
+#[test]
+fn submodule_input_validation_precedes_checkout() {
+    let ctx = ctx!("wt-sub-invalid");
+    let pair = with_named_submodule(&ctx);
+    pair.setup("", &["clone", "-q", "sup", "copy"]);
+    for text in [
+        "[submodule \"../bad\"]\n path = sm\n url = ../main\n",
+        "[submodule \"bad\"]\n path = sm\n url = -x\n",
+        "[submodule \"bad\"]\n path = sm\n url = ../main\n update = !other\n",
+        "[submodule \"bad\"]\n path = sm\n url = https://example.invalid/%0Adata\n",
+    ] {
+        write(&pair.pure, "copy/.gitmodules", text);
+        let result = ctx.pure(
+            &pair.pure.join("copy"),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+            ],
+        );
+        assert_ne!(result.code, 0);
+        assert!(!pair.pure.join("copy/sm/.git").exists());
+        assert!(!pair.pure.join("copy/.git/bad").exists());
+    }
+}

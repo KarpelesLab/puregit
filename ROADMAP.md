@@ -50,10 +50,8 @@ Each item is marked with what there is to build on:
 
 ### Clone, submodules and worktrees
 
-- [ ] `clone --recurse-submodules` **[new]**.
-- [ ] `submodule` **[new]**: init, update, add, sync, status, foreach. Submodules are
-      opened and shown in `status`, but never fetched or checked out. `.gitmodules`
-      comes from strangers: its names, paths and URLs need git's checks.
+- [ ] `submodule` **[partial]**: support merge, rebase and remote-tracking
+      updates, reusing deinitialized checkouts, and parallel clones.
 - [ ] `sparse-checkout` **[new]**: skip-worktree entries are respected, but patterns are
       neither read nor applied.
 
