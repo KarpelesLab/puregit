@@ -305,3 +305,39 @@ fn write_tree_prefix_and_missing_objects() {
     ctx.same_err(&g, &p, &["write-tree"]);
     ctx.same(&g, &p, &["write-tree", "--missing-ok"]);
 }
+
+#[test]
+fn resolve_undo_cross_tool_round_trip() {
+    let Some(ctx) = Ctx::new("resolve-undo") else {
+        return;
+    };
+    setup(&ctx);
+    let (g, p) = (ctx.root().join("g"), ctx.root().join("p"));
+    let a = ctx.git_ok(&g, &["rev-parse", "HEAD:a"]);
+    let b = ctx.git_ok(&g, &["rev-parse", "HEAD:d/b"]);
+    let (a, b) = (a.trim(), b.trim());
+    let info = format!(
+        "0 {z}\ta\n100644 {a} 1\ta\n100755 {b} 2\ta\n100644 {a} 3\ta\n0 {z}\td/b\n100644 {a} 2\td/b\n100644 {b} 3\td/b\n",
+        z = "0".repeat(40)
+    );
+    check(
+        &ctx,
+        &["update-index", "--index-info"],
+        Some(info.as_bytes()),
+    );
+    check(&ctx, &["add", "a", "d/b"], None);
+    let args = ["ls-files", "--resolve-undo"];
+    let expected = ctx.git_ok(&g, &args);
+    assert_eq!(expected.lines().count(), 5);
+    assert_eq!(ctx.git_ok(&p, &args), expected);
+    assert_eq!(ctx.pure_ok(&g, &args), expected);
+    for flag in ["-z", "-s", "-t", "--cached", "--unmerged"] {
+        ctx.same(&g, &p, &["ls-files", "--resolve-undo", flag]);
+    }
+    check(&ctx, &["update-index", "--unresolve", "a"], None);
+    ctx.same(&g, &p, &args);
+    assert_eq!(ctx.git_ok(&p, &args).lines().count(), 2);
+    assert_eq!(std::fs::read(p.join("a")).unwrap(), b"another\n");
+    check(&ctx, &["update-index", "--clear-resolve-undo"], None);
+    assert!(ctx.git_ok(&p, &args).is_empty());
+}

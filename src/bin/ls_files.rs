@@ -6,6 +6,8 @@ use super::*;
 pub(super) fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
     const SYN: &str = "ls-files [<options>] [<file>...]";
     let mut stage = false;
+    let mut resolve = false;
+    let mut cached = false;
     let (mut tagged, mut lower, mut unmerged, mut deduplicate) = (false, false, false, false);
     let mut sparse = false;
     let mut nul = false;
@@ -29,7 +31,8 @@ pub(super) fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
             }
             "--sparse" => sparse = true,
             "--deduplicate" => deduplicate = true,
-            "-c" | "--cached" => {}
+            "-c" | "--cached" => cached = true,
+            "--resolve-undo" => resolve = true,
             "--full-name" => full_name = true,
             "--" => only_paths = true,
             s if s.starts_with('-') => return Err(unknown_option("ls-files", s, SYN)),
@@ -62,7 +65,11 @@ pub(super) fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
     let mut out = Vec::new();
     let mut last = None;
-    for e in index.entries.iter().filter(|e| spec.matches(&e.path)) {
+    for e in index
+        .entries
+        .iter()
+        .filter(|e| (!resolve || cached || stage) && spec.matches(&e.path))
+    {
         if unmerged && e.stage == 0 || deduplicate && !stage && !tagged && last == Some(&e.path) {
             continue;
         }
@@ -96,6 +103,29 @@ pub(super) fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
         } else {
             out.extend_from_slice(quote_path(&name).as_bytes());
             out.push(b'\n');
+        }
+    }
+    if resolve {
+        for (path, slots) in index.resolve_undo()? {
+            if !spec.matches(&path) {
+                continue;
+            }
+            let name = if full_name { path } else { cwd.relative(&path) };
+            let name = if nul {
+                name
+            } else {
+                quote_path_bytes(&name, true)
+            };
+            for (i, stage) in slots.into_iter().enumerate() {
+                if let Some((mode, id)) = stage {
+                    if tagged {
+                        out.extend(b"U ");
+                    }
+                    write!(out, "{mode:06o} {id} {}\t", i + 1)?;
+                    out.extend(&name);
+                    out.push(if nul { 0 } else { b'\n' });
+                }
+            }
         }
     }
     emit(&out);

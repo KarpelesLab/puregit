@@ -198,6 +198,12 @@ impl Repository {
             };
             entries.push(build_index_entry(&entry.metadata, is_link, path, id));
         }
+        let conflicts = index.conflict_stages(|path| changes.contains_key(path));
+        if !conflicts.is_empty() {
+            let mut saved = index.resolve_undo()?;
+            saved.extend(conflicts);
+            index.set_resolve_undo(&saved)?;
+        }
         index.entries.retain(|e| !changes.contains_key(&e.path));
         index.entries.extend(entries);
         index

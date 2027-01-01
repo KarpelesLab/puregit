@@ -21,7 +21,9 @@
 //! accepts a loader for the base of a split index. [`Index::serialize`]
 //! always writes a self-contained index. Sparse directories use `sdir`.
 
+mod resolve;
 mod split;
+pub use resolve::ResolveUndo;
 
 use alloc::format;
 use alloc::vec::Vec;

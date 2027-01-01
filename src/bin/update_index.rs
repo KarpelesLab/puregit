@@ -281,6 +281,14 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
             b"--replace" => opt.replace = true,
             b"--ignore-missing" => opt.ignore_missing = true,
             b"--unmerged" => opt.allow_unmerged = true,
+            b"--clear-resolve-undo" => index.set_resolve_undo(&Default::default())?,
+            b"--unresolve" => {
+                let names = rest
+                    .map(|raw| path(&cwd, raw))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                index.unresolve(|p| names.contains(p))?;
+                break;
+            }
             b"--ignore-skip-worktree-entries" => opt.ignore_skip = true,
             b"--skip-worktree" | b"--no-skip-worktree" => opt.skip = Some(a == b"--skip-worktree"),
             b"--assume-unchanged" | b"--no-assume-unchanged" => {

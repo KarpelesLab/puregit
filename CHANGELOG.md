@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Retain conflict stages when staging resolutions. Inspect the saved
+  stages with `ls-files --resolve-undo` and restore or clear them with
+  `update-index --unresolve` or `--clear-resolve-undo`.
+
 - Compare patch series with `range-diff`. Match identical changes before
   computing edit costs, then find a minimum-cost assignment for the
   remaining patches. Include notes, merge resolutions, word changes and
