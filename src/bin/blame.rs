@@ -10,6 +10,7 @@ const SYN: &str = "[<options>] [-L <start>,<end>] [<rev>] [--] <file>";
 #[derive(Default)]
 struct Options {
     mode: Mode,
+    reverse: bool,
     first_parent: bool,
     no_follow: bool,
     email: bool,
@@ -133,6 +134,46 @@ fn groups(blocks: &mut Vec<Block>, origin: Origin, lines: &[Line]) {
     }
 }
 
+// Only the children inside the requested range can inherit a line. Walk
+// back from the tip once, then follow these edges from the starting file.
+fn children(
+    repo: &Repository,
+    start: ObjectId,
+    tip: ObjectId,
+    first_parent: bool,
+    shallow: &BTreeSet<ObjectId>,
+) -> Result<BTreeMap<ObjectId, Vec<ObjectId>>, Fail> {
+    let graph = repo.commit_graph().ok().flatten();
+    let mut edges = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = std::collections::VecDeque::from([tip]);
+    while let Some(id) = todo.pop_front() {
+        if !seen.insert(id) || id == start || shallow.contains(&id) {
+            continue;
+        }
+        let parents = if let Some(g) = &graph
+            && let Some(pos) = g.position_of(&id)
+        {
+            g.parents_at(pos)
+        } else {
+            read_commit(repo, &id)?.parents
+        };
+        for parent in parents {
+            edges.entry(parent).or_default().push(id);
+            todo.push_back(parent);
+            if first_parent {
+                break;
+            }
+        }
+    }
+    if first_parent && !seen.contains(&start) {
+        return Err(
+            "--reverse --first-parent together require range along first-parent chain".into(),
+        );
+    }
+    Ok(edges)
+}
+
 fn trace(
     repo: &Repository,
     opts: &Options,
@@ -145,10 +186,23 @@ fn trace(
     settings.detect.copies = false;
     let differ = Differ::new(repo, settings);
     let shallow: BTreeSet<_> = repo.shallow()?.into_iter().collect();
-    let graph = if repo
-        .effective_config()?
-        .get_bool("commitgraph", None, "readchangedpaths")
-        != Some(false)
+    let start = initial.source.id;
+    let forward = if opts.reverse {
+        Some(children(
+            repo,
+            start,
+            stop.ok_or("missing range end")?,
+            opts.first_parent,
+            &shallow,
+        )?)
+    } else {
+        None
+    };
+    let graph = if !opts.reverse
+        && repo
+            .effective_config()?
+            .get_bool("commitgraph", None, "readchangedpaths")
+            != Some(false)
     {
         repo.commit_graph()
             .ok()
@@ -173,7 +227,7 @@ fn trace(
         if let Some(graph) = &graph {
             let mut id = source.id;
             for _ in 0..graph.len() {
-                if stop == Some(id) {
+                if stop == Some(id) || shallow.contains(&id) {
                     break;
                 }
                 let Some(pos) = graph.position_of(&id) else {
@@ -192,44 +246,52 @@ fn trace(
                 source.commit = read_commit(repo, &id)?;
             }
         }
-        let boundary = shallow.contains(&source.id)
+        let (neighbors, boundary) = if let Some(edges) = &forward {
+            (
+                edges.get(&source.id).map_or(&[][..], Vec::as_slice),
+                start == source.id,
+            )
+        } else if shallow.contains(&source.id)
+            || stop == Some(source.id)
             || source.commit.parents.is_empty()
-            || stop == Some(source.id);
+        {
+            (&[][..], !opts.root || stop.is_some())
+        } else {
+            (source.commit.parents.as_slice(), false)
+        };
         let mut parents = Vec::new();
-        if !boundary {
-            for &id in &source.commit.parents {
-                let commit = read_commit(repo, &id)?;
-                let mut path = source.path.clone();
-                let mut previous = if !source.id.is_zero() && source.commit.tree == commit.tree {
-                    Some(source.blob)
-                } else {
-                    lookup(repo, commit.tree, &path)?
-                };
-                if previous.is_none() && !opts.no_follow && !source.id.is_zero() {
-                    let changes = differ.trees(
-                        Some(commit.tree),
-                        Some(source.commit.tree),
-                        &Pathspec::default(),
-                    )?;
-                    if let Some(rename) = changes
-                        .into_iter()
-                        .find(|c| c.path == path && c.from.is_some())
-                    {
-                        path = rename.old_path().to_vec();
-                        previous = rename.old.map(|side| side.1);
-                    }
+        for &id in neighbors {
+            let commit = read_commit(repo, &id)?;
+            let mut path = source.path.clone();
+            let mut previous = if !source.id.is_zero() && source.commit.tree == commit.tree {
+                Some(source.blob)
+            } else {
+                lookup(repo, commit.tree, &path)?
+            };
+            if previous.is_none() && !opts.no_follow && !source.id.is_zero() {
+                let changes = differ.trees(
+                    Some(commit.tree),
+                    Some(source.commit.tree),
+                    &Pathspec::default(),
+                )?;
+                if let Some(rename) = changes
+                    .into_iter()
+                    .find(|c| c.path == path && c.from.is_some())
+                {
+                    path = rename.old_path().to_vec();
+                    previous = rename.old.map(|side| side.1);
                 }
-                if let Some(blob) = previous {
-                    parents.push(Source {
-                        id,
-                        commit,
-                        path,
-                        blob,
-                    });
-                }
-                if opts.first_parent || previous == Some(source.blob) {
-                    break;
-                }
+            }
+            if let Some(blob) = previous {
+                parents.push(Source {
+                    id,
+                    commit,
+                    path,
+                    blob,
+                });
+            }
+            if opts.first_parent || previous == Some(source.blob) {
+                break;
             }
         }
         if let Some(i) = parents.iter().position(|p| p.blob == source.blob) {
@@ -260,7 +322,7 @@ fn trace(
                 &mut blocks,
                 Origin {
                     source,
-                    boundary: boundary && (!opts.root || stop.is_some()),
+                    boundary,
                     previous,
                 },
                 &lines,
@@ -680,6 +742,7 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
                 break;
             }
             "--contents" => opts.contents = Some(value()?.into()),
+            "--reverse" => opts.reverse = true,
             "--first-parent" => opts.first_parent = true,
             "--no-follow" => opts.no_follow = true,
             "--follow" => opts.no_follow = false,
@@ -718,7 +781,20 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
     }
     let path = Cwd::of(&repo)?.spec(files[0])?;
     let mut stop = None;
-    if let Some((a, b)) = rev.and_then(|r| r.split_once("..")) {
+    if opts.reverse {
+        if opts.contents.is_some() {
+            return Err("--contents and --reverse do not blend well.".into());
+        }
+        let range = rev.ok_or("No commit to dig up from?")?;
+        let (a, b) = range.split_once("..").unwrap_or((range, "HEAD"));
+        let a = if a.is_empty() { "HEAD" } else { a };
+        let b = if b.is_empty() { "HEAD" } else { b };
+        stop = Some(resolve_commit(&repo, b)?);
+        if range.contains("..") && stop == Some(resolve_commit(&repo, a)?) {
+            return Err(format!("More than one commit to dig up from, {a} and {b}?").into());
+        }
+        rev = Some(a);
+    } else if let Some((a, b)) = rev.and_then(|r| r.split_once("..")) {
         stop = Some(resolve_commit(
             &repo,
             if a.is_empty() { "HEAD" } else { a },

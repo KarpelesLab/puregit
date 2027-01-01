@@ -101,6 +101,11 @@ fn blame_through_merge_and_mailmap() {
     );
     for arg in ["--first-parent", "-p", "-e", "--line-porcelain", "-w"] {
         ctx.same(&d, &d, &["blame", arg, "--", "name"]);
+        ctx.same(
+            &d,
+            &d,
+            &["blame", "--reverse", arg, "HEAD~2..HEAD", "--", "name"],
+        );
     }
 }
 
@@ -134,4 +139,71 @@ fn blame_with_bloom_filters_and_function_ranges() {
     ] {
         assert!(ctx.same(&d, &d, args).0.ok());
     }
+}
+
+#[test]
+fn reverse_blame_across_rename_and_deletion() {
+    let Some(ctx) = Ctx::new("blame-reverse") else {
+        return;
+    };
+    let d = fixture(&ctx);
+    for args in [
+        &["blame", "--reverse", "HEAD~3", "file"][..],
+        &[
+            "blame",
+            "--reverse",
+            "--no-follow",
+            "HEAD~3..HEAD",
+            "--",
+            "file",
+        ],
+        &[
+            "blame",
+            "--reverse",
+            "--root",
+            "-n",
+            "HEAD~3..",
+            "--",
+            "file",
+        ],
+        &["blame", "--reverse", "-p", "HEAD~3..HEAD", "--", "file"],
+        &[
+            "blame",
+            "-L2,8",
+            "--reverse",
+            "--line-porcelain",
+            "HEAD~3..HEAD~1",
+            "file",
+        ],
+        &["blame", "--reverse", "-w", "HEAD~3", "file"],
+        &["blame", "--reverse", "HEAD", "name"],
+        &["blame", "--reverse", "HEAD..HEAD~1", "name"],
+    ] {
+        assert!(ctx.same(&d, &d, args).0.ok());
+    }
+    for args in [
+        &["blame", "--reverse", "--", "name"][..],
+        &["blame", "--reverse", "--contents=-", "HEAD", "name"],
+        &[
+            "blame",
+            "--reverse",
+            "--first-parent",
+            "HEAD..HEAD~1",
+            "name",
+        ],
+        &["blame", "--reverse", "HEAD..HEAD", "name"],
+    ] {
+        ctx.same_err(&d, &d, args);
+    }
+    ctx.git_ok(&d, &["rm", "name"]);
+    ctx.git_ok(&d, &["commit", "-qm", "delete"]);
+    ctx.git_ok(
+        &d,
+        &["commit-graph", "write", "--reachable", "--changed-paths"],
+    );
+    ctx.same(
+        &d,
+        &d,
+        &["blame", "--reverse", "-p", "HEAD~4..HEAD", "--", "file"],
+    );
 }

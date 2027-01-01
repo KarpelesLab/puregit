@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Trace surviving lines forward through history with `blame --reverse`,
+  including renames, merge branches and first-parent ranges.
+
 - Merge notes by annotated object, including fast-forwards, manual
   three-way resolution, ours, theirs, union and sorted unique lines.
   Git and puregit can complete each other's stopped notes merges.

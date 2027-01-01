@@ -43,7 +43,7 @@ Each item is marked with what there is to build on:
 
 ### History and search
 
-- [ ] `blame` **[partial]**: reverse attribution, ignored revisions and
+- [ ] `blame` **[partial]**: ignored revisions and
       copy and movement detection within and across files.
 - [ ] `range-diff` and `rerere` **[new]**.
 
