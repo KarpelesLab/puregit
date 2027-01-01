@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Emit reversible binary patches with `diff --binary`. Add base85, bounded
+  zlib decoding, literals and pack deltas to the patch library.
+
 - Stage, unstage, commit and discard selected text hunks interactively.
   Keep the index locked until publication and recheck worktree content
   before discarding edits. Add unified hunk parsing and application to

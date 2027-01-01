@@ -128,3 +128,41 @@ fn concurrent_worktree_edit_survives_discard() {
     assert!(o.err().contains("changed while selecting"), "{}", o.err());
     assert_eq!(std::fs::read(d.join("g")).unwrap(), b"concurrent\n");
 }
+
+#[test]
+fn git_applies_binary_patch_and_reverse() {
+    let Some(ctx) = Ctx::new("binary-patch") else {
+        return;
+    };
+    let d = ctx.dir("repo");
+    ctx.git_init(&d, &[]);
+    let data: Vec<_> = (0..=255u8).cycle().take(8192).collect();
+    std::fs::write(d.join("data"), &data).unwrap();
+    std::fs::write(d.join("old"), b"\0foo").unwrap();
+    ctx.git_ok(&d, &["add", "."]);
+    ctx.git_ok(&d, &["commit", "-qm", "before"]);
+    let mut edited = data.clone();
+    edited[1024..1027].copy_from_slice(b"new");
+    std::fs::write(d.join("data"), &edited).unwrap();
+    std::fs::remove_file(d.join("old")).unwrap();
+    std::fs::write(d.join("new"), b"\0hello").unwrap();
+    ctx.git_ok(&d, &["add", "."]);
+    let expected = ctx.git_ok(&d, &["write-tree"]);
+    let patch = ctx.pure(&d, &["diff", "--binary", "--cached"]);
+    assert!(patch.ok(), "{}", patch.err());
+    assert!(patch.out().contains("GIT binary patch\ndelta "));
+    ctx.git_ok(&d, &["reset", "--hard", "HEAD"]);
+    for args in [
+        &["apply", "--index", "-"][..],
+        &["apply", "--index", "-R", "-"],
+    ] {
+        let o = ctx.run_full(Tool::Git, &d, args, Some(&patch.stdout), &[]);
+        assert!(o.ok(), "{args:?} {}", o.err());
+        let tree = if args.len() == 3 {
+            expected.clone()
+        } else {
+            ctx.git_ok(&d, &["rev-parse", "HEAD^{tree}"])
+        };
+        assert_eq!(ctx.git_ok(&d, &["write-tree"]), tree);
+    }
+}

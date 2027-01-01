@@ -1,9 +1,11 @@
-//! Parse and apply unified text hunks. All offsets in the API are zero-based.
+//! Parse and apply unified text hunks and binary patches. All offsets in the API are zero-based.
 //! File names and filesystem policy stay with the caller.
 use crate::error::{Error, Result};
 use alloc::format;
 use alloc::string::ToString;
 use alloc::vec::Vec;
+mod binary;
+pub use binary::{Binary, binary_patch};
 
 /// One line of a unified patch, retaining the original line ending.
 #[derive(Clone, Debug, PartialEq, Eq)]

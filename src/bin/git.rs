@@ -2790,6 +2790,7 @@ struct DiffOpts {
     nul: bool,
     abbrev: usize,
     full_index: bool,
+    binary_patch: bool,
     /// The `<width>`, `<name-width>` and `<count>` of `--stat`.
     stat: [Option<usize>; 3],
 }
@@ -2827,6 +2828,7 @@ impl DiffOpts {
             nul: false,
             abbrev: 7,
             full_index: false,
+            binary_patch: false,
             stat: [None; 3],
         })
     }
@@ -2888,6 +2890,11 @@ impl DiffOpts {
             "-s" | "--no-patch" => self.formats = None,
             "-z" => self.nul = true,
             "--full-index" => self.full_index = true,
+            "--binary" => {
+                self.binary_patch = true;
+                self.full_index = true;
+            }
+            "--no-binary" => self.binary_patch = false,
             "--no-full-index" => self.full_index = false,
             "--abbrev" => {
                 self.full_ids = false;
@@ -3853,7 +3860,11 @@ impl<'r> Differ<'r> {
         };
         let (from, to) = (label(c.old.is_some(), &a), label(c.new.is_some(), &b));
         if self.is_binary(c.old_path(), &old) || self.is_binary(&c.path, &new) {
-            s.extend([b"Binary files ", &from[..], b" and ", &to, b" differ\n"].concat());
+            if self.opts.binary_patch {
+                s.extend(puregit::patch::binary_patch(&old, &new)?);
+            } else {
+                s.extend([b"Binary files ", &from[..], b" and ", &to, b" differ\n"].concat());
+            }
             return Ok(s);
         }
         let hunks = self.attributes.borrow()[&c.path].hunks(&old, &new, &self.opts.hunks);

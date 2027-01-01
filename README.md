@@ -108,7 +108,8 @@ matches git's HEAD, history, and checkout exactly).
   subtree skipping and detection of cyclic replacement trees.
 - **Worktree diffs** read the index once and skip regular file contents
   when exact, non-racy stat data matches. The raw and name formats
-  support `-z` and patches accept `--abbrev` and `--full-index`.
+  support `-z` and patches accept `--abbrev`, `--full-index` and `--binary`.
+  Binary patches include forward and reverse data for use with Git.
 - **Message trailers** can be read or edited with `interpret-trailers`
   and added with `commit --trailer`. Supports configured keys, separators,
   placement and duplicate policies, and preserves patch text after a divider.
