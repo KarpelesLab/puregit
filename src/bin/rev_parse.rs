@@ -33,6 +33,15 @@ pub(super) fn cmd_rev_parse(args: &[String]) -> CmdResult {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
                 out.push_str(&format!("{}\n", show_git_path(r, "", format)?));
             }
+            "--shared-index-path" => {
+                let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
+                if r.effective_config()?.get_bool("core", None, "splitIndex") != Some(false)
+                    && let Some(id) = r.sparse_index()?.shared_id()
+                {
+                    out.push_str(&show_git_path(r, &format!("sharedindex.{id}"), format)?);
+                    out.push('\n');
+                }
+            }
             "--git-path" => {
                 let name = args.next().ok_or("--git-path requires an argument")?;
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;

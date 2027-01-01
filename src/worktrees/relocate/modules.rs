@@ -69,7 +69,10 @@ impl ModuleChanges {
         let Some(bytes) = roots.admin.read_file(b"index")? else {
             return Ok(());
         };
-        for e in Index::parse(roots.algo, &bytes)?.entries {
+        let index = Index::parse_with_shared(roots.algo, &bytes, |id| {
+            crate::repository::split_index::read_shared(roots.admin, id)
+        })?;
+        for e in index.entries {
             if e.mode == 0o160000 && e.stage == 0 {
                 self.module(roots, &e.path, &e.path, depth + 1)?;
             }

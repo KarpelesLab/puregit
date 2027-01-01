@@ -258,6 +258,7 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
     let mut dirty = false;
     let mut after = false;
     let mut show = false;
+    let mut split = None;
     let bad = || usage("update-index", SYN);
     while let Some(a) = rest.next() {
         if after || !a.starts_with(b"-") {
@@ -288,6 +289,7 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
             b"--chmod=+x" | b"--chmod=-x" => opt.chmod = Some(a.ends_with(b"+x")),
             b"-z" => opt.nul = true,
             b"--show-index-version" => show = true,
+            b"--split-index" | b"--no-split-index" => split = Some(a == b"--split-index"),
             _ if a == b"--index-version" || a.starts_with(b"--index-version=") => {
                 let raw = if let Some(v) = a.strip_prefix(b"--index-version=") {
                     v
@@ -380,7 +382,7 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
     if adding {
         check_conflicts(&mut index, opt.replace, &original)?;
     }
-    lock.prepare(&index)?;
+    lock.prepare_split(&index, split)?;
     lock.publish()?;
     if show {
         println!("{}", repo.index()?.version);

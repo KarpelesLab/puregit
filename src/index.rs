@@ -17,9 +17,11 @@
 //! fsmonitor state, entry offset tables, …) would be stale — git trusts a
 //! valid-looking cache-tree when it writes the next tree, so a stale one would
 //! make `git commit` record the *old* tree — and are dropped; only the
-//! path-keyed resolve-undo (`REUC`) data is kept. A split index (`link`
-//! extension), whose entries live partly in a second file, is reported as
-//! [`Error::Unsupported`] rather than mis-read.
+//! path-keyed resolve-undo (`REUC`) data is kept. [`Index::parse_with_shared`]
+//! accepts a loader for the base of a split index. [`Index::serialize`]
+//! always writes a self-contained index. Sparse directories use `sdir`.
+
+mod split;
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -100,6 +102,8 @@ pub struct Index {
     pub entries: Vec<IndexEntry>,
     /// Trailing extension blocks (signature + payload), preserved verbatim.
     extensions: Vec<u8>,
+    /// Checksum of the shared index these entries were read from.
+    shared: Option<ObjectId>,
     /// The version and serialized entry block as parsed, used to detect
     /// whether the entries changed (and the extensions went stale) on write.
     parsed: Option<(u32, Vec<u8>)>,
@@ -118,6 +122,7 @@ impl Index {
             algo,
             entries: Vec::new(),
             extensions: Vec::new(),
+            shared: None,
             parsed: None,
             read_from: None,
         }
@@ -125,6 +130,10 @@ impl Index {
 
     /// Parses an index file. `algo` is the repository's hash algorithm.
     pub fn parse(algo: HashAlgo, data: &[u8]) -> Result<Self> {
+        Self::parse_raw(algo, data, false)
+    }
+
+    fn parse_raw(algo: HashAlgo, data: &[u8], split: bool) -> Result<Self> {
         let id_len = algo.raw_len();
         let checksum_len = id_len;
         if data.len() < 12 + checksum_len {
@@ -173,7 +182,10 @@ impl Index {
         // Whatever remains (before the checksum) is extension data.
         let extensions = body[pos..].to_vec();
         let mut sparse = false;
+        let mut linked = false;
+        let mut consumed = 0;
         for (sig, block) in extension_blocks(&extensions) {
+            consumed += block.len();
             if &sig == b"sdir" {
                 if sparse || block.len() != 8 {
                     return Err(Error::Parse("index: invalid sparse extension".into()));
@@ -181,12 +193,24 @@ impl Index {
                 sparse = true;
             }
             if &sig == b"link" {
-                return Err(Error::Unsupported(
-                    "index: split index (core.splitIndex) is not supported".into(),
-                ));
+                if !split {
+                    return Err(Error::Unsupported(
+                        "index: split index requires a base loader".into(),
+                    ));
+                }
+                if linked {
+                    return Err(Error::Parse("index: duplicate link extension".into()));
+                }
+                linked = true;
             }
         }
 
+        if consumed != extensions.len() || sparse && linked {
+            return Err(Error::Parse("index: invalid extension data".into()));
+        }
+        if !linked && entries.iter().any(|e| e.path.is_empty()) {
+            return Err(Error::Parse("index: empty entry path".into()));
+        }
         if entries.iter().any(IndexEntry::is_sparse_directory) {
             if !sparse || !entries.is_sorted_by(|a, b| a.path <= b.path) {
                 return Err(Error::Parse("index: invalid sparse index".into()));
@@ -218,6 +242,7 @@ impl Index {
             algo,
             entries,
             extensions,
+            shared: None,
             parsed: Some((version, body[12..pos].to_vec())),
             read_from: None,
         })
@@ -230,6 +255,10 @@ impl Index {
         let mut sorted: Vec<&IndexEntry> = self.entries.iter().collect();
         sorted.sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
 
+        self.encode(&sorted, 0, None)
+    }
+
+    fn encode(&self, sorted: &[&IndexEntry], replacements: usize, link: Option<&[u8]>) -> Vec<u8> {
         // Like git: v2 and v3 differ only in whether extended flags are
         // present, so pick whichever the entries need; v4 is kept as asked.
         let extended = sorted.iter().any(|e| e.extended_flags != 0);
@@ -241,9 +270,10 @@ impl Index {
 
         let mut body = Vec::new();
         let mut prev: &[u8] = &[];
-        for e in &sorted {
-            write_entry(&mut body, e, version, prev);
-            prev = &e.path;
+        for (i, e) in sorted.iter().enumerate() {
+            let path = if i < replacements { &[][..] } else { &e.path };
+            write_entry(&mut body, e, version, prev, path);
+            prev = path;
         }
 
         let mut out = Vec::with_capacity(12 + body.len() + self.extensions.len() + 32);
@@ -255,9 +285,14 @@ impl Index {
             .as_ref()
             .is_some_and(|(v, bytes)| *v == version && *bytes == body);
         out.extend_from_slice(&body);
-        if unchanged {
+        if unchanged && link.is_none() {
             out.extend_from_slice(&self.extensions);
         } else {
+            if let Some(link) = link {
+                out.extend_from_slice(b"link");
+                out.extend_from_slice(&(link.len() as u32).to_be_bytes());
+                out.extend_from_slice(link);
+            }
             // The entries changed: keep only extensions that stay valid.
             for (sig, block) in extension_blocks(&self.extensions) {
                 if &sig == b"REUC" {
@@ -429,7 +464,9 @@ fn parse_entry(
             && !assume_valid
             && path.strip_suffix(b"/").is_some_and(is_safe_index_path)
     } else {
-        is_safe_index_path(&path)
+        // Split-index replacements may inherit their entire path from
+        // the shared index. parse_raw and the link decoder enforce this.
+        path.is_empty() || is_safe_index_path(&path)
     };
     if !safe {
         return Err(Error::Parse("index: unsafe entry path".into()));
@@ -455,7 +492,7 @@ fn parse_entry(
     ))
 }
 
-fn write_entry(out: &mut Vec<u8>, e: &IndexEntry, version: u32, prev_path: &[u8]) {
+fn write_entry(out: &mut Vec<u8>, e: &IndexEntry, version: u32, prev_path: &[u8], path: &[u8]) {
     let start = out.len();
     out.extend_from_slice(&e.ctime.0.to_be_bytes());
     out.extend_from_slice(&e.ctime.1.to_be_bytes());
@@ -469,7 +506,7 @@ fn write_entry(out: &mut Vec<u8>, e: &IndexEntry, version: u32, prev_path: &[u8]
     out.extend_from_slice(&e.size.to_be_bytes());
     out.extend_from_slice(e.id.as_bytes());
 
-    let name_len = e.path.len().min(0x0fff) as u16;
+    let name_len = path.len().min(0x0fff) as u16;
     let mut flags = name_len;
     if e.assume_valid {
         flags |= 0x8000;
@@ -487,14 +524,14 @@ fn write_entry(out: &mut Vec<u8>, e: &IndexEntry, version: u32, prev_path: &[u8]
     if version >= 4 {
         let common = prev_path
             .iter()
-            .zip(&e.path)
+            .zip(path)
             .take_while(|(a, b)| a == b)
             .count();
         write_varint(out, prev_path.len() - common);
-        out.extend_from_slice(&e.path[common..]);
+        out.extend_from_slice(&path[common..]);
         out.push(0);
     } else {
-        out.extend_from_slice(&e.path);
+        out.extend_from_slice(path);
         out.push(0); // NUL terminator
         let unpadded = out.len() - start;
         let padded = (unpadded + 7) & !7;
@@ -800,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn split_index_is_unsupported() {
+    fn split_index_requires_loader() {
         let bytes = with_extension(sample().serialize(), b"link", &[0u8; 20]);
         assert!(matches!(
             Index::parse(HashAlgo::Sha1, &bytes),

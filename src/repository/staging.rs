@@ -50,6 +50,12 @@ impl IndexLock<'_> {
 
     /// Write the proposed contents, leaving the installed index alone.
     pub fn prepare(&mut self, index: &Index) -> Result<()> {
+        self.prepare_split(index, None)
+    }
+
+    /// Prepare an index, optionally overriding `core.splitIndex`. True
+    /// installs a fresh shared base. False writes a standalone index.
+    pub fn prepare_split(&mut self, index: &Index, split: Option<bool>) -> Result<()> {
         let checked = self.repo.smudge_racy_entries(index)?;
         let file = self
             .file
@@ -57,7 +63,11 @@ impl IndexLock<'_> {
             .ok_or_else(|| Error::Io("index already prepared".into()))?;
         let index = checked.as_ref().unwrap_or(index);
         let compact = self.repo.compact_index(index)?;
-        file.write_all(&compact.as_ref().unwrap_or(index).serialize())?;
+        file.write_all(
+            &self
+                .repo
+                .index_bytes(compact.as_ref().unwrap_or(index), split)?,
+        )?;
         self.file.take();
         Ok(())
     }

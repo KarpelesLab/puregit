@@ -101,7 +101,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 5. Formats and storage
 
-- [ ] Split index (`core.splitIndex`) **[new]**: refused with an error.
 - [ ] Reftable **[new]**.
 - [ ] Untracked cache and file system monitor **[new]**.
 - [ ] Encodings other than UTF-8 and UTF-16 for `working-tree-encoding` **[new]**.

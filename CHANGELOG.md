@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Read and update Git split indexes with additions, replacements and
+  deletions. Check base identities and bitmap bounds, preserve conflict
+  stages and include alternate indexes in maintenance without rereading
+  the default index.
+
 - Read and write sparse indexes in SHA-1 and SHA-256 repositories.
   Reuse excluded tree IDs in `write-tree`, `ls-files --sparse` and
   `status` when the directory is absent and unchanged.

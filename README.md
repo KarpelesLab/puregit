@@ -172,6 +172,11 @@ matches git's HEAD, history, and checkout exactly).
   excluded directories by tree ID. Inspect the compact form using
   `ls-files --sparse` or `Repository::sparse_index`. Normal index reads
   expand directories into individual tracked files.
+- **Split indexes** store a shared base and a small per-worktree delta.
+  Set `core.splitIndex` or use `update-index --split-index` and
+  `--no-split-index`. Inspect the base with `rev-parse --shared-index-path`.
+  `splitIndex.maxPercentChange` controls when to write a fresh base.
+  Older shared files are retained for other readers.
 - **Index plumbing** includes `update-index` with batch stdin and index-info
   records, cache entries, refresh, chmod, assume-unchanged, skip-worktree,
   add and remove. Inspect stages and flags with `ls-files -sv`.
@@ -306,9 +311,6 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
-- **Commands not there yet** —
-  `bisect` and the `submodule` command.
-- **Formats** — a split index (`core.splitIndex`) is refused with an error.
 - **Hooks and external programs** — on-disk hooks, clean/smudge filters other than
   LFS, textconv and external merge or diff drivers are not run. A filter that the
   configuration says is required (`filter.<driver>.required`) is an error.

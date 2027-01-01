@@ -125,10 +125,10 @@ impl Ewah {
         }
         let bit_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
         let word_count = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
-        let end = 8 + word_count * 8;
-        if data.len() < end + 4 {
+        if data.len() < 12 || word_count > (data.len() - 12) / 8 {
             return Err(Error::Parse("ewah: truncated words".into()));
         }
+        let end = 8 + word_count * 8;
         let mut words = Vec::with_capacity(word_count);
         for chunk in data[8..end].as_chunks::<8>().0 {
             words.push(u64::from_be_bytes(*chunk));
@@ -143,6 +143,53 @@ impl Ewah {
             },
             end + 4,
         ))
+    }
+
+    /// Decode positions bounded by a known universe. Validate run lengths
+    /// before expanding any run and skip zero words in constant time.
+    pub fn checked_set_bits(&self, limit: usize) -> Result<Vec<usize>> {
+        let invalid = || Error::Parse("ewah: invalid bitmap".into());
+        if self.bit_size > limit || self.words.is_empty() {
+            return Err(invalid());
+        }
+        let mut out = Vec::new();
+        let mut remaining = &self.words[..];
+        let mut position = 0;
+        let mut last = 0;
+        let end = self.bit_size.div_ceil(WORD_BITS);
+        while let Some((&header, rest)) = remaining.split_first() {
+            last = self.words.len() - remaining.len();
+            let (bit, run, literals) = split_rlw(header);
+            let run = run as usize;
+            let count = literals as usize;
+            if count > rest.len() || run > end - position || count > end - position - run {
+                return Err(invalid());
+            }
+            if bit {
+                if position + run > self.bit_size / WORD_BITS {
+                    return Err(invalid());
+                }
+                out.extend(position * WORD_BITS..(position + run) * WORD_BITS);
+            }
+            position += run;
+            for &word in &rest[..count] {
+                let mut bits = word;
+                while bits != 0 {
+                    let pos = position * WORD_BITS + bits.trailing_zeros() as usize;
+                    if pos >= self.bit_size {
+                        return Err(invalid());
+                    }
+                    out.push(pos);
+                    bits &= bits - 1;
+                }
+                position += 1;
+            }
+            remaining = &rest[count..];
+        }
+        if position != end || last != self.rlw_position {
+            return Err(invalid());
+        }
+        Ok(out)
     }
 
     /// Decompresses back to the raw 64-bit words of the bitmap.
@@ -208,6 +255,7 @@ mod tests {
 
     fn roundtrip(set: &[usize], bit_size: usize) {
         let ewah = Ewah::from_set_bits(set, bit_size);
+        assert_eq!(ewah.checked_set_bits(bit_size).unwrap(), set);
         // Wire round-trip.
         let bytes = ewah.to_bytes();
         let (parsed, n) = Ewah::from_bytes(&bytes).unwrap();
@@ -256,5 +304,17 @@ mod tests {
         set.push(260); // literal in word 4
         set.sort_unstable();
         roundtrip(&set, 320);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn checked_bitmap_rejects_invalid_runs() {
+    let base = Ewah::from_set_bits(&[2, 64], 65);
+    assert!(base.checked_set_bits(64).is_err());
+    for word in [make_rlw(true, u32::MAX.into(), 0), make_rlw(false, 0, 200)] {
+        let mut bad = base.clone();
+        bad.words[0] = word;
+        assert!(bad.checked_set_bits(65).is_err());
     }
 }

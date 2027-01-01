@@ -23,6 +23,7 @@ pub(crate) mod incoming;
 mod maintenance;
 pub(crate) mod midx;
 mod sparse_index;
+pub(crate) mod split_index;
 mod staging;
 pub use staging::{IndexLock, Stage};
 pub(crate) mod submodule;
@@ -454,7 +455,9 @@ impl Repository {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         let mut bytes = Vec::with_capacity(meta.len().min(64 << 20) as usize);
         file.read_to_end(&mut bytes)?;
-        let mut index = Index::parse(self.algo, &bytes)?;
+        let mut index = Index::parse_with_shared(self.algo, &bytes, |id| {
+            split_index::read_shared(&crate::worktree_fs::WorkDir::open(self.git_dir())?, id)
+        })?;
         index.read_from = time.map(|t| t.as_secs() as u32);
         Ok((index, time))
     }
