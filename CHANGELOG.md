@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Report Git variables with `var` inside and outside repositories.
+  Add `count-objects`, including packed duplicates, garbage in local and
+  alternate pack directories, and human-readable sizes.
+
 - Update the index atomically with `update-index`, including staged
   conflicts from `--index-info`, raw NUL-delimited paths, metadata refresh
   and index versions. Add `ls-files -t`, `-v`, `-u` and `--deduplicate`.

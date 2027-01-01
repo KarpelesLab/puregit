@@ -187,6 +187,11 @@ impl WorkDir {
         Ok(Some(content))
     }
 
+    /// Stat a regular file through an open handle without following links.
+    pub fn file_metadata(&self, rel: &[u8]) -> Result<Option<std::fs::Metadata>> {
+        Ok(self.open_regular(check_rel(rel)?)?.map(|(_, meta)| meta))
+    }
+
     /// Stream a regular file into a new file under another open root.
     /// Refuse symbolic links, special files and existing destinations. Parent
     /// directories at the destination must already exist.

@@ -62,6 +62,17 @@ impl Config {
         Places::current().load(repo, true)
     }
 
+    /// All user config paths in lookup order, including missing files.
+    pub fn global_files() -> Vec<PathBuf> {
+        Places::current().global
+    }
+
+    /// System configuration and attributes paths, unless disabled.
+    pub fn system_paths() -> (Option<PathBuf>, Option<PathBuf>) {
+        let places = Places::current();
+        (places.system, places.system_attributes)
+    }
+
     /// The user config file to edit. Prefer an existing XDG file if the
     /// traditional file does not exist.
     pub fn global_file() -> Option<PathBuf> {

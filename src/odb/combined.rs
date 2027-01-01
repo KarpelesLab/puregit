@@ -461,6 +461,22 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         self.packs().len()
     }
 
+    /// Total entries across local pack indexes, counting duplicate objects
+    /// once per pack. Does not allocate a set of object IDs.
+    pub fn packed_object_count(&self) -> usize {
+        self.packs().iter().map(|p| p.index.len()).sum()
+    }
+
+    /// Whether the object is in a local pack, excluding alternate stores.
+    pub fn contains_packed(&self, id: &ObjectId) -> bool {
+        self.packed_location(id).is_some()
+    }
+
+    /// Other object stores in lookup order, excluding the local one.
+    pub fn alternate_stores(&self) -> impl Iterator<Item = &V> {
+        self.alternates.iter().map(|db| db.loose.vfs())
+    }
+
     /// Try the pack named by the MIDX, checking its own index for the
     /// authoritative offset. A stale hint or a newer pack falls back to
     /// searching the other indexes, including any attached since open.

@@ -29,6 +29,7 @@ mod global;
 mod grep;
 mod hash_object;
 mod help;
+mod info;
 mod init;
 mod lfs;
 mod log;
@@ -288,6 +289,8 @@ fn main() -> ExitCode {
         #[cfg(feature = "server")]
         "http-backend" => serve::http_backend(rest),
         "init" => cmd_init(rest),
+        "var" => info::var(rest),
+        "count-objects" => info::count(rest),
         "submodule" => submodule::run(rest),
         "hash-object" => cmd_hash_object(rest),
         "cat-file" => cmd_cat_file(rest),
@@ -407,6 +410,8 @@ usage: git <command> [<args>]
 commands:
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
+    var (-l | <variable>)      show a Git logical variable
+    count-objects [-v] [-H]    report object storage usage
     hash-object [-w] [-t <type>] [--path=<file>|--no-filters] [--stdin] <file>...
                                 compute an object id (and optionally store it)
     cat-file -t|-p|-s|-e <object>  show an object's type, contents, or size
@@ -517,6 +522,8 @@ commands:
 /// dispatch and `USAGE`).
 const SUBCOMMANDS: &[&str] = &[
     "init",
+    "var",
+    "count-objects",
     "hash-object",
     "cat-file",
     "replace",
@@ -608,12 +615,17 @@ const SUBCOMMANDS: &[&str] = &[
 /// Opens the repository containing the current directory (searching upward), or
 /// the one that `GIT_DIR` and the other variables of [`Environment`] name.
 fn open_here() -> Result<Repository, Fail> {
+    open_optional()?
+        .ok_or_else(|| "not a git repository (or any of the parent directories): .git".into())
+}
+
+fn open_optional() -> Result<Option<Repository>, Fail> {
     let cwd = std::env::current_dir()?;
     let mut env = Environment::from_process();
     env.no_replace_objects |= NO_REPLACE.get();
-    let location = Location::from_environment(&cwd, &env)
-        .map_err(plain)?
-        .ok_or("not a git repository (or any of the parent directories): .git")?;
+    let Some(location) = Location::from_environment(&cwd, &env).map_err(plain)? else {
+        return Ok(None);
+    };
     // Naming a repository is as good as trusting it.
     if env.git_dir.is_none() {
         let root = if cwd.starts_with(location.git_dir()) {
@@ -627,7 +639,7 @@ fn open_here() -> Result<Repository, Fail> {
     }
     let mut repo = Repository::open_at(location).map_err(plain)?;
     print_notices(&mut repo, true);
-    Ok(repo)
+    Ok(Some(repo))
 }
 
 /// Has the conversion of file contents print what git says about it without

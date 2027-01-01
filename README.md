@@ -109,6 +109,9 @@ matches git's HEAD, history, and checkout exactly).
 - **Worktree diffs** read the index once and skip regular file contents
   when exact, non-racy stat data matches. The raw and name formats
   support `-z` and patches accept `--abbrev` and `--full-index`.
+- **Repository information** includes `var` for logical variables and
+  `count-objects -vH` for loose and packed storage, garbage, redundant
+  loose objects and alternates.
 - **Index plumbing** includes `update-index` with batch stdin and index-info
   records, cache entries, refresh, chmod, assume-unchanged, skip-worktree,
   add and remove. Inspect stages and flags with `ls-files -sv`.

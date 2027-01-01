@@ -97,6 +97,12 @@ impl From<IdentityError> for Error {
     }
 }
 
+/// Resolve an identity using system, global and command settings without
+/// requiring a repository, as for `git var` run outside a checkout.
+pub fn user_identity(role: Role) -> core::result::Result<Identity, IdentityError> {
+    find(&Config::of_user(), &Surroundings::current(), role, true)
+}
+
 impl Repository {
     /// The author or committer for something to be recorded now, from the
     /// environment, the configuration, and failing that the user account: see

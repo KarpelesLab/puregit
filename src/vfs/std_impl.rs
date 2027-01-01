@@ -30,6 +30,11 @@ impl StdFs {
         StdFs { root: root.into() }
     }
 
+    /// The filesystem root of this backend.
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     /// Joins `path` onto the root after confirming it stays within the root.
     ///
     /// Rejects absolute paths, Windows drive prefixes / root-dir components,
