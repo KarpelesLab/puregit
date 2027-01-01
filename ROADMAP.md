@@ -20,7 +20,35 @@ Each item is marked with what there is to build on:
 
 ## 1. Next
 
-The gaps met first in everyday use.
+### Wrong results
+
+Where puregit answers differently from git without saying so. These come first.
+
+- [ ] Alternates of alternates **[partial]**: a repository that borrows objects from one
+      that borrows them from a third does not find the third one's, and reports them
+      missing. Follow the chain as git does, with its depth limit and a guard against
+      cycles, and honour `GIT_ALTERNATE_OBJECT_DIRECTORIES`. `prune` and `gc` must
+      not take borrowed objects for missing or for their own.
+- [ ] `refs/replace` and grafts **[new]**: ignored, so `log`, `merge-base` and everything
+      built on them can see another history than git. Apply replacements when reading
+      objects, but not in `fsck`, `prune`, packing and transfers, which need the real
+      ones; honour `GIT_NO_REPLACE_OBJECTS` and `core.useReplaceRefs`, do not use the
+      commit-graph while replacements exist, and add the `replace` command.
+
+### Large repositories
+
+- [ ] Keep fetched packs as packs **[partial]**: clone and fetch hold a pack in memory
+      and write every object of it as a loose file. Write the pack to disk as it
+      arrives, complete a thin one, index it (`index-pack`), and unpack only small ones
+      (`fetch.unpackLimit`). The same for pushes received, without giving up that a
+      refused push leaves nothing behind.
+- [ ] A complete `gc` **[partial]**: only loose objects are packed, and existing packs
+      are never combined, so they pile up. Add a full repack with deltas across packs,
+      respecting `.keep`, then `pack-refs`, reflog expiry, a grace period or cruft
+      packs for unreachable objects, and `gc --auto`. Objects of every worktree count
+      as reachable.
+
+### Everyday commands
 
 - [ ] `fetch`, `pull`, `push` and `ls-remote` **[cli]**: refspecs, upstreams,
       `--prune`, `--tags`, `--force-with-lease`, progress, `FETCH_HEAD`. `pull`
@@ -29,12 +57,6 @@ The gaps met first in everyday use.
       set-url, show.
 - [ ] `restore` and `checkout [<tree>] -- <path>` **[new]**: undo changes to single
       files; `reset -- <path>` belongs with it.
-- [ ] Keep fetched packs as packs **[partial]**: clone and fetch hold a pack in
-      memory and write every object of it as a loose file. Write the pack, complete a
-      thin one, and index it (`index-pack`).
-- [ ] A complete `gc` **[partial]**: only loose objects are packed, and existing packs
-      are never combined. Add a full repack with deltas across packs, `.keep`,
-      `pack-refs`, reflog expiry, cruft packs or a grace period, and `gc --auto`.
 - [ ] `commit --amend`, `-F`, an editor for messages, `--signoff`, `--author`,
       `--date` and committing given paths **[new]**.
 
@@ -140,11 +162,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 5. Formats and storage
 
-- [ ] Alternates of alternates **[partial]**: only one level is followed, so objects
-      further away are reported missing. `GIT_ALTERNATE_OBJECT_DIRECTORIES` too.
 - [ ] Split index (`core.splitIndex`) **[new]**: refused with an error.
 - [ ] Version 1 pack indexes **[new]**: refused with an error.
-- [ ] `refs/replace` and grafts **[new]**: ignored, so history can differ from git's.
 - [ ] Reftable **[new]**.
 - [ ] Commit-graph **[partial]**: generation data version 2, Bloom filters and split
       graphs are ignored.
