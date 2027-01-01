@@ -115,12 +115,15 @@ matches git's HEAD, history, and checkout exactly).
   pointers it writes are byte-compatible with `git lfs`.
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
-  `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
+  `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),
+  `check-ref-format`, `symbolic-ref`, `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
   `checkout`/`switch`, `checkout-index`, `restore`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
   (`tests/interop_cli*.rs`). `commit` supports amending, selected paths,
   author and date overrides, signoffs, files, stdin and a configurable editor.
   Editor commands accept quoted arguments without shell expansion.
+  Branches and tags can be filtered by ancestry, sorted and formatted.
+  `branch -m` moves the reflog and tracking configuration with the branch.
 
 ### Not supported
 
@@ -130,7 +133,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
-- **Commands not there yet** — `fetch`, `pull` and `push` (the library has them),
+- **Commands not there yet** —
   `rebase`, `cherry-pick`, `revert`, `stash`, `bisect`,
   and the `submodule` command. `merge` has no
   octopus, `--squash` or `-X`.

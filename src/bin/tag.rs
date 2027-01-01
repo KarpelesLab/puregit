@@ -8,9 +8,21 @@ pub(super) fn cmd_tag(args: &[String]) -> CmdResult {
     let mut list = false;
     let mut messages = Vec::new();
     let mut positional = Vec::new();
+    let repo = open_here()?;
+    let mut filter = ref_commands::Filter::default();
+    let mut format = None;
     let mut i = 0;
     while i < args.len() {
+        if filter.take(&repo, args, &mut i)? {
+            list = true;
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            s if s.starts_with("--format=") => {
+                format = Some(&s[9..]);
+                list = true;
+            }
             "-a" | "--annotate" => annotate = true,
             "-d" | "--delete" => delete = true,
             "-f" | "--force" => force = true,
@@ -24,7 +36,6 @@ pub(super) fn cmd_tag(args: &[String]) -> CmdResult {
         }
         i += 1;
     }
-    let repo = open_here()?;
     if delete {
         let mut out = String::new();
         for name in &positional {
@@ -42,13 +53,30 @@ pub(super) fn cmd_tag(args: &[String]) -> CmdResult {
         return Ok(());
     }
     if positional.is_empty() || list {
-        let mut out = String::new();
-        for (name, _) in repo.refs().list()? {
-            if let Some(short) = name.strip_prefix("refs/tags/") {
-                out.push_str(&format!("{short}\n"));
+        let mut refs = repo
+            .refs()
+            .list()?
+            .into_iter()
+            .filter(|(name, _)| {
+                name.strip_prefix("refs/tags/").is_some_and(|short| {
+                    positional.is_empty()
+                        || positional.iter().any(|p| {
+                            puregit::ignore::glob_seg(p.as_bytes(), short.as_bytes(), false)
+                        })
+                })
+            })
+            .collect::<Vec<_>>();
+        filter.apply(&repo, &mut refs)?;
+        let mut out = Vec::new();
+        for (name, id) in refs {
+            if let Some(format) = format {
+                out.extend(ref_commands::format_ref(&repo, &name, id, format)?);
+            } else {
+                out.extend_from_slice(&name.as_bytes()[10..]);
             }
+            out.push(b'\n');
         }
-        emit(out.as_bytes());
+        emit(&out);
         return Ok(());
     }
     if positional.len() > 2 {

@@ -56,8 +56,6 @@ Each item is marked with what there is to build on:
 - [ ] `bisect` **[new]**.
 - [ ] `describe`, `name-rev`, `shortlog` and `cherry` **[new]**, with `.mailmap`.
 - [ ] `rev-list` **[cli]**: scripts depend on it.
-- [ ] `branch` and `tag` **[partial]**: `--contains`, `--merged`, `--sort`, `-v`, `-m`,
-      `tag -s`.
 - [ ] `notes`, `range-diff` and `rerere` **[new]**.
 
 ### Clone, submodules and worktrees
@@ -84,11 +82,10 @@ Each item is marked with what there is to build on:
 
 ### Plumbing for scripts
 
-- [ ] `for-each-ref`, `show-ref`, `update-ref`, `symbolic-ref` **[cli]**.
 - [ ] `update-index`, `diff-index`, `diff-files` **[new]**.
 - [ ] `upload-pack`, `receive-pack`, `http-backend`,
       `daemon` **[cli]**.
-- [ ] `check-attr`, `merge-file`, `merge-tree` **[cli]**; `check-ref-format`, `var`,
+- [ ] `check-attr`, `merge-file`, `merge-tree` **[cli]**; `var`,
       `count-objects`, `interpret-trailers` **[new]**.
 - [ ] `archive`, `bundle`, `fast-export` and `fast-import` **[new]**.
 

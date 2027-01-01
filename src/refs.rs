@@ -380,6 +380,169 @@ impl<V: Vfs> Drop for RefLock<'_, V> {
     }
 }
 
+/// One operation on a named ref. Symbolic refs are operated on directly.
+#[derive(Clone, Debug)]
+pub enum RefChange {
+    /// Write a loose ref.
+    Set(Reference),
+    /// Remove both loose and packed values.
+    Delete,
+    /// Check the expected value without changing anything.
+    Verify,
+}
+
+/// An edit for [`RefStore::prepare`].
+#[derive(Clone, Debug)]
+pub struct RefEdit {
+    /// Fully qualified name.
+    pub name: String,
+    /// Required previous value.
+    pub expected: Expected,
+    /// Action after every check succeeds.
+    pub change: RefChange,
+}
+
+/// Prepared ref edits. Dropping this without calling [`Self::commit`] aborts.
+pub struct RefTransaction<'a, V: Vfs> {
+    locks: Vec<(RefLock<'a, V>, RefChange)>,
+    packed: Option<(&'a V, Option<Vec<u8>>)>,
+}
+
+impl<V: Vfs> Drop for RefTransaction<'_, V> {
+    fn drop(&mut self) {
+        if let Some((fs, _)) = self.packed.take() {
+            let _ = fs.remove_file("packed-refs.lock");
+        }
+    }
+}
+
+impl<V: Vfs> RefTransaction<'_, V> {
+    /// Publish the verified edits. As with Git's files backend, individual
+    /// renames are atomic. An I/O failure during publication can leave some
+    /// edits visible and readers can observe an intermediate state.
+    pub fn commit(mut self) -> Result<()> {
+        if let Some((fs, Some(data))) = &self.packed {
+            fs.write("packed-refs", data)?;
+        }
+        for (lock, change) in self.locks.drain(..) {
+            match change {
+                RefChange::Set(_) => lock.commit()?,
+                RefChange::Delete => lock.delete_loose()?,
+                RefChange::Verify => (),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<V: Vfs> RefStore<V> {
+    /// Lock the requested refs in name order and check their expected values.
+    /// Duplicate edits, namespace conflicts, or failed checks release every
+    /// lock and leave all refs untouched. Callers validate object existence.
+    pub fn prepare(&self, edits: &[RefEdit]) -> Result<RefTransaction<'_, V>> {
+        let mut ordered = BTreeMap::new();
+        for edit in edits {
+            if !is_valid_ref_name(&edit.name)
+                || !(edit.name.starts_with("refs/")
+                    || edit
+                        .name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b == b'_'))
+            {
+                return Err(Error::Reference(format!(
+                    "invalid ref name {:?}",
+                    edit.name
+                )));
+            }
+            if ordered.insert(edit.name.as_str(), edit).is_some() {
+                return Err(Error::Reference(format!(
+                    "multiple updates for ref {:?}",
+                    edit.name
+                )));
+            }
+        }
+        let mut tx = RefTransaction {
+            locks: Vec::new(),
+            packed: None,
+        };
+        let mut deletes = alloc::collections::BTreeSet::new();
+        let mut existing = None;
+        for (&name, edit) in &ordered {
+            let value = match &edit.change {
+                RefChange::Set(value) => {
+                    if let Reference::Symbolic(target) = value
+                        && (!is_valid_ref_name(target) || !target.starts_with("refs/"))
+                    {
+                        return Err(Error::Reference(format!("invalid target {target:?}")));
+                    }
+                    Some(value)
+                }
+                RefChange::Delete | RefChange::Verify => None,
+            };
+            let lock = self.lock(name, value)?;
+            lock.check(&edit.expected)?;
+            if value.is_some()
+                && name.starts_with("refs/")
+                && !matches!(
+                    lock.vfs.metadata(&lock.path),
+                    Ok(crate::vfs::FileType::File)
+                )
+            {
+                if existing.is_none() {
+                    existing = Some(self.list()?);
+                }
+                let refs = existing.as_ref().unwrap();
+                let prefix = format!("{name}/");
+                if name.match_indices('/').any(|(at, _)| {
+                    refs.contains_key(&name[..at]) || ordered.contains_key(&name[..at])
+                }) || refs
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|(other, _)| other.starts_with(&prefix))
+                    || ordered
+                        .range(prefix.as_str()..)
+                        .next()
+                        .is_some_and(|(other, _)| other.starts_with(&prefix))
+                {
+                    return Err(Error::Reference(format!("conflicting ref name {name:?}")));
+                }
+            }
+            if matches!(edit.change, RefChange::Delete) && core::ptr::eq(lock.vfs, self.common()) {
+                deletes.insert(name.as_bytes());
+            }
+            tx.locks.push((lock, edit.change.clone()));
+        }
+        if !deletes.is_empty() {
+            let fs = self.common();
+            take_lock(fs, "packed-refs.lock", b"", PACKED_REFS_TIMEOUT)
+                .map_err(|_| locked_by_others("packed-refs"))?;
+            tx.packed = Some((fs, None));
+            if fs.exists("packed-refs") {
+                let bytes = fs.read("packed-refs")?;
+                let mut drop_line = false;
+                let mut kept = Vec::with_capacity(bytes.len());
+                for line in bytes.split_inclusive(|b| *b == b'\n') {
+                    if !line.starts_with(b"^") {
+                        let text = line.trim_ascii_end();
+                        drop_line = !text.starts_with(b"#")
+                            && text
+                                .iter()
+                                .position(|b| *b == b' ')
+                                .is_some_and(|at| deletes.contains(&text[at + 1..]));
+                    }
+                    if !drop_line {
+                        kept.extend_from_slice(line);
+                    }
+                }
+                if kept.len() != bytes.len() {
+                    tx.packed = Some((fs, Some(kept)));
+                }
+            }
+        }
+        Ok(tx)
+    }
+}
+
 fn locked_by_others(name: &str) -> Error {
     Error::Reference(format!(
         "cannot lock ref {name:?}: it is already locked (another update in progress?)"
@@ -513,7 +676,7 @@ impl<V: Vfs> RefStore<V> {
     /// delete it. Nothing changes until the lock is told so, and dropping it
     /// releases the ref as it was.
     pub(crate) fn lock(&self, name: &str, value: Option<&Reference>) -> Result<RefLock<'_, V>> {
-        if value.is_some() && !is_valid_ref_name(name) {
+        if !is_valid_ref_name(name) {
             return Err(Error::Reference(format!("invalid ref name {name:?}")));
         }
         // A ref name can never end in `.lock` (see `is_valid_ref_name`), so the

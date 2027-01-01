@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Reference plumbing, batch transactions and ref name validation. Filter,
+  sort and format branches and tags, list remote branches, show verbose
+  branch details and rename branches with their tracking settings.
+
 - Match per-ref reflog expiry policies in GC and `reflog expire`, including
   dry runs and unreachable-only expiry. Avoid traversing trees and blobs when
   testing reflog reachability.

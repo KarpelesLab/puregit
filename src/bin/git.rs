@@ -39,6 +39,7 @@ mod network;
 mod packs;
 mod push;
 mod read_tree;
+mod ref_commands;
 mod reflog;
 mod remote;
 mod replace;
@@ -272,6 +273,11 @@ fn main() -> ExitCode {
         "reflog" => cmd_reflog(rest),
         "show" => cmd_show(rest),
         "branch" => cmd_branch(rest),
+        "check-ref-format" => ref_commands::check_format(rest),
+        "symbolic-ref" => ref_commands::symbolic(rest),
+        "show-ref" => ref_commands::show(rest),
+        "update-ref" => ref_commands::update(rest),
+        "for-each-ref" => ref_commands::each(rest),
         "remote" => remote::run(rest),
         "push" => push::run(rest),
         "fetch" => fetch::run(rest, false),
@@ -390,6 +396,11 @@ commands:
     fetch [--prune] [--tags] [<remote> [<refspec>...]]
     pull [--ff-only] [<remote> [<branch>]]
     push [-u] [--force-with-lease] [<remote> [<refspec>...]]
+    check-ref-format [--branch] <refname>
+    for-each-ref [--format=<format>] [--sort=<key>] [<pattern>...]
+    show-ref [--head] [--heads] [--tags] [--verify] [<pattern>...]
+    update-ref [-d] [-m <reason>] <name> <new-id> [<old-id>]
+    symbolic-ref [--short] [-q] <name> [<ref>]
     remote [-v] [add|remove|rename|set-url|get-url|show]
     ls-remote [--heads|--tags] [<remote>] [<patterns>...]
     branch [-d] [<name> [<start>]]  list, create, or delete branches
@@ -458,6 +469,11 @@ const SUBCOMMANDS: &[&str] = &[
     "status",
     "check-ignore",
     "branch",
+    "check-ref-format",
+    "symbolic-ref",
+    "show-ref",
+    "update-ref",
+    "for-each-ref",
     "remote",
     "push",
     "fetch",
