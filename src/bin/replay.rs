@@ -8,6 +8,7 @@ use std::io::BufRead;
 #[derive(Default)]
 struct Options {
     no_commit: bool,
+    rerere: Option<bool>,
     mainline: Option<usize>,
     signoff: bool,
     origin: bool,
@@ -65,6 +66,8 @@ pub(super) fn run(args: &[String], kind: ReplayKind) -> CmdResult {
                     names.push(line?);
                 }
             }
+            "--rerere-autoupdate" => opt.rerere = Some(true),
+            "--no-rerere-autoupdate" => opt.rerere = Some(false),
             "-n" | "--no-commit" => opt.no_commit = true,
             "-s" | "--signoff" => opt.signoff = true,
             "-x" if kind == ReplayKind::Pick => opt.origin = true,
@@ -177,6 +180,9 @@ impl Options {
                 lines.push(format!("\t{name} = true\n"));
             }
         }
+        if let Some(auto) = self.rerere {
+            lines.push(format!("\trerere-autoupdate = {auto}\n"));
+        }
         if let Some(n) = self.mainline {
             lines.push(format!("\tmainline = {n}\n"));
         }
@@ -200,6 +206,7 @@ impl Options {
         let flag = |name| c.get_bool("options", None, name) == Some(true);
         Ok(Self {
             no_commit: flag("no-commit"),
+            rerere: c.get_bool("options", None, "rerere-autoupdate"),
             edit: c.get_bool("options", None, "edit"),
             signoff: flag("signoff"),
             ff: flag("allow-ff"),
@@ -488,6 +495,7 @@ fn step(
         emit(b"\n");
     }
     if !step.merged.conflicts.is_empty() {
+        rerere::record(repo, opt.rerere)?;
         let verb = if pick { "apply" } else { "revert" };
         let mut why = format!("error: could not {verb} {short}... {subject}");
         if advice(repo, "mergeConflict")? {

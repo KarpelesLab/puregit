@@ -13,6 +13,7 @@ const SYN: &str = "[--check] [--reject | --3way] [--index | --cached] [-R] [-p<n
 struct Options {
     index: bool,
     mail_base: Option<ObjectId>,
+    rerere: Option<bool>,
     mail_subject: Option<String>,
     threeway: bool,
     style: ConflictStyle,
@@ -813,6 +814,11 @@ fn execute(
     }
     publish(wd.as_ref(), &original, &ready, lock)?;
     if !conflicts.is_empty() {
+        if !opts.cached
+            && let Some(repo) = repo
+        {
+            rerere::record(repo, opts.rerere)?;
+        }
         if opts.mail_base.is_some() {
             return Err(problem("Failed to merge in the changes."));
         }
@@ -834,10 +840,12 @@ pub(super) fn mail(
     options: &[String],
     fallback: Option<&str>,
     quiet: bool,
+    rerere: Option<bool>,
 ) -> Result<ObjectId, Fail> {
     let (mut opts, _) = Options::parse(options)?;
     opts.quiet = quiet;
     opts.mail_base = Some(base);
+    opts.rerere = rerere;
     if let Some(title) = fallback {
         opts.threeway = true;
         opts.mail_subject = Some(title.to_owned());

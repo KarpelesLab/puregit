@@ -67,6 +67,7 @@ mod reflog;
 mod remote;
 mod replace;
 mod replay;
+mod rerere;
 mod reset;
 mod restore;
 mod rev_parse;
@@ -348,6 +349,7 @@ fn main() -> ExitCode {
         "log" => cmd_log(rest),
         "describe" => names::describe(rest),
         "cherry" => cherry::run(rest),
+        "rerere" => rerere::run(rest),
         "range-diff" => range_diff::run(rest),
         "shortlog" => shortlog::command(rest),
         "check-mailmap" => mailmap::check(rest),
@@ -492,6 +494,7 @@ commands:
                                 commit the index or selected paths
     grep [-inw] [--cached] <pattern> [<tree>...] [-- <path>...]
     describe [--tags] [<rev>]    describe a commit using a reachable tag
+    rerere [status|diff|forget]  reuse recorded conflict resolutions
     range-diff <old> <new>       compare two versions of a patch series
     cherry [-v] [<upstream>]     find changes missing upstream
     shortlog [-sne] [<range>]    summarize commits by contributor
@@ -616,6 +619,7 @@ const SUBCOMMANDS: &[&str] = &[
     "describe",
     "cherry",
     "range-diff",
+    "rerere",
     "shortlog",
     "check-mailmap",
     "name-rev",

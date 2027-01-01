@@ -11,6 +11,7 @@ struct MergeArgs {
     strategy: Option<String>,
     squash: bool,
     autostash: Option<bool>,
+    rerere: Option<bool>,
     favor: Option<puregit::diff::Favor>,
     file: Option<String>,
     into_name: Option<String>,
@@ -36,6 +37,7 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
         strategy: None,
         squash: false,
         autostash: None,
+        rerere: None,
         favor: None,
         messages: Vec::new(),
         file: None,
@@ -117,6 +119,8 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
                 m.commit = false;
                 explicit_commit = false;
             }
+            ("--rerere-autoupdate", _) => m.rerere = Some(true),
+            ("--no-rerere-autoupdate", _) => m.rerere = Some(false),
             ("--autostash", _) => m.autostash = Some(true),
             ("--no-autostash", _) => m.autostash = Some(false),
             ("--squash", _) => m.squash = true,
@@ -451,6 +455,9 @@ pub(super) fn merge_in(
         other => other?,
     };
 
+    if report.status == MergeStatus::Conflicted {
+        rerere::record(repo, opts.rerere)?;
+    }
     if let Some(needed) = report.rename_limit_needed {
         emit_err(
             format!(

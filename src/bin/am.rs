@@ -14,6 +14,7 @@ struct Options {
     mail: mail::Options,
     quiet: bool,
     threeway: bool,
+    rerere: Option<bool>,
     sign: bool,
     ignore_date: bool,
     same_date: bool,
@@ -121,6 +122,16 @@ impl Session<'_> {
         self.write("apply-opt", "")?;
         self.write("puregit-apply", opts.apply.join("\0"))?;
         self.write("puregit-empty", &opts.empty)?;
+        if let Some(auto) = opts.rerere {
+            self.write(
+                "allow_rerere_autoupdate",
+                if auto {
+                    "--rerere-autoupdate\n"
+                } else {
+                    "--no-rerere-autoupdate\n"
+                },
+            )?;
+        }
         if let Some(id) = tip {
             self.admin
                 .write_atomic(b"ORIG_HEAD", format!("{id}\n").as_bytes(), 0o666)?;
@@ -134,6 +145,13 @@ impl Session<'_> {
     }
     fn load(&self, opts: &mut Options) -> CmdResult {
         opts.threeway |= self.value("threeway")? == "t";
+        if opts.rerere.is_none() {
+            opts.rerere = match self.value("allow_rerere_autoupdate")?.as_str() {
+                "--rerere-autoupdate" => Some(true),
+                "--no-rerere-autoupdate" => Some(false),
+                _ => None,
+            };
+        }
         opts.sign |= self.value("sign")? == "t";
         opts.quiet |= self.value("quiet")? == "t";
         opts.ignore_date |= self.value("ignore-date")? == "t";
@@ -311,6 +329,7 @@ impl Session<'_> {
                 &opts.apply,
                 opts.threeway.then_some(&subject),
                 opts.quiet,
+                opts.rerere,
             )
             .map_err(|e| stopped(e, n, &subject))?
         };
@@ -321,7 +340,9 @@ impl Session<'_> {
             return Ok(tip);
         }
         self.current()?;
-        let id = repo.commit_snapshot(snapshot, tip, false, &message, author, who)?;
+        let id = rerere::commit(repo, || {
+            Ok(repo.commit_snapshot(snapshot, tip, false, &message, author, who)?)
+        })?;
         Ok(Some(id))
     }
     fn process(self, opts: &Options, mut next: usize, last: usize, mut action: &str) -> CmdResult {
@@ -413,6 +434,8 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             "--ignore-date" => opts.ignore_date = true,
             "--committer-date-is-author-date" => opts.same_date = true,
             "--patch-format=mboxrd" => opts.rd = true,
+            "--rerere-autoupdate" => opts.rerere = Some(true),
+            "--no-rerere-autoupdate" => opts.rerere = Some(false),
             "--3way" | "-3" => opts.threeway = true,
             "--no-3way" => opts.threeway = false,
             "--patch-format=mbox" | "-u" | "--utf8" => (),

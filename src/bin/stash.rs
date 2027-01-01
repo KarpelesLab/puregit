@@ -231,6 +231,9 @@ fn use_entry(repo: &Repository, cmd: &str, args: &[String]) -> CmdResult {
         work_tree(repo, "stash")?;
         let result = match repo.apply_stash(&id, index) {
             Ok(merged) => {
+                if !merged.conflicts.is_empty() {
+                    rerere::record(repo, None)?;
+                }
                 if !quiet {
                     for message in &merged.messages {
                         emit(message);

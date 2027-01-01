@@ -36,10 +36,6 @@ Each item is marked with what there is to build on:
 
 ## 2. Commands
 
-### History and search
-
-- [ ] `rerere` **[new]**.
-
 ### Plumbing for scripts
 
 - [ ] `fast-export` and `fast-import` **[new]**.

@@ -296,6 +296,7 @@ impl Rebase<'_> {
                 return Ok(Progress::Next);
             }
             MergeStatus::Conflicted => {
+                rerere::record(repo, self.opts.rerere)?;
                 for line in result.messages {
                     emit(&line);
                     emit(b"\n");

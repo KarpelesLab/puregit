@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Share remembered conflict resolutions with Git through `rerere`.
+  Handle reversed sides, different contexts, multiple resolutions, custom
+  marker widths, linked worktrees and optional automatic staging. Expose
+  conflict normalization and replay in the core library.
+
 - Retain conflict stages when staging resolutions. Inspect the saved
   stages with `ls-files --resolve-undo` and restore or clear them with
   `update-index --unresolve` or `--clear-resolve-undo`.

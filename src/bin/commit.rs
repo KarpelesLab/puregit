@@ -440,14 +440,16 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
     if let Some(lock) = lock.as_mut() {
         lock.prepare(&index)?;
     }
-    let id = repo.commit_snapshot(
-        tree,
-        parent,
-        opt.amend,
-        &message,
-        author,
-        committer.signature,
-    )?;
+    let id = rerere::commit(&repo, || {
+        Ok(repo.commit_snapshot(
+            tree,
+            parent,
+            opt.amend,
+            &message,
+            author,
+            committer.signature,
+        )?)
+    })?;
     if let Some(lock) = lock {
         lock.publish()?;
     }

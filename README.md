@@ -217,6 +217,13 @@ matches git's HEAD, history, and checkout exactly).
   Preview untracked file removal with `clean -n`. Use `-d` to include
   directories, `-x` to include ignored files and `-X` for ignored files only.
   `reset --merge` unwinds a merge while keeping unrelated local edits.
+  Set `rerere.enabled=true` to remember how you resolved a textual
+  conflict and reuse it on later merges, rebases and patch applications.
+  Review remembered resolutions with `rerere status`, `remaining` and
+  `diff`. Use `rerere forget <path>` to retrain a resolution, `clear`
+  to discard pending records, and `gc` to expire old ones. Replayed
+  changes stay unstaged unless you set `rerere.autoUpdate` or pass
+  `--rerere-autoupdate`.
   `cherry-pick` and `revert` accept individual commits or ranges, a mainline
   parent for merges, signoffs, conflict preferences and `--no-commit`.
   Rebase a branch with `rebase [--onto <newbase>] [<upstream> [<branch>]]`.

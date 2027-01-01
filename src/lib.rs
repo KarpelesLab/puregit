@@ -113,6 +113,7 @@ pub mod protocol;
 pub mod refs;
 pub mod remote;
 pub mod rename;
+pub mod rerere;
 pub mod sparse;
 pub mod trailers;
 pub mod tree_builder;

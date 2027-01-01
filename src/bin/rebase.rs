@@ -19,6 +19,7 @@ const DETACHED: &str = "detached HEAD";
 struct Options {
     quiet: bool,
     interactive: bool,
+    rerere: Option<bool>,
     reschedule: bool,
     autosquash: Option<bool>,
     force: bool,
@@ -146,6 +147,8 @@ pub(super) fn rebase_in(
             "--no-autosquash" => opts.autosquash = Some(false),
             "-q" | "--quiet" => opts.quiet = true,
             "-f" | "--force-rebase" | "--no-ff" => opts.force = true,
+            "--rerere-autoupdate" => opts.rerere = Some(true),
+            "--no-rerere-autoupdate" => opts.rerere = Some(false),
             "--autostash" => opts.autostash = true,
             "--no-autostash" => opts.autostash = false,
             "--keep-empty" => opts.keep_empty = true,
@@ -479,6 +482,16 @@ impl<'a> Rebase<'a> {
         if self.opts.signoff {
             self.write("signoff", "")?;
         }
+        if let Some(auto) = self.opts.rerere {
+            self.write(
+                "allow_rerere_autoupdate",
+                if auto {
+                    "--rerere-autoupdate\n"
+                } else {
+                    "--no-rerere-autoupdate\n"
+                },
+            )?;
+        }
         if let Some(favor) = self.opts.favor {
             self.write(
                 "strategy_opts",
@@ -552,6 +565,7 @@ impl<'a> Rebase<'a> {
         let onto = ObjectId::from_hex(repo.algo(), required("onto")?.trim())?;
         let opts = Options {
             quiet: read("quiet")?.is_some(),
+            rerere: read("allow_rerere_autoupdate")?.map(|s| s.trim() == "--rerere-autoupdate"),
             reschedule: read("reschedule-failed-exec")?.is_some(),
             signoff: read("signoff")?.is_some(),
             keep_redundant: read("keep_redundant_commits")?.is_some(),
@@ -595,8 +609,9 @@ impl<'a> Rebase<'a> {
         rb.prepare_updates(&todo)?;
         if action == "--skip" {
             repo.restore_replay_index(&read_commit(repo, &head)?.tree)?;
+            rerere::clear(repo)?;
         } else {
-            rb.continue_commit(head)?;
+            rerere::commit(repo, || rb.continue_commit(head))?;
             if let Some(stopped) = rb.read("stopped-sha")? {
                 let id = ObjectId::from_hex(repo.algo(), lossy(&stopped).trim())?;
                 let mut rewrites = Rewrites::load(&rb)?;
@@ -852,6 +867,7 @@ impl<'a> Rebase<'a> {
             self.write_author(&c.author)?;
             let patch = self.patch(&c)?;
             self.write("patch", patch)?;
+            rerere::record(repo, self.opts.rerere)?;
             for line in step.merged.messages {
                 emit(&line);
                 emit(b"\n");
@@ -1182,7 +1198,9 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
                 &format!("{} ({action}): returning to {label}", self.action()),
             );
         }
-        if !abort {
+        if abort {
+            rerere::clear(repo)?;
+        } else {
             Rewrites::load(self)?.publish(self, head);
         }
         self.cleanup(true)?;
