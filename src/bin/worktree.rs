@@ -4,13 +4,15 @@ use puregit::remote::Refspec;
 
 const WORKTREE_ADD_SYN: &str = "add [-f] [--detach] [--checkout] [--lock [--reason <string>]]\n                        [(-b | -B) <new-branch>] <path> [<commit-ish>]";
 
-/// `worktree add|list|lock|prune|remove|unlock` — manages linked worktrees.
+/// `worktree add|list|lock|move|prune|remove|repair|unlock` — manages linked worktrees.
 pub(super) fn cmd_worktree(args: &[String]) -> CmdResult {
     let usages = || {
         [
             WORKTREE_ADD_SYN,
             "list [-v | --porcelain [-z]]",
             "lock [--reason <string>] <worktree>",
+            "move [-f] <worktree> <new-path>",
+            "repair [<path>...]",
             "prune [-n] [-v] [--expire <expire>]",
             "remove [-f] <worktree>",
             "unlock <worktree>",
@@ -42,11 +44,101 @@ pub(super) fn cmd_worktree(args: &[String]) -> CmdResult {
             }
             repo.unlock_worktree(&worktree).map_err(plain)
         }
-        "move" | "repair" => Err(format!("worktree {sub} is not supported").into()),
+        "move" | "repair" => relocate(sub, rest),
         _ => Err(Fail::Usage(format!(
             "error: unknown subcommand: `{sub}'\nusage: git worktree {}",
             usages()
         ))),
+    }
+}
+
+fn enable_relative(repo: &Repository) -> CmdResult {
+    let before = repo.config()?;
+    if before.get_bool("extensions", None, "relativeworktrees") != Some(true) {
+        let mut after = before.clone();
+        after.set("core", None, "repositoryformatversion", "1");
+        after.set("extensions", None, "relativeworktrees", "true");
+        config::save(repo, &before, &after)?;
+    }
+    Ok(())
+}
+
+fn relocate(sub: &str, args: &[String]) -> CmdResult {
+    let repo = open_here()?;
+    let mut force = 0u8;
+    let mut relative = repo
+        .effective_config()?
+        .get_bool("worktree", None, "userelativepaths")
+        == Some(true);
+    let mut paths = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    let syn = if sub == "move" {
+        "move [-f] <worktree> <new-path>"
+    } else {
+        "repair [<path>...]"
+    };
+    while let Some(arg) = args.next() {
+        match arg {
+            "--relative-paths" => relative = true,
+            "--no-relative-paths" => relative = false,
+            "-f" | "--force" if sub == "move" => force = force.saturating_add(1),
+            "-ff" if sub == "move" => force = 2,
+            "--" => {
+                paths.extend(args);
+                break;
+            }
+            s if s.starts_with('-') => return Err(unknown_option("worktree", s, syn)),
+            _ => paths.push(arg),
+        }
+    }
+    if sub == "move" && paths.len() != 2 {
+        return Err(usage("worktree", syn));
+    }
+    if relative {
+        enable_relative(&repo)?;
+    }
+    if sub == "move" {
+        let tree = the_worktree(&repo, paths[0])?;
+        if tree.name.is_none() {
+            return Err(format!("'{}' is a main working tree", paths[0]).into());
+        }
+        return repo
+            .move_worktree(&tree, Path::new(paths[1]), force, relative)
+            .map_err(plain);
+    }
+    let mut failed = false;
+    let mut repair = |path: &Path| match repo.repair_worktree(path, relative) {
+        Ok(messages) => {
+            for message in messages {
+                eprintln!("{message}");
+            }
+        }
+        Err(e) => {
+            failed = true;
+            eprintln!("error: {e}");
+        }
+    };
+    if paths.is_empty()
+        && let Some(root) = repo.work_tree()
+    {
+        repair(root);
+    }
+    for path in paths {
+        repair(Path::new(path));
+    }
+    // Also check the return links, e.g. when only the main directory moved.
+    for wt in repo.worktree_list()? {
+        if wt.name.is_some()
+            && wt.path.is_dir()
+            && WorkDir::open(&wt.path)?.kind(b".git")?.is_some()
+        {
+            repair(&wt.path);
+        }
+    }
+    if failed {
+        Err(Fail::Code(1, String::new()))
+    } else {
+        Ok(())
     }
 }
 
@@ -144,6 +236,7 @@ fn worktree_add(args: &[String]) -> CmdResult {
     let (mut quiet, mut detach, mut lock) = (false, false, false);
     let mut checkout = true;
     let mut orphan = false;
+    let mut relative = None;
     let (mut track, mut guess) = (None, None);
     let mut force = 0u8;
     // The branch to create, and whether it may exist already (`-B`).
@@ -156,6 +249,8 @@ fn worktree_add(args: &[String]) -> CmdResult {
             "-f" | "--force" => force = force.saturating_add(1),
             "-q" | "--quiet" => quiet = true,
             "-d" | "--detach" => detach = true,
+            "--relative-paths" => relative = Some(true),
+            "--no-relative-paths" => relative = Some(false),
             "--orphan" => orphan = true,
             "--track" | "--track=direct" | "-t" => track = Some(true),
             "--no-track" => track = Some(false),
@@ -320,6 +415,11 @@ fn worktree_add(args: &[String]) -> CmdResult {
     {
         return Err(format!("'{name}' is not a valid branch name").into());
     }
+    let relative = relative
+        .unwrap_or_else(|| cfg.get_bool("worktree", None, "userelativepaths") == Some(true));
+    if relative {
+        enable_relative(&repo)?;
+    }
     let mut undo = None;
     if let (Some(name), Some(full), true) = (&branch, &full, new && !orphan) {
         // Git has another process of its own create the branch, which is
@@ -345,6 +445,7 @@ fn worktree_add(args: &[String]) -> CmdResult {
     };
     let mut worktree = NewWorktree::new(path, head);
     worktree.checkout = checkout;
+    worktree.relative_paths = relative;
     worktree.force = force;
     worktree.lock = lock.then(|| reason.unwrap_or_default());
     let made = match repo.create_worktree(&worktree) {

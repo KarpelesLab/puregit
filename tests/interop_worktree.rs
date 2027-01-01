@@ -1019,3 +1019,131 @@ fn worktree_orphan_and_tracking() {
         pair.refused("main", &[&["worktree", "add"], args].concat(), msg);
     }
 }
+
+#[test]
+fn move_and_reconnect_worktrees() {
+    let ctx = ctx!("wt-move");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../original"]);
+    pair.write("original/staged", "part one\n");
+    pair.setup("original", &["add", "staged"]);
+    pair.write("original/staged", "part two\n");
+    pair.write("original/untracked", "untouched\n");
+    pair.step(
+        "main",
+        &["worktree", "move", "original", "../renamed"],
+        &["main", "renamed"],
+    );
+    pair.same("renamed", &["status", "--porcelain"]);
+    pair.setup("main", &["worktree", "lock", "--reason", "test", "renamed"]);
+    pair.refused(
+        "main",
+        &["worktree", "move", "-f", "renamed", "../dest"],
+        "locked working tree",
+    );
+    pair.write("container/keep", "kept\n");
+    pair.step(
+        "main",
+        &["worktree", "move", "-f", "-f", "renamed", "../container"],
+        &["main", "container/renamed"],
+    );
+    pair.setup("main", &["worktree", "unlock", "renamed"]);
+    pair.refused(
+        "main",
+        &["worktree", "move", ".", "../moved"],
+        "main working tree",
+    );
+    for dir in [&pair.git, &pair.pure] {
+        std::fs::rename(dir.join("container/renamed"), dir.join("manual")).unwrap();
+    }
+    pair.step(
+        "main",
+        &["worktree", "repair", "../manual"],
+        &["main", "manual"],
+    );
+    for dir in [&pair.git, &pair.pure] {
+        std::fs::rename(dir.join("main"), dir.join("changed")).unwrap();
+    }
+    pair.step("changed", &["worktree", "repair"], &["changed", "manual"]);
+    pair.same("manual", &["status", "--porcelain"]);
+    assert_eq!(
+        std::fs::read(pair.pure.join("manual/untracked")).unwrap(),
+        b"untouched\n"
+    );
+    assert_eq!(
+        std::fs::read(pair.pure.join("manual/staged")).unwrap(),
+        b"part two\n"
+    );
+}
+
+#[test]
+fn moving_refuses_lock_collision_and_foreign_gitfile() {
+    let ctx = ctx!("wt-move-lock");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["worktree", "add", "-q", "../source"]);
+    let run = || {
+        ctx.pure(
+            &pair.pure.join("main"),
+            &["worktree", "move", "source", "../dest"],
+        )
+    };
+    let admin = pair.pure.join("main/.git/worktrees/source");
+    let lock = admin.join("gitdir.lock");
+    std::fs::write(&lock, b"ours").unwrap();
+    assert!(!run().ok());
+    assert_eq!(std::fs::read(&lock).unwrap(), b"ours");
+    assert!(!pair.pure.join("dest").exists());
+    std::fs::remove_file(lock).unwrap();
+    let gitfile = pair.pure.join("source/.git");
+    std::fs::write(&gitfile, b"gitdir: ../main/.git\n").unwrap();
+    assert!(!run().ok());
+    assert!(
+        !ctx.pure(
+            &pair.pure.join("main"),
+            &["worktree", "repair", "../source"]
+        )
+        .ok()
+    );
+    assert_eq!(std::fs::read(&gitfile).unwrap(), b"gitdir: ../main/.git\n");
+}
+
+#[test]
+fn relative_worktree_links_follow_a_move() {
+    let ctx = ctx!("wt-relative");
+    let pair = Pair::new(&ctx);
+    let help = ctx.git(&pair.git.join("main"), &["worktree", "add", "-h"]);
+    if !format!("{}{}", help.out(), help.err()).contains("relative-paths") {
+        return;
+    }
+    pair.step(
+        "main",
+        &["worktree", "add", "--relative-paths", "../linked"],
+        &["main", "linked"],
+    );
+    pair.write("other/deeper/keep", "kept\n");
+    pair.step(
+        "main",
+        &[
+            "worktree",
+            "move",
+            "--relative-paths",
+            "linked",
+            "../other/deeper/new",
+        ],
+        &["main", "other/deeper/new"],
+    );
+    for file in ["other/deeper/new/.git", "main/.git/worktrees/linked/gitdir"] {
+        let read = |p: &Path| std::fs::read(p.join(file)).unwrap();
+        assert_eq!(read(&pair.git), read(&pair.pure));
+    }
+    pair.step(
+        "main",
+        &["worktree", "repair", "--no-relative-paths"],
+        &["main", "other/deeper/new"],
+    );
+    assert!(
+        std::fs::read_to_string(pair.pure.join("other/deeper/new/.git"))
+            .unwrap()
+            .starts_with("gitdir: ")
+    );
+}

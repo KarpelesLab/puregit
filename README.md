@@ -146,9 +146,10 @@ matches git's HEAD, history, and checkout exactly).
   attributes, wherever a file meets a blob; `merge.renormalize` and
   `add --renormalize`.
 - **Linked worktrees, submodules' work trees and separate git directories** — opened
-  as git does. Use `worktree add`, `list`, `remove`, `prune`, `lock` and
+  as git does. Use `worktree add`, `list`, `move`, `repair`, `remove`, `prune`, `lock` and
   `unlock`. New worktrees support `--orphan`, tracking branches from
-  remote refs, `--guess-remote` and `worktree.guessRemote`.
+  remote refs, `--guess-remote` and `worktree.guessRemote`. Add, move and
+  repair also accept `--relative-paths` and `--no-relative-paths`.
 - **Networking** — native `git://` over TCP, smart HTTP(S) over `rsurl` and SSH over
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP

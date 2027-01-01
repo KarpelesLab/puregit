@@ -16,6 +16,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+mod relocate;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -90,6 +91,8 @@ pub struct NewWorktree {
     pub head: WorktreeHead,
     /// Whether to write the files at all (default: yes).
     pub checkout: bool,
+    /// Write relative links. Enable extensions.relativeWorktrees before use.
+    pub relative_paths: bool,
     /// Lock it, for this reason (which may be empty).
     pub lock: Option<String>,
     /// With 1 or more, check out a branch even if another worktree uses it, and
@@ -105,6 +108,7 @@ impl NewWorktree {
             path: path.into(),
             head,
             checkout: true,
+            relative_paths: false,
             lock: None,
             force: 0,
         }
@@ -230,9 +234,9 @@ impl Repository {
         };
         let mut out = Vec::new();
         for entry in entries {
-            let path = entry?.path();
-            if path.is_dir() {
-                out.push(path);
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                out.push(entry.path());
             }
         }
         out.sort();
@@ -405,7 +409,8 @@ impl Repository {
         std::fs::create_dir_all(path)?;
         let path = real_path(path)?;
         let dot_git = path.join(".git");
-        write_line(&git_dir.join("gitdir"), &path_to_bytes(&dot_git))?;
+        let back = relocate::contents(git_dir, &dot_git, b"", new.relative_paths)?;
+        WorkDir::open(git_dir)?.write_atomic(b"gitdir", &back, 0o666)?;
         write_line(&git_dir.join("commondir"), b"../..")?;
         std::fs::create_dir_all(git_dir.join("refs"))?;
         let head = match &new.head {
@@ -415,10 +420,8 @@ impl Repository {
             WorktreeHead::Detached(id) => Reference::Direct(*id),
         };
         std::fs::write(git_dir.join("HEAD"), head.to_file_contents())?;
-        write_line(
-            &dot_git,
-            &[b"gitdir: ", &path_to_bytes(git_dir)[..]].concat(),
-        )?;
+        let front = relocate::contents(&path, git_dir, b"gitdir: ", new.relative_paths)?;
+        WorkDir::open(&path)?.write_atomic(b".git", &front, 0o666)?;
 
         // Settings of this worktree apply to the new one too, other than those
         // about the place of this one.

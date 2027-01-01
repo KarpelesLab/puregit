@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Move linked worktrees on the same filesystem and repair links after
+  relocating a worktree or its main repository. Support relative gitfiles
+  on add, move and repair, including `worktree.useRelativePaths`.
+
 - Create orphan and remote-tracking branches in linked worktrees.
   Support configuration queries by key and value pattern, fixed values
   and defaults, and preserve key insertion order during grouped edits.
