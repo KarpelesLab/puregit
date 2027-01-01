@@ -16,15 +16,15 @@
 //! - [`explode_pack`] — sequentially decoding a received pack (no index needed)
 //!   into fully-resolved objects, the ingest path for clone/fetch/push.
 //! - [`delta`] — the delta instruction codec.
-//!
-//! Delta *compression* on write (emitting `OFS_DELTA`/`REF_DELTA` rather than
-//! one zlib stream per object) is a later optimization; the writer is correct
-//! and self-contained today.
+//! - [`index_pack_prefix`] — verify and index received packs, completing thin
+//!   packs with bases from the receiver.
 
 pub mod bitmap;
 pub mod delta;
 pub mod ewah;
+mod ingest;
 mod writer;
+pub use ingest::index_pack_prefix;
 
 pub use writer::{PackOutput, PackWriter};
 
@@ -278,79 +278,8 @@ pub fn explode_pack_prefix(
     algo: HashAlgo,
     resolve_external: &ExternalResolver<'_>,
 ) -> Result<(alloc::vec::Vec<ExplodedObject>, usize)> {
-    use crate::hash::hash_object;
-    use alloc::collections::BTreeMap;
-
-    if data.len() < 12 || &data[..4] != PACK_SIGNATURE {
-        return Err(Error::Pack("pack: bad signature".into()));
-    }
-    let count = be32(&data[8..12]);
-
-    let id_len = algo.raw_len();
-    let mut by_offset: BTreeMap<usize, (ObjectType, alloc::vec::Vec<u8>)> = BTreeMap::new();
-    let mut by_id: BTreeMap<ObjectId, (ObjectType, alloc::vec::Vec<u8>)> = BTreeMap::new();
-    // `count` is attacker-controlled (up to `u32::MAX`); reserving it directly
-    // would let a 12-byte pack request a multi-gigabyte allocation. The pack
-    // can hold at most `data.len() / MIN_PACK_ENTRY_SIZE` entries regardless of
-    // what the header claims, so clamp the reservation to that ceiling and let
-    // the vec grow if the (bounded) real count somehow exceeds it.
-    let reserve = (count as usize).min(data.len() / MIN_PACK_ENTRY_SIZE);
-    let mut results = alloc::vec::Vec::with_capacity(reserve);
-
-    let mut offset = 12usize;
-    for _ in 0..count {
-        let (ptype, size, hdr_len) = parse_entry_header_at(data, offset)?;
-        let body = offset + hdr_len;
-
-        let (obj_type, content, next) = match ptype.as_object_type() {
-            Some(ty) => {
-                let (content, clen) = compress::inflate_exact(&data[body..], size)?;
-                (ty, content, body + clen)
-            }
-            None => match ptype {
-                PackObjectType::OfsDelta => {
-                    let (rel, n) = read_offset_varint(data, body)?;
-                    let base_offset = offset.checked_sub(rel).ok_or_else(|| {
-                        Error::Pack("pack: ofs-delta base before pack start".into())
-                    })?;
-                    let (delta, clen) = compress::inflate_exact(&data[body + n..], size)?;
-                    let (base_ty, base) = by_offset
-                        .get(&base_offset)
-                        .ok_or_else(|| Error::Pack("pack: ofs-delta base not yet seen".into()))?;
-                    let target = delta::apply_delta(base, &delta)?;
-                    (*base_ty, target, body + n + clen)
-                }
-                PackObjectType::RefDelta => {
-                    if body + id_len > data.len() {
-                        return Err(Error::Pack("pack: truncated ref-delta base id".into()));
-                    }
-                    let base_id = ObjectId::from_bytes(algo, &data[body..body + id_len])?;
-                    let (delta, clen) = compress::inflate_exact(&data[body + id_len..], size)?;
-                    let (base_ty, base) = match by_id.get(&base_id) {
-                        Some((t, b)) => (*t, b.clone()),
-                        None => resolve_external(&base_id)?,
-                    };
-                    let target = delta::apply_delta(&base, &delta)?;
-                    (base_ty, target, body + id_len + clen)
-                }
-                _ => unreachable!("base types handled above"),
-            },
-        };
-
-        let id = hash_object(algo, obj_type, &content);
-        by_offset.insert(offset, (obj_type, content.clone()));
-        by_id.insert(id, (obj_type, content.clone()));
-        results.push((id, obj_type, content));
-        offset = next;
-    }
-
-    // The pack is followed by a trailing checksum (`id_len` bytes); the whole
-    // packfile therefore occupies `offset + id_len` bytes.
-    let consumed = offset
-        .checked_add(id_len)
-        .filter(|&c| c <= data.len())
-        .ok_or_else(|| Error::Pack("pack: truncated trailing checksum".into()))?;
-    Ok((results, consumed))
+    let decoded = ingest::decode(data, algo, resolve_external)?;
+    Ok((decoded.objects, decoded.end))
 }
 
 /// Parses a packfile entry header (`type`, uncompressed `size`, header length)
@@ -370,9 +299,11 @@ fn parse_entry_header_at(data: &[u8], offset: usize) -> Result<(PackObjectType, 
             .get(p)
             .ok_or_else(|| Error::Pack("pack: truncated entry header".into()))?;
         p += 1;
-        size |= ((c & 0x7f) as usize)
-            .checked_shl(shift)
-            .ok_or_else(|| Error::Pack("pack: size varint overflow".into()))?;
+        let bits = (c & 0x7f) as usize;
+        if shift >= usize::BITS || bits > usize::MAX >> shift {
+            return Err(Error::Pack("pack: size varint overflow".into()));
+        }
+        size |= bits << shift;
         shift += 7;
     }
     Ok((ptype, size, p - offset))
@@ -392,7 +323,11 @@ fn read_offset_varint(data: &[u8], start: usize) -> Result<(usize, usize)> {
             .get(p)
             .ok_or_else(|| Error::Pack("pack: truncated ofs-delta offset".into()))?;
         p += 1;
-        value = ((value + 1) << 7) | (c & 0x7f) as usize;
+        value = value
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(128))
+            .ok_or_else(|| Error::Pack("pack: ofs-delta distance overflow".into()))?
+            | (c & 0x7f) as usize;
     }
     Ok((value, p - start))
 }

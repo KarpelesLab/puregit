@@ -22,11 +22,9 @@ Each item is marked with what there is to build on:
 
 ### Large repositories
 
-- [ ] Keep fetched packs as packs **[partial]**: clone and fetch hold a pack in memory
-      and write every object of it as a loose file. Write the pack to disk as it
-      arrives, complete a thin one, index it (`index-pack`), and unpack only small ones
-      (`fetch.unpackLimit`). The same for pushes received, without giving up that a
-      refused push leaves nothing behind.
+- [ ] Streaming fetch and receive **[partial]**: fetch keeps packs according to
+      `fetch.unpackLimit` and completes thin packs. Stream to disk as data arrives
+      and keep large pushes packed, preserving quarantine.
 - [ ] A complete `gc` **[partial]**: only loose objects are packed, and existing packs
       are never combined, so they pile up. Add a full repack with deltas across packs,
       respecting `.keep`, then `pack-refs`, reflog expiry, a grace period or cruft
@@ -98,7 +96,7 @@ Each item is marked with what there is to build on:
 
 - [ ] `for-each-ref`, `show-ref`, `update-ref`, `symbolic-ref` **[cli]**.
 - [ ] `update-index`, `diff-index`, `diff-files`, `checkout-index` **[new]**.
-- [ ] `pack-objects`, `index-pack`, `upload-pack`, `receive-pack`, `http-backend`,
+- [ ] `upload-pack`, `receive-pack`, `http-backend`,
       `daemon` **[cli]**.
 - [ ] `check-attr`, `merge-file`, `merge-tree` **[cli]**; `check-ref-format`, `var`,
       `count-objects`, `interpret-trailers` **[new]**.

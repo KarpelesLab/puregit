@@ -6,6 +6,7 @@
 //! the two side by side); unimplemented options are rejected as usage errors
 //! rather than silently ignored.
 
+mod packs;
 mod replace;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -196,6 +197,8 @@ fn main() -> ExitCode {
         "ls-tree" => cmd_ls_tree(rest),
         "diff-tree" => cmd_diff_tree(rest),
         "diff" => cmd_diff(rest),
+        "pack-objects" => packs::pack_objects(rest),
+        "index-pack" => packs::index_pack(rest),
         "unpack-objects" => cmd_unpack_objects(rest),
         "verify-pack" => cmd_verify_pack(rest),
         "clone" => cmd_clone(rest),
@@ -316,6 +319,8 @@ commands:
                                 compare two trees
     diff [--cached] [<commit> [<commit>]] [--] [<path>...]
                                 unified diff of the work tree, index, or commits
+    index-pack [--stdin] [<pack>]  verify and index a pack
+    pack-objects [--revs] (--stdout | <base-name>)
     unpack-objects [<pack>]     explode a packfile (default: stdin) into objects
     verify-pack <pack>          check a packfile against its .idx
     clone <url> [<dir>]         clone a repository (local path, file://, http(s), ssh)
@@ -471,6 +476,8 @@ const SUBCOMMANDS: &[&str] = &[
     "ls-tree",
     "diff-tree",
     "diff",
+    "index-pack",
+    "pack-objects",
     "unpack-objects",
     "verify-pack",
     "clone",

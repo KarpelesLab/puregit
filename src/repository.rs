@@ -766,13 +766,53 @@ impl Repository {
         Ok(dangling.len())
     }
 
+    /// Install a fetch response. Keep large packs intact, adding any missing
+    /// bases, and unpack small ones according to fetch.unpackLimit (falling
+    /// back to transfer.unpackLimit, then 100). A packfile-uris response can
+    /// contain several packs, each depending on objects from the previous one.
+    pub fn ingest_fetch(&mut self, mut data: &[u8]) -> Result<alloc::vec::Vec<ObjectId>> {
+        let cfg = self.effective_config()?;
+        let limit = cfg
+            .get("fetch", None, "unpacklimit")
+            .or_else(|| cfg.get("transfer", None, "unpacklimit"))
+            .unwrap_or("100")
+            .parse::<u32>()
+            .map_err(|_| Error::Config("invalid unpack limit".into()))?;
+        let mut received = alloc::vec::Vec::new();
+        while !data.is_empty() {
+            let count = data
+                .get(8..12)
+                .ok_or_else(|| Error::Pack("pack: truncated header".into()))?;
+            let count = u32::from_be_bytes(count.try_into().unwrap());
+            let resolver = |id: &ObjectId| self.objects().read(id);
+            if count < limit {
+                let (objects, n) = crate::pack::explode_pack_prefix(data, self.algo, &resolver)?;
+                for (id, ty, bytes) in objects {
+                    if !self.objects().contains(&id) {
+                        self.write_object(ty, &bytes)?;
+                    }
+                    received.push(id);
+                }
+                data = &data[n..];
+            } else {
+                let (output, ids, n) =
+                    crate::pack::index_pack_prefix(data, self.algo, true, &resolver)?;
+                self.write_pack(&output)?;
+                drop(output);
+                self.reload_odb()?;
+                received.extend(ids);
+                data = &data[n..];
+            }
+        }
+        Ok(received)
+    }
+
     /// Ingests a received packfile by exploding it into loose objects.
     ///
     /// Decodes every object (resolving deltas, including `REF_DELTA` bases this
     /// repository already has for a thin pack) and writes each as a loose
-    /// object. Returns the ids written. This is the simplest correct ingest
-    /// path used by clone/fetch; storing the pack verbatim with a generated
-    /// index is a later optimization.
+    /// object. Returns the ids written. See [`Self::ingest_fetch`] to keep
+    /// large packs in their compressed form.
     pub fn ingest_pack(&self, pack: &[u8]) -> Result<alloc::vec::Vec<ObjectId>> {
         let resolver = |id: &ObjectId| self.odb.raw.read(id);
         let mut written = alloc::vec::Vec::new();
@@ -781,7 +821,7 @@ impl Repository {
         // in sequence; a later pack's deltas may resolve against objects an
         // earlier pack already wrote (the resolver reads the live odb).
         let mut rest = pack;
-        while rest.len() >= 4 && &rest[..4] == b"PACK" {
+        while !rest.is_empty() {
             let (objects, consumed) = crate::pack::explode_pack_prefix(rest, self.algo, &resolver)?;
             for (_, ty, payload) in &objects {
                 written.push(self.odb.write(*ty, payload)?);

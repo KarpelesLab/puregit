@@ -163,8 +163,7 @@ fn do_fetch(
         strip_to_pack(&response)?.to_vec()
     };
 
-    let ids = repo.ingest_pack(&pack)?;
-    repo.reload_odb()?;
+    let ids = repo.ingest_fetch(&pack)?;
 
     Ok(FetchOutcome {
         refs: advert.refs,
@@ -214,8 +213,7 @@ pub fn fetch_objects(
     } else {
         strip_to_pack(&response)?.to_vec()
     };
-    let ids = repo.ingest_pack(&pack)?;
-    repo.reload_odb()?;
+    let ids = repo.ingest_fetch(&pack)?;
     Ok(ids.len())
 }
 
@@ -364,8 +362,7 @@ pub fn fetch_negotiated(
     } else {
         strip_to_pack(&resp)?.to_vec()
     };
-    let ids = repo.ingest_pack(&pack)?;
-    repo.reload_odb()?;
+    let ids = repo.ingest_fetch(&pack)?;
     Ok(FetchOutcome {
         refs: advert.refs,
         received_objects: ids.len(),

@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Keep large fetches packed, verify checksums, resolve forward delta references
+  and complete thin packs. Add `index-pack` and `pack-objects` commands.
+
 - Read version 1 pack indexes. Use the fanout table for both index versions,
   decode each zlib stream once and reuse compcol's CRC-32 implementation.
 

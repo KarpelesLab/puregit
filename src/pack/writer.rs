@@ -259,7 +259,11 @@ pub struct PackOutput {
 }
 
 /// Builds the v2 `.idx` from per-object `(id, offset, crc)` metadata.
-fn build_index(algo: HashAlgo, meta: &mut [(ObjectId, u64, u32)], pack_hash: &[u8]) -> Vec<u8> {
+pub(super) fn build_index(
+    algo: HashAlgo,
+    meta: &mut [(ObjectId, u64, u32)],
+    pack_hash: &[u8],
+) -> Vec<u8> {
     let id_len = algo.raw_len();
     meta.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
@@ -314,7 +318,7 @@ fn build_index(algo: HashAlgo, meta: &mut [(ObjectId, u64, u32)], pack_hash: &[u
 
 /// Writes a packfile entry header: the type tag and the uncompressed size as
 /// git's little-endian base-128 (low 4 bits in the first byte).
-fn write_entry_header(out: &mut Vec<u8>, tag: u8, size: usize) {
+pub(super) fn write_entry_header(out: &mut Vec<u8>, tag: u8, size: usize) {
     let mut byte = (tag << 4) | (size & 0x0f) as u8;
     let mut rest = size >> 4;
     if rest != 0 {
@@ -331,7 +335,7 @@ fn write_entry_header(out: &mut Vec<u8>, tag: u8, size: usize) {
     }
 }
 
-fn pack_tag(ty: ObjectType) -> u8 {
+pub(super) fn pack_tag(ty: ObjectType) -> u8 {
     match ty {
         ObjectType::Commit => 1,
         ObjectType::Tree => 2,
@@ -477,6 +481,22 @@ mod tests {
         assert_eq!(objs.len(), 1);
         assert_eq!(objs[0].0, target_id);
         assert_eq!(objs[0].2, target);
+        // The completed pack contains the missing base after the REF_DELTA.
+        let (fixed, ids, used) =
+            crate::pack::index_pack_prefix(&out.pack, HashAlgo::Sha1, true, &resolver).unwrap();
+        assert_eq!(ids, [target_id]);
+        assert_eq!(used, out.pack.len());
+        let objects = explode_pack(&fixed.pack, HashAlgo::Sha1, &missing).unwrap();
+        assert_eq!(objects[0].2, target);
+        assert_eq!(objects[1].2, base);
+        assert!(
+            crate::pack::verify_pack(&fixed.pack, &fixed.idx, HashAlgo::Sha1, &missing)
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            crate::pack::index_pack_prefix(&out.pack, HashAlgo::Sha1, false, &resolver).is_err()
+        );
     }
 
     #[test]

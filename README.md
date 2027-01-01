@@ -61,8 +61,8 @@ matches git's HEAD, history, and checkout exactly).
   combined loose + packed object database with delta resolution across backends,
   nested alternates and `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
 - **Packfiles** — read (random access + delta chains, v1/v2 `.idx`), write
-  (`PackWriter` + `.idx` generation), and ingest a received pack with no index
-  (`explode_pack`) — verified against real `git repack` output.
+  (`PackWriter` + `.idx` generation), and complete and index received thin packs
+  (`index_pack_prefix`, `fetch.unpackLimit`) — verified against real `git repack` output.
 - **Reachability** — object-graph closure, the fetch/push object set, and a
   commit `RevWalk`. Use `Repository::history()` for revision walks with replacement
   refs and grafts, and `Repository::objects()` to read the physical objects.
@@ -95,7 +95,7 @@ matches git's HEAD, history, and checkout exactly).
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
   `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
-  `checkout`/`switch`, `reset`, `worktree`, `config`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
+  `checkout`/`switch`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
   (`tests/interop_cli*.rs`).
 

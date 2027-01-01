@@ -218,11 +218,13 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
         }
         let algo = base.algo();
         let resolver = |id: &ObjectId| base.read(id);
-        let (objects, end) = crate::pack::explode_pack_prefix(pack, algo, &resolver)
-            .map_err(|e| one_line(&e.to_string()))?;
-        let (body, trailer) = pack[..end].split_at(end - algo.raw_len());
-        if crate::hash::hash_bytes(algo, body) != trailer {
-            return Err("pack is corrupt: checksum mismatch".to_string());
+        let (objects, end) =
+            crate::pack::explode_pack_prefix(pack, algo, &resolver).map_err(|e| match e {
+                Error::Pack(msg) if msg == "pack is corrupt: checksum mismatch" => msg,
+                _ => one_line(&e.to_string()),
+            })?;
+        if end != pack.len() {
+            return Err("unexpected bytes after pack".into());
         }
         for (id, ty, payload) in objects {
             quarantine.received.insert(id, (ty, payload));

@@ -192,3 +192,81 @@ fn git_v1_pack_index() {
     c.same(&p, &p, &["verify-pack", path.to_str().unwrap()]);
     c.pure_ok(&p, &["fsck"]);
 }
+
+#[test]
+fn fetch_pack_threshold_and_corruption() {
+    use puregit::{Repository, odb::ObjectDatabase};
+    let Some(c) = Ctx::new("retain") else { return };
+    let src = c.fixture();
+    let id = c.git_ok(src, &["rev-parse", "HEAD"]);
+    let pack = c.git(
+        src,
+        &["pack-objects", "--all", "--stdout", "--delta-base-offset"],
+    );
+    assert!(pack.ok(), "{}", pack.err());
+    let count = u32::from_be_bytes(pack.stdout[8..12].try_into().unwrap());
+    for (limit, kept) in [(count, true), (count + 1, false)] {
+        let p = c.dir(&limit.to_string());
+        c.git_init(&p, &[]);
+        c.git_ok(&p, &["config", "fetch.unpackLimit", &limit.to_string()]);
+        let mut repo = Repository::open(&p).unwrap();
+        let mut bad = pack.stdout.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(repo.ingest_fetch(&bad).is_err());
+        assert_eq!(repo.objects().pack_count(), 0);
+        assert!(repo.loose_object_ids().unwrap().is_empty());
+        let ids = repo.ingest_fetch(&pack.stdout).unwrap();
+        assert_eq!(ids.len(), count as usize);
+        assert_eq!(repo.objects().pack_count(), usize::from(kept));
+        assert_eq!(repo.loose_object_ids().unwrap().is_empty(), kept);
+        assert!(ids.iter().all(|id| repo.objects().contains(id)));
+        c.git_ok(&p, &["update-ref", "HEAD", id.trim()]);
+        c.same(&p, &p, &["log", "--oneline"]);
+        c.fsck_clean(&p);
+        if kept {
+            let path = std::fs::read_dir(p.join(".git/objects/pack"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|v| v == "pack"))
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), pack.stdout);
+            c.git_ok(&p, &["verify-pack", path.to_str().unwrap()]);
+        }
+    }
+}
+
+#[test]
+fn index_and_write_packs_interoperate() {
+    let Some(c) = Ctx::new("index-pack") else {
+        return;
+    };
+    let src = c.fixture();
+    let (g, p) = (c.dir("g"), c.dir("p"));
+    c.git_init(&g, &[]);
+    c.git_init(&p, &[]);
+    for tool in [Tool::Pure, Tool::Git] {
+        let out = c.run_full(
+            tool,
+            src,
+            &["pack-objects", "--stdout", "--revs"],
+            Some(b"HEAD\n"),
+            &[],
+        );
+        assert!(out.ok(), "{}", out.err());
+        let (a, b) = c.both_stdin(&g, &p, &["index-pack", "--stdin"], &out.stdout);
+        assert!(a.ok(), "{}", a.err());
+        assert_same(&["index-pack"], &a, &b);
+        let stem = format!(
+            ".git/objects/pack/pack-{}",
+            a.out().split_ascii_whitespace().last().unwrap()
+        );
+        let idx = format!("{stem}.idx");
+        assert_eq!(
+            std::fs::read(g.join(&idx)).unwrap(),
+            std::fs::read(p.join(&idx)).unwrap()
+        );
+        c.git_ok(&p, &["verify-pack", &idx]);
+        c.same(&g, &p, &["index-pack", &format!("{stem}.pack")]);
+    }
+}
