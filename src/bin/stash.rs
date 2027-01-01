@@ -2,7 +2,8 @@
 use super::*;
 use puregit::checkout::StashOptions;
 
-const SYN: &str = "[push [-q] [-k] [-u] [-m <message>] | list | show | apply | pop | drop | clear]";
+const SYN: &str =
+    "[push [-q] [-k] [-u | -p] [-m <message>] | list | show | apply | pop | drop | clear]";
 
 pub(super) fn run(args: &[String]) -> CmdResult {
     let repo = open_here()?;
@@ -25,7 +26,9 @@ fn save(repo: &Repository, cmd: &str, args: &[String]) -> CmdResult {
     let head = repo
         .head_id()
         .map_err(|_| "You do not have the initial commit yet")?;
-    let (mut quiet, mut keep_index, mut include_untracked) = (false, false, false);
+    let (mut quiet, mut keep_index, mut include_untracked) = (false, None, false);
+    let mut patch = false;
+    let mut paths = Vec::new();
     let mut message = None;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
@@ -33,14 +36,19 @@ fn save(repo: &Repository, cmd: &str, args: &[String]) -> CmdResult {
             "-q" | "--quiet" => quiet = true,
             "-u" | "--include-untracked" => include_untracked = true,
             "--no-include-untracked" => include_untracked = false,
-            "-k" | "--keep-index" => keep_index = true,
-            "--no-keep-index" => keep_index = false,
+            "-k" | "--keep-index" => keep_index = Some(true),
+            "--no-keep-index" => keep_index = Some(false),
+            "-p" | "--patch" if cmd != "create" => patch = true,
             "-m" | "--message" => {
                 message = Some(args.next().ok_or_else(|| usage("stash", SYN))?.to_owned())
             }
             s if s.starts_with("--message=") => message = Some(s[10..].to_owned()),
             s if s.starts_with("-m") => message = Some(s[2..].to_owned()),
-            "--" if args.len() == 0 => break,
+            "--" if args.len() == 0 || patch => {
+                paths.extend(args);
+                break;
+            }
+            _ if patch && !arg.starts_with('-') && cmd == "push" => paths.push(arg),
             first if cmd != "push" => {
                 message = Some(
                     std::iter::once(first)
@@ -64,10 +72,21 @@ fn save(repo: &Repository, cmd: &str, args: &[String]) -> CmdResult {
         description: &description,
         message: &text,
         include_untracked,
-        keep_index,
+        keep_index: keep_index.unwrap_or(patch),
         create_only: cmd == "create",
     };
-    let id = repo.save_stash(&head, &ident(repo, "COMMITTER")?, &options)?;
+    let id = if patch {
+        if include_untracked {
+            return Err(Fail::Code(
+                1,
+                "Can't use --patch and --include-untracked or --all at the same time".into(),
+            ));
+        }
+        let spec = Cwd::in_work_tree(repo)?.pathspec(&paths)?;
+        interactive::stash(repo, head, &options, &spec)?
+    } else {
+        repo.save_stash(&head, &ident(repo, "COMMITTER")?, &options)?
+    };
     if !quiet {
         match (id, cmd) {
             (Some(id), "create") => println!("{id}"),

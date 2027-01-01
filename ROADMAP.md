@@ -57,8 +57,7 @@ Each item is marked with what there is to build on:
 
 ### Merge, diff and status
 
-- [ ] Interactive modes **[partial]**: the `add -i` menu, `stash -p`,
-      and patching the index and worktree together.
+- [ ] Interactive modes **[partial]**: the `add -i` menu.
 
 ### Plumbing for scripts
 

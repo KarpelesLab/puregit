@@ -10,6 +10,11 @@ enum Action {
     Stage,
     Unstage,
     Discard,
+    Both,
+    ApplyIndex,
+    ApplyWork,
+    ApplyBoth,
+    Stash,
 }
 impl Action {
     fn question(self, what: &str) -> String {
@@ -17,6 +22,11 @@ impl Action {
             Self::Stage => format!("Stage {what}"),
             Self::Unstage => format!("Unstage {what}"),
             Self::Discard => format!("Discard {what} from worktree"),
+            Self::Both => format!("Discard {what} from index and worktree"),
+            Self::ApplyIndex => format!("Apply {what} to index"),
+            Self::ApplyWork => format!("Apply {what} to worktree"),
+            Self::ApplyBoth => format!("Apply {what} to index and worktree"),
+            Self::Stash => format!("Stash {what}"),
         }
     }
 }
@@ -233,7 +243,6 @@ fn select(
             .find(|&j| parts[j].answer.is_none())
             .unwrap_or(0);
     }
-    println!();
     Ok(quit)
 }
 
@@ -340,63 +349,81 @@ fn unstaged(repo: &Repository, spec: &Pathspec) -> Result<(Index, Vec<Change>), 
     Ok((index, out))
 }
 
-struct Update {
-    path: Vec<u8>,
-    expected: Option<(FileMode, Vec<u8>)>,
-    result: Option<(FileMode, Vec<u8>)>,
+// Combine tree-to-index and index-to-worktree without writing temporary blobs.
+fn checkout_changes(
+    repo: &Repository,
+    spec: &Pathspec,
+    source: Option<&str>,
+) -> Result<(Index, Vec<Change>), Fail> {
+    let (index, work) = unstaged(repo, spec)?;
+    let mut all: BTreeMap<_, _> = staged(repo, &index, spec, source)?
+        .into_iter()
+        .map(|c| (c.path.clone(), c))
+        .collect();
+    for mut c in work {
+        if let Some(staged) = all.remove(&c.path) {
+            c.old = staged.old;
+        }
+        if c.old != c.new {
+            all.insert(c.path.clone(), c);
+        }
+    }
+    Ok((index, all.into_values().collect()))
 }
 
-fn snapshot(wd: &WorkDir, path: &[u8]) -> Result<Option<(FileMode, Vec<u8>)>, Fail> {
+type Version = Option<(FileMode, Vec<u8>)>;
+
+struct Update {
+    path: Vec<u8>,
+    result: Version,
+}
+
+fn snapshot(wd: &WorkDir, path: &[u8]) -> Result<Version, Fail> {
     Ok(wd.read(path)?.map(|e| (e.mode, e.content)))
 }
 
-fn finish_selection(
-    repo: &Repository,
-    wd: &WorkDir,
-    mut index: Index,
-    action: Action,
-    updates: Vec<Update>,
-) -> Result<Option<Index>, Fail> {
-    if updates.is_empty() {
-        return Ok(None);
+#[derive(Default)]
+struct Selection {
+    index: Vec<Update>,
+    original: apply::Images,
+    ready: apply::Images,
+    changes: bool,
+}
+
+impl Selection {
+    fn work(
+        &mut self,
+        path: &[u8],
+        expected: Version,
+        result: Version,
+        repo: &Repository,
+    ) -> CmdResult {
+        let ready = if let Some((mode, data)) = result {
+            Some(apply::Image {
+                mode,
+                data: repo.convert_to_work_tree(path, data)?,
+            })
+        } else {
+            None
+        };
+        self.original.insert(
+            path.to_vec(),
+            expected.map(|(mode, data)| apply::Image { mode, data }),
+        );
+        self.ready.insert(path.to_vec(), ready);
+        Ok(())
     }
-    if action == Action::Discard {
-        let mut ready = Vec::new();
-        for mut item in updates {
-            if snapshot(wd, &item.path)? != item.expected {
-                return Err(format!("{} changed while selecting hunks", lossy(&item.path)).into());
-            }
-            if let Some((_, data)) = &mut item.result {
-                *data = repo.convert_to_work_tree(&item.path, std::mem::take(data))?;
-            }
-            ready.push(item);
-        }
-        for item in ready {
-            if snapshot(wd, &item.path)? != item.expected {
-                return Err(format!("{} changed while selecting hunks", lossy(&item.path)).into());
-            }
-            match item.result {
-                Some((mode, content)) => {
-                    if let Some(parent) = item.path.iter().rposition(|&c| c == b'/') {
-                        wd.create_dir_all(&item.path[..parent])?;
-                    }
-                    wd.write_atomic(
-                        &item.path,
-                        &content,
-                        if mode == FileMode::Executable {
-                            0o777
-                        } else {
-                            0o666
-                        },
-                    )?;
-                }
-                None => {
-                    wd.remove_file(&item.path)?;
-                }
+    fn check(&self, wd: &WorkDir) -> CmdResult {
+        for (path, expected) in &self.original {
+            if snapshot(wd, path)?.map(|(mode, data)| apply::Image { mode, data }) != *expected {
+                return Err(format!("{} changed while selecting hunks", lossy(path)).into());
             }
         }
-        return Ok(None);
+        Ok(())
     }
+}
+
+fn update_index(repo: &Repository, mut index: Index, updates: Vec<Update>) -> Result<Index, Fail> {
     let replaced: BTreeSet<_> = updates.iter().map(|u| &u.path).collect();
     index.entries.retain(|e| !replaced.contains(&e.path));
     for update in updates {
@@ -420,26 +447,43 @@ fn finish_selection(
             return Err("selection would create a file/directory conflict".into());
         }
     }
-    Ok(Some(index))
+    Ok(index)
 }
 
 pub(super) fn run(command: &str, args: &[Vec<u8>]) -> CmdResult {
     let repo = open_here()?;
     let mut lock = repo.lock_index()?;
-    if let Some(index) = prepare(&repo, command, args)? {
-        lock.prepare(&index)?;
-        lock.publish()?;
-    }
-    Ok(())
+    let (index, mut edits) = plan(&repo, command, args)?;
+    let wd = open_work_dir(&work_tree(&repo, command)?)?;
+    edits.check(&wd)?;
+    let index_lock = if edits.index.is_empty() {
+        None
+    } else {
+        lock.prepare(&update_index(
+            &repo,
+            index,
+            std::mem::take(&mut edits.index),
+        )?)?;
+        Some(lock)
+    };
+    apply::publish(Some(&wd), &edits.original, &edits.ready, index_lock)
 }
 
-/// Select changes while the caller owns the index lock. For commit -p the
-/// new index stays private until the commit itself has succeeded.
+/// Select changes while commit -p owns the lock. Keep the new index private
+/// until the commit itself has succeeded.
 pub(super) fn prepare(
     repo: &Repository,
     command: &str,
     args: &[Vec<u8>],
 ) -> Result<Option<Index>, Fail> {
+    let (index, edits) = plan(repo, command, args)?;
+    if edits.index.is_empty() {
+        return Ok(None);
+    }
+    update_index(repo, index, edits.index).map(Some)
+}
+
+fn plan(repo: &Repository, command: &str, args: &[Vec<u8>]) -> Result<(Index, Selection), Fail> {
     let cwd = Cwd::in_work_tree(repo)?;
     let mut opts = DiffOpts::porcelain(repo)?;
     // Keep hunk syntax independent of terminal and pager settings.
@@ -465,6 +509,10 @@ pub(super) fn prepare(
                 source = Some(lossy(args.next().ok_or("missing source")?).into_owned())
             }
             b"-W" | b"--worktree" if command == "restore" => worktree = true,
+            b"-SW" | b"-WS" if command == "restore" => {
+                worktree = true;
+                action = Action::Unstage;
+            }
             b"-U" => {
                 opts.hunks.context = lossy(args.next().ok_or("missing context")?)
                     .parse()
@@ -482,7 +530,7 @@ pub(super) fn prepare(
             v if v.starts_with(b"-") => {
                 return Err(unknown_option(command, &lossy(v), "-p [--] [<path>...]"));
             }
-            _ if command == "reset"
+            _ if matches!(command, "reset" | "checkout")
                 && source.is_none()
                 && paths.is_empty()
                 && resolve_tree(repo, &lossy(arg)).is_ok() =>
@@ -492,29 +540,53 @@ pub(super) fn prepare(
             _ => paths.push(arg),
         }
     }
-    if worktree && action == Action::Unstage {
-        return Err("cannot patch both the index and worktree together".into());
+    if worktree && action == Action::Unstage || command == "checkout" && source.is_some() {
+        action = Action::Both;
     }
-    if action == Action::Discard && source.is_some() {
-        return Err("patch mode with an explicit worktree source is unsupported".into());
+    if source.as_deref().is_some_and(|s| s != "HEAD") {
+        action = match action {
+            Action::Unstage => Action::ApplyIndex,
+            Action::Discard => Action::ApplyWork,
+            Action::Both => Action::ApplyBoth,
+            _ => action,
+        };
     }
     let spec = cwd.pathspec(&paths)?;
+    choose(repo, action, opts, &spec, source.as_deref())
+}
 
-    let (index, changes) = if action == Action::Unstage {
+fn choose(
+    repo: &Repository,
+    action: Action,
+    mut opts: DiffOpts,
+    spec: &Pathspec,
+    source: Option<&str>,
+) -> Result<(Index, Selection), Fail> {
+    let index_only = matches!(action, Action::Unstage | Action::ApplyIndex);
+    let forward = matches!(
+        action,
+        Action::ApplyIndex | Action::ApplyBoth | Action::ApplyWork
+    );
+    if forward {
+        opts.prefixes.swap(0, 1);
+    }
+    let (index, changes) = if index_only {
         let index = repo.index()?;
-        let changes = staged(repo, &index, &spec, source.as_deref())?;
+        let changes = staged(repo, &index, spec, source)?;
         (index, changes)
+    } else if source.is_some() || matches!(action, Action::Both | Action::Stash) {
+        checkout_changes(repo, spec, source)?
     } else {
-        unstaged(repo, &spec)?
+        unstaged(repo, spec)?
     };
-    let wd = open_work_dir(&cwd.root)?;
+    let wd = open_work_dir(&work_tree(repo, "patch")?)?;
     let differ = Differ::new(repo, opts);
     differ.load_attributes(changes.iter().map(|c| c.path.as_slice()))?;
-    let mut updates = Vec::new();
+    let mut edits = Selection::default();
     let mut shown = false;
     let mut binary = false;
-    for c in changes {
-        let (old_mode, new_mode) = c.modes();
+    for mut c in changes {
+        let (mut old_mode, mut new_mode) = c.modes();
         if [old_mode, new_mode]
             .into_iter()
             .flatten()
@@ -523,7 +595,8 @@ pub(super) fn prepare(
             eprintln!("{}: skipping non-regular file", lossy(&c.path));
             continue;
         }
-        let expected = if action == Action::Unstage {
+        let (mut old, mut new) = differ.contents(&c)?;
+        let expected = if index_only {
             None
         } else {
             let entry = snapshot(&wd, &c.path)?;
@@ -531,17 +604,25 @@ pub(super) fn prepare(
                 .as_ref()
                 .map(|(_, data)| repo.convert_to_repository(&c.path, data, false))
                 .transpose()?;
-            if now != c.content {
+            if now.as_deref() != c.new.map(|_| new.as_slice())
+                || entry.as_ref().is_some_and(|(mode, _)| {
+                    !matches!(mode, FileMode::Regular | FileMode::Executable)
+                })
+            {
                 return Err(format!("{} changed before hunk selection", lossy(&c.path)).into());
             }
             entry
         };
-        let (old, new) = differ.contents(&c)?;
+        if forward {
+            std::mem::swap(&mut old, &mut new);
+            std::mem::swap(&mut old_mode, &mut new_mode);
+            std::mem::swap(&mut c.old, &mut c.new);
+        }
         if differ.is_binary(&c.path, &old) || differ.is_binary(&c.path, &new) {
             binary = true;
             continue;
         }
-        let patch = differ.patch(&c)?;
+        let patch = differ.patch_from(&c, Some((&old, &new)))?;
         let mut parts = pieces(&patch)?;
         let what = if c.old.is_none() {
             "addition"
@@ -551,9 +632,11 @@ pub(super) fn prepare(
             "this hunk"
         };
         shown = true;
+        edits.changes = true;
         let quit = select(repo, action, what, &mut parts, differ.opts.hunks.context)?;
         if parts.iter().any(|part| part.answer == Some(true)) {
-            let reverse = action != Action::Stage;
+            let reverse = action != Action::Stage && !forward;
+            let mut change_mode = c.old.is_none() || c.new.is_none();
             let (base, mut mode, other) = if reverse {
                 (&new, new_mode, old_mode)
             } else {
@@ -568,7 +651,10 @@ pub(super) fn prepare(
                         }
                         hunks.push(h);
                     }
-                    Piece::Mode(_) => mode = other,
+                    Piece::Mode(_) => {
+                        change_mode = true;
+                        mode = other;
+                    }
                     Piece::Empty => (),
                 }
             }
@@ -589,17 +675,87 @@ pub(super) fn prepare(
                 .map(FileMode::from_mode_bits)
                 .transpose()?
                 .map(|m| (m, bytes));
-            updates.push(Update {
-                path: c.path,
-                expected,
-                result,
-            });
+            if action == Action::Stage || index_only {
+                edits.index.push(Update {
+                    path: c.path,
+                    result,
+                });
+            } else {
+                if action == Action::Stash {
+                    for h in &mut hunks {
+                        h.reverse();
+                    }
+                    let saved = apply(&old, &hunks, false)?;
+                    let bits = if change_mode { new_mode } else { old_mode };
+                    let image = bits
+                        .map(FileMode::from_mode_bits)
+                        .transpose()?
+                        .map(|m| (m, saved));
+                    edits.index.push(Update {
+                        path: c.path.clone(),
+                        result: image,
+                    });
+                }
+                if matches!(action, Action::ApplyBoth | Action::Both) {
+                    let current = index
+                        .entries
+                        .binary_search_by(|e| e.path.cmp(&c.path))
+                        .ok()
+                        .map(|i| &index.entries[i]);
+                    if current
+                        .is_some_and(|e| e.stage != 0 || e.extended_flags & EXT_SKIP_WORKTREE != 0)
+                    {
+                        return Err("cannot patch an unresolved or sparse path".into());
+                    }
+                    let side = current.map(|e| (e.mode, e.id));
+                    let data = side_content(repo, side)?;
+                    let base_mode = if reverse { new_mode } else { old_mode };
+                    let indexed = if base_mode.is_some() == side.is_some()
+                        && (!change_mode || side.map(|s| s.0) == base_mode)
+                    {
+                        apply(&data, &hunks, true)
+                            .ok()
+                            .filter(|bytes| mode.is_some() || bytes.is_empty())
+                    } else {
+                        None
+                    };
+                    if let Some(bytes) = indexed {
+                        let bits = if change_mode { mode } else { side.map(|s| s.0) };
+                        let value = bits
+                            .map(FileMode::from_mode_bits)
+                            .transpose()?
+                            .map(|m| (m, bytes));
+                        edits.index.push(Update {
+                            path: c.path.clone(),
+                            result: value,
+                        });
+                    } else {
+                        let line = hunks.first().map_or(1, |h| h.old.saturating_add(1));
+                        let name = lossy(&c.path);
+                        eprintln!(
+                            "error: patch failed: {name}:{line}\nerror: {name}: patch does not apply"
+                        );
+                        print!(
+                            "The selected hunks do not apply to the index!\nApply them to the worktree anyway? "
+                        );
+                        if !answer()?.eq_ignore_ascii_case("y") {
+                            println!("Nothing was applied.\n\n");
+                            if quit {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                edits.work(&c.path, expected, result, repo)?;
+            }
         }
+        println!();
         if quit {
             break;
         }
     }
-    if !shown {
+    if !shown && action != Action::Stash {
         println!(
             "{}",
             if binary {
@@ -609,5 +765,67 @@ pub(super) fn prepare(
             }
         );
     }
-    finish_selection(repo, &wd, index, action, updates)
+    Ok((index, edits))
+}
+
+/// Save selected hunks relative to HEAD, but always capture the entire
+/// current index in the second parent. Publish the ref before cleaning up.
+pub(super) fn stash(
+    repo: &Repository,
+    head: ObjectId,
+    opts: &puregit::checkout::StashOptions<'_>,
+    spec: &Pathspec,
+) -> Result<Option<ObjectId>, Fail> {
+    use puregit::tree_builder::write_tree_from_index;
+    let mut lock = repo.lock_index()?;
+    let mut diff = DiffOpts::porcelain(repo)?;
+    diff.presentation = Default::default();
+    let (index, mut edits) = choose(repo, Action::Stash, diff, spec, None)?;
+    if index
+        .entries
+        .iter()
+        .any(|e| e.stage != 0 || e.extended_flags & EXT_INTENT_TO_ADD != 0)
+    {
+        return Err("cannot stash unresolved or intent-to-add entries".into());
+    }
+    if edits.index.is_empty() {
+        return if edits.changes {
+            Err(Fail::Code(1, "No changes selected".into()))
+        } else {
+            Ok(None)
+        };
+    }
+    let wd = open_work_dir(&work_tree(repo, "stash")?)?;
+    edits.check(&wd)?;
+    let base = read_commit(repo, &head)?.tree;
+    let clean = repo.index_from_tree(&base)?;
+    if !opts.keep_index {
+        if index
+            .entries
+            .iter()
+            .any(|e| e.extended_flags & EXT_SKIP_WORKTREE != 0)
+        {
+            return Err("cannot reset a sparse index with stash --patch".into());
+        }
+        lock.prepare(&clean)?;
+    }
+    let selected = update_index(repo, clean, std::mem::take(&mut edits.index))?;
+    let staged = write_tree_from_index(repo.objects(), &index)?;
+    let tree = write_tree_from_index(repo.objects(), &selected)?;
+    if tree == base {
+        return Err(Fail::Code(1, "No changes selected".into()));
+    }
+    let who = ident(repo, "COMMITTER")?;
+    let id = repo.write_stash_snapshot(&head, &who, opts, staged, tree, None)?;
+    if repo.head_id()? != head {
+        return Err("HEAD changed while stashing".into());
+    }
+    edits.check(&wd)?;
+    repo.store_stash(&id, opts.message)?;
+    if opts.keep_index {
+        apply::publish(Some(&wd), &edits.original, &edits.ready, None)?;
+    } else {
+        apply::publish(Some(&wd), &edits.original, &edits.ready, Some(lock))?;
+    }
+    Ok(Some(id))
 }

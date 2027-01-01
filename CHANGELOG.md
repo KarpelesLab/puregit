@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stash selected hunks with `stash -p` and restore changes interactively from
+  explicit tree snapshots to the index and worktree. Share rollback and
+  preimage checks with `apply` and reuse the loaded content for hunk display.
+
 - Merge divergent file contents and concurrent additions with `apply -3`
   and `am -3`. Store conflicts as separate index stages. Avoid inflating
   index blobs when the worktree provides the preimage.

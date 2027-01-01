@@ -3823,6 +3823,11 @@ impl<'r> Differ<'r> {
     /// path that changed type (a file became a symbolic link, ...) is shown as
     /// git does: deleted as the one, then created as the other.
     fn patch(&self, c: &Change) -> Result<Vec<u8>, Fail> {
+        self.patch_from(c, None)
+    }
+
+    /// Interactive selection already owns the exact preimages shown.
+    fn patch_from(&self, c: &Change, images: Option<(&[u8], &[u8])>) -> Result<Vec<u8>, Fail> {
         if c.unmerged {
             return Ok([b"* Unmerged path ", &self.path(&c.path)[..], b"\n"].concat());
         }
@@ -3861,8 +3866,15 @@ impl<'r> Differ<'r> {
             return Ok(s);
         }
         self.load_attributes([c.old_path(), &c.path[..]].into_iter())?;
-        let (old, new) = self.contents(c)?;
-        let binary = self.is_binary(c.old_path(), &old) || self.is_binary(&c.path, &new);
+        let owned;
+        let (old, new) = match images {
+            Some(pair) => pair,
+            None => {
+                owned = self.contents(c)?;
+                (&owned.0[..], &owned.1[..])
+            }
+        };
+        let binary = self.is_binary(c.old_path(), old) || self.is_binary(&c.path, new);
         let display = |id: Option<ObjectId>| {
             if binary && self.opts.binary_patch {
                 id.unwrap_or_else(|| ObjectId::zero(self.repo.algo()))
@@ -3889,13 +3901,13 @@ impl<'r> Differ<'r> {
         let (from, to) = (label(c.old.is_some(), &a), label(c.new.is_some(), &b));
         if binary {
             if self.opts.binary_patch {
-                s.extend(puregit::patch::binary_patch(&old, &new)?);
+                s.extend(puregit::patch::binary_patch(old, new)?);
             } else {
                 s.extend([b"Binary files ", &from[..], b" and ", &to, b" differ\n"].concat());
             }
             return Ok(s);
         }
-        let hunks = self.attributes.borrow()[&c.path].hunks(&old, &new, &self.opts.hunks);
+        let hunks = self.attributes.borrow()[&c.path].hunks(old, new, &self.opts.hunks);
         if hunks.is_empty() {
             return Ok(s);
         }

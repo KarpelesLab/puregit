@@ -248,35 +248,15 @@ impl Repository {
         if base == staged && base == tree && loose.entries.is_empty() {
             return Ok(None);
         }
-        let save = |tree, parents, message: Vec<u8>| {
-            let commit = Commit {
-                tree,
-                parents,
-                author: who.clone(),
-                committer: who.clone(),
-                extra_headers: Vec::new(),
-                message,
-            };
-            self.history()
-                .write(ObjectType::Commit, &commit.serialize())
-        };
-        let saved_index = save(
-            staged,
-            vec![*head],
-            format!("index on {}\n", opts.description).into_bytes(),
-        )?;
-        let mut parents = vec![*head, saved_index];
-        if opts.include_untracked {
+        let extra = if opts.include_untracked {
             let extra = write_tree_from_index(self.history(), &loose)?;
-            parents.push(save(
-                extra,
-                Vec::new(),
-                format!("untracked files on {}\n", opts.description).into_bytes(),
-            )?);
             work.entries.extend(loose.entries);
             work.entries.sort_by(|a, b| a.path.cmp(&b.path));
-        }
-        let id = save(tree, parents, opts.message.as_bytes().to_vec())?;
+            Some(extra)
+        } else {
+            None
+        };
+        let id = self.write_stash_snapshot(head, who, opts, staged, tree, extra)?;
         if opts.create_only {
             return Ok(Some(id));
         }
@@ -304,6 +284,48 @@ impl Repository {
             self.stash_reset_log(head)?;
         }
         Ok(Some(id))
+    }
+
+    /// Write the commits for a prepared stash without publishing a ref
+    /// or changing the checkout. The second parent captures the index even
+    /// when the worktree snapshot includes only selected hunks. Supplying
+    /// an untracked tree adds a third parent. Only the message and branch
+    /// description from `opts` are used here.
+    pub fn write_stash_snapshot(
+        &self,
+        head: &ObjectId,
+        who: &Signature,
+        opts: &StashOptions<'_>,
+        staged: ObjectId,
+        tree: ObjectId,
+        untracked: Option<ObjectId>,
+    ) -> Result<ObjectId> {
+        let save = |tree, parents, message: Vec<u8>| {
+            let commit = Commit {
+                tree,
+                parents,
+                author: who.clone(),
+                committer: who.clone(),
+                extra_headers: Vec::new(),
+                message,
+            };
+            self.history()
+                .write(ObjectType::Commit, &commit.serialize())
+        };
+        let saved_index = save(
+            staged,
+            vec![*head],
+            format!("index on {}\n", opts.description).into_bytes(),
+        )?;
+        let mut parents = vec![*head, saved_index];
+        if let Some(extra) = untracked {
+            parents.push(save(
+                extra,
+                Vec::new(),
+                format!("untracked files on {}\n", opts.description).into_bytes(),
+            )?);
+        }
+        save(tree, parents, opts.message.as_bytes().to_vec())
     }
 
     fn stash_reset_log(&self, head: &ObjectId) -> Result<()> {

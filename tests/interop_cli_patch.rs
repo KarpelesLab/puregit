@@ -166,3 +166,103 @@ fn git_applies_binary_patch_and_reverse() {
         assert_eq!(ctx.git_ok(&d, &["write-tree"]), tree);
     }
 }
+
+#[test]
+fn patch_checkout_and_index_together() {
+    let Some(ctx) = Ctx::new("patch-both") else {
+        return;
+    };
+    for answer in ["y\nn\n", "n\ny\ny\n", "n\ny\nn\n"] {
+        let g = fixture(&ctx, "git");
+        let p = fixture(&ctx, "pure");
+        for d in [&g, &p] {
+            ctx.git_ok(d, &["add", "f"]);
+            let bytes = std::fs::read_to_string(d.join("f"))
+                .unwrap()
+                .replace("cc", "other");
+            write(d, "f", &bytes);
+        }
+        let args = ["restore", "--staged", "--worktree", "-p", "--", "f"];
+        let (a, b) = ctx.both_stdin(&g, &p, &args, answer.as_bytes());
+        assert_same(&args, &a, &b);
+        for args in [&["diff"][..], &["diff", "--cached"], &["write-tree"]] {
+            assert_eq!(ctx.git_ok(&g, args), ctx.git_ok(&p, args), "{answer}");
+        }
+    }
+}
+
+#[test]
+fn patch_from_tree() {
+    let Some(ctx) = Ctx::new("patch-source") else {
+        return;
+    };
+    for args in [
+        &["checkout", "-p", "HEAD~", "--", "f"][..],
+        &["restore", "-p", "--source=HEAD~", "--worktree", "--", "f"],
+        &["restore", "-p", "--source=HEAD~", "--staged", "--", "f"],
+        &["restore", "-p", "--source=HEAD~", "-SW", "--", "f"],
+        &["reset", "-p", "HEAD~", "--", "f"],
+        &["checkout", "-p", "HEAD", "--", "f"],
+        &["restore", "-p", "--source=HEAD", "--", "f"],
+    ] {
+        let g = fixture(&ctx, "git");
+        let p = fixture(&ctx, "pure");
+        for d in [&g, &p] {
+            if args.contains(&"HEAD") || args.contains(&"--source=HEAD") {
+                ctx.git_ok(d, &["add", "f"]);
+            } else {
+                ctx.git_ok(d, &["commit", "-qam", "second"]);
+            }
+        }
+        let (a, b) = ctx.both_stdin(&g, &p, args, b"y\nn\n");
+        assert_same(args, &a, &b);
+        for what in [&["diff"][..], &["diff", "--cached"], &["write-tree"]] {
+            assert_eq!(ctx.git_ok(&g, what), ctx.git_ok(&p, what), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn stash_selected_changes() {
+    let Some(ctx) = Ctx::new("patch-stash") else {
+        return;
+    };
+    for (args, answer) in [
+        (&["stash", "-p"][..], "y\nn\ny\n"),
+        (
+            &["stash", "push", "--patch", "-m", "mine", "--", "f"],
+            "n\ny\n",
+        ),
+        (
+            &["stash", "push", "-p", "--no-keep-index"],
+            "s\nn\ny\nn\ny\n",
+        ),
+        (&["stash", "-p"], "q\n"),
+        (&["stash", "-p", "-u"], ""),
+    ] {
+        let g = fixture(&ctx, "git");
+        let p = fixture(&ctx, "pure");
+        for d in [&g, &p] {
+            ctx.git_ok(d, &["add", "g"]);
+            let bytes = std::fs::read_to_string(d.join("g")).unwrap() + "again\n";
+            write(d, "g", &bytes);
+        }
+        let (a, b) = ctx.both_stdin(&g, &p, args, answer.as_bytes());
+        assert_same(args, &a, &b);
+        for what in [
+            &["diff"][..],
+            &["diff", "--cached"],
+            &["write-tree"],
+            &["stash", "list"],
+        ] {
+            assert_eq!(ctx.git_ok(&g, what), ctx.git_ok(&p, what), "{args:?}");
+        }
+        if b.ok() {
+            assert_eq!(
+                ctx.git_ok(&g, &["rev-parse", "refs/stash"]),
+                ctx.git_ok(&p, &["rev-parse", "refs/stash"]),
+                "{args:?}"
+            );
+        }
+    }
+}

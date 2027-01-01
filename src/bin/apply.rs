@@ -275,9 +275,9 @@ impl Options {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Image {
-    mode: FileMode,
-    data: Vec<u8>,
+pub(super) struct Image {
+    pub mode: FileMode,
+    pub data: Vec<u8>,
 }
 
 fn read(wd: &WorkDir, path: &[u8]) -> Result<Option<Image>, Fail> {
@@ -430,7 +430,7 @@ fn transform(
     })
 }
 
-type Images = BTreeMap<Vec<u8>, Option<Image>>;
+pub(super) type Images = BTreeMap<Vec<u8>, Option<Image>>;
 
 #[derive(Default)]
 struct Prepared {
@@ -669,6 +669,27 @@ fn worktree(wd: &WorkDir, original: &Images, ready: &Images) -> CmdResult {
     Ok(())
 }
 
+/// Publish prepared edits and restore preimages on a late lock failure.
+pub(super) fn publish(
+    wd: Option<&WorkDir>,
+    original: &Images,
+    ready: &Images,
+    lock: Option<puregit::repository::IndexLock<'_>>,
+) -> CmdResult {
+    if let Some(wd) = wd {
+        worktree(wd, original, ready)?;
+    }
+    if let Some(lock) = lock
+        && let Err(e) = lock.publish()
+    {
+        if let Some(wd) = wd {
+            rollback(wd, original, ready, ready.keys().rev());
+        }
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 fn execute(
     repo: Option<&Repository>,
     opts: &Options,
@@ -786,20 +807,11 @@ fn execute(
             ready.insert(name, image);
         }
     }
-    if let Some(wd) = wd.as_ref() {
-        worktree(wd, &original, &ready)?;
-    }
     if rejected {
+        publish(wd.as_ref(), &original, &ready, None)?;
         return Err(Fail::Code(1, String::new()));
     }
-    if let Some(lock) = lock
-        && let Err(e) = lock.publish()
-    {
-        if let Some(wd) = wd.as_ref() {
-            rollback(wd, &original, &ready, ready.keys().rev());
-        }
-        return Err(e.into());
-    }
+    publish(wd.as_ref(), &original, &ready, lock)?;
     if !conflicts.is_empty() {
         if opts.mail_base.is_some() {
             return Err(problem("Failed to merge in the changes."));

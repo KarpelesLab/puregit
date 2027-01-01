@@ -132,7 +132,8 @@ matches git's HEAD, history, and checkout exactly).
   merges. Inspect unresolved index stages with `ls-files -u` or select
   `--ours`, `--theirs` or `--union` during three-way application.
 - **Interactive changes** use `add -p`, `commit -p`, `reset -p`,
-  `restore -p`, `restore --staged -p` and `checkout -p` on text files.
+  `stash -p`, `restore -p` and `checkout -p` on text files. Restore hunks
+  from an explicit tree, select the index or worktree, or update both.
   Split hunks, jump between them, search, edit and select changes. The
   `patch` module parses, splits, reverses and applies unified hunks.
 - **Bisection** finds a change with `bisect start`, `good`, `bad`, `skip`,
