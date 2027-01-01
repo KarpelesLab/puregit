@@ -196,6 +196,7 @@ fn fetch_one(
     let mut updates = BTreeMap::<String, (ObjectId, bool)>::new();
     let mut selected = Vec::new();
     let mut stale = Vec::new();
+    let mut follow = network::TagCandidates::new();
     if !opts.dry && !opts.no_write && !append {
         StdFs::new(repo.git_dir()).write("FETCH_HEAD", b"")?;
     }
@@ -314,7 +315,14 @@ fn fetch_one(
                 auto.push(r.clone());
             }
         }
-        // Auto-follow tags only when they point into the requested history.
+        // Network transports can ask the server to include tag objects
+        // for the selected history. Check actual targets after ingestion.
+        if local.is_none() && !updates.is_empty() {
+            for r in auto.drain(..) {
+                let target = ad.peeled.get(&r.name).copied().unwrap_or(r.id);
+                follow.insert(r.name, (r.id, target));
+            }
+        }
         // A local source can peel annotated tags before the transfer.
         if !updates.is_empty() && !auto.is_empty() {
             let mut wanted: BTreeSet<_> = selected.iter().map(|s| s.source.id).collect();
@@ -369,12 +377,13 @@ fn fetch_one(
             return Ok(());
         }
         ad.refs = selected.iter().map(|s| s.source.clone()).collect();
-        let outcome = puregit::client::fetch_advertised(
+        let outcome = puregit::client::fetch_advertised_with_tags(
             repo,
             transport,
             ad,
             opts.depth,
             opts.filter.clone(),
+            !follow.is_empty(),
         )?;
         if opts.progress && !opts.quiet {
             eprintln!("Received {} objects", outcome.received_objects);
@@ -383,6 +392,17 @@ fn fetch_one(
     })?;
     if opts.dry {
         return Ok(Vec::new());
+    }
+    for source in network::follow_tags(repo, &url, follow)? {
+        if updates.contains_key(&source.name) {
+            continue;
+        }
+        updates.insert(source.name.clone(), (source.id, false));
+        selected.push(Selected {
+            source,
+            merge: false,
+            automatic: true,
+        });
     }
     for (dst, (new, force)) in &updates {
         if !repo.objects().contains(new) {

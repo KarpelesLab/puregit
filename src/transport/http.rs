@@ -525,11 +525,13 @@ impl HttpTransport {
                 response.status
             )));
         }
-        let refs = v2::parse_ls_refs_response(self.algo, &pktline::decode_all(&response.body)?)?;
+        let mut advert =
+            v2::parse_ls_refs_advertisement(self.algo, &pktline::decode_all(&response.body)?)?;
         // Surface the v2 `fetch` features under their v0/v1 capability names
         // so the client can gate shallow/filter requests uniformly. (Sideband
         // and the like stay off: `v2_fetch` hands back a plain `NAK` + pack.)
-        let mut capabilities = crate::protocol::Capabilities::new();
+        let capabilities = &mut advert.capabilities;
+        capabilities.add_flag("include-tag");
         capabilities.add_flag("ofs-delta");
         for feature in &self.v2_fetch_features {
             match feature.as_str() {
@@ -542,11 +544,7 @@ impl HttpTransport {
                 _ => {}
             }
         }
-        Ok(RefAdvertisement {
-            refs,
-            capabilities,
-            object_format: self.algo,
-        })
+        Ok(advert)
     }
 
     /// Serves a fetch by translating the v0-style request into a v2 `fetch`
@@ -581,6 +579,9 @@ impl HttpTransport {
         }
         if let Some(filter) = &req.filter {
             args.push(alloc::format!("filter {filter}"));
+        }
+        if req.capabilities.has("include-tag") {
+            args.push("include-tag".to_string());
         }
         if req.capabilities.has("thin-pack") {
             args.push("thin-pack".to_string());

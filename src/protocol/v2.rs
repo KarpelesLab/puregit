@@ -314,6 +314,17 @@ pub fn parse_ls_refs_response(
     algo: HashAlgo,
     packets: &[Packet],
 ) -> Result<Vec<super::AdvertisedRef>> {
+    Ok(parse_ls_refs_advertisement(algo, packets)?.refs)
+}
+
+/// Parse the full v2 advertisement, preserving tag targets and HEAD's
+/// symbolic target in the same form as a v0/v1 advertisement.
+pub fn parse_ls_refs_advertisement(
+    algo: HashAlgo,
+    packets: &[Packet],
+) -> Result<super::RefAdvertisement> {
+    let mut peeled = alloc::collections::BTreeMap::new();
+    let mut capabilities = super::Capabilities::new();
     let mut refs = Vec::new();
     for packet in packets {
         let line = match packet {
@@ -327,12 +338,35 @@ pub fn parse_ls_refs_response(
         let (Some(oid), Some(name)) = (parts.next(), parts.next()) else {
             continue;
         };
+        if refs.len() >= super::MAX_ADVERTISED_REFS {
+            return Err(Error::Protocol("v2 ls-refs: too many refs".into()));
+        }
+        for field in parts {
+            if let Some(hex) = field.strip_prefix("peeled:")
+                && name.starts_with("refs/tags/")
+            {
+                peeled.insert(name.to_string(), ObjectId::from_hex(algo, hex)?);
+            }
+            if let Some(target) = field.strip_prefix("symref-target:")
+                && name == "HEAD"
+            {
+                capabilities.add_value("symref", &alloc::format!("HEAD:{target}"));
+            }
+        }
+        if oid == "unborn" {
+            continue;
+        }
         refs.push(super::AdvertisedRef {
             name: name.to_string(),
             id: ObjectId::from_hex(algo, oid)?,
         });
     }
-    Ok(refs)
+    Ok(super::RefAdvertisement {
+        refs,
+        peeled,
+        capabilities,
+        object_format: algo,
+    })
 }
 
 /// Demultiplexes the `packfile` section of a v2 `fetch` response into the raw

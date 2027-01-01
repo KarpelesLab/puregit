@@ -167,8 +167,11 @@ pub(super) fn ls_remote(args: &[String]) -> CmdResult {
                 }
                 if tag
                     && !refs_only
-                    && let Some(local) = local
-                    && let Ok(peeled) = peel_tags(local, r.id)
+                    && let Some(peeled) = advert
+                        .peeled
+                        .get(&r.name)
+                        .copied()
+                        .or_else(|| local.and_then(|src| peel_tags(src, r.id).ok()))
                     && peeled != r.id
                 {
                     let name = format!("{}^{{}}", r.name);
@@ -184,4 +187,41 @@ pub(super) fn ls_remote(args: &[String]) -> CmdResult {
             Ok(())
         },
     )
+}
+
+/// A tag outside the explicit refspec, with its final (peeled) target.
+pub(super) type TagCandidates = BTreeMap<String, (ObjectId, ObjectId)>;
+
+/// Inspect the objects actually transferred before following tags. Ask for
+/// missing tag objects together in a second round only if the server did
+/// not include them. Never install a ref based solely on a peeling hint.
+pub(super) fn follow_tags(
+    repo: &mut Repository,
+    url: &str,
+    mut tags: TagCandidates,
+) -> Result<Vec<puregit::protocol::AdvertisedRef>, Fail> {
+    tags.retain(|name, (_, target)| {
+        puregit::refs::is_valid_ref_name(name) && repo.objects().contains(target)
+    });
+    let missing = tags
+        .iter()
+        .filter(|(_, (id, _))| !repo.objects().contains(id))
+        .map(|(name, (id, _))| (name.as_str(), *id))
+        .collect::<BTreeMap<_, _>>();
+    if !missing.is_empty() {
+        connect(url, repo.algo(), |transport, _| {
+            let mut ad = transport.discover(Service::UploadPack)?;
+            ad.refs
+                .retain(|r| missing.get(r.name.as_str()) == Some(&r.id));
+            puregit::client::fetch_advertised(repo, transport, ad, None, None)?;
+            Ok(())
+        })?;
+    }
+    let mut refs = Vec::new();
+    for (name, (id, target)) in tags {
+        if id == target || peel_tags(repo, id).ok() == Some(target) {
+            refs.push(puregit::protocol::AdvertisedRef { name, id });
+        }
+    }
+    Ok(refs)
 }

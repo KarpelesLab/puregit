@@ -31,7 +31,7 @@ Each item is marked with what there is to build on:
 ### Everyday commands
 
 - [ ] `fetch`, `pull`, `push` and `ls-remote` **[partial]**: improve progress
-      and rejection messages and follow annotated tags over network transports.
+      and rejection messages.
 
 ## 2. Commands
 

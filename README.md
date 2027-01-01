@@ -78,7 +78,9 @@ matches git's HEAD, history, and checkout exactly).
   The source must keep those objects for as long as the clone needs them.
 - **Remotes** can be added, renamed, inspected or removed with `remote`.
   Use `branch -u` to set an upstream and `ls-remote` to inspect advertised refs.
-  `fetch` supports refspecs, tags, pruning, depth and `FETCH_HEAD`. `pull`
+  `fetch` supports refspecs, tags, pruning, depth and `FETCH_HEAD`. Fetch and
+  single-branch clone follow tags in the selected history over the network.
+  `pull`
   uses fast-forward, merge or rebase according to the command flags,
   branch settings, `pull.ff` and `pull.rebase`. Divergent branches require
   an explicit policy. `push` can update multiple refs with `--atomic`,

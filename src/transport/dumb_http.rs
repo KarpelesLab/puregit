@@ -75,6 +75,19 @@ pub(crate) fn discover(cfg: &DumbConfig, info_refs: &[u8]) -> Result<RefAdvertis
         .map_err(|_| Error::Protocol("dumb http: info/refs is not utf-8".into()))?;
 
     let mut refs = parse_info_refs(cfg.algo, text);
+    let peeled = text
+        .lines()
+        .filter_map(|line| {
+            let (hex, name) = line.split_once('\t')?;
+            let tag = name.trim().strip_suffix("^{}")?;
+            Some((
+                tag.to_string(),
+                ObjectId::from_hex(cfg.algo, hex.trim()).ok()?,
+            ))
+        })
+        .take(crate::protocol::MAX_ADVERTISED_REFS)
+        .collect();
+    let mut capabilities = Capabilities::new();
     let by_name: BTreeMap<String, ObjectId> = refs.iter().map(|r| (r.name.clone(), r.id)).collect();
 
     // Resolve HEAD's symref target to an oid so the clone knows the default
@@ -84,6 +97,7 @@ pub(crate) fn discover(cfg: &DumbConfig, info_refs: &[u8]) -> Result<RefAdvertis
         && let Some(target) = text.trim().strip_prefix("ref: ")
         && let Some(id) = by_name.get(target.trim())
     {
+        capabilities.add_value("symref", &alloc::format!("HEAD:{}", target.trim()));
         refs.insert(
             0,
             AdvertisedRef {
@@ -95,7 +109,8 @@ pub(crate) fn discover(cfg: &DumbConfig, info_refs: &[u8]) -> Result<RefAdvertis
 
     Ok(RefAdvertisement {
         refs,
-        capabilities: Capabilities::new(),
+        capabilities,
+        peeled,
         object_format: cfg.algo,
     })
 }

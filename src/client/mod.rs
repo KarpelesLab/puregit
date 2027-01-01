@@ -99,6 +99,20 @@ pub fn fetch_advertised(
     depth: Option<u32>,
     filter: Option<String>,
 ) -> Result<FetchOutcome> {
+    fetch_advertised_with_tags(repo, transport, advert, depth, filter, false)
+}
+
+/// Fetch selected refs, optionally requesting `include-tag` from the server.
+/// This adds tag objects for the history actually transferred. The caller
+/// decides which of the advertised tag refs to create after ingestion.
+pub fn fetch_advertised_with_tags(
+    repo: &mut Repository,
+    transport: &mut dyn Transport,
+    advert: crate::protocol::RefAdvertisement,
+    depth: Option<u32>,
+    filter: Option<String>,
+    include_tags: bool,
+) -> Result<FetchOutcome> {
     if advert.object_format != repo.algo() {
         return Err(Error::Protocol("mismatched object format".into()));
     }
@@ -149,6 +163,9 @@ pub fn fetch_advertised(
         &["ofs-delta", "multi_ack", "side-band-64k", "thin-pack"]
     };
     req.capabilities = advert.capabilities.negotiate_flags(flags);
+    if include_tags && advert.capabilities.has("include-tag") {
+        req.capabilities.add_flag("include-tag");
+    }
     // A `filter` line is only legal once the `filter` capability is
     // negotiated; a server that does not offer it cannot filter, so (like
     // git) fall back to an unfiltered fetch rather than send it.

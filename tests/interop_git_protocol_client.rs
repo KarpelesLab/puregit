@@ -774,3 +774,64 @@ fn file_shallow() {
 fn file_partial_clone() {
     scenario_partial(Kind::File);
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn cli_follows_tags_in_selected_history() {
+    require_git!();
+    let env = GitEnv::new("cli-http-tags");
+    for (algo, version) in matrix(&env, Kind::Http) {
+        let Some(Server::Http(server)) = Server::start(&env, Kind::Http, version) else {
+            return;
+        };
+        let name = format!("t-{algo}-v{version}.git");
+        let mut fx = make_fixture(&env, &name, algo, 10);
+        env.git(
+            &fx.bare,
+            &["tag", "-a", "unrelated", "-m", "other", "feature"],
+        );
+        let url = server.url(&name);
+        let dest = env.path(&format!("checkout-{algo}-{version}"));
+        let run = |d: &Path, args: &[&str]| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_puregit"));
+            env.apply(&mut cmd);
+            cmd.current_dir(d).args(args);
+            let out = run_with_timeout(cmd, Duration::from_secs(30), "puregit HTTP");
+            assert!(
+                out.status.success(),
+                "{algo} v{version} {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let args = ["ls-remote", "--symref", &url];
+        let reference = env.git(env.root(), &args);
+        assert_eq!(run(env.root(), &args).trim(), reference.trim());
+        run(
+            env.root(),
+            &[
+                "clone",
+                "-q",
+                "--single-branch",
+                &url,
+                dest.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(env.git(&dest, &["tag", "--list"]).trim(), "v-light\nv1.0");
+        advance_main(&env, &mut fx, 4);
+        env.git(&fx.bare, &["tag", "-a", "release", "-m", "new", "main~2"]);
+        env.git(
+            &fx.bare,
+            &["tag", "-a", "retroactive", "-m", "old", "main~7"],
+        );
+        run(&dest, &["fetch", "-q"]);
+        assert_eq!(
+            env.git(&dest, &["tag", "--list"]).trim(),
+            "release\nretroactive\nv-light\nv1.0"
+        );
+        for tag in ["release", "retroactive", "v-light", "v1.0"] {
+            assert_eq!(env.rev_parse(&dest, tag), env.rev_parse(&fx.bare, tag));
+        }
+        env.fsck(&dest, "CLI auto-followed tags");
+    }
+}

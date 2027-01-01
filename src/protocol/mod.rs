@@ -23,6 +23,7 @@ pub mod v2;
 
 pub use capabilities::Capabilities;
 
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -56,6 +57,9 @@ pub const MAX_ADVERTISED_REFS: usize = 262_144;
 pub struct RefAdvertisement {
     /// The advertised refs, in the order received.
     pub refs: Vec<AdvertisedRef>,
+    /// Advertised peeled ids keyed by tag name. Keep these separate from
+    /// real refs: they are hints, never destinations for ref updates.
+    pub peeled: BTreeMap<String, ObjectId>,
     /// The capabilities advertised alongside the first ref.
     pub capabilities: Capabilities,
     /// The object format the advertised ids use, taken from the
@@ -79,6 +83,7 @@ impl RefAdvertisement {
     /// total byte count and packet count of the advertisement it hands us.
     pub fn parse(algo: HashAlgo, packets: &[Packet]) -> Result<Self> {
         let mut refs = Vec::new();
+        let mut peeled = BTreeMap::new();
         let mut capabilities = Capabilities::new();
         let mut first = true;
         // The ids are parsed with `algo` unless the advertisement declares a
@@ -135,7 +140,13 @@ impl RefAdvertisement {
             }
             // A peeled annotated tag (`<commit> refs/tags/v1^{}`) is not a ref
             // of its own; it only tells the client what the tag points at.
-            if name.ends_with("^{}") {
+            if let Some(tag) = name.strip_suffix("^{}") {
+                if peeled.len() >= MAX_ADVERTISED_REFS {
+                    return Err(Error::Protocol("advert: too many peeled refs".into()));
+                }
+                if tag.starts_with("refs/tags/") {
+                    peeled.insert(tag.to_string(), ObjectId::from_hex(effective_algo, oid)?);
+                }
                 continue;
             }
             if refs.len() >= MAX_ADVERTISED_REFS {
@@ -149,6 +160,7 @@ impl RefAdvertisement {
 
         Ok(RefAdvertisement {
             refs,
+            peeled,
             capabilities,
             object_format: effective_algo,
         })
@@ -774,6 +786,7 @@ mod tests {
             RefAdvertisement::parse(HashAlgo::Sha1, &pktline::decode_all(&buf).unwrap()).unwrap();
         let names: Vec<&str> = adv.refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["HEAD", "refs/heads/main", "refs/tags/v1"]);
+        assert_eq!(adv.peeled["refs/tags/v1"].to_hex(), a);
         assert!(adv.capabilities.has("multi_ack"));
     }
 

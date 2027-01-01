@@ -223,6 +223,7 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
             .filter(|_| !quick && ad.capabilities.has("filter"));
         let tags = opts.tags.unwrap_or(!opts.mirror);
         let mut tag_targets = BTreeMap::new();
+        let mut follow = network::TagCandidates::new();
         ad.refs.retain(|r| {
             if r.id.is_zero() {
                 return false;
@@ -247,6 +248,11 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
             }
             if !single && depth.is_none() {
                 return true;
+            }
+            if local.is_none() {
+                let target = ad.peeled.get(&r.name).copied().unwrap_or(r.id);
+                follow.insert(r.name.clone(), (r.id, target));
+                return false;
             }
             let peeled = local
                 .and_then(|src| peel_tags(src, r.id).ok())
@@ -352,7 +358,7 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
             cfg.set("remote", Some(origin), "partialclonefilter", filter);
         }
         repo.write_config(&cfg)?;
-        let refs = if opts.shared {
+        let mut refs = if opts.shared {
             ad.refs
         } else if let Some(source) = local
             && quick
@@ -368,8 +374,17 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
             repo.write_shallow(&source.shallow()?)?;
             ad.refs
         } else {
-            puregit::client::fetch_advertised(&mut repo, transport, ad, depth, filter.clone())?.refs
+            puregit::client::fetch_advertised_with_tags(
+                &mut repo,
+                transport,
+                ad,
+                depth,
+                filter.clone(),
+                !follow.is_empty(),
+            )?
+            .refs
         };
+        refs.extend(network::follow_tags(&mut repo, &url, follow)?);
         for r in refs {
             if r.name == "HEAD" {
                 continue;

@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Follow annotated tags during network fetch and single-branch clone.
+  Preserve symbolic HEAD and peeled targets for `ls-remote`. The public
+  `RefAdvertisement` struct now has a `peeled` map. Callers constructing
+  it directly can use `peeled: Default::default()` for an empty map.
+
 - `pull --rebase`, interactive pull and autostash. Respect branch and pull
   settings, require an integration policy for divergent branches, and use
   the previous tracking tip when rebasing after an upstream rewrite.
