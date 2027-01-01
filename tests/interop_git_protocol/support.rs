@@ -1091,6 +1091,18 @@ impl GitHttpBackend {
             .collect();
         let root = project_root.to_path_buf();
         let handler = move |req: &HttpRequest| -> HttpReply {
+            // A single fixed static resource alongside the CGI endpoint
+            // for the protocol-v2 bundle discovery fixture.
+            if req.method == "GET"
+                && req.path == "/seed.bundle"
+                && let Ok(body) = std::fs::read(root.join("seed.bundle"))
+            {
+                return HttpReply {
+                    status: 200,
+                    headers: Vec::new(),
+                    body,
+                };
+            }
             let mut cmd = Command::new(program);
             for (k, v) in &envs {
                 match v {

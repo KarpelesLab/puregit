@@ -1020,3 +1020,75 @@ fn push_from_a_shallow_sender_to_git() {
         env.fsck(&dest, "shallow target");
     }
 }
+
+#[test]
+#[cfg(feature = "http")]
+fn v2_clone_discovers_same_origin_bundles_only_when_enabled() {
+    require_git!();
+    let env = GitEnv::new("v2-bundle-uri");
+    if !GitHttpBackend::available(&env) {
+        return;
+    }
+    let fx = make_fixture(&env, "source.git", "sha1", 9);
+    env.git(&fx.bare, &["bundle", "create", "../seed.bundle", "main"]);
+    for (key, value) in [
+        ("uploadpack.advertiseBundleURIs", "true"),
+        ("bundle.version", "1"),
+        ("bundle.mode", "all"),
+        ("bundle.offsite.uri", "file:///unavailable"),
+        ("bundle.seed.uri", "/seed.bundle"),
+    ] {
+        env.git(&fx.bare, &["config", key, value]);
+    }
+    let caps = env.git_env(
+        &fx.bare,
+        &["upload-pack", "--stateless-rpc", "--advertise-refs", "."],
+        &[("GIT_PROTOCOL", "version=2")],
+    );
+    if !caps.contains("bundle-uri") {
+        return;
+    }
+    let server = GitHttpBackend::start(&env, env.root(), ProtocolOverride::PassThrough);
+    for (dest, option, enabled) in [
+        ("normal", "transfer.bundleURI=false", false),
+        ("seeded", "transfer.bundleURI=true", true),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_puregit"));
+        env.apply(&mut cmd);
+        cmd.current_dir(env.root()).args([
+            "-c",
+            option,
+            "clone",
+            "-q",
+            &server.url("source.git"),
+            dest,
+        ]);
+        let out = run_with_timeout(cmd, Duration::from_secs(30), "v2 bundle clone");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dir = env.path(dest);
+        let refs = env.refs(&dir, Some("refs/bundles"));
+        assert_eq!(
+            refs.contains_key("refs/bundles/heads/main"),
+            enabled,
+            "{refs:?}, {:?}",
+            server.log()
+        );
+        assert_eq!(
+            env.git(&dir, &["rev-parse", "HEAD"]),
+            env.git(&fx.bare, &["rev-parse", "HEAD"])
+        );
+        env.git(&dir, &["fsck", "--strict"]);
+    }
+    assert_eq!(
+        server
+            .log()
+            .iter()
+            .filter(|line| line.contains("/seed.bundle"))
+            .count(),
+        1
+    );
+}

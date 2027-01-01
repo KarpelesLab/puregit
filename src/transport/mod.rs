@@ -54,6 +54,12 @@ pub trait Transport {
     /// Fetches the ref advertisement for `service` from the remote.
     fn discover(&mut self, service: Service) -> Result<RefAdvertisement>;
 
+    /// Request the server's optional v2 bundle list after discovery.
+    /// This returns only metadata. The caller controls which URIs to open.
+    fn bundle_uris(&mut self) -> Result<Option<crate::config::Config>> {
+        Ok(None)
+    }
+
     /// Check local prerequisites of an offline transport before fetching.
     #[cfg(feature = "std")]
     fn check_fetch(&self, _repo: &crate::Repository) -> Result<()> {

@@ -393,10 +393,14 @@ where
 /// Builds the protocol-v2 capability advertisement for `repo` (the greeting a v2
 /// client reads before issuing `ls-refs`/`fetch`).
 pub fn v2_capability_advertisement(repo: &Repository) -> Result<Vec<u8>> {
-    crate::protocol::v2::capability_advertisement(repo.algo())
+    let enabled = repo
+        .effective_config()?
+        .get_bool("uploadpack", None, "advertisebundleuris")
+        == Some(true);
+    crate::protocol::v2::capabilities(repo.algo(), enabled)
 }
 
-/// Serves one protocol-v2 upload-pack command (`ls-refs` or `fetch`) against
+/// Serves one protocol-v2 upload-pack command (`ls-refs`, `bundle-uri` or `fetch`) against
 /// `repo`, returning the response pkt-lines. This is the v2 counterpart of
 /// [`upload_pack`]; the HTTP handler dispatches here when the client negotiated
 /// `Git-Protocol: version=2`.
@@ -419,6 +423,15 @@ pub fn serve_v2_upload_pack_to(
     match command.name.as_str() {
         "ls-refs" => {
             Ok(stream.write_all(&v2::encode_ls_refs_response(&command, &v2_ref_list(repo)?)?)?)
+        }
+        "bundle-uri" => {
+            let config = repo.effective_config()?;
+            if config.get_bool("uploadpack", None, "advertisebundleuris") != Some(true)
+                || !command.args.is_empty()
+            {
+                return Err(crate::Error::Protocol("bundle-uri unavailable".into()));
+            }
+            Ok(stream.write_all(&v2::encode_bundle_uris(&config)?)?)
         }
         "fetch" => v2_fetch(repo, &command, stream),
         other => Err(crate::error::Error::Protocol(alloc::format!(

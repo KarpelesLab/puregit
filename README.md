@@ -104,6 +104,9 @@ matches git's HEAD, history, and checkout exactly).
   are limited to the same origin. Partial clones accept matching filtered
   bundles and mark their packs for on-demand retrieval. The CLI publishes verified tips under `refs/bundles/`
   before fetching from the origin. Shallow options are incompatible.
+  Enable `transfer.bundleURI` for protocol v2 discovery during smart HTTP
+  clones. The server advertises its configured list when
+  `uploadpack.advertiseBundleURIs` is true.
   History reads in partial clones fetch missing objects from configured
   promisor remotes. Use `--no-lazy-fetch` before the command or set
   `GIT_NO_LAZY_FETCH=1` to disable automatic downloads. Library callers

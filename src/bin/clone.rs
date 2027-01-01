@@ -430,13 +430,19 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
             cfg.set("remote", Some(origin), "partialclonefilter", filter);
         }
         repo.write_config(&cfg)?;
-        if let Some(uri) = &opts.bundle
-            && seed::load(&repo, &config, uri, filter.as_deref()).is_err()
-        {
-            eprintln!(
-                "warning: failed to fetch objects from bundle URI '{}'",
-                network::display_url(uri)
-            );
+        if let Some(uri) = &opts.bundle {
+            if seed::load(&repo, &config, uri, filter.as_deref(), None).is_err() {
+                eprintln!(
+                    "warning: failed to fetch objects from bundle URI '{}'",
+                    network::display_url(uri)
+                );
+            }
+        } else if depth.is_none() && config.get_bool("transfer", None, "bundleuri") == Some(true) {
+            // Discovery and seeding are optional. A missing or unusable
+            // advertisement must not prevent fetching from the origin.
+            if let Ok(Some(list)) = transport.bundle_uris() {
+                let _ = seed::load(&repo, &config, &url, filter.as_deref(), Some(&list));
+            }
         }
         let mut refs = if opts.shared {
             ad.refs

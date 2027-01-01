@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Discover advertised bundles during smart HTTP clones with
+  `transfer.bundleURI`. Serve the protocol v2 `bundle-uri` command when
+  `uploadpack.advertiseBundleURIs` is enabled.
+
 - Seed partial clones with matching filtered bundles. Check the remaining
   graph before publishing a promisor pack. Follow nested bundle lists with
   shared request limits and resolve prerequisites between lists.

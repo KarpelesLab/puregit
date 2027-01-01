@@ -94,6 +94,7 @@ pub struct HttpTransport {
     /// fetch then offers `packfile-uris https` and downloads any pack the server
     /// offloads to a URL (verified against the announced hash).
     v2_packfile_uris: bool,
+    v2_bundle_uris: bool,
     /// The features of the v2 server's `fetch` command (`shallow`, `filter`,
     /// …), surfaced to the client as their v0/v1 capability names.
     v2_fetch_features: Vec<String>,
@@ -128,6 +129,7 @@ impl HttpTransport {
             dumb: false,
             v2: false,
             v2_packfile_uris: false,
+            v2_bundle_uris: false,
             v2_fetch_features: Vec::new(),
             interrupted: core::cell::Cell::new(false),
         }
@@ -372,6 +374,7 @@ impl Transport for HttpTransport {
                 crate::protocol::v2::parse_capability_advertisement(strip_service_banner(&packets))
         {
             self.v2 = true;
+            self.v2_bundle_uris = caps.iter().any(|c| c == "bundle-uri");
             self.dumb = false;
             // Note whether the server offers `packfile-uris` (a `fetch=…`
             // capability value), so the fetch can offer to download offloaded
@@ -414,6 +417,17 @@ impl Transport for HttpTransport {
                 dumb_http::discover(&self.dumb_config(), &response.body)
             }
         }
+    }
+
+    fn bundle_uris(&mut self) -> Result<Option<crate::config::Config>> {
+        if !self.v2 || !self.v2_bundle_uris {
+            return Ok(None);
+        }
+        let data = self.v2_metadata("bundle-uri", &[])?;
+        if data.len() > 1_048_576 {
+            return Err(Error::Protocol("bundle-uri response too large".into()));
+        }
+        crate::protocol::v2::parse_bundle_uris(&pktline::decode_all(&data)?).map(Some)
     }
 
     fn upload_pack_stream(&mut self, request: &[u8]) -> Result<Option<Box<dyn std::io::Read>>> {
@@ -667,18 +681,8 @@ impl HttpTransport {
         alloc::vec![alloc::format!("object-format={}", self.algo.name())]
     }
 
-    /// Runs the v2 `ls-refs` command to build the ref advertisement (v2 discovery
-    /// only announces capabilities, not refs).
-    fn v2_ls_refs(&mut self) -> Result<RefAdvertisement> {
-        use crate::protocol::v2;
-        let args = alloc::vec![
-            "peel".to_string(),
-            "symrefs".to_string(),
-            "unborn".to_string(),
-            "ref-prefix HEAD".to_string(),
-            "ref-prefix refs/".to_string(),
-        ];
-        let body = v2::encode_command("ls-refs", &self.v2_command_caps(), &args)?;
+    fn v2_metadata(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
+        let body = crate::protocol::v2::encode_command(name, &self.v2_command_caps(), args)?;
         let url = self.service_url(Service::UploadPack);
         let response = self.request(
             "POST",
@@ -692,12 +696,26 @@ impl HttpTransport {
         )?;
         if response.status != 200 {
             return Err(Error::Protocol(alloc::format!(
-                "v2 ls-refs returned HTTP {}",
+                "v2 {name} returned HTTP {}",
                 response.status
             )));
         }
-        let mut advert =
-            v2::parse_ls_refs_advertisement(self.algo, &pktline::decode_all(&response.body)?)?;
+        Ok(response.body)
+    }
+
+    /// Runs the v2 `ls-refs` command to build the ref advertisement (v2 discovery
+    /// only announces capabilities, not refs).
+    fn v2_ls_refs(&mut self) -> Result<RefAdvertisement> {
+        use crate::protocol::v2;
+        let args = alloc::vec![
+            "peel".to_string(),
+            "symrefs".to_string(),
+            "unborn".to_string(),
+            "ref-prefix HEAD".to_string(),
+            "ref-prefix refs/".to_string(),
+        ];
+        let body = self.v2_metadata("ls-refs", &args)?;
+        let mut advert = v2::parse_ls_refs_advertisement(self.algo, &pktline::decode_all(&body)?)?;
         // Surface the v2 `fetch` features under their v0/v1 capability names
         // so the client can gate shallow/filter requests uniformly. (Sideband
         // and the like stay off: `v2_fetch` hands back a plain `NAK` + pack.)

@@ -40,6 +40,10 @@ const AGENT: &str = concat!("puregit/", env!("CARGO_PKG_VERSION"));
 /// supports: `ls-refs` and `fetch` (with `shallow` and `filter`), plus the agent
 /// and object-format.
 pub fn capability_advertisement(algo: HashAlgo) -> Result<Vec<u8>> {
+    capabilities(algo, false)
+}
+
+pub(crate) fn capabilities(algo: HashAlgo, bundles: bool) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&pktline::encode_data(b"version 2\n")?);
     out.extend_from_slice(&pktline::encode_data(
@@ -52,8 +56,73 @@ pub fn capability_advertisement(algo: HashAlgo) -> Result<Vec<u8>> {
     out.extend_from_slice(&pktline::encode_data(
         alloc::format!("object-format={}\n", algo.name()).as_bytes(),
     )?);
+    if bundles {
+        out.extend_from_slice(&pktline::encode_data(b"bundle-uri\n")?);
+    }
     out.extend_from_slice(&pktline::encode_control(&Packet::Flush));
     Ok(out)
+}
+
+/// Encode the public bundle-list keys for a v2 `bundle-uri` response.
+/// Never serialize unrelated repository settings.
+pub fn encode_bundle_uris(config: &crate::config::Config) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for (section, id, name, value) in config.iter() {
+        if section != "bundle" {
+            continue;
+        }
+        let key = match id {
+            None if matches!(name, "version" | "mode" | "heuristic") => {
+                alloc::format!("bundle.{name}")
+            }
+            Some(id) if matches!(name, "uri" | "filter" | "creationtoken" | "location") => {
+                if id.is_empty() || id.contains(['=', '\0', '\n', '\r']) {
+                    return Err(Error::Config("invalid bundle id".into()));
+                }
+                alloc::format!("bundle.{id}.{name}")
+            }
+            _ => continue,
+        };
+        if value.contains(['\0', '\n', '\r']) {
+            return Err(Error::Config("invalid bundle value".into()));
+        }
+        out.extend(pktline::encode_data(
+            alloc::format!("{key}={value}").as_bytes(),
+        )?);
+    }
+    out.extend(pktline::encode_control(&Packet::Flush));
+    Ok(out)
+}
+
+/// Decode v2 bundle-list records into a standalone config. The result
+/// must be treated as untrusted data, never merged into repository config.
+pub fn parse_bundle_uris(packets: &[Packet]) -> Result<crate::config::Config> {
+    use crate::config::Config;
+    let bad = || Error::Protocol("invalid bundle-uri response".into());
+    let packets = packets
+        .strip_suffix(&[Packet::ResponseEnd])
+        .unwrap_or(packets);
+    let records = packets.strip_suffix(&[Packet::Flush]).ok_or_else(bad)?;
+    if records.len() > 2048 {
+        return Err(bad());
+    }
+    let mut config = Config::new();
+    for packet in records {
+        let Packet::Data(data) = packet else {
+            return Err(bad());
+        };
+        let line = core::str::from_utf8(trim_newline(data)).map_err(|_| bad())?;
+        if line.contains(['\0', '\r', '\n']) {
+            return Err(bad());
+        }
+        let (key, value) = line.split_once('=').ok_or_else(bad)?;
+        let (section, id, name) = Config::split_key(key).map_err(|_| bad())?;
+        if !section.eq_ignore_ascii_case("bundle") || id == Some("") {
+            return Err(bad());
+        }
+        config.add(section, id, name, value);
+    }
+    Ok(config)
 }
 
 /// A parsed v2 command request: the command name and its argument lines.

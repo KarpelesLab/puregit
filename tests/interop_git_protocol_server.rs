@@ -1183,3 +1183,48 @@ fn gzip_push_requires_verified_trailer_before_publication() {
     }
     env.fsck(&fx.bare, "CGI gzip");
 }
+
+#[test]
+fn v2_bundle_command_matches_upload_pack() {
+    require_git!();
+    use puregit::protocol::{pktline, v2};
+    use puregit::server::{serve_v2_upload_pack, v2_capability_advertisement};
+    let env = GitEnv::new("v2-bundle-response");
+    let fx = make_fixture(&env, "source.git", "sha1", 6);
+    let request = v2::encode_command("bundle-uri", &[], &[]).unwrap();
+    let repo = Repository::open(&fx.bare).unwrap();
+    assert!(serve_v2_upload_pack(&repo, &request).is_err());
+    for (key, value) in [
+        ("uploadpack.advertiseBundleURIs", "true"),
+        ("bundle.version", "1"),
+        ("bundle.mode", "all"),
+        ("bundle.seed.uri", "/seed.bundle?id=42"),
+        ("bundle.seed.creationToken", "20"),
+    ] {
+        env.git(&fx.bare, &["config", key, value]);
+    }
+    let repo = Repository::open(&fx.bare).unwrap();
+    let ad = v2_capability_advertisement(&repo).unwrap();
+    let caps = v2::parse_capability_advertisement(&pktline::decode_all(&ad).unwrap()).unwrap();
+    assert!(caps.iter().any(|c| c == "bundle-uri"));
+    let response = serve_v2_upload_pack(&repo, &request).unwrap();
+    let config = v2::parse_bundle_uris(&pktline::decode_all(&response).unwrap()).unwrap();
+    assert_eq!(
+        config.get("bundle", Some("seed"), "uri"),
+        Some("/seed.bundle?id=42")
+    );
+    let mut cmd = std::process::Command::new("git");
+    env.apply(&mut cmd);
+    cmd.current_dir(&fx.bare)
+        .env("GIT_PROTOCOL", "version=2")
+        .args(["upload-pack", "--stateless-rpc", "."]);
+    let out = run_with_input(
+        cmd,
+        &request,
+        Duration::from_secs(30),
+        "bundle-uri response",
+    );
+    if out.status.success() {
+        assert_eq!(out.stdout, response);
+    }
+}

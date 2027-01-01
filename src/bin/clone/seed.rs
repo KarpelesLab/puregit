@@ -236,7 +236,13 @@ impl Loader<'_> {
     }
 }
 
-pub(super) fn load(repo: &Repository, cfg: &Config, uri: &str, filter: Option<&str>) -> CmdResult {
+pub(super) fn load(
+    repo: &Repository,
+    cfg: &Config,
+    uri: &str,
+    filter: Option<&str>,
+    advertised: Option<&Config>,
+) -> CmdResult {
     let mut loader = Loader {
         repo,
         cfg,
@@ -247,6 +253,14 @@ pub(super) fn load(repo: &Repository, cfg: &Config, uri: &str, filter: Option<&s
         list_bytes: 0,
         installed: false,
     };
-    loader.visit(uri, 0)?;
+    if let Some(list) = advertised {
+        if !web(uri) {
+            return Err("expected HTTP origin for advertised bundles".into());
+        }
+        let base = format!("{}/", uri.trim_end_matches('/'));
+        loader.list(&base, 0, list)?;
+    } else {
+        loader.visit(uri, 0)?;
+    }
     loader.finish()
 }
