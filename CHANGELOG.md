@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Import Git history with `fast-import`, including incremental marks,
+  notes, annotated tags and live queries. Check expected branch tips and
+  prepare reference updates together. Edit trees incrementally with
+  `tree_builder::TreeEditor`. Accept combined flags such as `ls-tree -rz`.
+
 - Share remembered conflict resolutions with Git through `rerere`.
   Handle reversed sides, different contexts, multiple resolutions, custom
   marker widths, linked worktrees and optional automatic staging. Expose

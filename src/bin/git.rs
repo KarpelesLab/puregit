@@ -30,6 +30,7 @@ mod diff;
 mod diff_driver;
 mod diff_tree;
 mod editor;
+mod fast;
 mod fetch;
 mod format_patch;
 mod fsck;
@@ -365,6 +366,7 @@ fn main() -> ExitCode {
         "for-each-ref" => ref_commands::each(rest),
         "remote" => remote::run(rest),
         "push" => push::run(rest),
+        "fast-import" => fast::import_stream(rest),
         "fetch" => fetch::run(rest, false),
         "pull" => fetch::run(rest, true),
         "ls-remote" => network::ls_remote(rest),
@@ -495,6 +497,7 @@ commands:
     grep [-inw] [--cached] <pattern> [<tree>...] [-- <path>...]
     describe [--tags] [<rev>]    describe a commit using a reachable tag
     rerere [status|diff|forget]  reuse recorded conflict resolutions
+    fast-import [<options>]      import a stream of Git objects and refs
     range-diff <old> <new>       compare two versions of a patch series
     cherry [-v] [<upstream>]     find changes missing upstream
     shortlog [-sne] [<range>]    summarize commits by contributor
@@ -641,6 +644,7 @@ const SUBCOMMANDS: &[&str] = &[
     "for-each-ref",
     "remote",
     "push",
+    "fast-import",
     "fetch",
     "pull",
     "ls-remote",

@@ -319,6 +319,10 @@ matches git's HEAD, history, and checkout exactly).
   `range-diff old...new` or two explicit ranges. Include merge commits
   with `--diff-merges=first-parent`, `--diff-merges=separate` or
   `--remerge-diff`. Use `--creation-factor` to adjust patch pairing.
+  Import Git object streams with `fast-import`. It handles counted and
+  delimited binary data, inline content, marks files, branch and tag
+  updates, notes, checkpoints, copies, renames and interactive queries.
+  It writes loose objects and leaves the worktree and index untouched.
   `merge-file` merges three files or blob ids and returns the number of
   unresolved regions, capped at 127.
   `merge-tree` previews a merge without touching files or the index. It

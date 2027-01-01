@@ -7,7 +7,7 @@ use super::*;
 /// `--full-name` prints names from the root; `--full-tree` also ignores the
 /// current directory for choosing entries.
 pub(super) fn cmd_ls_tree(args: &[String]) -> CmdResult {
-    const SYN: &str = "ls-tree [<options>] <tree-ish> [<path>...]";
+    const SYN: &str = "[<options>] <tree-ish> [<path>...]";
     let mut opts = LsTreeOpts {
         recursive: false,
         show_trees: false,
@@ -23,10 +23,15 @@ pub(super) fn cmd_ls_tree(args: &[String]) -> CmdResult {
     for a in args {
         match a.as_str() {
             s if only_paths => positional.push(s),
-            "-r" => opts.recursive = true,
-            "-t" => opts.show_trees = true,
-            "-d" => opts.only_trees = true,
-            "-z" => opts.nul = true,
+            s if s.starts_with('-')
+                && s.len() > 1
+                && s[1..].bytes().all(|b| b"rtdz".contains(&b)) =>
+            {
+                opts.recursive |= s.contains('r');
+                opts.show_trees |= s.contains('t');
+                opts.only_trees |= s.contains('d');
+                opts.nul |= s.contains('z');
+            }
             "--name-only" | "--name-status" => opts.name_only = true,
             "--full-name" => opts.full_name = true,
             "--full-tree" => full_tree = true,

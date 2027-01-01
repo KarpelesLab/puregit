@@ -38,7 +38,7 @@ Each item is marked with what there is to build on:
 
 ### Plumbing for scripts
 
-- [ ] `fast-export` and `fast-import` **[new]**.
+- [ ] `fast-export` **[new]**.
 
 ## 3. Hooks and external programs
 
