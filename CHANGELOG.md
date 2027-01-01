@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Bound the cache of expanded delta bases during pack indexing and
+  verification. Keep large pushes compressed in quarantine and read
+  proposed objects on demand, including from update hooks.
+
 - Native `git://` client over TCP with protocol v0/v1, IPv6 and explicit
   ports. Read advertisements once on SSH and native connections, avoiding
   repeated decoding and a second copy of the advertisement.

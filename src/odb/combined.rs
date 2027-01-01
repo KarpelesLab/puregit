@@ -32,8 +32,79 @@ type PackList = RwLock<Vec<Arc<LoadedPack>>>;
 type PackList = Vec<LoadedPack>;
 
 #[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
-pub(crate) type Incoming =
-    alloc::rc::Rc<alloc::collections::BTreeMap<ObjectId, (crate::object::ObjectType, Vec<u8>)>>;
+#[derive(Default, Clone)]
+pub(crate) struct Incoming {
+    loose:
+        alloc::rc::Rc<alloc::collections::BTreeMap<ObjectId, (crate::object::ObjectType, Vec<u8>)>>,
+    packed: Option<Arc<LoadedPack>>,
+}
+
+#[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
+impl Incoming {
+    pub(crate) fn unpack(
+        data: &[u8],
+        algo: HashAlgo,
+        limit: usize,
+        external: &crate::pack::ExternalResolver<'_>,
+    ) -> Result<(Self, Vec<ObjectId>, Option<Vec<u8>>)> {
+        let count = data
+            .get(8..12)
+            .ok_or_else(|| Error::Pack("pack: truncated header".into()))?;
+        let mut store = Self::default();
+        if (u32::from_be_bytes(count.try_into().unwrap()) as usize) < limit {
+            let (objects, n) = crate::pack::explode_pack_prefix(data, algo, external)?;
+            if n != data.len() {
+                return Err(Error::Pack("unexpected bytes after pack".into()));
+            }
+            let ids = objects.iter().map(|o| o.0).collect();
+            store.loose = alloc::rc::Rc::new(
+                objects
+                    .into_iter()
+                    .map(|(id, ty, bytes)| (id, (ty, bytes)))
+                    .collect(),
+            );
+            return Ok((store, ids, None));
+        }
+        let (out, ids, n) = crate::pack::index_pack_prefix(data, algo, true, external)?;
+        if n != data.len() {
+            return Err(Error::Pack("unexpected bytes after pack".into()));
+        }
+        store.packed = Some(Arc::new(LoadedPack {
+            index: PackIndex::parse(algo, &out.idx)?,
+            pack: Pack::new(out.pack, algo)?,
+        }));
+        Ok((store, ids, Some(out.idx)))
+    }
+
+    pub(crate) fn contains_key(&self, id: &ObjectId) -> bool {
+        self.packed
+            .as_ref()
+            .map_or_else(|| self.loose.contains_key(id), |p| p.index.contains(id))
+    }
+
+    pub(crate) fn get(
+        &self,
+        id: &ObjectId,
+    ) -> Option<Result<(crate::object::ObjectType, Vec<u8>)>> {
+        let Some(p) = &self.packed else {
+            return self.loose.get(id).cloned().map(Ok);
+        };
+        let offset = p.index.offset_of(id)?;
+        Some(
+            p.pack
+                .read_at_with(offset, &|id| p.index.offset_of(id), &|_| {
+                    Err(Error::Pack("missing base in completed pack".into()))
+                }),
+        )
+    }
+
+    pub(crate) fn install<V: Vfs + Clone>(&self, odb: &CombinedOdb<V>, idx: &[u8]) -> Result<()> {
+        odb.install_loaded(
+            self.packed.as_ref().expect("packed quarantine").clone(),
+            idx,
+        )
+    }
+}
 
 // A synchronous update hook may look up proposed objects through its repository
 // handle. Scope this view to the invoking thread and store, even during unwinding.
@@ -159,14 +230,23 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
     #[cfg(feature = "std")]
     pub(crate) fn install_pack(&self, output: crate::pack::PackOutput) -> Result<()> {
         let index = PackIndex::parse(self.algo, &output.idx)?;
-        let fs = self.loose.vfs();
-        let stem = format!("pack/pack-{}", output.hash);
-        fs.write(&format!("{stem}.pack"), &output.pack)?;
-        fs.write(&format!("{stem}.idx"), &output.idx)?;
         let pack = Pack::new(output.pack, self.algo)?;
+        self.install_loaded(Arc::new(LoadedPack { index, pack }), &output.idx)
+    }
+
+    #[cfg(feature = "std")]
+    fn install_loaded(&self, loaded: Arc<LoadedPack>, idx: &[u8]) -> Result<()> {
+        let fs = self.loose.vfs();
+        let hash = loaded
+            .pack
+            .checksum()
+            .ok_or_else(|| Error::Pack("missing pack checksum".into()))?;
+        let stem = format!("pack/pack-{hash}");
+        fs.write(&format!("{stem}.pack"), loaded.pack.as_bytes())?;
+        fs.write(&format!("{stem}.idx"), idx)?;
         let mut packs = self.packs.write().unwrap_or_else(|e| e.into_inner());
-        if !packs.iter().any(|p| p.pack.checksum() == Some(output.hash)) {
-            packs.push(Arc::new(LoadedPack { index, pack }));
+        if !packs.iter().any(|p| p.pack.checksum() == Some(hash)) {
+            packs.push(loaded);
         }
         Ok(())
     }
@@ -384,7 +464,7 @@ impl<V: Vfs + Clone> ObjectDatabase for CombinedOdb<V> {
         if let Some(objects) = self.pending()
             && let Some(object) = objects.get(id)
         {
-            return Ok(object.clone());
+            return object;
         }
         self.read_depth(id, 0)
     }

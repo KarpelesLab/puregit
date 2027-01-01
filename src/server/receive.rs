@@ -211,7 +211,8 @@ fn parse_size(v: &str) -> Option<u64> {
 struct Quarantine<'a, D> {
     base: &'a D,
     received: crate::odb::Incoming,
-    indexed: RefCell<Option<crate::pack::PackOutput>>,
+    ids: Vec<ObjectId>,
+    indexed: Option<Vec<u8>>,
 }
 
 impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
@@ -220,7 +221,8 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
         let mut quarantine = Quarantine {
             base,
             received: Default::default(),
-            indexed: RefCell::new(None),
+            ids: Vec::new(),
+            indexed: None,
         };
         if pack.is_empty() {
             return Ok(quarantine);
@@ -230,19 +232,13 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
         }
         let algo = base.algo();
         let resolver = |id: &ObjectId| base.read(id);
-        let (objects, indexed) =
-            crate::pack::receive_pack(pack, algo, policy.unpack_limit, &resolver).map_err(|e| {
-                match e {
+        (quarantine.received, quarantine.ids, quarantine.indexed) =
+            crate::odb::Incoming::unpack(pack, algo, policy.unpack_limit, &resolver).map_err(
+                |e| match e {
                     Error::Pack(msg) => one_line(&msg),
                     _ => one_line(&e.to_string()),
-                }
-            })?;
-        quarantine.indexed.replace(indexed);
-        quarantine.received = objects
-            .into_iter()
-            .map(|(id, ty, data)| (id, (ty, data)))
-            .collect::<BTreeMap<_, _>>()
-            .into();
+                },
+            )?;
         if policy.fsck {
             quarantine.fsck()?;
         }
@@ -252,8 +248,9 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
     /// `receive.fsckObjects`: checks the form of every object received.
     fn fsck(&self) -> core::result::Result<(), String> {
         let mut modules = BTreeSet::new();
-        for (id, (ty, payload)) in self.received.iter() {
-            check_object(self.algo(), *ty, payload, &mut modules)
+        for id in &self.ids {
+            let (ty, payload) = self.read(id).map_err(|e| one_line(&e.to_string()))?;
+            check_object(self.algo(), ty, &payload, &mut modules)
                 .map_err(|e| alloc::format!("object {id}: {e}"))?;
         }
         for id in modules {
@@ -271,17 +268,18 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
             return Ok(());
         }
         if let Some(repo) = repo
-            && let Some(output) = self.indexed.take()
+            && let Some(idx) = &self.indexed
         {
-            if self.received.keys().all(|id| wanted.contains(id)) {
-                return repo.objects().install_pack(output);
+            if self.ids.iter().all(|id| wanted.contains(id)) {
+                return self.received.install(repo.objects(), idx);
             }
             // There can be extra objects, or more than one command and only
             // some accepted. A delta may depend on a refused object's bytes.
             let mut writer = crate::pack::PackWriter::new(repo.algo());
-            for (id, (ty, data)) in self.received.iter() {
+            for id in &self.ids {
                 if wanted.contains(id) {
-                    writer.add(*ty, data);
+                    let (ty, data) = self.read(id)?;
+                    writer.add_owned(ty, data);
                 }
             }
             if !writer.is_empty() {
@@ -289,9 +287,10 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
             }
             return Ok(());
         }
-        for (id, (ty, payload)) in self.received.iter() {
+        for id in &self.ids {
             if wanted.contains(id) {
-                self.base.write(*ty, payload)?;
+                let (ty, payload) = self.read(id)?;
+                self.base.write(ty, &payload)?;
             }
         }
         Ok(())
@@ -309,7 +308,7 @@ impl<D: ObjectDatabase> ObjectDatabase for Quarantine<'_, D> {
 
     fn read(&self, id: &ObjectId) -> Result<(ObjectType, Vec<u8>)> {
         match self.received.get(id) {
-            Some(object) => Ok(object.clone()),
+            Some(object) => object,
             None => self.base.read(id),
         }
     }

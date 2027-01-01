@@ -23,8 +23,9 @@ Each item is marked with what there is to build on:
 ### Large repositories
 
 - [ ] Streaming fetch and receive **[partial]**: fetch keeps packs according to
-      `fetch.unpackLimit` and receive uses `receive.unpackLimit`. Stream to disk as
-      data arrives and bound memory use when resolving deltas.
+      `fetch.unpackLimit` and receive uses `receive.unpackLimit`. Indexing and
+      verification use a bounded cache of delta bases. Stream compressed bytes
+      to disk as data arrives and avoid buffering partially accepted pushes.
 - [ ] `gc` **[partial]**: incremental multi-pack-index maintenance
       and cruft-pack generation. The default grace period uses file times.
 

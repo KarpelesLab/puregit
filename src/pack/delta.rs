@@ -75,12 +75,18 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
             if end > base.len() {
                 return Err(Error::Pack("delta: copy past end of base".into()));
             }
+            if size > target_size - out.len() {
+                return Err(Error::Pack("delta: target size mismatch".into()));
+            }
             out.extend_from_slice(&base[offset..end]);
         } else if opcode != 0 {
             // Insert: the opcode is the literal length.
             let len = opcode as usize;
             if pos + len > delta.len() {
                 return Err(Error::Pack("delta: insert past end of delta".into()));
+            }
+            if len > target_size - out.len() {
+                return Err(Error::Pack("delta: target size mismatch".into()));
             }
             out.extend_from_slice(&delta[pos..pos + len]);
             pos += len;

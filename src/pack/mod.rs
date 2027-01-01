@@ -25,8 +25,6 @@ pub mod ewah;
 mod ingest;
 mod writer;
 pub use ingest::index_pack_prefix;
-#[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
-pub(crate) use ingest::receive_pack;
 
 pub use writer::{PackOutput, PackWriter};
 
@@ -131,6 +129,11 @@ impl Pack {
         })
     }
 
+    /// Raw pack bytes, including the header and checksum.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     /// The trailer id as stored in the pack, without rehashing its contents.
     pub fn checksum(&self) -> Option<ObjectId> {
         let start = self.data.len().checked_sub(self.algo.raw_len())?;
@@ -179,7 +182,7 @@ impl Pack {
         locate: &dyn Fn(&ObjectId) -> Option<usize>,
         resolve_external: &ExternalResolver<'_>,
     ) -> Result<(ObjectType, Vec<u8>)> {
-        let mut deltas: Vec<Vec<u8>> = Vec::new();
+        let mut deltas = Vec::new();
         let mut visited = alloc::collections::BTreeSet::new();
         let mut cur = offset;
         let (base_ty, mut data) = loop {
@@ -212,10 +215,7 @@ impl Pack {
                     let base_offset = cur.checked_sub(rel).ok_or_else(|| {
                         Error::Pack("pack: ofs-delta base before pack start".into())
                     })?;
-                    deltas.push(compress::inflate_capped(
-                        &self.data[body_start + n..],
-                        size,
-                    )?);
+                    deltas.push((body_start + n, size));
                     cur = base_offset;
                 }
                 PackObjectType::RefDelta => {
@@ -227,10 +227,7 @@ impl Pack {
                         self.algo,
                         &self.data[body_start..body_start + id_len],
                     )?;
-                    deltas.push(compress::inflate_capped(
-                        &self.data[body_start + id_len..],
-                        size,
-                    )?);
+                    deltas.push((body_start + id_len, size));
                     match locate(&base_id) {
                         Some(base_offset) => cur = base_offset,
                         // The base lives outside this pack (a thin pack's
@@ -241,8 +238,9 @@ impl Pack {
                 _ => unreachable!("non-delta handled above"),
             }
         };
-        for delta in deltas.iter().rev() {
-            data = delta::apply_delta(&data, delta)?;
+        for (start, size) in deltas.into_iter().rev() {
+            let delta = compress::inflate_capped(&self.data[start..], size)?;
+            data = delta::apply_delta(&data, &delta)?;
         }
         Ok((base_ty, data))
     }
@@ -267,9 +265,8 @@ pub type ExplodedObject = (ObjectId, ObjectType, alloc::vec::Vec<u8>);
 /// then via `resolve_external` (for a *thin* pack whose bases the receiver
 /// already has).
 ///
-/// Objects are held in memory while the pack is processed (delta bases must be
-/// available), so peak memory is the pack's uncompressed size — acceptable for
-/// the first implementation; streaming/windowed resolution is a later refinement.
+/// This returns every payload in memory. To retain the compressed pack with a
+/// bounded window of delta bases, use [`index_pack_prefix`].
 pub fn explode_pack(
     data: &[u8],
     algo: HashAlgo,
@@ -289,7 +286,7 @@ pub fn explode_pack_prefix(
     algo: HashAlgo,
     resolve_external: &ExternalResolver<'_>,
 ) -> Result<(alloc::vec::Vec<ExplodedObject>, usize)> {
-    let decoded = ingest::decode(data, algo, resolve_external)?;
+    let decoded = ingest::decode(data, algo, resolve_external, None)?;
     Ok((decoded.objects, decoded.end))
 }
 
@@ -593,7 +590,7 @@ pub fn verify_pack(
     resolve_external: &ExternalResolver<'_>,
 ) -> Result<PackVerification> {
     let index = PackIndex::parse(algo, idx)?;
-    let decoded = ingest::decode(pack, algo, resolve_external)?;
+    let decoded = ingest::decode(pack, algo, resolve_external, Some(ingest::BASE_CACHE))?;
     let objects = decoded.objects;
     let mut problems = alloc::vec::Vec::new();
     let n = algo.raw_len();
