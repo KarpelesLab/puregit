@@ -10,6 +10,7 @@ pub(super) fn cmd_show(args: &[String]) -> CmdResult {
     let mut opts = DiffOpts::porcelain(&repo)?;
     let mut identities = mailmap::Identities::new(&repo, false)?;
     let mut pretty = Pretty::Medium;
+    let mut notes = notes::Selection::default();
     let mut merges = MergeDiff::Dense;
     let mut before = Vec::new();
     let dashes = args.iter().position(|a| a == "--");
@@ -17,6 +18,7 @@ pub(super) fn cmd_show(args: &[String]) -> CmdResult {
         if !a.starts_with('-') {
             before.push(a.clone());
         } else if !identities.take(a)
+            && !notes.take(a)
             && !CommitPrinter::take(a, &mut opts, &mut pretty, &mut merges)?
         {
             return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
@@ -41,6 +43,7 @@ pub(super) fn cmd_show(args: &[String]) -> CmdResult {
         paths,
         &identities,
     )?;
+    printer.notes = notes.load(&repo, &printer.pretty)?;
     for (spec, id) in specs.iter().zip(&ids) {
         let mut out = Vec::new();
         printer.object(spec, id, &mut out)?;

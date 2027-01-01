@@ -46,7 +46,8 @@ Each item is marked with what there is to build on:
 
 - [ ] `blame` **[new]**.
 - [ ] `bisect` **[new]**.
-- [ ] `notes`, `range-diff` and `rerere` **[new]**.
+- [ ] `notes merge` and notes rewriting **[partial]**.
+- [ ] `range-diff` and `rerere` **[new]**.
 
 ### Clone, submodules and worktrees
 

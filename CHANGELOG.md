@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Read and edit notes histories with `Notes` and the `notes` command.
+  Protect concurrent updates, preserve unrelated tree entries and display
+  selected notes in `log`, `show` and `%N` formats.
+
 - Stream tar, gzip and ZIP exports with `archive`, including path selection,
   prefixes, extra files, export attributes, mode bits, symlinks, long
   tar names and commit metadata. Add `get-tar-commit-id`.

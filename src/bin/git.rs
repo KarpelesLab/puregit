@@ -48,6 +48,7 @@ mod multi_pack_index;
 mod mv;
 mod names;
 mod network;
+mod notes;
 mod packs;
 mod push;
 mod read_tree;
@@ -295,6 +296,7 @@ fn main() -> ExitCode {
         "var" => info::var(rest),
         "count-objects" => info::count(rest),
         "bundle" => bundle::run(rest),
+        "notes" => notes::run(rest),
         "archive" => archive::run(rest),
         "get-tar-commit-id" => archive::tar_commit(rest),
         "interpret-trailers" => trailers::run(rest),
@@ -421,6 +423,7 @@ commands:
     archive [--format=<fmt>] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]
     get-tar-commit-id         read the commit ID from a Git tar archive
     bundle (create|verify|list-heads|unbundle) [<options>] <file> [<rev>...]
+    notes [--ref=<ref>] [list|show|add|append|copy|edit|remove|prune|get-ref] [<object>]
     var (-l | <variable>)      show a Git logical variable
     count-objects [-v] [-H]    report object storage usage
     hash-object [-w] [-t <type>] [--path=<file>|--no-filters] [--stdin] <file>...
@@ -536,6 +539,7 @@ const SUBCOMMANDS: &[&str] = &[
     "var",
     "count-objects",
     "bundle",
+    "notes",
     "archive",
     "get-tar-commit-id",
     "interpret-trailers",
@@ -1847,7 +1851,7 @@ fn expand_format(
     template: &str,
     decor: &Decorations,
     map: &puregit::mailmap::Mailmap,
-    side: u8,
+    (side, note): (u8, Option<&[u8]>),
 ) -> Vec<u8> {
     let mut out = Vec::new();
     let ids = |ids: &[ObjectId], show: &dyn Fn(&ObjectId) -> String| {
@@ -1906,6 +1910,7 @@ fn expand_format(
                     .unwrap_or_default()
                     .to_vec(),
             ),
+            (None, Some(b'N')) => note.map(<[u8]>::to_vec),
             (None, Some(b'm')) => Some(vec![side]),
             (None, Some(b'%')) => Some(b"%".to_vec()),
             (None, Some(b'n')) => Some(b"\n".to_vec()),
@@ -2152,6 +2157,7 @@ enum MergeDiff {
 /// Prints commits, for `log` and `show`.
 struct CommitPrinter<'r> {
     differ: Differ<'r>,
+    notes: Option<Vec<puregit::notes::Notes<'r>>>,
     pretty: Pretty,
     merges: MergeDiff,
     /// What to print of each commit's changes.
@@ -2204,6 +2210,7 @@ impl<'r> CommitPrinter<'r> {
         identities: &'r mailmap::Identities,
     ) -> Result<Self, Fail> {
         Ok(CommitPrinter {
+            notes: None,
             identities,
             side: b'>',
             mark: None,
@@ -2230,7 +2237,7 @@ impl<'r> CommitPrinter<'r> {
     }
 
     /// The commit without its changes, in the chosen format.
-    fn header(&self, id: &ObjectId, c: &Commit) -> Vec<u8> {
+    fn header(&self, id: &ObjectId, c: &Commit, note: Option<&[u8]>) -> Vec<u8> {
         let repo = self.differ.repo;
         if let Pretty::Format { template, .. } = &self.pretty {
             return expand_format(
@@ -2240,7 +2247,7 @@ impl<'r> CommitPrinter<'r> {
                 template,
                 &self.decor,
                 &self.identities.map,
-                self.side,
+                (self.side, note),
             );
         }
         let mut title = self
@@ -2385,7 +2392,17 @@ impl<'r> CommitPrinter<'r> {
             out.push(b'\n');
         }
         self.shown = true;
-        out.extend(self.header(id, &c));
+        let note = self
+            .notes
+            .as_ref()
+            .map(|refs| notes::render(refs, id, &self.pretty))
+            .transpose()?;
+        out.extend(self.header(id, &c, note.as_deref()));
+        if !matches!(self.pretty, Pretty::Format { .. })
+            && let Some(note) = note
+        {
+            out.extend(note);
+        }
         if terminated && !silent {
             out.push(b'\n');
         }

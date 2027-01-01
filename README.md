@@ -112,6 +112,10 @@ matches git's HEAD, history, and checkout exactly).
 - **Message trailers** can be read or edited with `interpret-trailers`
   and added with `commit --trailer`. Supports configured keys, separators,
   placement and duplicate policies, and preserves patch text after a divider.
+- **Notes** attach messages to objects in separate histories. Use `notes`
+  to list, show, add, append, edit, copy, remove and prune annotations.
+  Select histories with `--ref`, `log --notes=<ref>` or `show --notes=<ref>`.
+  The `%N` format placeholder prints the note text.
 - **Archives** use `archive` to produce tar, tar.gz, tgz and ZIP files.
   Pathspecs, prefixes, additional files, timestamps, `export-ignore`
   and `export-subst` are supported. `get-tar-commit-id` reads the commit

@@ -128,6 +128,8 @@ pub mod fsck;
 #[cfg(feature = "std")]
 pub mod merge;
 #[cfg(feature = "std")]
+pub mod notes;
+#[cfg(feature = "std")]
 pub mod repository;
 #[cfg(feature = "std")]
 pub mod status;

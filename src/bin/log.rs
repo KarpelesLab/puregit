@@ -234,6 +234,7 @@ pub(super) fn run(
     let mut opts = DiffOpts::porcelain(&repo)?;
     let mut identities = mailmap::Identities::new(&repo, plumbing)?;
     let mut pretty = Pretty::Medium;
+    let mut notes = notes::Selection::default();
     let mut merges = MergeDiff::Omit;
     let mut revisions = Revisions::default();
     let mut filter = Filter::default();
@@ -341,7 +342,7 @@ pub(super) fn run(
                 max = number(&s[1..])?
             }
             s if s.starts_with("-n") && s.len() > 2 => max = number(&s[2..])?,
-            _ if identities.take(a) => (),
+            _ if identities.take(a) || notes.take(a) => (),
             _ if a.starts_with('-') => {
                 if !CommitPrinter::take(a, &mut opts, &mut pretty, &mut merges)? {
                     return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
@@ -431,6 +432,7 @@ pub(super) fn run(
         spec.clone(),
         &identities,
     )?;
+    printer.notes = notes.load(&repo, &printer.pretty)?;
     listing.abbrev = show_short
         .unwrap_or(matches!(printer.pretty, Pretty::Oneline))
         .then_some(abbrev);
