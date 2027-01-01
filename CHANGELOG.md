@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Ship a C header and extend the C API with tree, index, diff, status
+  and remote iteration, staging, blob and tree writes, commits and local
+  fetch and push. Honor the bare flag and preserve existing repositories
+  on repeated initialization.
+
 - Check Git 2.39 and 2.47 in CI alongside the platform Git versions.
   Cover disk formats, archives, bundles, notes, filters, signatures,
   drivers, objects, commits and restore operations.

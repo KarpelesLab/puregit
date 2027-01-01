@@ -72,8 +72,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 - [ ] Native SSH signatures with keys other than Ed25519 and native
       allowed signers checks **[partial]**. The CLI uses OpenSSH for both.
-- [ ] C interface **[partial]**: reads repositories, references, commits and blobs. Add
-      trees, the index, diff, status, writing and remotes.
 
 ## 6. Quality
 

@@ -1,9 +1,9 @@
-//! A C ABI (`libgit2`-shaped) surface for reading repositories from C.
+//! A C ABI (`libgit2`-shaped) surface for working with repositories from C.
 //!
 //! This module exposes a small, `libgit2`-flavoured set of `extern "C"` entry
-//! points so a C (or any FFI-capable) program can open a repository and read its
-//! refs and objects without the C toolchain the rest of the stack forbids —
-//! puregit is pure Rust, and so is anything linking this surface.
+//! points. See `include/puregit.h` for declarations and calling conventions.
+//! Handles must not be used concurrently. Callbacks run synchronously and
+//! may stop iteration by returning any nonzero value.
 //!
 //! Conventions, following `libgit2`:
 //!
@@ -42,6 +42,13 @@ use crate::object::{Commit, Object, ObjectType};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
 use crate::repository::Repository;
+
+mod operations;
+pub use operations::*;
+#[cfg(feature = "client")]
+mod transfer;
+#[cfg(feature = "client")]
+pub use transfer::*;
 
 /// Success.
 pub const GIT_OK: c_int = 0;
@@ -161,8 +168,8 @@ pub unsafe extern "C" fn git_repository_open(
     })
 }
 
-/// Creates (or reinitialises) a repository at `path`. `is_bare` is currently
-/// advisory — puregit initialises a standard repository. On success `*out` owns
+/// Creates a repository at `path`, bare if `is_bare` is nonzero. An existing
+/// repository of the same kind is reopened unchanged. On success `*out` owns
 /// a handle to be released with [`git_repository_free`].
 ///
 /// # Safety
@@ -171,7 +178,7 @@ pub unsafe extern "C" fn git_repository_open(
 pub unsafe extern "C" fn git_repository_init(
     out: *mut *mut Repository,
     path: *const c_char,
-    _is_bare: c_uint,
+    is_bare: c_uint,
 ) -> c_int {
     guard(|| {
         if out.is_null() {
@@ -180,7 +187,22 @@ pub unsafe extern "C" fn git_repository_init(
         let Some(path) = (unsafe { cstr(path) }) else {
             return fail(GIT_EINVALID, "path is null or not utf-8");
         };
-        match Repository::init(path) {
+        let init = || -> crate::Result<Repository> {
+            let bare = is_bare != 0;
+            if let Some(location) = crate::discovery::Location::at(path)? {
+                let repo = Repository::open_at(location)?;
+                if repo.is_bare() != bare {
+                    return Err(crate::Error::Config("repository type mismatch".into()));
+                }
+                return Ok(repo);
+            }
+            if bare {
+                Repository::init_at(path, None, crate::HashAlgo::Sha1)
+            } else {
+                Repository::init(path)
+            }
+        };
+        match init() {
             Ok(repo) => {
                 unsafe { *out = Box::into_raw(Box::new(repo)) };
                 GIT_OK
@@ -480,7 +502,7 @@ mod tests {
         );
         assert!(!repo.is_null());
 
-        // Stage a commit through the Rust API (the C surface here is read-only).
+        // Stage a commit through the Rust API.
         {
             let r = unsafe { &*repo };
             std::fs::write(dir.join("a.txt"), b"hello ffi\n").unwrap();
@@ -495,7 +517,7 @@ mod tests {
         }
 
         // HEAD id via the C surface.
-        let mut buf = [0i8; GIT_OID_HEXSZ + 1];
+        let mut buf = [0 as c_char; GIT_OID_HEXSZ + 1];
         assert_eq!(
             unsafe { git_repository_head_id(buf.as_mut_ptr(), buf.len(), repo) },
             GIT_OK
@@ -508,7 +530,7 @@ mod tests {
 
         // refs/heads/main resolves to the same id.
         let name = CString::new("refs/heads/main").unwrap();
-        let mut buf2 = [0i8; GIT_OID_HEXSZ + 1];
+        let mut buf2 = [0 as c_char; GIT_OID_HEXSZ + 1];
         assert_eq!(
             unsafe { git_reference_name_to_id(buf2.as_mut_ptr(), buf2.len(), repo, name.as_ptr()) },
             GIT_OK
@@ -533,7 +555,7 @@ mod tests {
         assert_eq!(unsafe { git_commit_parentcount(obj) }, 0);
 
         // The commit's tree, looked up as an object, is a tree.
-        let mut tree_hex = [0i8; GIT_OID_HEXSZ + 1];
+        let mut tree_hex = [0 as c_char; GIT_OID_HEXSZ + 1];
         assert_eq!(
             unsafe { git_commit_tree_id(tree_hex.as_mut_ptr(), tree_hex.len(), obj) },
             GIT_OK

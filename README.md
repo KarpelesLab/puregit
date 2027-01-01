@@ -470,9 +470,22 @@ Cloned into 'Hello-World' (HEAD 7fd1a60b)
 | `server`  |         | `upload-pack` / `receive-pack` request handlers          |
 | `http`    |         | Smart-HTTP(S) transport over `rsurl`                      |
 | `ssh`     |         | SSH transport over `puressh`                             |
+| `signing` |         | Native signature handling                                 |
+| `ffi`     |         | C ABI for repositories, objects and local transfers       |
 
 Build the `no_std` core with `--no-default-features` (an allocator is still
 required). `--features full` turns on everything.
+
+## C interface
+
+Run `cargo rustc --lib --features ffi --crate-type cdylib` and use
+[`include/puregit.h`](include/puregit.h). The API has its own calling
+conventions and is incompatible with libgit2 binaries. It exposes object
+and reference lookup, tree and index iteration, changed paths, status,
+blob and tree writes, staging and commits. The default `client` feature
+also permits fetching branches and pushing fast-forwards between local
+repository handles. Push destinations must be bare. Callbacks borrow raw
+path bytes for the duration of the call and may stop iteration early.
 
 ## License
 

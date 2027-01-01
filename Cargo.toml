@@ -77,10 +77,10 @@ ssh = ["std", "dep:puressh"]
 signing = ["purecrypto/ec", "purecrypto/rsa"]
 
 # A C ABI (`libgit2`-shaped) surface: `#[no_mangle] extern "C"` entry points for
-# opening repositories and reading refs/objects from C. Off by default and
+# repository operations from C. See include/puregit.h. Off by default and
 # `std`-only. The default `crate-type` stays `["lib"]`, so enabling `ffi` only
 # adds the symbols to the rlib; to link the surface from C, build it explicitly
-# as a staticlib/cdylib (e.g. `cargo rustc --features ffi --crate-type staticlib`).
+# as a staticlib/cdylib (e.g. `cargo rustc --lib --features ffi --crate-type staticlib`).
 ffi = ["std"]
 
 # Build every optional surface — used by CI to guard the feature gating.
