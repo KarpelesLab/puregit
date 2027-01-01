@@ -85,9 +85,40 @@ fn split_lines(data: &[u8]) -> Vec<&[u8]> {
 // Comparison
 // ---------------------------------------------------------------------------
 
+mod patience;
+
+/// How to align lines before grouping changes into hunks or merge regions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Algorithm {
+    /// Linear-space Myers search with shortcuts for large differences.
+    #[default]
+    Myers,
+    /// Myers without the shortcuts.
+    Minimal,
+    /// Prefer lines unique on both sides.
+    Patience,
+    /// Prefer runs containing uncommon lines.
+    Histogram,
+}
+
+impl Algorithm {
+    /// Parse a Git diff algorithm name.
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "myers" | "default" => Self::Myers,
+            "minimal" => Self::Minimal,
+            "histogram" => Self::Histogram,
+            "patience" => Self::Patience,
+            _ => return None,
+        })
+    }
+}
+
 /// How [`compare`] goes about it (see the [module docs](self)).
 #[derive(Clone, Copy)]
 struct Method {
+    algorithm: Algorithm,
     /// Whether to do without the shortcuts that can make a diff longer.
     minimal: bool,
     /// Whether to place blocks by indentation, rather than as low as possible.
@@ -158,35 +189,40 @@ fn compare(old: &[&[u8]], new: &[&[u8]], method: Method) -> Changed {
         old: vec![false; a.len()],
         new: vec![false; b.len()],
     };
-    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let end = (a[start..].iter().rev())
-        .zip(b[start..].iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    let (a_mid, b_mid) = (start..a.len() - end, start..b.len() - end);
-    if !a_mid.is_empty() && !b_mid.is_empty() {
-        let count = |ids: &[u32]| {
-            let mut counts = vec![0usize; distinct];
-            ids.iter().for_each(|&id| counts[id as usize] += 1);
-            counts
-        };
-        let (in_a, in_b) = (count(&a), count(&b));
-        let a_at = candidates(&a, a_mid, &in_b, method.minimal, &mut changed.old);
-        let b_at = candidates(&b, b_mid, &in_a, method.minimal, &mut changed.new);
-        let a_ids: Vec<u32> = a_at.iter().map(|&i| a[i]).collect();
-        let b_ids: Vec<u32> = b_at.iter().map(|&i| b[i]).collect();
-        let found = search(&a_ids, &b_ids, method.minimal);
-        for (at, flag) in a_at.iter().zip(found.old) {
-            changed.old[*at] = flag;
+    match method.algorithm {
+        Algorithm::Patience => patience::mark_changes(&a, &b, &mut changed.old, &mut changed.new),
+        Algorithm::Histogram => three_way::mark_changes(&a, &b, &mut changed.old, &mut changed.new),
+        Algorithm::Myers | Algorithm::Minimal => {
+            let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            let end = (a[start..].iter().rev())
+                .zip(b[start..].iter().rev())
+                .take_while(|(x, y)| x == y)
+                .count();
+            let (a_mid, b_mid) = (start..a.len() - end, start..b.len() - end);
+            if !a_mid.is_empty() && !b_mid.is_empty() {
+                let count = |ids: &[u32]| {
+                    let mut counts = vec![0usize; distinct];
+                    ids.iter().for_each(|&id| counts[id as usize] += 1);
+                    counts
+                };
+                let (in_a, in_b) = (count(&a), count(&b));
+                let a_at = candidates(&a, a_mid, &in_b, method.minimal, &mut changed.old);
+                let b_at = candidates(&b, b_mid, &in_a, method.minimal, &mut changed.new);
+                let a_ids: Vec<u32> = a_at.iter().map(|&i| a[i]).collect();
+                let b_ids: Vec<u32> = b_at.iter().map(|&i| b[i]).collect();
+                let found = search(&a_ids, &b_ids, method.minimal);
+                for (at, flag) in a_at.iter().zip(found.old) {
+                    changed.old[*at] = flag;
+                }
+                for (at, flag) in b_at.iter().zip(found.new) {
+                    changed.new[*at] = flag;
+                }
+            } else {
+                changed.old[a_mid].fill(true);
+                changed.new[b_mid].fill(true);
+            }
         }
-        for (at, flag) in b_at.iter().zip(found.new) {
-            changed.new[*at] = flag;
-        }
-    } else {
-        changed.old[a_mid].fill(true);
-        changed.new[b_mid].fill(true);
     }
-
     let text = |lines| method.indent.then_some(lines);
     slide(text(old), &a, &mut changed.old, &changed.new);
     slide(text(new), &b, &mut changed.new, &changed.old);
@@ -704,6 +740,8 @@ fn line_ops<'a>(old: &[&'a [u8]], new: &[&'a [u8]]) -> Vec<(Op, &'a [u8])> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HunkOptions {
+    /// Line alignment algorithm.
+    pub algorithm: Algorithm,
     /// The number of unchanged lines shown around a change (git's `-U<n>`; 3).
     pub context: usize,
     /// Whether to put a section heading after the second `@@` of a hunk
@@ -721,6 +759,7 @@ pub struct HunkOptions {
 impl Default for HunkOptions {
     fn default() -> Self {
         HunkOptions {
+            algorithm: Algorithm::Myers,
             context: 3,
             headings: true,
             indent_heuristic: true,
@@ -733,6 +772,12 @@ impl HunkOptions {
     /// git's default settings.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the line alignment algorithm.
+    pub fn with_algorithm(mut self, algorithm: Algorithm) -> Self {
+        self.algorithm = algorithm;
+        self
     }
 
     /// Sets [`context`](Self::context).
@@ -761,7 +806,8 @@ impl HunkOptions {
 
     fn method(&self) -> Method {
         Method {
-            minimal: self.minimal,
+            algorithm: self.algorithm,
+            minimal: self.minimal || self.algorithm == Algorithm::Minimal,
             indent: self.indent_heuristic,
         }
     }
@@ -1432,9 +1478,14 @@ mod tests {
             if round % 5 == 0 {
                 new.pop();
             }
-            for minimal in [false, true] {
+            for algorithm in [
+                Algorithm::Myers,
+                Algorithm::Minimal,
+                Algorithm::Histogram,
+                Algorithm::Patience,
+            ] {
                 let options = HunkOptions::new()
-                    .with_minimal(minimal)
+                    .with_algorithm(algorithm)
                     .with_context(round as usize % 4);
                 let patch = hunks(&old, &new, &options);
                 assert!(apply(&old, &patch) == new, "round {round}");

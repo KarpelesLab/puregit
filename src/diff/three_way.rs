@@ -29,7 +29,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::{runs, search, slide, split_lines};
+use super::{Algorithm, runs, search, slide, split_lines};
 
 /// The result of a three-way line merge.
 pub struct Merge3 {
@@ -71,6 +71,8 @@ pub enum Favor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Merge3Options<'a> {
+    /// Algorithm to compare each side with the ancestor.
+    pub algorithm: Algorithm,
     /// What a conflict shows.
     pub style: ConflictStyle,
     /// The text after the `<<<<<<<`, `|||||||` and `>>>>>>>` markers: our
@@ -88,6 +90,7 @@ pub struct Merge3Options<'a> {
 impl Default for Merge3Options<'_> {
     fn default() -> Self {
         Merge3Options {
+            algorithm: Algorithm::Histogram,
             style: ConflictStyle::default(),
             labels: [b"ours", b"base", b"theirs"],
             marker_size: 7,
@@ -156,9 +159,9 @@ pub fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], options: &Merge3Opti
         intern(&mut ids, &text[2]),
     ];
 
-    let mut regions = regions(&lines);
+    let mut regions = regions(&lines, options.algorithm);
     match options.style {
-        ConflictStyle::Merge => regions = refine(&lines, regions),
+        ConflictStyle::Merge => regions = refine(&lines, regions, options.algorithm),
         ConflictStyle::Diff3 => {}
         ConflictStyle::ZDiff3 => {
             for r in &mut regions {
@@ -237,10 +240,10 @@ struct Edit {
 }
 
 /// Lines up the changes of both sides along the ancestor.
-fn regions(lines: &[Vec<u32>; 3]) -> Vec<Region> {
+fn regions(lines: &[Vec<u32>; 3], algorithm: Algorithm) -> Vec<Region> {
     let [base, ours, theirs] = lines;
-    let a = edits(base, ours);
-    let b = edits(base, theirs);
+    let a = edits(base, ours, algorithm);
+    let b = edits(base, theirs, algorithm);
     let (mut i, mut j) = (0, 0);
     // Where a line of the ancestor is in a side's version is its number plus
     // this, as long as the side does not change it.
@@ -314,14 +317,18 @@ fn regions(lines: &[Vec<u32>; 3]) -> Vec<Region> {
 /// Narrows every conflict down to the lines that differ between the two sides,
 /// then joins conflicts hardly separated from each other. The ancestor's lines
 /// are no longer attributable to the parts, and are not shown in this style.
-fn refine(lines: &[Vec<u32>; 3], regions: Vec<Region>) -> Vec<Region> {
+fn refine(lines: &[Vec<u32>; 3], regions: Vec<Region>, algorithm: Algorithm) -> Vec<Region> {
     let mut split = Vec::with_capacity(regions.len());
     for r in regions {
         if r.take != Take::Both || r.ours.is_empty() || r.theirs.is_empty() {
             split.push(r);
             continue;
         }
-        let inner = edits(&lines[1][r.ours.clone()], &lines[2][r.theirs.clone()]);
+        let inner = edits(
+            &lines[1][r.ours.clone()],
+            &lines[2][r.theirs.clone()],
+            algorithm,
+        );
         if inner.is_empty() {
             split.push(Region {
                 take: Take::Ours,
@@ -440,10 +447,17 @@ fn uses_crlf(text: &[Vec<&[u8]>; 3], r: &Region) -> bool {
 }
 
 /// The changes that turn `old` into `new`, in order.
-fn edits(old: &[u32], new: &[u32]) -> Vec<Edit> {
+fn edits(old: &[u32], new: &[u32], algorithm: Algorithm) -> Vec<Edit> {
     let mut gone = vec![false; old.len()];
     let mut added = vec![false; new.len()];
-    mark_changes(old, new, &mut gone, &mut added);
+    match algorithm {
+        Algorithm::Histogram => mark_changes(old, new, &mut gone, &mut added),
+        Algorithm::Patience => super::patience::mark_changes(old, new, &mut gone, &mut added),
+        Algorithm::Myers | Algorithm::Minimal => {
+            let changed = search(old, new, algorithm == Algorithm::Minimal);
+            (gone, added) = (changed.old, changed.new);
+        }
+    }
     slide(None, old, &mut gone, &added);
     slide(None, new, &mut added, &gone);
     // Moving a group next to a change of the other file can bring together lines
@@ -496,7 +510,7 @@ const MAX_OCCURRENCES: usize = 64;
 
 /// Marks the lines of `old` and `new` that are not common to both, by the
 /// histogram method (see the [module docs](self)).
-fn mark_changes(old: &[u32], new: &[u32], gone: &mut [bool], added: &mut [bool]) {
+pub(super) fn mark_changes(old: &[u32], new: &[u32], gone: &mut [bool], added: &mut [bool]) {
     // The regions still to be compared. A list rather than recursion: the depth
     // is up to the input.
     let mut todo = vec![(0..old.len(), 0..new.len())];
@@ -705,7 +719,7 @@ mod tests {
             let (a, b) = (make(max), make(max));
             let mut rebuilt = Vec::new();
             let mut at = 0;
-            for e in edits(&a, &b) {
+            for e in edits(&a, &b, Algorithm::Histogram) {
                 rebuilt.extend_from_slice(&a[at..e.old.start]);
                 rebuilt.extend_from_slice(&b[e.new]);
                 at = e.old.end;

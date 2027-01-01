@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Patience and histogram diff for patches and line counts, with a shared
+  algorithm setting for three-way file merges.
+
 - Multi-branch octopus merges with redundant parent removal, resumable
   merge state and intermediate conflict checks. Find merge bases across
   multiple tips and avoid reading shared commit history repeatedly.

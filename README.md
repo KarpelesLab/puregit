@@ -127,6 +127,8 @@ matches git's HEAD, history, and checkout exactly).
   (`tests/interop_cli*.rs`). `commit` supports amending, selected paths,
   author and date overrides, signoffs, files, stdin and a configurable editor.
   Editor commands accept quoted arguments without shell expansion.
+  Choose Myers, minimal, patience or histogram diff with `--diff-algorithm`
+  or `diff.algorithm`.
   `log` and `rev-list` share range, date, parent, author and message filters.
   `rev-list` can count, show parents and enumerate objects. `log` supports
   ASCII graphs, decorations, reverse output, topological and date ordering,

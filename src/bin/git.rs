@@ -2591,7 +2591,10 @@ impl DiffOpts {
         let on = |section, name| Ok::<_, Fail>(config.bool(section, name)? != Some(false));
         let mut hunks =
             puregit::diff::HunkOptions::new().with_indent_heuristic(on("diff", "indentHeuristic")?);
-        hunks.minimal = config.get("diff", None, "algorithm") == Some("minimal");
+        hunks.algorithm = config
+            .get("diff", None, "algorithm")
+            .and_then(puregit::diff::Algorithm::parse)
+            .unwrap_or_default();
         let mut detect = puregit::rename::RenameOptions::new();
         // Zero and negative values lift the limit.
         if let Some(limit) =
@@ -2676,6 +2679,8 @@ impl DiffOpts {
                 find(self, "", true)?;
                 self.harder = true;
             }
+            "--patience" => self.hunks.algorithm = puregit::diff::Algorithm::Patience,
+            "--histogram" => self.hunks.algorithm = puregit::diff::Algorithm::Histogram,
             "--minimal" => self.hunks.minimal = true,
             "--no-minimal" => self.hunks.minimal = false,
             "--indent-heuristic" => self.hunks.indent_heuristic = true,
@@ -2702,15 +2707,10 @@ impl DiffOpts {
                     }
                     formats(self, &|f| f.patch = true);
                 } else if let Some(v) = arg.strip_prefix("--diff-algorithm=") {
-                    self.hunks.minimal = match v {
-                        "minimal" => true,
-                        "myers" | "default" => false,
-                        _ => {
-                            return Err(Fail::Usage(format!(
-                                "error: diff algorithm '{v}' is not supported"
-                            )));
-                        }
-                    };
+                    self.hunks.minimal = false;
+                    self.hunks.algorithm = puregit::diff::Algorithm::parse(v).ok_or_else(|| {
+                        Fail::Usage(format!("error: diff algorithm '{v}' is not supported"))
+                    })?;
                 } else if arg == "--find-renames" {
                     find(self, "", false)?;
                 } else if arg == "--find-copies" {

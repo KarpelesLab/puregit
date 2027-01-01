@@ -236,7 +236,7 @@ fn settings_and_mistakes() {
     // What is not supported is refused, never ignored.
     for args in [
         &["diff", "-w"][..],
-        &["diff", "--diff-algorithm=patience"],
+        &["diff", "--diff-algorithm=unknown"],
         &["show", "--word-diff"],
     ] {
         let o = ctx.pure(&dir, args);
@@ -593,3 +593,39 @@ fn merge_of_a_renamed_file() {
         }
     }
 }
+
+#[test]
+fn diff_algorithms() {
+    let ctx = ctx!("diff-algorithms");
+    let dir = repo(&ctx, "algorithms");
+    for (i, (old, _)) in ALGORITHM_CASES.iter().enumerate() {
+        put(&dir, &format!("file{i}"), old);
+    }
+    commit(&ctx, &dir, "before", 1);
+    for (i, (_, new)) in ALGORITHM_CASES.iter().enumerate() {
+        put(&dir, &format!("file{i}"), new);
+    }
+    for option in [
+        "--histogram",
+        "--patience",
+        "--diff-algorithm=patience",
+        "--diff-algorithm=histogram",
+        "--diff-algorithm=minimal",
+    ] {
+        same(&ctx, &dir, &["diff", option, "--patch", "--stat"]);
+    }
+    for name in ["patience", "histogram"] {
+        ctx.git_ok(&dir, &["config", "diff.algorithm", name]);
+        same(&ctx, &dir, &["diff"]);
+        same(&ctx, &dir, &["diff", "--diff-algorithm=myers"]);
+    }
+}
+const ALGORITHM_CASES: &[(&str, &str)] = &[
+    ("a\nb\nx\nx\nx\nx\nc\nd\n", "c\nd\nx\nx\nx\nx\na\nb\n"),
+    (
+        "void a() {\n  x\n}\n\nvoid b() {\n  x\n}\n",
+        "void b() {\n  x\n}\n\nvoid a() {\n  y\n}\n",
+    ),
+    ("aa\ncc\ncc\ncc\naa\n", "cc\naa\ncc\ncc\naa"),
+    ("a\nb\nc\nd\ne\nf\n", "b\nd\ne\na\nb\nc\n"),
+];
