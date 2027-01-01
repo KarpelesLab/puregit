@@ -755,3 +755,59 @@ fn large_lfs_checkout_verifies_the_store_and_rechecks_worktree_edits() {
         assert!(!d.join("b.bin.lock").exists());
     }
 }
+
+#[test]
+fn large_file_comparisons_preserve_same_size_edits() {
+    use puregit::Repository;
+    let Some(c) = Ctx::new("compare-large") else {
+        return;
+    };
+    let (d, have_lfs) = lfs_repo(&c, "large");
+    let mut bytes = b"payload\n".repeat(32769);
+    for name in ["raw", "asset.bin"] {
+        write(&d, name, &bytes);
+    }
+    c.pure_ok(&d, &["add", ".gitattributes", "asset.bin", "raw"]);
+    c.pure_ok(&d, &["commit", "-qm", "large"]);
+    let repo = Repository::open(&d).unwrap();
+    let mut index = repo.index().unwrap();
+    for entry in &mut index.entries {
+        entry.size = 0;
+    }
+    repo.write_index(&index).unwrap();
+    assert!(c.pure_ok(&d, &["status", "--porcelain"]).is_empty());
+    assert!(c.pure_ok(&d, &["diff"]).is_empty());
+    c.pure_ok(&d, &["update-index", "--refresh"]);
+    for name in ["raw", "asset.bin"] {
+        assert_eq!(
+            repo.index().unwrap().get(name.as_bytes()).unwrap().size,
+            bytes.len() as u32
+        );
+    }
+    let n = bytes.len();
+    bytes[n - 3] = b'X';
+    for name in ["raw", "asset.bin"] {
+        let path = d.join(name);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        write(&d, name, &bytes);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    let mut index = repo.index().unwrap();
+    let dirty = repo.refresh_index(&mut index, false, false, false).unwrap();
+    assert_eq!(dirty, [b"asset.bin".to_vec(), b"raw".to_vec()]);
+    repo.write_index(&index).unwrap();
+    assert_eq!(
+        c.pure_ok(&d, &["status", "--porcelain"]),
+        " M asset.bin\n M raw\n"
+    );
+    assert_eq!(c.pure_ok(&d, &["diff", "--name-only"]), "asset.bin\nraw\n");
+    if have_lfs {
+        c.same(&d, &d, &["status", "--porcelain"]);
+        c.same(&d, &d, &["diff"]);
+    }
+}

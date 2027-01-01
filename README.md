@@ -149,7 +149,11 @@ matches git's HEAD, history, and checkout exactly).
 - **Tree walks** use `walk::visit_tree` for ordered traversal with optional
   subtree skipping and detection of cyclic replacement trees.
 - **Worktree diffs** read the index once and skip regular file contents
-  when exact, non-racy stat data matches. The raw and name formats
+  when exact, non-racy stat data matches. Status, diffs and index refresh
+  can check large unconverted files and basic LFS files in a fixed-size
+  buffer. Use `hash::hash_object_reader` to hash a known-length object
+  from a stream, or `hash-object --no-filters` for files on disk.
+  The raw and name formats
   support `-z` and patches accept `--abbrev`, `--full-index` and `--binary`.
   Binary patches include forward and reverse data for use with Git.
 - **Message trailers** can be read or edited with `interpret-trailers`

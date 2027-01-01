@@ -65,25 +65,7 @@ pub(super) fn cmd_hash_object(args: &[String]) -> CmdResult {
         }
     };
     let algo = repo.as_ref().map(|r| r.algo()).unwrap_or(HashAlgo::Sha1);
-    let mut inputs = Vec::new();
-    if stdin {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)?;
-        inputs.push(match &as_path {
-            Some(path) => converted(path, buf)?,
-            None => buf,
-        });
-    }
-    for f in &files {
-        let content = std::fs::read(f).map_err(|_| {
-            Fail::Fatal(format!(
-                "could not open '{f}' for reading: No such file or directory"
-            ))
-        })?;
-        inputs.push(converted(as_path.as_ref().unwrap_or(f), content)?);
-    }
-    let mut out = String::new();
-    for content in inputs {
+    let hash = |content: Vec<u8>| -> Result<_, Fail> {
         // A non-blob payload must parse as that type (git's validation).
         if ty != ObjectType::Blob {
             Object::parse(algo, ty, &content).map_err(|_| Fail::Fatal(format!("corrupt {ty}")))?;
@@ -91,6 +73,37 @@ pub(super) fn cmd_hash_object(args: &[String]) -> CmdResult {
         let id = match (&repo, write) {
             (Some(r), true) => r.write_object(ty, &content)?,
             _ => puregit::hash::hash_object(algo, ty, &content),
+        };
+        Ok(id)
+    };
+    let mut out = String::new();
+    if stdin {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)?;
+        let id = hash(match &as_path {
+            Some(path) => converted(path, buf)?,
+            None => buf,
+        })?;
+        out.push_str(&format!("{id}\n"));
+    }
+    for f in &files {
+        let mut file = std::fs::File::open(f).map_err(|_| {
+            Fail::Fatal(format!(
+                "could not open '{f}' for reading: No such file or directory"
+            ))
+        })?;
+        let metadata = file.metadata()?;
+        let id = if !write
+            && ty == ObjectType::Blob
+            && (!filters || repo.is_none())
+            && metadata.is_file()
+            && metadata.len() >= 128 * 1024
+        {
+            puregit::hash::hash_object_reader(algo, ty, metadata.len(), file)?
+        } else {
+            let mut content = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut content)?;
+            hash(converted(as_path.as_ref().unwrap_or(f), content)?)?
         };
         out.push_str(&format!("{id}\n"));
     }

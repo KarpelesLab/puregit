@@ -709,9 +709,19 @@ fn compare(
             continue;
         }
         use crate::worktree_fs::WorkRead;
-        let entry = match wd.read_unless(path, |meta| trust_stat && trusted_stat(e, written, meta))
-        {
-            Ok(WorkRead::Unchanged) => continue,
+        let entry = match compare.read_compared(&wd, e, index.read_from, false, |meta| {
+            trust_stat && trusted_stat(e, written, meta)
+        }) {
+            Ok(WorkRead::Unchanged | WorkRead::Compared { matches: true, .. }) => continue,
+            Ok(WorkRead::Compared { metadata, .. }) => {
+                let mode = crate::worktree::file_mode_of(&metadata);
+                change(
+                    ChangeKind::Modified,
+                    Some(old),
+                    Some((mode, ObjectId::zero(repo.algo()))),
+                );
+                continue;
+            }
             Ok(WorkRead::Entry(entry)) => entry,
             _ => {
                 change(ChangeKind::Deleted, Some(old), None);

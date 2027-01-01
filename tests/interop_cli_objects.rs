@@ -529,3 +529,22 @@ fn cat_file_replies_before_eof() {
         assert_eq!(result.unwrap(), "commit\n");
     }
 }
+
+#[test]
+fn hash_multiple_unfiltered_blobs() {
+    let Some(c) = Ctx::new("hash-stream") else {
+        return;
+    };
+    let d = c.dir("large");
+    c.git_init(&d, &[]);
+    std::fs::write(d.join(".gitattributes"), "*.txt text\n").unwrap();
+    std::fs::write(d.join("a.txt"), b"line\r\n".repeat(27000)).unwrap();
+    std::fs::write(d.join("b"), [0; 17]).unwrap();
+    for args in [
+        &["hash-object", "--no-filters", "a.txt", "b", "a.txt"][..],
+        &["hash-object", "a.txt", "b"],
+        &["hash-object", "--no-filters", "-w", "a.txt", "b"],
+    ] {
+        c.same(&d, &d, args);
+    }
+}

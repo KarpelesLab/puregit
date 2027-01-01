@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream large plain and LFS file comparisons for status, diffs and
+  index refresh, including same-second checks when publishing an index.
+  Add `hash::hash_object_reader` for SHA-1 and SHA-256. Process multiple
+  `hash-object` inputs one at a time and stream large unfiltered blobs.
+
 - Batch missing LFS objects for pull. Stream large objects into worktree
   files during LFS pull and checkout, checking size and SHA-256 while
   copying. Recheck the pointer before publishing to preserve local edits.

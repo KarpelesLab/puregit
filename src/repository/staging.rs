@@ -262,11 +262,14 @@ impl Repository {
             let written = index
                 .read_from
                 .map(|t| std::time::Duration::from_secs(u64::from(t)));
-            let file = match wd.read_unless(&e.path, |meta| {
+            let verified = match check.read_compared(&wd, e, index.read_from, false, |meta| {
                 crate::status::trusted_stat(e, written, meta)
             })? {
                 WorkRead::Unchanged => continue,
-                WorkRead::Entry(file) => file,
+                WorkRead::Compared { matches, metadata } => matches.then_some((metadata, false)),
+                WorkRead::Entry(file) => (e.extended_flags & EXT_INTENT_TO_ADD == 0
+                    && check.entry_matches(index.read_from, e, &file)?)
+                .then_some((file.metadata, file.mode == FileMode::Symlink)),
                 WorkRead::Missing => {
                     if !ignore_missing {
                         dirty.push(e.path.clone());
@@ -274,15 +277,8 @@ impl Repository {
                     continue;
                 }
             };
-            if e.extended_flags & EXT_INTENT_TO_ADD == 0
-                && check.entry_matches(index.read_from, e, &file)?
-            {
-                let mut fresh = build_index_entry(
-                    &file.metadata,
-                    file.mode == FileMode::Symlink,
-                    &e.path,
-                    e.id,
-                );
+            if let Some((metadata, symlink)) = verified {
+                let mut fresh = build_index_entry(&metadata, symlink, &e.path, e.id);
                 fresh.mode = e.mode;
                 fresh.assume_valid = e.assume_valid;
                 fresh.extended_flags = e.extended_flags;

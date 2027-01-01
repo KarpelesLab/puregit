@@ -576,21 +576,25 @@ impl Repository {
         let compare = WorkCompare::new(self)?;
         let mut out: Option<Index> = None;
         for (at, e) in index.entries.iter().enumerate().filter(|(_, e)| racy(e)) {
-            // A missing or unreadable file does not match its stat data anyway.
-            let Ok(Some(file)) = wd.read(&e.path) else {
-                continue;
-            };
+            use crate::worktree_fs::WorkRead;
             // Only stat data that still describes the file can mislead.
-            let size = file.metadata.len().min(u32::MAX as u64) as u32;
-            if size != e.size || modified_seconds(&file.metadata) != Some(e.mtime.0) {
-                continue;
-            }
-            let mode = crate::object::tree::FileMode::from_mode_bits(e.mode)?;
-            // One that cannot be told is compared again next time.
-            if !compare
-                .matches(&e.path, &file, mode, &e.id)
-                .unwrap_or(false)
-            {
+            let differs = |m: &std::fs::Metadata| {
+                m.len().min(u32::MAX as u64) as u32 != e.size
+                    || modified_seconds(m) != Some(e.mtime.0)
+            };
+            let modified = match compare.read_compared(&wd, e, None, false, differs) {
+                Ok(WorkRead::Compared { matches, .. }) => !matches,
+                Ok(WorkRead::Entry(file)) if !differs(&file.metadata) => {
+                    let mode = crate::object::tree::FileMode::from_mode_bits(e.mode)?;
+                    !compare
+                        .matches(&e.path, &file, mode, &e.id)
+                        .unwrap_or(false)
+                }
+                // A failed comparison must not bless stale stat information.
+                Err(_) => true,
+                _ => false,
+            };
+            if modified {
                 out.get_or_insert_with(|| index.clone()).entries[at].size = 0;
             }
         }
@@ -1643,7 +1647,7 @@ pub(crate) fn build_index_entry(
 /// index written at the time `written` has on record, so that git would take
 /// the file for unmodified without looking at it. That is not so if it could
 /// have been edited in the second in which the index was written.
-fn describes_file(
+pub(crate) fn describes_file(
     written: Option<u32>,
     e: &crate::index::IndexEntry,
     meta: &std::fs::Metadata,

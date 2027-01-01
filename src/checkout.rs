@@ -452,10 +452,10 @@ impl Repository {
                 continue;
             }
             // An unreadable file counts as missing, as in `status`.
-            let file = match wd.read_unless(path, |meta| {
+            let file = match compare.read_compared(&wd, e, index.read_from, true, |meta| {
                 e.stage == 0 && crate::status::trusted_stat(e, written, meta)
             }) {
-                Ok(WorkRead::Unchanged) => continue,
+                Ok(WorkRead::Unchanged | WorkRead::Compared { matches: true, .. }) => continue,
                 Ok(WorkRead::Entry(file)) => file,
                 _ => {
                     if e.extended_flags & EXT_SKIP_WORKTREE == 0 {
@@ -1091,6 +1091,74 @@ impl<'r> WorkCompare<'r> {
             filemode: config_bool(&config, "filemode", cfg!(unix)),
             config,
             converter: core::cell::OnceCell::new(),
+        })
+    }
+
+    /// Stream large regular files that need only an object hash or the
+    /// built-in LFS clean step. Other conversions still need their input.
+    /// When a diff needs changed bytes, rewind the same handle on mismatch.
+    pub(crate) fn read_compared(
+        &self,
+        wd: &WorkDir,
+        entry: &IndexEntry,
+        written: Option<u32>,
+        need_changed: bool,
+        trusted: impl FnOnce(&std::fs::Metadata) -> bool,
+    ) -> Result<crate::worktree_fs::WorkRead> {
+        use crate::worktree_fs::WorkRead;
+        use std::io::Seek;
+        wd.read_inspecting(&entry.path, |file, meta| {
+            if trusted(meta) {
+                return Ok(Some(WorkRead::Unchanged));
+            }
+            if meta.len() < 128 * 1024
+                || entry.stage != 0
+                || is_intent_to_add(entry)
+                || !matches!(entry.mode, 0o100644 | 0o100755)
+            {
+                return Ok(None);
+            }
+            let converter = match self.converter() {
+                Ok(cv) => cv,
+                Err(_) => return Ok(None),
+            };
+            let Ok(at) = converter.at(&entry.path) else {
+                return Ok(None);
+            };
+            let mode = crate::worktree::file_mode_of(meta);
+            let matches = if !self.modes_agree(FileMode::from_mode_bits(entry.mode)?, mode) {
+                Ok(false)
+            } else if at.is_noop() {
+                crate::hash::hash_object_reader(
+                    self.repo.algo(),
+                    ObjectType::Blob,
+                    meta.len(),
+                    &mut *file,
+                )
+                .map(|id| id == entry.id)
+            } else if at.is_lfs() && !converter.has_lfs_extensions() {
+                Pointer::from_reader(&mut *file).and_then(|pointer| {
+                    Ok(pointer.size == meta.len()
+                        && converter.matches_lfs_pointer(&entry.path, &pointer, &entry.id)?)
+                })
+            } else {
+                return Ok(None);
+            };
+            // On a size race or conversion error fall back to the ordinary
+            // read. Older matching stat data can also vouch for a CRLF-only
+            // difference after an attributes change (see entry_matches).
+            if let Ok(matches) = matches
+                && (matches
+                    || !(need_changed
+                        || at.is_noop() && crate::repository::describes_file(written, entry, meta)))
+            {
+                return Ok(Some(WorkRead::Compared {
+                    matches,
+                    metadata: meta.clone(),
+                }));
+            }
+            file.rewind()?;
+            Ok(None)
         })
     }
 

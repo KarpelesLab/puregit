@@ -30,6 +30,47 @@ pub fn hash_object(algo: HashAlgo, ty: ObjectType, content: &[u8]) -> ObjectId {
     }
 }
 
+/// Compute an object ID from a reader in constant space. The caller
+/// supplies the exact payload length for the Git object header. Reject
+/// short or long input, including a file changing size during hashing.
+#[cfg(feature = "std")]
+pub fn hash_object_reader(
+    algo: HashAlgo,
+    ty: ObjectType,
+    len: u64,
+    mut reader: impl std::io::Read,
+) -> crate::Result<ObjectId> {
+    fn digest<D: Digest>(
+        algo: HashAlgo,
+        ty: ObjectType,
+        len: u64,
+        reader: &mut impl std::io::Read,
+    ) -> crate::Result<ObjectId> {
+        let mut hash = D::new();
+        hash.update(alloc::format!("{} {len}\0", ty.as_str()).as_bytes());
+        let mut buffer = [0; 64 * 1024];
+        let mut left = len;
+        loop {
+            let limit = left.saturating_add(1).min(buffer.len() as u64) as usize;
+            match reader.read(&mut buffer[..limit]) {
+                Ok(0) if left == 0 => break,
+                Ok(n) if n > 0 && n as u64 <= left => {
+                    hash.update(&buffer[..n]);
+                    left -= n as u64;
+                }
+                Ok(_) => return Err(Error::Io("object size changed while hashing".into())),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        ObjectId::from_bytes(algo, hash.finalize().as_ref())
+    }
+    match algo {
+        HashAlgo::Sha1 => digest::<Sha1>(algo, ty, len, &mut reader),
+        HashAlgo::Sha256 => digest::<Sha256>(algo, ty, len, &mut reader),
+    }
+}
+
 /// Computes an id over an already-serialized loose object body — i.e. the bytes
 /// that follow the `"<type> <size>\0"` header — without re-deriving the type.
 /// This is the inner half of [`hash_object`], exposed for the object database,
@@ -121,6 +162,25 @@ mod tests {
             id.to_hex(),
             "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn streaming_matches_slice_hash_and_checks_size() {
+        for algo in [HashAlgo::Sha1, HashAlgo::Sha256] {
+            for len in [0, 1, 65535, 65536, 65537, 150000] {
+                let bytes = alloc::vec![42;len];
+                let hash = |size| hash_object_reader(algo, ObjectType::Blob, size, &bytes[..]);
+                assert_eq!(
+                    hash(len as u64).unwrap(),
+                    hash_object(algo, ObjectType::Blob, &bytes)
+                );
+                assert!(hash(len as u64 + 1).is_err());
+                if len > 0 {
+                    assert!(hash(len as u64 - 1).is_err());
+                }
+            }
+        }
     }
 
     #[test]

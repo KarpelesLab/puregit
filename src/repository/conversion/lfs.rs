@@ -85,20 +85,19 @@ impl Converter<'_> {
         }))
     }
 
-    pub(in crate::repository) fn matches_lfs_pointer(
+    pub(crate) fn has_lfs_extensions(&self) -> bool {
+        self.config
+            .subsections("lfs")
+            .iter()
+            .any(|s| s.starts_with("extension."))
+    }
+
+    pub(crate) fn matches_lfs_pointer(
         &self,
         path: &[u8],
         pointer: &Pointer,
         id: &ObjectId,
     ) -> Result<bool> {
-        if self
-            .config
-            .subsections("lfs")
-            .iter()
-            .any(|s| s.starts_with("extension."))
-        {
-            return Ok(false);
-        }
         // Run the normal conversion rules on the canonical pointer. The
         // LFS clean step passes pointer files through unchanged.
         let bytes = pointer.serialize();

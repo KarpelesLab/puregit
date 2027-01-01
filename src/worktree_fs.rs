@@ -61,6 +61,11 @@ pub struct WorkEntry {
 )]
 pub(crate) enum WorkRead {
     Unchanged,
+    /// Contents were checked directly on the open handle.
+    Compared {
+        matches: bool,
+        metadata: std::fs::Metadata,
+    },
     Entry(WorkEntry),
     Missing,
 }
@@ -143,6 +148,18 @@ impl WorkDir {
         rel: &[u8],
         unchanged: impl FnOnce(&std::fs::Metadata) -> bool,
     ) -> Result<WorkRead> {
+        self.read_inspecting(rel, |_, meta| {
+            Ok(unchanged(meta).then_some(WorkRead::Unchanged))
+        })
+    }
+
+    /// Decide on an open regular file before allocating a full buffer.
+    /// On None the callback leaves the handle at its original position.
+    pub(crate) fn read_inspecting(
+        &self,
+        rel: &[u8],
+        inspect: impl FnOnce(&mut std::fs::File, &std::fs::Metadata) -> Result<Option<WorkRead>>,
+    ) -> Result<WorkRead> {
         let rel = check_rel(rel)?;
         let meta = match self.root.symlink_metadata(rel) {
             Ok(m) => m,
@@ -170,8 +187,8 @@ impl WorkDir {
                 let Some((mut file, metadata)) = self.open_regular(rel)? else {
                     return Ok(WorkRead::Missing);
                 };
-                if unchanged(&metadata) {
-                    return Ok(WorkRead::Unchanged);
+                if let Some(result) = inspect(&mut file, &metadata)? {
+                    return Ok(result);
                 }
                 let mut content = Vec::with_capacity(metadata.len() as usize);
                 std::io::Read::read_to_end(&mut file, &mut content)?;

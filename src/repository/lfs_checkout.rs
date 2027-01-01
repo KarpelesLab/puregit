@@ -260,7 +260,8 @@ impl Candidate<'_> {
             if stream {
                 // A file this size cannot itself be a pointer. Reuse the
                 // digest and size just calculated instead of reading it back.
-                return converter.matches_lfs_pointer(path, &self.pointer, id);
+                return Ok(!converter.has_lfs_extensions()
+                    && converter.matches_lfs_pointer(path, &self.pointer, id)?);
             }
         }
         let bytes = converter.undo_extensions(path, &self.steps, bytes)?;
