@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Resolve modify/delete, symbolic link and submodule conflicts with
+  `mergetool`. Keep nested checkouts intact and record undo stages.
+
 - Share Git's persistent textconv caches for stored blobs and apply
   configured converters to combined diffs of merges and conflicts.
 

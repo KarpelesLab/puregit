@@ -363,3 +363,87 @@ fn textconv_in_combined_diffs() {
         c.same(&d, &d, args);
     }
 }
+
+#[test]
+fn mergetool_resolves_deletes_links_and_gitlinks_without_invoking_a_driver() {
+    use std::{fs, os::unix::fs::symlink};
+    let Some(c) = Ctx::new("mergetool-choice") else {
+        return;
+    };
+    for (mode, answer) in [
+        ("100644", "m"),
+        ("100644", "d"),
+        ("120000", "l"),
+        ("120000", "r"),
+        ("160000", "l"),
+        ("160000", "r"),
+    ] {
+        let (g, p) = c.pair(&format!("choice-{mode}-{answer}"));
+        for d in [&g, &p] {
+            c.git_ok(d, &["config", "merge.tool", "demo"]);
+            c.git_ok(d, &["config", "mergetool.demo.cmd", "false"]);
+            let mut records = String::new();
+            for (stage, value) in [(1, "base"), (2, "ours"), (3, "theirs")] {
+                if mode == "100644" && stage == 3 {
+                    continue;
+                }
+                let id = if mode == "160000" {
+                    format!("{stage:040x}")
+                } else {
+                    let out = c.run_full(
+                        support::Tool::Git,
+                        d,
+                        &["hash-object", "-w", "--stdin"],
+                        Some(value.as_bytes()),
+                        &[],
+                    );
+                    assert!(out.ok());
+                    out.out().trim().to_string()
+                };
+                records.push_str(&format!("{mode} {id} {stage}\titem\n"));
+            }
+            let out = c.run_full(
+                support::Tool::Git,
+                d,
+                &["update-index", "--index-info"],
+                Some(records.as_bytes()),
+                &[],
+            );
+            assert!(out.ok(), "{}", out.err());
+            match mode {
+                "120000" => symlink("ours", d.join("item")).unwrap(),
+                "160000" => write(d, "item/local", "keep"),
+                _ => write(d, "item", "ours"),
+            }
+        }
+        let args = ["mergetool", "-y", "--", "item"];
+        let before = c.git_ok(&p, &["ls-files", "-s"]);
+        let abort = c.run_full(support::Tool::Pure, &p, &args, Some(b"a\n"), &[]);
+        assert_eq!(abort.code, 1);
+        assert_eq!(c.git_ok(&p, &["ls-files", "-s"]), before);
+        let (a, b) = c.both_stdin(&g, &p, &args, format!("{answer}\n").as_bytes());
+        assert!(
+            a.ok() && b.ok(),
+            "{mode} {answer}: {} {} {} {}",
+            a.out(),
+            a.err(),
+            b.out(),
+            b.err()
+        );
+        for args in [["ls-files", "-s"], ["ls-files", "--resolve-undo"]] {
+            assert_eq!(c.git_ok(&g, &args), c.git_ok(&p, &args), "{mode} {answer}");
+        }
+        match mode {
+            "120000" => assert_eq!(
+                fs::read_link(g.join("item")).unwrap(),
+                fs::read_link(p.join("item")).unwrap()
+            ),
+            "160000" => assert_eq!(fs::read(p.join("item/local")).unwrap(), b"keep"),
+            _ => {
+                for path in ["item", "item.orig"] {
+                    assert_eq!(fs::read(g.join(path)).ok(), fs::read(p.join(path)).ok());
+                }
+            }
+        }
+    }
+}

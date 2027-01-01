@@ -281,7 +281,7 @@ pub(super) struct Image {
     pub data: Vec<u8>,
 }
 
-fn read(wd: &WorkDir, path: &[u8]) -> Result<Option<Image>, Fail> {
+pub(super) fn read(wd: &WorkDir, path: &[u8]) -> Result<Option<Image>, Fail> {
     match wd.kind(path)? {
         None => Ok(None),
         Some(FileType::File | FileType::Symlink) => Ok(wd.read(path)?.map(|e| Image {

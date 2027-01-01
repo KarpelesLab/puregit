@@ -405,6 +405,10 @@ matches git's HEAD, history, and checkout exactly).
   `mergetool.<name>.cmd`. Pass `$LOCAL`, `$BASE`, `$REMOTE` and `$MERGED`
   as individual arguments. The tool edits a temporary result. Successful
   resolutions are staged together and keep `.orig` backups by default.
+  For modify/delete conflicts, choose the working file or deletion.
+  For symbolic links and submodules, choose the local or remote version.
+  A gitlink choice stages a commit without modifying a nested checkout.
+  Replacing a submodule directory with a file requires manual resolution.
   Both commands accept quoted arguments without shell expansion.
 - **Diff programs** — configure `diff.<driver>.textconv` for readable
   patches of binary files, including combined diffs. Set
