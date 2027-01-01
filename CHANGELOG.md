@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compact reftable stacks with `pack-refs`. Verify the new table against
+  the live records before replacing the list. Preserve raw reflog messages,
+  peeled tags and transaction numbers.
+
 - Read and write SHA-1 and SHA-256 reftable repositories. Include
   compressed reflogs in history queries and maintenance roots, handle
   symbolic refs and deletions and publish checked ref batches through

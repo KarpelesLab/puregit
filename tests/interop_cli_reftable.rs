@@ -60,6 +60,22 @@ fn read_compacted_git_tables_and_log_blocks() {
         ] {
             c.same(&d, &d, args);
         }
+        let before = c.git_ok(&d, &["show-ref", "--dereference"]);
+        let logs = c.git_ok(&d, &["reflog", "show", "--all", "--format=%gD %gs"]);
+        c.pure_ok(&d, &["pack-refs", "--all"]);
+        assert_eq!(
+            std::fs::read_to_string(d.join(".git/reftable/tables.list"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(c.git_ok(&d, &["show-ref", "--dereference"]), before);
+        assert_eq!(
+            c.git_ok(&d, &["reflog", "show", "--all", "--format=%gD %gs"]),
+            logs
+        );
+        c.git_ok(&d, &["fsck", "--strict"]);
         let repo = puregit::Repository::open(&d).unwrap();
         assert!(repo.refs().is_reftable());
         assert!(repo.refs().resolve("refs/heads/branch55").is_err());

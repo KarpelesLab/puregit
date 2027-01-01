@@ -834,7 +834,7 @@ impl<V: Vfs> RefStore<V> {
         prune: bool,
     ) -> Result<usize> {
         if self.tables {
-            return Ok(0);
+            return reftable::Update::compact(self.common(), self.algo);
         }
         let fs = self.common();
         take_lock(fs, "packed-refs.lock", b"", PACKED_REFS_TIMEOUT)

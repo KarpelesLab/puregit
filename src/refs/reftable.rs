@@ -11,6 +11,16 @@ pub(super) struct Stack {
     pub refs: BTreeMap<String, Reference>,
     pub logs: BTreeMap<(String, u64), Vec<u8>>,
     max: u64,
+    // Only retain exact record bytes while compacting. Preserve tag
+    // peel results, update indexes and arbitrary reflog message bytes.
+    raw: Option<Records>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Records {
+    min: Option<u64>,
+    refs: BTreeMap<String, (u64, u8, Vec<u8>)>,
+    logs: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 fn invalid() -> Error {
@@ -127,6 +137,12 @@ impl Stack {
             return Err(invalid());
         }
         self.max = self.max.max(max);
+        if let Some(raw) = &mut self.raw {
+            raw.min = Some(raw.min.map_or(min, |v| v.min(min)));
+        }
+        if !matches!(body.get(header), None | Some(b'r' | b'g')) {
+            return Err(invalid());
+        }
         let mut offset = header;
         let mut start = 0;
         while body.get(offset) == Some(&b'r') {
@@ -148,14 +164,25 @@ impl Stack {
             };
             start = offset;
         }
+        // Never compact a stack if the stream of reference records
+        // ended before a recognizable section boundary.
+        if !matches!(body.get(offset), None | Some(b'i' | b'o' | b'g')) || offset > body.len() {
+            return Err(invalid());
+        }
         if !logs {
             return Ok(());
         }
         let pos = usize::try_from(int(&footer[header + 24..header + 32])).map_err(|_| invalid())?;
         let first = if pos == 0 { header } else { pos };
         let mut input = body.get(first..).ok_or_else(invalid)?;
+        if pos == 0 && offset > header && body.get(offset) == Some(&b'g') {
+            return Err(invalid());
+        }
         if pos != 0 && input.first() != Some(&b'g') {
             return Err(invalid());
+        }
+        if pos == 0 && body.get(header) != Some(&b'g') {
+            return Ok(());
         }
         let mut prefix = if pos == 0 { header } else { 0 };
         while input.first() == Some(&b'g') {
@@ -168,6 +195,9 @@ impl Stack {
             self.records(algo, &data, 4 + prefix, None)?;
             take(&mut input, used)?;
             prefix = 0;
+        }
+        if !matches!(input.first(), None | Some(b'i')) {
+            return Err(invalid());
         }
         Ok(())
     }
@@ -212,12 +242,17 @@ impl Stack {
             let kind = packed & 7;
             if let Some((min, max)) = range {
                 let key = name(&key)?;
-                if var(&mut input)? > max - min {
+                let delta = var(&mut input)?;
+                if delta > max - min {
                     return Err(invalid());
                 }
+                let start = input;
                 let value = match kind {
                     0 => {
                         self.refs.remove(&key);
+                        if let Some(raw) = &mut self.raw {
+                            raw.refs.remove(&key);
+                        }
                         continue;
                     }
                     1 | 2 => {
@@ -230,18 +265,33 @@ impl Stack {
                     3 => Reference::Symbolic(name(bytes(&mut input)?)?),
                     _ => return Err(invalid()),
                 };
+                if let Some(raw) = &mut self.raw {
+                    raw.refs.insert(
+                        key.clone(),
+                        (
+                            min + delta,
+                            kind as u8,
+                            start[..start.len() - input.len()].to_vec(),
+                        ),
+                    );
+                }
                 self.refs.insert(key, value);
             } else {
                 let at = key.len().checked_sub(9).ok_or_else(invalid)?;
                 if key[at] != 0 {
                     return Err(invalid());
                 }
+                let binary_key = &key;
                 let key = (name(&key[..at])?, !int(&key[at + 1..]));
                 match kind {
                     0 => {
                         self.logs.remove(&key);
+                        if let Some(raw) = &mut self.raw {
+                            raw.logs.remove(binary_key);
+                        }
                     }
                     1 => {
+                        let start = input;
                         let old = id(algo, &mut input)?;
                         let new = id(algo, &mut input)?;
                         let who = bytes(&mut input)?;
@@ -249,6 +299,13 @@ impl Stack {
                         let time = var(&mut input)?;
                         let tz = int(take(&mut input, 2)?) as i16;
                         let msg = bytes(&mut input)?;
+                        if let Some(raw) = &mut self.raw {
+                            raw.logs.insert(
+                                binary_key.clone(),
+                                start[..start.len() - input.len()].to_vec(),
+                            );
+                            continue;
+                        }
                         let mut line = format!("{old} {new} ").into_bytes();
                         line.extend_from_slice(who);
                         line.extend_from_slice(b" <");

@@ -59,24 +59,13 @@ impl Block {
         Ok(())
     }
 
-    fn encode(mut self, algo: HashAlgo, index: u64, log: bool) -> Result<Vec<u8>> {
-        let mut out = b"REFT".to_vec();
-        out.push(if algo == HashAlgo::Sha1 { 1 } else { 2 });
-        out.extend_from_slice(&[0; 3]); // one unaligned block
-        out.extend_from_slice(&index.to_be_bytes());
-        out.extend_from_slice(&index.to_be_bytes());
-        if algo == HashAlgo::Sha256 {
-            out.extend_from_slice(b"s256")
-        }
-        let mut footer = out.clone();
-        footer.extend_from_slice(&[0; 40]);
-        footer.extend_from_slice(&crc32(&footer).to_be_bytes());
+    fn append(mut self, out: &mut Vec<u8>, prefix: usize, log: bool) -> Result<()> {
         for restart in &self.restarts {
             self.records.extend_from_slice(restart)
         }
         let n = u16::try_from(self.restarts.len()).map_err(|_| invalid())?;
         self.records.extend_from_slice(&n.to_be_bytes());
-        let len = u24(out.len() + 4 + self.records.len())?;
+        let len = u24(prefix + 4 + self.records.len())?;
         out.push(if log { b'g' } else { b'r' });
         out.extend_from_slice(&len);
         if log {
@@ -84,9 +73,40 @@ impl Block {
         } else {
             out.append(&mut self.records)
         }
-        out.extend(footer);
-        Ok(out)
+        Ok(())
     }
+}
+
+fn encode(algo: HashAlgo, min: u64, max: u64, refs: Block, logs: Block) -> Result<Vec<u8>> {
+    let mut out = b"REFT".to_vec();
+    out.push(if algo == HashAlgo::Sha1 { 1 } else { 2 });
+    out.extend_from_slice(&[0; 3]);
+    out.extend_from_slice(&min.to_be_bytes());
+    out.extend_from_slice(&max.to_be_bytes());
+    if algo == HashAlgo::Sha256 {
+        out.extend_from_slice(b"s256")
+    }
+    let mut footer = out.clone();
+    let h = out.len();
+    if refs.count > 0 {
+        refs.append(&mut out, h, false)?
+    }
+    let mut pos = 0;
+    if logs.count > 0 {
+        let prefix = if h == out.len() {
+            h
+        } else {
+            pos = out.len() as u64;
+            0
+        };
+        logs.append(&mut out, prefix, true)?;
+    }
+    footer.extend_from_slice(&[0; 24]);
+    footer.extend_from_slice(&pos.to_be_bytes());
+    footer.extend_from_slice(&[0; 8]);
+    footer.extend_from_slice(&crc32(&footer).to_be_bytes());
+    out.extend(footer);
+    Ok(out)
 }
 
 fn header(algo: HashAlgo) -> usize {
@@ -120,8 +140,14 @@ impl<'a, V: Vfs> Update<'a, V> {
         })
     }
 
-    fn stage(&mut self, table: &[u8], index: u64) -> Result<()> {
-        let mut list = self.fs.read(LIST)?;
+    fn stage(&mut self, table: &[u8], replace: bool) -> Result<()> {
+        let min = int(&table[8..16]);
+        let index = int(&table[16..24]);
+        let mut list = if replace {
+            Vec::new()
+        } else {
+            self.fs.read(LIST)?
+        };
         if !list.is_empty() && !list.ends_with(b"\n") {
             list.push(b'\n')
         }
@@ -130,7 +156,7 @@ impl<'a, V: Vfs> Update<'a, V> {
         // writer, even if its index and contents match this transaction.
         for attempt in 0..128u32 {
             let file = format!(
-                "0x{index:012x}-0x{index:012x}-{:08x}.ref",
+                "0x{min:012x}-0x{index:012x}-{:08x}.ref",
                 hash.wrapping_add(attempt)
             );
             let path = format!("reftable/{file}");
@@ -154,6 +180,53 @@ impl<'a, V: Vfs> Update<'a, V> {
             self.held = false;
         }
         Ok(())
+    }
+
+    pub fn compact(fs: &'a V, algo: HashAlgo) -> Result<usize> {
+        let mut tx = Self::acquire(fs)?;
+        let list = fs.read(LIST)?;
+        let files = core::str::from_utf8(&list).map_err(|_| invalid())?;
+        if files.lines().count() < 2 {
+            return Ok(0);
+        }
+        let mut stack = Stack {
+            raw: Some(Records::default()),
+            ..Stack::default()
+        };
+        stack.apply(fs, algo, true, &list)?;
+        let raw = stack.raw.take().ok_or_else(invalid)?;
+        let min = raw.min.ok_or_else(invalid)?;
+        let mut refs = Block::default();
+        for (key, (index, kind, data)) in &raw.refs {
+            refs.key(key.as_bytes(), *kind, header(algo))?;
+            number(&mut refs.records, index - min);
+            refs.records.extend_from_slice(data);
+        }
+        let mut logs = Block::default();
+        let h = if refs.count == 0 { header(algo) } else { 0 };
+        for (key, data) in &raw.logs {
+            logs.key(key, 1, h)?;
+            logs.records.extend_from_slice(data);
+        }
+        let table = encode(algo, min, stack.max, refs, logs)?;
+        let mut check = Stack {
+            raw: Some(Records::default()),
+            ..Stack::default()
+        };
+        check.read(algo, true, &table)?;
+        if check.raw.as_ref() != Some(&raw) || check.max != stack.max {
+            return Err(Error::Reference(
+                "compaction changed reftable records".into(),
+            ));
+        }
+        tx.stage(&table, true)?;
+        tx.commit()?;
+        // A reader with the old list retries if it can no longer open
+        // one of the listed files. Open files may remain on Windows.
+        for file in files.lines() {
+            let _ = fs.remove_file(&format!("reftable/{file}"));
+        }
+        Ok(raw.refs.len())
     }
 
     pub fn prepare(fs: &'a V, algo: HashAlgo, ordered: BTreeMap<&str, &RefEdit>) -> Result<Self> {
@@ -223,7 +296,7 @@ impl<'a, V: Vfs> Update<'a, V> {
             }
         }
         if block.count > 0 {
-            tx.stage(&block.encode(algo, index, false)?, index)?;
+            tx.stage(&encode(algo, index, index, block, Block::default())?, false)?;
         }
         Ok(tx)
     }
@@ -264,7 +337,7 @@ impl<'a, V: Vfs> Update<'a, V> {
         let minutes = (zone / 100) * 60 + zone % 100;
         out.extend_from_slice(&minutes.to_be_bytes());
         string(out, fields.next().unwrap_or_default());
-        tx.stage(&block.encode(algo, index, true)?, index)?;
+        tx.stage(&encode(algo, index, index, Block::default(), block)?, false)?;
         tx.commit()
     }
 }
