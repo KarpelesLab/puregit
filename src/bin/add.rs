@@ -291,7 +291,7 @@ pub(super) fn tracked_changes(
 /// Collects the files beneath the directory `dir` that are not tracked, ignored
 /// or not, as far as `spec` could select them. A directory with a repository of
 /// its own is one entry, ending in `/`.
-fn list_untracked(
+pub(super) fn list_untracked(
     wd: &WorkDir,
     dir: &[u8],
     spec: &Pathspec,

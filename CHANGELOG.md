@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `grep` across working files, index entries and trees. Support context,
+  line and column numbers, filename and count modes, NUL delimiters, binary
+  handling and multiple byte-oriented search patterns.
+
 - Render ASCII history graphs, select topological, date or author-date order,
   and list child commits with `rev-list --children`.
 

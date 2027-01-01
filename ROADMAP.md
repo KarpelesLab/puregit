@@ -49,7 +49,6 @@ Each item is marked with what there is to build on:
 ### History and search
 
 - [ ] `blame` **[new]**.
-- [ ] `grep` **[new]**.
 - [ ] `bisect` **[new]**.
 - [ ] `describe`, `name-rev`, `shortlog` and `cherry` **[new]**, with `.mailmap`.
 - [ ] `notes`, `range-diff` and `rerere` **[new]**.

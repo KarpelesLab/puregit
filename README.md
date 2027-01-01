@@ -126,6 +126,8 @@ matches git's HEAD, history, and checkout exactly).
   `rev-list` can count, show parents and enumerate objects. `log` supports
   ASCII graphs, decorations, reverse output, topological and date ordering,
   and the short, full and fuller formats.
+  Search tracked files, staged content, untracked files, blobs or historical
+  trees using `grep`, with fixed strings, regular expressions and context.
   Follow renames with `--follow` and search changes with `-S` or `-G`.
   Branches and tags can be filtered by ancestry, sorted and formatted.
   `branch -m` moves the reflog and tracking configuration with the branch.

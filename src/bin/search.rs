@@ -13,11 +13,22 @@ pub(super) enum Syntax {
 
 impl Syntax {
     pub(super) fn compile(self, pattern: &str, insensitive: bool) -> Result<Regex, Fail> {
-        let source = match self {
+        self.compile_word(pattern, insensitive, false)
+    }
+    pub(super) fn compile_word(
+        self,
+        pattern: &str,
+        insensitive: bool,
+        word: bool,
+    ) -> Result<Regex, Fail> {
+        let mut source = match self {
             Self::Fixed => regex::escape(pattern),
             Self::Extended => pattern.to_string(),
             Self::Basic => basic(pattern),
         };
+        if word {
+            source = format!(r"\b(?:{source})\b");
+        }
         RegexBuilder::new(&source)
             .unicode(false)
             .multi_line(true)

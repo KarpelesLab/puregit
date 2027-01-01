@@ -22,6 +22,7 @@ mod diff_tree;
 mod editor;
 mod fetch;
 mod fsck;
+mod grep;
 mod hash_object;
 mod help;
 mod init;
@@ -243,6 +244,7 @@ fn main() -> ExitCode {
         "checkout" if raw[1..].iter().any(|a| a == b"--") => Some(restore::checkout),
         "reset" if raw[1..].iter().any(|a| a == b"--") => Some(restore::reset),
         "add" => Some(cmd_add),
+        "grep" => Some(grep::run),
         "commit" => Some(cmd_commit),
         "rm" => Some(cmd_rm),
         "mv" => Some(cmd_mv),
@@ -386,6 +388,7 @@ commands:
                                 create a commit object, print its id
     commit [--amend] [-as] [-m <msg>|-F <file>] [--] [<pathspec>...]
                                 commit the index or selected paths
+    grep [-inw] [--cached] <pattern> [<tree>...] [-- <path>...]
     rev-list [--count] [--parents] [--objects] <rev>... [-- <path>...]
     log [<rev>] [-n <n>] [--oneline] [--format=<fmt>] [-p|--cc|-c] [--] [<path>...]
                                 show commit history
@@ -467,6 +470,7 @@ const SUBCOMMANDS: &[&str] = &[
     "commit-tree",
     "commit",
     "log",
+    "grep",
     "rev-list",
     "reflog",
     "show",
