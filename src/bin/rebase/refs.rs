@@ -103,6 +103,9 @@ impl Rebase<'_> {
     pub(super) fn reset(&self, name: &str) -> Result<Progress, Fail> {
         let id = self.target(name)?;
         let head = self.repo.head_id()?;
+        if head == id {
+            return Ok(Progress::Next);
+        }
         let lock = self.repo.lock_index()?;
         let tx = self.repo.refs().prepare(&[RefEdit {
             name: "HEAD".into(),

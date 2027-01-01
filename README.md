@@ -224,7 +224,10 @@ matches git's HEAD, history, and checkout exactly).
   conflicts with `status` and resume in either Git or puregit.
   Edit the replay order with `rebase -i` or `--edit-todo`. Supported actions
   include pick, edit, reword, squash, fixup, drop, break, exec, label,
-  reset and update-ref. Use `--update-refs` to move local branches with
+  reset, merge and update-ref. Recreate branch structure with
+  `--rebase-merges` or `pull --rebase=merges`. Use `rebase-cousins` to
+  move branches that forked before the upstream as well.
+  Use `--update-refs` to move local branches with
   the rewritten commits, except branches checked out in a worktree. Run
   a command after each commit with `-x` or `--exec`. Use
   `--reschedule-failed-exec` to retry on continuation. Use

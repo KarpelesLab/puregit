@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Preserve branch structure with `rebase -r` and `pull --rebase=merges`.
+  Support both cousin modes, interactive merge instructions, three-parent
+  merges and resuming a conflicted merge in either tool.
+
 - Label commits and reset to labels in interactive rebases. Update
   branches with `update-ref`, `--update-refs` or `rebase.updateRefs`.
   Check expected tips and other worktrees before publishing changes.

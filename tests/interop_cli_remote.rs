@@ -295,6 +295,7 @@ fn pull_divergence_and_rebase() {
         (None, true, &["pull", "-q", "--ff"]),
         (None, true, &["pull", "-q", "--rebase"]),
         (None, true, &["pull", "-q", "--rebase=interactive"]),
+        (None, true, &["pull", "-q", "--rebase=merges"]),
         (None, true, &["pull", "-q", "-r", "origin", "main"]),
         (None, false, &["pull", "--rebase"]),
         (Some(("pull.rebase", "true")), true, &["pull", "--quiet"]),

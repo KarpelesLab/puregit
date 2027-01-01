@@ -16,12 +16,18 @@ pub(super) enum Action {
     Label,
     Reset,
     UpdateRef,
+    Merge,
+    MergeEdit,
     Noop,
 }
 
 impl Action {
+    pub(super) fn is_merge(self) -> bool {
+        matches!(self, Self::Merge | Self::MergeEdit)
+    }
+
     pub(super) fn writes_commit(self) -> bool {
-        self.meld() || matches!(self, Self::Pick | Self::Reword | Self::Edit)
+        self.is_merge() || self.meld() || matches!(self, Self::Pick | Self::Reword | Self::Edit)
     }
 
     pub(super) fn meld(self) -> bool {
@@ -44,6 +50,7 @@ impl Action {
             Self::Label => "label",
             Self::Reset => "reset",
             Self::UpdateRef => "update-ref",
+            Self::Merge | Self::MergeEdit => "merge",
             Self::Noop => "noop",
         }
     }
@@ -77,6 +84,17 @@ impl Instruction {
             Action::Exec | Action::Label | Action::Reset | Action::UpdateRef => {
                 return format!("{name} {}\n", self.subject);
             }
+            Action::Merge | Action::MergeEdit => {
+                if self.id.is_zero() {
+                    return format!("merge {}\n", self.subject);
+                }
+                let flag = if self.action == Action::Merge {
+                    "-C"
+                } else {
+                    "-c"
+                };
+                return format!("merge {flag} {id} {}\n", self.subject);
+            }
             Action::FixupEdit => " -c",
             Action::FixupReplace => " -C",
             _ => "",
@@ -89,6 +107,23 @@ impl Instruction {
 /// Place each marked commit directly after its target. Repeated markers
 /// are peeled for matching, so a fixup of a fixup joins the same series.
 pub(super) fn autosquash(items: &mut Vec<Instruction>) {
+    // Never move a fixup across a branch point or a merge.
+    if items.iter().any(|i| i.action != Action::Pick) {
+        let mut run = Vec::new();
+        let mut original = std::mem::take(items);
+        for item in original.drain(..) {
+            if item.action == Action::Pick {
+                run.push(item);
+            } else {
+                autosquash(&mut run);
+                items.append(&mut run);
+                items.push(item);
+            }
+        }
+        autosquash(&mut run);
+        items.append(&mut run);
+        return;
+    }
     let mut titles = BTreeMap::new();
     let mut by_id = BTreeMap::new();
     let mut following: BTreeMap<usize, Vec<Instruction>> = BTreeMap::new();
@@ -186,6 +221,13 @@ impl Rebase<'_> {
                 "label" | "l" => Action::Label,
                 "reset" | "t" => Action::Reset,
                 "update-ref" | "u" => Action::UpdateRef,
+                "merge" | "m" => {
+                    if fields.peek() == Some(&"-c") {
+                        Action::MergeEdit
+                    } else {
+                        Action::Merge
+                    }
+                }
                 _ => return Err(bad()),
             };
             if action.meld() && !can_meld {
@@ -205,6 +247,20 @@ impl Rebase<'_> {
                         can_meld = false;
                     }
                     (ObjectId::zero(self.repo.algo()), name.into())
+                } else if action.is_merge() {
+                    let id = if matches!(fields.peek(), Some(&"-C" | &"-c")) {
+                        fields.next();
+                        resolve_commit(self.repo, fields.next().ok_or_else(bad)?)
+                            .map_err(|_| bad())?
+                    } else {
+                        ObjectId::zero(self.repo.algo())
+                    };
+                    let label = fields.peek().ok_or_else(bad)?;
+                    if label.starts_with(['#', '-']) {
+                        return Err(bad());
+                    }
+                    can_meld = true;
+                    (id, fields.collect::<Vec<_>>().join(" "))
                 } else if action == Action::Exec {
                     let (_, command) = line.split_once(char::is_whitespace).ok_or_else(bad)?;
                     if command.contains('\0') {
@@ -256,7 +312,7 @@ impl Rebase<'_> {
             abbrev(self.repo, &self.original),
             abbrev(self.repo, &self.onto)
         ));
-        text.push_str("# p, pick = use commit\n# r, reword = edit the message\n# e, edit = stop to amend\n# s, squash = combine with the previous commit\n# f, fixup [-C | -c] = combine and keep one message\n# l, label <name> = remember HEAD\n# t, reset <label> = reset HEAD to a label\n# u, update-ref <ref> = update a ref at the end of the rebase\n# x, exec <command> = run a shell command from the worktree root\n# b, break = pause before the next instruction\n# d, drop = omit commit\n#\n# Reorder lines to reorder commits. Removing a line drops that commit.\n");
+        text.push_str("# p, pick = use commit\n# r, reword = edit the message\n# e, edit = stop to amend\n# s, squash = combine with the previous commit\n# f, fixup [-C | -c] = combine and keep one message\n# l, label <name> = remember HEAD\n# m, merge [-C | -c <commit>] <label> = recreate a merge\n# t, reset <label> = reset HEAD to a label\n# u, update-ref <ref> = update a ref at the end of the rebase\n# x, exec <command> = run a shell command from the worktree root\n# b, break = pause before the next instruction\n# d, drop = omit commit\n#\n# Reorder lines to reorder commits. Removing a line drops that commit.\n");
         self.write("git-rebase-todo", text)?;
         editor::sequence(
             self.repo,

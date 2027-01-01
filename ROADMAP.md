@@ -36,10 +36,6 @@ Each item is marked with what there is to build on:
 
 ## 2. Commands
 
-### Rewriting and moving work
-
-- [ ] `rebase` **[partial]**: `--rebase-merges` and the interactive merge command.
-
 ### History and search
 
 - [ ] `range-diff` and `rerere` **[new]**.

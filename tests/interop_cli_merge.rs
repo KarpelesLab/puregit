@@ -2367,3 +2367,177 @@ fn rebase_ref_guard() {
             .is_empty()
     );
 }
+
+fn merge_rebase_fixture(ctx: &Ctx, conflict: bool) -> PathBuf {
+    let d = repo(
+        ctx,
+        &[],
+        &[W("main", "main\n")],
+        &[W("upstream", "upstream\n")],
+    );
+    ctx.git_ok(&d, &["checkout", "-qb", "topic", "start^"]);
+    let path = if conflict { "main" } else { "work" };
+    write(&d, path, "topic\n");
+    ctx.git_ok(&d, &["add", path]);
+    ctx.git_ok(&d, &["commit", "-qm", "topic"]);
+    ctx.git_ok(&d, &["checkout", "-q", "main"]);
+    let result = ctx.git(
+        &d,
+        &["merge", "--no-ff", "-qm", "Merge branch 'topic'", "topic"],
+    );
+    assert_eq!(result.ok(), !conflict);
+    if conflict {
+        write(&d, path, "resolved\n");
+        ctx.git_ok(&d, &["commit", "-qam", "Merge branch 'topic'"]);
+    }
+    ctx.git_ok(&d, &["commit", "--allow-empty", "-qm", "last"]);
+    d
+}
+
+#[test]
+fn recreate_branch_merges() {
+    let ctx = ctx!("rebase-merges");
+    let d = merge_rebase_fixture(&ctx, false);
+    for args in [
+        &["rebase", "-r", "side"][..],
+        &["rebase", "-ir", "--onto", "side", "start^"],
+        &["rebase", "--rebase-merges", "--onto", "side", "start"],
+        &[
+            "rebase",
+            "--rebase-merges=no-rebase-cousins",
+            "--onto",
+            "side",
+            "topic",
+        ],
+        &[
+            "rebase",
+            "--rebase-merges=rebase-cousins",
+            "--onto",
+            "side",
+            "start",
+        ],
+        &["rebase", "--rebase-merges", "--update-refs", "side"],
+    ] {
+        assert_eq!(case(&ctx, &d, "recreate merges", &[Run(args)]), 0);
+    }
+    ctx.git_ok(&d, &["config", "rebase.rebaseMerges", "true"]);
+    assert_eq!(
+        case(&ctx, &d, "configured merges", &[Run(&["rebase", "side"])]),
+        0
+    );
+}
+
+#[test]
+fn rebase_merge_conflict_recovery() {
+    let ctx = ctx!("rebase-merge-clash");
+    let mut tips = std::collections::BTreeSet::new();
+    for (start, finish) in [
+        (Tool::Git, Tool::Git),
+        (Tool::Pure, Tool::Git),
+        (Tool::Git, Tool::Pure),
+        (Tool::Pure, Tool::Pure),
+    ] {
+        let d = merge_rebase_fixture(&ctx, true);
+        let before = ctx.git_ok(&d, &["rev-parse", "HEAD"]);
+        let result = ctx.run_full(start, &d, &["rebase", "-r", "side"], None, &[]);
+        assert_eq!(result.code, 1, "{}", result.err());
+        assert_eq!(ctx.git_ok(&d, &["rev-parse", "ORIG_HEAD"]), before);
+        assert_eq!(
+            std::fs::read_to_string(d.join("main")).unwrap(),
+            "<<<<<<< HEAD\nmain\n=======\ntopic\n>>>>>>> refs/rewritten/topic\n"
+        );
+        write(&d, "main", "reconciled\n");
+        ctx.git_ok(&d, &["add", "main"]);
+        let result = ctx.run_full(
+            finish,
+            &d,
+            &["rebase", "--continue"],
+            None,
+            &[("GIT_EDITOR", ":")],
+        );
+        assert!(result.ok(), "{}", result.err());
+        tips.insert(ctx.git_ok(&d, &["rev-parse", "HEAD"]));
+        assert!(
+            ctx.git_ok(&d, &["for-each-ref", "refs/rewritten/"])
+                .is_empty()
+        );
+        assert!(ctx.git_ok(&d, &["status", "--porcelain"]).is_empty());
+    }
+    assert_eq!(tips.len(), 1, "{tips:?}");
+}
+
+#[test]
+fn rebase_three_parent_merge() {
+    let ctx = ctx!("rebase-three");
+    let base = repo(
+        &ctx,
+        &[],
+        &[W("file", "main\n")],
+        &[W("upstream", "upstream\n")],
+    );
+    for name in ["a-branch", "b-branch"] {
+        ctx.git_ok(&base, &["checkout", "-qb", name, "start^"]);
+        write(&base, name, "content\n");
+        ctx.git_ok(&base, &["add", name]);
+        ctx.git_ok(&base, &["commit", "-qm", name]);
+    }
+    ctx.git_ok(&base, &["checkout", "-q", "main"]);
+    ctx.git_ok(
+        &base,
+        &[
+            "merge",
+            "--no-ff",
+            "-qm",
+            "both topics",
+            "a-branch",
+            "b-branch",
+        ],
+    );
+    let mut tips = Vec::new();
+    for tool in [Tool::Git, Tool::Pure] {
+        let d = ctx.dir(&format!("three-{tool:?}"));
+        copy_dir(&base, &d);
+        let result = ctx.run_full(
+            tool,
+            &d,
+            &["rebase", "--rebase-merges", "side"],
+            None,
+            &[("GIT_EDITOR", ":")],
+        );
+        assert!(result.ok(), "{}", result.err());
+        let parents = ctx.git_ok(&d, &["rev-list", "--parents", "-1", "HEAD"]);
+        assert_eq!(parents.split_whitespace().count(), 4);
+        tips.push(parents);
+    }
+    assert_eq!(tips[0], tips[1]);
+}
+
+#[test]
+#[cfg(unix)]
+fn rebase_edit_merge_instruction() {
+    let ctx = ctx!("rebase-merge-edit");
+    let base = merge_rebase_fixture(&ctx, false);
+    for editor in [
+        "sed -i.bak 's/^merge -C /merge -c /'",
+        "sed -i.bak 's/^merge -C [^ ]* topic .*/merge topic # rebuilt/'",
+    ] {
+        let mut tips = Vec::new();
+        for tool in [Tool::Git, Tool::Pure] {
+            let d = ctx.dir(&format!("merge-{tool:?}"));
+            copy_dir(&base, &d);
+            let result = ctx.run_full(
+                tool,
+                &d,
+                &["rebase", "-ir", "side"],
+                None,
+                &[
+                    ("GIT_SEQUENCE_EDITOR", editor),
+                    ("GIT_EDITOR", "sed -i.bak '1s/^/edited /'"),
+                ],
+            );
+            assert!(result.ok(), "{}", result.err());
+            tips.push(ctx.git_ok(&d, &["log", "-1", "--format=%H %s", "HEAD^"]));
+        }
+        assert_eq!(tips[0], tips[1]);
+    }
+}

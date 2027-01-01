@@ -1,6 +1,7 @@
 //! Replay a branch with the on-disk state used by Git's merge backend.
 use super::*;
 mod exec;
+mod merges;
 mod refs;
 mod rewrites;
 mod todo;
@@ -89,6 +90,14 @@ pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResul
         ..Options::default()
     };
     let mut update_refs = config.get_bool("rebase", None, "updateRefs") == Some(true);
+    let mut preserve = match config.get("rebase", None, "rebaseMerges") {
+        Some("rebase-cousins") => Some(merges::Mode::Cousins),
+        Some("no-rebase-cousins") => Some(merges::Mode::Preserve),
+        _ => config
+            .get_bool("rebase", None, "rebaseMerges")
+            .unwrap_or(false)
+            .then_some(merges::Mode::Preserve),
+    };
     let mut commands = Vec::new();
     let mut onto = None;
     let mut reapply = false;
@@ -113,6 +122,13 @@ pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResul
             "--exec" | "-x" => commands.push(rest.next().ok_or_else(usage)?.to_owned()),
             s if s.starts_with("--exec=") => commands.push(s[7..].to_owned()),
             s if s.starts_with("-x") => commands.push(s[2..].to_owned()),
+            "-r" | "--rebase-merges" => preserve = Some(merges::Mode::Preserve),
+            "-ir" | "-ri" => {
+                opts.interactive = true;
+                preserve = Some(merges::Mode::Preserve);
+            }
+            "--no-rebase-merges" => preserve = None,
+            s if s.starts_with("--rebase-merges=") => preserve = Some(merges::mode(&s[16..])?),
             "--update-refs" => update_refs = true,
             "--no-update-refs" => update_refs = false,
             "--reschedule-failed-exec" => opts.reschedule = true,
@@ -240,8 +256,16 @@ If you wish to set tracking information for this branch you can do so with:
     let trees: BTreeMap<_, _> = commits.iter().map(|(id, c)| (*id, c.tree)).collect();
     let mut warned = false;
     let mut todo = Vec::new();
-    for (id, c) in commits {
+    for &(id, ref c) in &commits {
         if c.parents.len() > 1 {
+            if preserve.is_some() {
+                todo.push(Instruction {
+                    action: Action::Merge,
+                    id,
+                    subject: subject_of(&c.message),
+                    empty: false,
+                });
+            }
             continue;
         }
         let empty = if let Some(p) = c.parents.first() {
@@ -279,6 +303,9 @@ If you wish to set tracking information for this branch you can do so with:
         eprintln!(
             "hint: Disable this message with \"git config set advice.skippedCherryPicks false\""
         );
+    }
+    if let Some(mode) = preserve {
+        merges::layout(&repo, &mut todo, &commits, base, original, mode)?;
     }
     if autosquash {
         todo::autosquash(&mut todo);
@@ -590,6 +617,9 @@ impl<'a> Rebase<'a> {
             );
             return Err(Fail::Code(1, String::new()));
         }
+        if let Some(state) = repo.merge_state()? {
+            return self.continue_merge(head, state);
+        }
         if !report.staged.is_empty() {
             let id = self.read("stopped-sha")?.ok_or("missing stopped-sha")?;
             let id = ObjectId::from_hex(repo.algo(), lossy(&id).trim())?;
@@ -705,13 +735,16 @@ impl<'a> Rebase<'a> {
             let next_meld = todo.get(i + 1).is_some_and(|s| s.action.meld());
             let step = self.step(item, next_meld);
             if matches!(step, Ok(Progress::Next)) {
-                if item.action.writes_commit() {
+                if item.action.writes_commit() && !item.id.is_zero() {
                     rewrites.record(self, item.id, next_meld)?;
                 }
             } else {
                 rewrites.save(self)?;
             }
-            if step.is_err() && self.read("stopped-sha")?.is_none() {
+            if step.is_err()
+                && self.read("stopped-sha")?.is_none()
+                && !(item.action.is_merge() && self.repo.merge_state()?.is_some())
+            {
                 return step.map(|_| None);
             }
             past.extend_from_slice(item.render().as_bytes());
@@ -728,6 +761,25 @@ impl<'a> Rebase<'a> {
         Ok(None)
     }
 
+    fn fast_forward(&self, head: ObjectId, id: ObjectId) -> CmdResult {
+        let repo = self.repo;
+        let lock = repo.lock_index()?;
+        let tx = repo.refs().prepare(&[RefEdit {
+            name: "HEAD".into(),
+            expected: head.into(),
+            change: RefChange::Set(Reference::Direct(id)),
+        }])?;
+        lock.apply_switch(plan_switch(repo, &id, CheckoutMode::Safe)?)?;
+        tx.commit()?;
+        repo.write_reflog(
+            "HEAD",
+            &head,
+            &id,
+            &format!("{}: fast-forward", self.action()),
+        );
+        Ok(())
+    }
+
     fn step(&self, item: &Instruction, next_meld: bool) -> Result<Progress, Fail> {
         let repo = self.repo;
         let id = item.id;
@@ -735,6 +787,7 @@ impl<'a> Rebase<'a> {
         match action {
             Action::Drop | Action::Noop => return Ok(Progress::Next),
             Action::Label => return self.label(&item.subject),
+            Action::Merge | Action::MergeEdit => return self.merge(item),
             Action::Reset => return self.reset(&item.subject),
             Action::UpdateRef => return self.record_update(&item.subject),
             Action::Break => {
@@ -764,20 +817,7 @@ impl<'a> Rebase<'a> {
             && !action.meld()
             && c.parents.first() == Some(&head)
         {
-            let lock = repo.lock_index()?;
-            let tx = repo.refs().prepare(&[RefEdit {
-                name: "HEAD".into(),
-                expected: head.into(),
-                change: RefChange::Set(Reference::Direct(id)),
-            }])?;
-            lock.apply_switch(plan_switch(repo, &id, CheckoutMode::Safe)?)?;
-            tx.commit()?;
-            repo.write_reflog(
-                "HEAD",
-                &head,
-                &id,
-                &format!("{}: fast-forward", self.action()),
-            );
+            self.fast_forward(head, id)?;
             if action == Action::Reword {
                 c.message = self.edit_message(&c.message)?;
                 self.publish(id, c, "reword", true)?;

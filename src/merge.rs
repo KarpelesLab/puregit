@@ -111,6 +111,8 @@ pub struct MergeOptions<'a> {
     /// The user wrote the message. Fast-forwarding makes no use of it, which
     /// the reflog then mentions, as git's does.
     pub explicit_message: bool,
+    /// Leave ORIG_HEAD with the enclosing operation, such as rebase.
+    pub preserve_orig_head: bool,
 }
 
 impl<'a> MergeOptions<'a> {
@@ -129,6 +131,7 @@ impl<'a> MergeOptions<'a> {
             squash: None,
             ancestor_name: None,
             explicit_message: false,
+            preserve_orig_head: false,
         }
     }
 
@@ -402,7 +405,7 @@ impl Repository {
             }
             Err(e) => return Err(e),
         };
-        if run.leave_in_progress {
+        if run.leave_in_progress && !options.preserve_orig_head {
             self.write_state_file("ORIG_HEAD", alloc::format!("{ours}\n").as_bytes())?;
         }
         // If theirs is already an ancestor of ours, we're up to date.

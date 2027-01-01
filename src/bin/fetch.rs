@@ -482,12 +482,14 @@ fn fetch_one(
 enum PullMode {
     Merge,
     Rebase,
+    RebaseMerges,
     Interactive,
 }
 
 fn pull_mode(value: &str, key: &str) -> Result<PullMode, Fail> {
     match value {
         "i" | "interactive" => Ok(PullMode::Interactive),
+        "m" | "merges" => Ok(PullMode::RebaseMerges),
         _ => match status_bool(value) {
             Some(true) => Ok(PullMode::Rebase),
             Some(false) => Ok(PullMode::Merge),
@@ -625,6 +627,8 @@ hint: invocation."#
                 .retain(|s| !matches!(s.as_str(), "--ff" | "--no-ff" | "--no-edit"));
             if self.rebase == Some(PullMode::Interactive) {
                 self.merge.push("--interactive".into());
+            } else if self.rebase == Some(PullMode::RebaseMerges) {
+                self.merge.push("--rebase-merges".into());
             }
             // After a forced upstream update the old tip can still identify
             // where our local work began. Only use it for this tracking branch.
