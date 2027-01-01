@@ -289,7 +289,6 @@ impl Config {
     }
 
     /// The subsections of `section` there are, in order and each once.
-    #[cfg(feature = "std")]
     pub fn subsections(&self, section: &str) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         for (key, _) in &self.entries {
