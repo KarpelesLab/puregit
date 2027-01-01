@@ -41,6 +41,11 @@ fn same_status(ctx: &Ctx, dir: &Path) {
         &["status", "--short", "-uall"],
         &["status", "--porcelain"],
         &["status", "--porcelain", "--no-renames"],
+        &["status", "-sb"],
+        &["status", "-z"],
+        &["status", "-sbz"],
+        &["status", "--porcelain=v2", "-b"],
+        &["status", "--porcelain=2", "-z"],
     ] {
         same(ctx, dir, args);
     }
@@ -324,25 +329,25 @@ fn upstream_ahead_and_behind() {
     ctx.git_ok(ctx.root(), &["clone", "-q", "origin", "clone"]);
     let d = ctx.root().join("clone");
     let empty = |msg: &str| ctx.git_ok(&d, &["commit", "-q", "--allow-empty", "-m", msg]);
-    same(&ctx, &d, &["status"]);
+    branch_status(&ctx, &d);
     same(&ctx, &d, &["commit", "-m", "x"]);
     empty("1");
-    same(&ctx, &d, &["status"]);
+    branch_status(&ctx, &d);
     empty("2");
-    same(&ctx, &d, &["status"]);
+    branch_status(&ctx, &d);
     same(&ctx, &d, &["status", "--no-ahead-behind"]);
     ctx.git_ok(&d, &["reset", "-q", "--hard", "origin/main~1"]);
-    same(&ctx, &d, &["status"]);
+    branch_status(&ctx, &d);
     empty("3");
-    same(&ctx, &d, &["status"]);
+    branch_status(&ctx, &d);
     // Tracking a local branch, then one that is gone, then none.
     ctx.git_ok(&d, &["checkout", "-q", "-b", "topic", "--track", "main"]);
     empty("4");
-    same(&ctx, &d, &["status"]);
+    branch_status(&ctx, &d);
     ctx.git_ok(&d, &["branch", "-q", "-D", "main"]);
-    same(&ctx, &d, &["status"]);
+    branch_status(&ctx, &d);
     ctx.git_ok(&d, &["config", "branch.topic.remote", "nowhere"]);
-    same(&ctx, &d, &["status"]);
+    branch_status(&ctx, &d);
     drop(origin);
 }
 
@@ -357,4 +362,29 @@ fn type_changes() {
     ctx.git_ok(&d, &["add", "-A"]);
     support::set_exec(&d.join("b.txt"));
     same_status(&ctx, &d);
+}
+
+fn branch_status(ctx: &Ctx, dir: &Path) {
+    for args in [
+        &["status"][..],
+        &["status", "-sb"],
+        &["status", "--branch", "--porcelain=2"],
+        &["status", "--branch", "--porcelain=2", "--no-ahead-behind"],
+        &["status", "--porcelain", "-bz", "--no-ahead-behind"],
+    ] {
+        same(ctx, dir, args)
+    }
+}
+
+#[test]
+fn detached_and_raw_paths() {
+    let ctx = ctx!("status-raw");
+    let d = ctx.copy("raw");
+    ctx.git_ok(&d, &["checkout", "--detach", "-q", "HEAD"]);
+    write(&d, "space here", "new");
+    #[cfg(unix)]
+    write(&d, "has\ntwo lines", "other");
+    branch_status(&ctx, &d);
+    same(&ctx, &d, &["status", "--porcelain=v2", "-bz"]);
+    same(&ctx, &d, &["status", "--long", "-z"]);
 }

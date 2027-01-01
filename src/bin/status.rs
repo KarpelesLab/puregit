@@ -178,13 +178,83 @@ impl StatusView {
         out
     }
 
-    /// The short format: one `XY <path>` line per changed path (`X` for the
-    /// index, `Y` for the work tree), then `?? <path>` for the untracked ones.
-    /// A rename reads `R  <old> -> <new>`. For people, a submodule at the
-    /// recorded commit is an `m` if its content is modified, and a `?` if it
-    /// just has untracked files.
-    fn short(&self, report: &puregit::status::StatusReport) -> Vec<u8> {
-        use puregit::status::{ChangeKind, FileChange, UnmergedKind};
+    fn branch_header(&self, repo: &Repository, v2: bool, end: u8, out: &mut Vec<u8>) -> CmdResult {
+        let head = repo.head_id().ok();
+        let branch = head_branch(repo);
+        let name = branch.as_deref().map(shorten_ref);
+        let mut line = |s: &str| {
+            out.extend_from_slice(s.as_bytes());
+            out.push(end);
+        };
+        let mut short = if head.is_none() {
+            format!("## No commits yet on {}", name.as_deref().unwrap_or("HEAD"))
+        } else {
+            format!("## {}", name.as_deref().unwrap_or("HEAD (no branch)"))
+        };
+        if v2 {
+            line(&format!(
+                "# branch.oid {}",
+                head.map_or_else(|| "(initial)".to_owned(), |h| h.to_hex())
+            ));
+            line(&format!(
+                "# branch.head {}",
+                name.as_deref().unwrap_or("(detached)")
+            ));
+        }
+        if let Some(upstream) = branch.as_deref().and_then(|b| upstream_ref(repo, b)) {
+            let target = shorten_ref(&upstream);
+            if v2 {
+                line(&format!("# branch.upstream {target}"));
+            } else {
+                short.push_str(&format!("...{target}"));
+            }
+            if let (Some(head), Ok(tip)) = (head, repo.refs().resolve(&upstream)) {
+                if !self.ahead_behind && head != tip {
+                    if v2 {
+                        line("# branch.ab +? -?");
+                    } else {
+                        short.push_str(" [different]");
+                    }
+                } else {
+                    let (ahead, behind) = if head == tip {
+                        (0, 0)
+                    } else {
+                        ahead_behind(repo, head, tip)?
+                    };
+                    if v2 {
+                        line(&format!("# branch.ab +{ahead} -{behind}"));
+                    } else {
+                        let mut changes = Vec::new();
+                        if ahead > 0 {
+                            changes.push(format!("ahead {ahead}"));
+                        }
+                        if behind > 0 {
+                            changes.push(format!("behind {behind}"));
+                        }
+                        if !changes.is_empty() {
+                            short.push_str(&format!(" [{}]", changes.join(", ")));
+                        }
+                    }
+                }
+            } else {
+                short.push_str(" [gone]");
+            }
+        }
+        if !v2 {
+            line(&short);
+        }
+        Ok(())
+    }
+
+    fn short(
+        &self,
+        repo: &Repository,
+        report: &puregit::status::StatusReport,
+        branch: bool,
+        nul: bool,
+        v2: bool,
+    ) -> Result<Vec<u8>, Fail> {
+        use puregit::status::{ChangeKind, FileChange, UnmergedKind, UnmergedPath};
         let code = |kind: ChangeKind| match kind {
             ChangeKind::Added => b'A',
             ChangeKind::Deleted => b'D',
@@ -196,7 +266,7 @@ impl StatusView {
         struct Row<'a> {
             index: Option<&'a FileChange>,
             work: Option<&'a FileChange>,
-            unmerged: Option<UnmergedKind>,
+            unmerged: Option<&'a UnmergedPath>,
         }
         let mut rows: BTreeMap<&[u8], Row<'_>> = BTreeMap::new();
         for change in &report.staged {
@@ -206,12 +276,36 @@ impl StatusView {
             rows.entry(&change.path).or_default().work = Some(change);
         }
         for u in &report.unmerged {
-            rows.entry(&u.path).or_default().unmerged = Some(u.kind);
+            rows.entry(&u.path).or_default().unmerged = Some(u);
         }
 
         let mut out = Vec::new();
+        let end = if nul { 0 } else { b'\n' };
+        if branch {
+            self.branch_header(repo, v2, end, &mut out)?;
+        }
+        let zero = ObjectId::zero(repo.algo());
+        let path_name = |path: &[u8]| {
+            if nul {
+                path.to_vec()
+            } else if v2 {
+                self.path(path)
+            } else {
+                self.short_path(path)
+            }
+        };
+        let work = if v2 && !report.unmerged.is_empty() {
+            Some(open_work_dir(&Cwd::in_work_tree(repo)?.root)?)
+        } else {
+            None
+        };
+        let mut rows: Vec<_> = rows.into_iter().collect();
+        // v2 emits conflict records after all ordinary and renamed entries.
+        if v2 {
+            rows.sort_by_key(|(_, r)| r.unmerged.is_some());
+        }
         for (path, row) in rows {
-            let xy = match row.unmerged {
+            let xy = match row.unmerged.map(|u| u.kind) {
                 Some(UnmergedKind::BothDeleted) => *b"DD",
                 Some(UnmergedKind::AddedByUs) => *b"AU",
                 Some(UnmergedKind::DeletedByThem) => *b"UD",
@@ -220,7 +314,13 @@ impl StatusView {
                 Some(UnmergedKind::BothAdded) => *b"AA",
                 Some(UnmergedKind::BothModified) => *b"UU",
                 None => [row.index, row.work].map(|c| match c {
-                    None => b' ',
+                    None => {
+                        if v2 {
+                            b'.'
+                        } else {
+                            b' '
+                        }
+                    }
                     Some(c) => match c.submodule {
                         Some(sub) if !self.porcelain && !sub.new_commits => {
                             if sub.modified_content { b'm' } else { b'?' }
@@ -229,22 +329,94 @@ impl StatusView {
                     },
                 }),
             };
-            out.extend_from_slice(&xy);
+            let rename = row
+                .index
+                .filter(|c| c.old_path.is_some())
+                .or_else(|| row.work.filter(|c| c.old_path.is_some()));
+            let old = rename.and_then(|c| c.old_path.as_deref());
+            if v2 {
+                let kind = if row.unmerged.is_some() {
+                    b'u'
+                } else if old.is_some() {
+                    b'2'
+                } else {
+                    b'1'
+                };
+                out.extend([kind, b' ', xy[0], xy[1], b' ']);
+                let index = match row.index {
+                    Some(c) => c.new,
+                    None => row.work.and_then(|c| c.old),
+                };
+                let head = row.index.or(row.work).and_then(|c| c.old);
+                let worktree = row.work.map_or(index, |c| c.new);
+                let submodule = [head, index, worktree]
+                    .into_iter()
+                    .flatten()
+                    .any(|e| e.0 == FileMode::Gitlink);
+                let mut sub = if submodule { *b"S..." } else { *b"N..." };
+                if let Some(change) = row.work.and_then(|c| c.submodule) {
+                    if change.new_commits {
+                        sub[1] = b'C';
+                    }
+                    if change.modified_content {
+                        sub[2] = b'M';
+                    }
+                    if change.untracked_content {
+                        sub[3] = b'U';
+                    }
+                }
+                out.extend(sub);
+                if let Some(u) = row.unmerged {
+                    let stages = u.stages.map(|s| s.unwrap_or((0, zero)));
+                    let mode = work
+                        .as_ref()
+                        .unwrap()
+                        .read(path)?
+                        .map_or(0, |e| mode_num(e.mode));
+                    for (m, _) in stages {
+                        write!(out, " {m:06o}")?;
+                    }
+                    write!(out, " {mode:06o}")?;
+                    for (_, id) in stages {
+                        write!(out, " {id}")?;
+                    }
+                } else {
+                    for entry in [head, index, worktree] {
+                        write!(out, " {:06o}", entry.map_or(0, |e| mode_num(e.0)))?;
+                    }
+                    for entry in [head, index] {
+                        write!(out, " {}", entry.map_or(zero, |e| e.1))?;
+                    }
+                    if let Some(score) = rename.and_then(|c| c.similarity) {
+                        write!(out, " R{}", score.percent())?;
+                    }
+                }
+            } else {
+                out.extend(xy);
+            }
             out.push(b' ');
-            let old = |c: Option<&'_ FileChange>| c.and_then(|c| c.old_path.clone());
-            if let Some(old) = old(row.index).or_else(|| old(row.work)) {
-                out.extend_from_slice(&self.short_path(&old));
+            if !nul
+                && !v2
+                && let Some(old) = old
+            {
+                out.extend(path_name(old));
                 out.extend_from_slice(b" -> ");
             }
-            out.extend_from_slice(&self.short_path(path));
-            out.push(b'\n');
+            out.extend(path_name(path));
+            if (nul || v2)
+                && let Some(old) = old
+            {
+                out.push(if nul { 0 } else { b'\t' });
+                out.extend(path_name(old));
+            }
+            out.push(end);
         }
         for path in &report.untracked {
-            out.extend_from_slice(b"?? ");
-            out.extend_from_slice(&self.short_path(path));
-            out.push(b'\n');
+            out.extend_from_slice(if v2 { b"? " } else { b"?? " });
+            out.extend(path_name(path));
+            out.push(end);
         }
-        out
+        Ok(out)
     }
 
     /// The long format, which is also what `commit` prints when there is
@@ -720,6 +892,7 @@ fn status_of(
                 // The old path is out of the picture: a new file.
                 drop(old);
                 change.kind = ChangeKind::Added;
+                change.old = None;
                 change.similarity = None;
             }
             if spec.matches(&change.path) {
@@ -731,6 +904,7 @@ fn status_of(
             // Only the old path is left: a deleted file.
             change.path = old;
             change.kind = ChangeKind::Deleted;
+            change.new = None;
             change.similarity = None;
             true
         });
@@ -771,6 +945,7 @@ pub(super) fn cmd_status(args: &[Vec<u8>]) -> CmdResult {
         Long,
         Short,
         Porcelain,
+        V2,
     }
     let mut format = None;
     let mut untracked = None;
@@ -781,10 +956,17 @@ pub(super) fn cmd_status(args: &[Vec<u8>]) -> CmdResult {
     let mut no_renames = false;
     let mut only_paths = false;
     let mut paths = Vec::new();
-    for a in args {
+    let mut branch = None;
+    let mut nul = false;
+    let args = split_flags(args, "sbz");
+    for a in &args {
         match &lossy(a)[..] {
             _ if only_paths => paths.push(&a[..]),
             "--" => only_paths = true,
+            "-z" | "--null" => nul = true,
+            "-b" | "--branch" => branch = Some(true),
+            "--no-branch" => branch = Some(false),
+            "--porcelain=v2" | "--porcelain=2" => format = Some(Format::V2),
             "--porcelain" | "--porcelain=v1" | "--porcelain=1" => format = Some(Format::Porcelain),
             "-s" | "--short" => format = Some(Format::Short),
             "--long" | "--no-short" => format = Some(Format::Long),
@@ -831,7 +1013,11 @@ pub(super) fn cmd_status(args: &[Vec<u8>]) -> CmdResult {
         options.renames = Some(Default::default());
     }
     let format = match format {
+        Some(Format::Long) if nul => {
+            return Err("options '--long' and '-z' cannot be used together".into());
+        }
         Some(f) => f,
+        None if nul => Format::Porcelain,
         None if config.bool("status", "short")? == Some(true) => Format::Short,
         None => Format::Long,
     };
@@ -851,12 +1037,15 @@ pub(super) fn cmd_status(args: &[Vec<u8>]) -> CmdResult {
     }
     let out = match format {
         Format::Long => view.long(&repo, &report, options.untracked)?,
-        Format::Short => view.short(&report),
-        // For scripts: paths are always relative to the root.
-        Format::Porcelain => {
-            view.prefix.clear();
-            view.porcelain = true;
-            view.short(&report)
+        _ => {
+            if format == Format::Porcelain || nul {
+                view.prefix.clear();
+                view.porcelain = true;
+            }
+            let branch = branch.unwrap_or(
+                format == Format::Short && config.bool("status", "branch")? == Some(true),
+            );
+            view.short(&repo, &report, branch, nul, format == Format::V2)?
         }
     };
     emit(&out);

@@ -136,6 +136,11 @@ pub enum ChangeKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FileChange {
+    /// Mode and id before the change, at the source path for a rename.
+    pub old: Option<(FileMode, ObjectId)>,
+    /// Mode and id after the change. An all-zero id means that worktree
+    /// content did not need to be hashed to determine the change.
+    pub new: Option<(FileMode, ObjectId)>,
     /// The path; for a rename, the new one.
     pub path: Vec<u8>,
     /// How it changed.
@@ -172,6 +177,8 @@ pub enum UnmergedKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UnmergedPath {
+    /// Index stages one through three (base, ours, theirs).
+    pub stages: [Option<(u32, ObjectId)>; 3],
     /// The path.
     pub path: Vec<u8>,
     /// What the two sides did to it.
@@ -365,6 +372,11 @@ where
             renamed.insert(added[pair.added].path.to_vec(), (old, pair.similarity));
         }
     }
+    let sources: BTreeMap<_, _> = raw
+        .iter()
+        .filter(|r| taken.contains(&r.path))
+        .map(|r| (r.path.clone(), r.old))
+        .collect();
     let mut out = Vec::with_capacity(raw.len());
     for r in raw {
         if r.kind == ChangeKind::Deleted && taken.contains(&r.path) {
@@ -378,6 +390,11 @@ where
             kind => (kind, None, None),
         };
         out.push(FileChange {
+            old: old_path
+                .as_ref()
+                .and_then(|p| sources.get(p).copied().flatten())
+                .or(r.old),
+            new: r.new,
             path: r.path,
             kind,
             old_path,
@@ -502,15 +519,18 @@ fn compare(
 
     // Unmerged paths: which of the stages 1 (base), 2 (ours) and 3 (theirs)
     // are present, as a bit set.
-    let mut stages: BTreeMap<&[u8], u8> = BTreeMap::new();
+    let mut stages = BTreeMap::new();
     for e in index.entries.iter().filter(|e| e.stage != 0) {
-        *stages.entry(&e.path).or_default() |= 1 << (e.stage - 1);
+        let (bits, entries) = stages.entry(&e.path).or_insert((0u8, [None; 3]));
+        *bits |= 1 << (e.stage - 1);
+        entries[usize::from(e.stage - 1)] = Some((e.mode, e.id));
     }
     let unmerged = stages
         .into_iter()
-        .map(|(path, stages)| UnmergedPath {
+        .map(|(path, (bits, stages))| UnmergedPath {
             path: path.to_vec(),
-            kind: match stages {
+            stages,
+            kind: match bits {
                 0b001 => UnmergedKind::BothDeleted,
                 0b010 => UnmergedKind::AddedByUs,
                 0b011 => UnmergedKind::DeletedByThem,
@@ -625,13 +645,15 @@ fn compare(
                             path: path.clone(),
                             kind: ChangeKind::Modified,
                             old: Some(old),
-                            new: None,
+                            new: Some((FileMode::Gitlink, ObjectId::zero(repo.algo()))),
                             submodule,
                         });
                     }
                 }
                 Some(FileType::File | FileType::Symlink) => {
-                    change(ChangeKind::TypeChanged, Some(old), None);
+                    let new =
+                        worktree_blob(&wd, path).map(|e| (e.mode, ObjectId::zero(repo.algo())));
+                    change(ChangeKind::TypeChanged, Some(old), new);
                 }
                 _ => change(ChangeKind::Deleted, Some(old), None),
             }
@@ -661,7 +683,11 @@ fn compare(
             } else {
                 ChangeKind::TypeChanged
             };
-            change(kind, Some(old), None);
+            change(
+                kind,
+                Some(old),
+                Some((entry.mode, ObjectId::zero(repo.algo()))),
+            );
         }
     }
 

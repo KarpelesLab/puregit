@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `status -b`, `-z` and `--porcelain=v2` with upstream comparisons, conflict
+  stages, rename scores and submodule state. Status reports retain the modes
+  and ids already available during comparison.
+
 - `grep` across working files, index entries and trees. Support context,
   line and column numbers, filename and count modes, NUL delimiters, binary
   handling and multiple byte-oriented search patterns.

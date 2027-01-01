@@ -72,7 +72,7 @@ Each item is marked with what there is to build on:
       than one branch at once (octopus).
 - [ ] `diff` **[partial]**: word diff, `--patience` and `--histogram`, whitespace options,
       language-specific hunk headings (`diff=rust`).
-- [ ] `status` **[partial]**: `-b`, `-z`, `--porcelain=v2`, and the state of a `rebase`.
+- [ ] `status` **[partial]**: the state of a `rebase`.
 - [ ] `add -p` and the other interactive modes **[new]**.
 
 ### Plumbing for scripts
