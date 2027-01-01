@@ -789,3 +789,91 @@ fn reset_merge_and_locked_index() {
     same_state(&ctx, &g, &p);
     assert_eq!(read(&p, "a.txt").unwrap(), b"unstaged\n");
 }
+
+#[test]
+fn clean_files_directories_and_excludes() {
+    let ctx = ctx!("clean");
+    let (g, p) = ctx.pair("remove");
+    for d in [&g, &p] {
+        for path in [
+            "dir/new",
+            "u/new",
+            "mix/one",
+            "mix/log.log",
+            "build/out",
+            "out.log",
+            "a space",
+            "note.txt",
+            "nested/other/secret",
+            "inner/data",
+        ] {
+            write(d, path, "loose\n");
+        }
+        for name in ["nested/other", "inner"] {
+            ctx.git_ok(&d.join(name), &["init", "-q"]);
+        }
+        write(d, "a.txt", "edited\n");
+        write(d, "stage", "staged\n");
+        ctx.git_ok(d, &["add", "stage"]);
+        std::fs::create_dir_all(d.join("empty")).unwrap();
+    }
+    for args in [
+        &["clean"][..],
+        &["clean", "-nxX"],
+        &["clean", "-n"],
+        &["clean", "-nd"],
+        &["clean", "-ndx"],
+        &["clean", "-nX"],
+        &["clean", "-ndX"],
+        &["clean", "-n", "u"],
+        &["clean", "-n", "*new"],
+        &["clean", "-ndff"],
+        &["clean", "-nd", "-e", "*.txt"],
+        &["clean", "-qnd"],
+    ] {
+        ctx.same_err(&g, &p, args);
+    }
+    ctx.same(&g.join("dir"), &p.join("dir"), &["clean", "-n"]);
+    for args in [
+        &["clean", "-f", "--", "u"][..],
+        &["clean", "-fd", "-e", "note.txt"],
+        &["clean", "-fdX"],
+        &["clean", "-f", "note.txt"],
+    ] {
+        ctx.same_err(&g, &p, args);
+        same_state(&ctx, &g, &p);
+        for f in [
+            "inner/data",
+            "nested/other/secret",
+            "a.txt",
+            "stage",
+            "out.log",
+            "build/out",
+            "empty",
+            "mix/one",
+            "note.txt",
+        ] {
+            assert_eq!(read(&g, f), read(&p, f), "{f}");
+            assert_eq!(g.join(f).exists(), p.join(f).exists(), "{f}");
+        }
+    }
+    assert!(p.join("inner/data").is_file());
+    assert!(p.join("nested/other/secret").is_file());
+    assert_eq!(read(&p, "a.txt").unwrap(), b"edited\n");
+    assert_eq!(read(&p, "stage").unwrap(), b"staged\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_does_not_follow_symlinks() {
+    let ctx = ctx!("clean-links");
+    let (g, p) = ctx.pair("links");
+    let outside = ctx.dir("outside");
+    write(&outside, "secret", "precious");
+    for d in [&g, &p] {
+        std::os::unix::fs::symlink(&outside, d.join("loose")).unwrap();
+    }
+    ctx.same(&g, &p, &["clean", "-fdx"]);
+    assert_eq!(read(&outside, "secret").unwrap(), b"precious");
+    assert!(!p.join("loose").is_symlink());
+}

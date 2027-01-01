@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `clean` with dry runs, pathspecs, exclusions, ignore modes and protection
+  for tracked paths and nested repositories.
+
 - `cherry-pick`, `revert` and an on-disk sequencer interoperable with Git.
   Preserve original authors, conflict stages and prepared messages across
   invocations. Restore pre-existing staged changes when aborting a multi-commit

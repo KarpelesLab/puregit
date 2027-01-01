@@ -12,6 +12,7 @@ mod cat_file;
 mod check_attr;
 mod check_ignore;
 mod checkout;
+mod clean;
 mod clone;
 mod commit;
 mod commit_graph;
@@ -253,6 +254,7 @@ fn main() -> ExitCode {
         "rm" => Some(cmd_rm),
         "mv" => Some(cmd_mv),
         "status" => Some(cmd_status),
+        "clean" => Some(clean::run),
         "check-attr" => Some(check_attr::run),
         "check-ignore" => Some(cmd_check_ignore),
         "ls-files" => Some(cmd_ls_files),
@@ -407,6 +409,7 @@ commands:
                                 show a commit (with patch), tag, tree, or blob
     status [--porcelain] [--] [<pathspec>...]
                                 show working-tree status
+    clean [-ndfxX] [<path>...]  remove untracked files
     check-attr <attr> <path>... report the attributes of paths
     check-ignore <path>...      print the paths the ignore rules exclude
     fetch [--prune] [--tags] [<remote> [<refspec>...]]
@@ -490,6 +493,7 @@ const SUBCOMMANDS: &[&str] = &[
     "reflog",
     "show",
     "status",
+    "clean",
     "check-attr",
     "check-ignore",
     "branch",

@@ -98,6 +98,8 @@ matches git's HEAD, history, and checkout exactly).
   `--all` and `--independent`.
   Use `-Xours` or `-Xtheirs` to resolve conflicting regions, `-s ours` to keep
   the current tree, `--signoff` for a trailer and `--squash` to stage the result.
+  Preview untracked file removal with `clean -n`. Use `-d` to include
+  directories, `-x` to include ignored files and `-X` for ignored files only.
   `reset --merge` unwinds a merge while keeping unrelated local edits.
   `cherry-pick` and `revert` accept individual commits or ranges, a mainline
   parent for merges, signoffs, conflict preferences and `--no-commit`.

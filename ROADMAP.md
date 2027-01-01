@@ -41,7 +41,6 @@ Each item is marked with what there is to build on:
 - [ ] `rebase` **[new]**: with `--onto`, autostash, then `--interactive` and autosquash.
 - [ ] `stash` **[new]**: push, pop, apply, list, show, drop, `--include-untracked`.
       `merge --autostash` follows from it.
-- [ ] `clean` **[new]**.
 - [ ] `apply`, `am` and `format-patch` **[new]**.
 
 ### History and search
