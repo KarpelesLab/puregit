@@ -449,7 +449,7 @@ commands:
     mailinfo [-k | -b] [-m] <msg> <patch>
     mailsplit [-b] [-o<directory>] [<mbox>...]
     format-patch [--stdout | -o <dir>] [--root] [-<n>] [<range>]
-    apply [--check] [--index | --cached] [-R] [-p<n>] [<patch>...]
+    apply [--check] [--3way | --reject] [--index | --cached] [-R] [-p<n>] [<patch>...]
     archive [--format=<fmt>] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]
     get-tar-commit-id         read the commit ID from a Git tar archive
     bundle (create|verify|list-heads|unbundle) [<options>] <file> [<rev>...]

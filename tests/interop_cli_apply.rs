@@ -230,3 +230,114 @@ fn rejected_hunks() {
     assert_eq!(std::fs::read(p.join("a.rej")).unwrap(), b"keep");
     assert_eq!(ctx.git_ok(&p, &["diff"]), "");
 }
+
+#[test]
+fn apply_three_way() {
+    let Some(ctx) = Ctx::new("three-way") else {
+        return;
+    };
+    for (line, option) in [
+        (2, "--index"),
+        (2, "--cached"),
+        (2, "--check"),
+        (2, "--ours"),
+        (2, "--theirs"),
+        (2, "--union"),
+        (4, "--index"),
+        (4, "--cached"),
+        (2, "--reject"),
+    ] {
+        let (g, patch) = diverged(&ctx, "g", line);
+        let (p, _) = diverged(&ctx, "p", line);
+        if option == "--index" {
+            for d in [&g, &p] {
+                ctx.git_ok(d, &["config", "merge.conflictStyle", "diff3"]);
+            }
+        }
+        let args = ["apply", "--3way", option];
+        let (a, b) = ctx.both_stdin(&g, &p, &args, &patch);
+        // The conflict resolution options were added in Git 2.46.
+        if a.code == 129 && matches!(option, "--ours" | "--theirs" | "--union") {
+            continue;
+        }
+        assert_same(&args, &a, &b);
+        assert_eq!(
+            std::fs::read(g.join("a")).unwrap(),
+            std::fs::read(p.join("a")).unwrap(),
+            "{option}"
+        );
+        assert_eq!(
+            ctx.git_ok(&g, &["ls-files", "-s"]),
+            ctx.git_ok(&p, &["ls-files", "-s"]),
+            "{option}"
+        );
+        assert_eq!(
+            ctx.git_ok(&g, &["status", "--porcelain"]),
+            ctx.git_ok(&p, &["status", "--porcelain"])
+        );
+    }
+}
+
+#[test]
+fn apply_three_way_add_add_and_missing_base() {
+    let Some(ctx) = Ctx::new("addadd") else {
+        return;
+    };
+    let (g, mut patch) = diverged(&ctx, "g", 2);
+    let (p, _) = diverged(&ctx, "p", 2);
+    let id = patch.windows(6).position(|s| s == b"index ").unwrap() + 6;
+    patch[id..id + 7].copy_from_slice(b"0123456");
+    let args = ["apply", "-3"];
+    let (a, b) = ctx.both_stdin(&g, &p, &args, &patch);
+    assert_same(&args, &a, &b);
+    assert_eq!(b.code, 1);
+    assert_eq!(ctx.git_ok(&p, &["status", "--porcelain"]), "");
+    let input=b"diff --git a/a b/a\nnew file mode 100644\nindex 0000000..ce01362\n--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+hello\n";
+    let (a, b) = ctx.both_stdin(&g, &p, &args, input);
+    assert_same(&args, &a, &b);
+    assert_eq!(
+        ctx.git_ok(&g, &["ls-files", "-s"]),
+        ctx.git_ok(&p, &["ls-files", "-s"])
+    );
+    assert_eq!(
+        std::fs::read(g.join("a")).unwrap(),
+        std::fs::read(p.join("a")).unwrap()
+    );
+}
+
+#[test]
+fn am_three_way() {
+    let Some(ctx) = Ctx::new("am-three-way") else {
+        return;
+    };
+    for local in [2, 4] {
+        let (g, patch) = diverged(&ctx, "g", local);
+        let (p, _) = diverged(&ctx, "p", local);
+        let raw=[b"From: Test User <test@example.org>\nDate: Tue, 14 Nov 2023 22:13:20 +0000\nSubject: [PATCH] the first line\n\n---\n".as_slice(),&patch].concat();
+        let args = ["am", "-3"];
+        let (a, b) = ctx.both_stdin(&g, &p, &args, &raw);
+        assert_same(&args, &a, &b);
+        assert_eq!(
+            ctx.git_ok(&g, &["ls-files", "-s"]),
+            ctx.git_ok(&p, &["ls-files", "-s"])
+        );
+        assert_eq!(
+            std::fs::read(g.join("a")).unwrap(),
+            std::fs::read(p.join("a")).unwrap()
+        );
+        if local == 2 {
+            assert_eq!(b.code, 128);
+            for d in [&g, &p] {
+                write(d, "a", "resolved\n");
+                ctx.git_ok(d, &["add", "a"]);
+            }
+            ctx.same(&g, &p, &["am", "--continue"]);
+        } else {
+            assert!(b.ok());
+        }
+        assert_eq!(
+            ctx.git_ok(&g, &["rev-parse", "HEAD"]),
+            ctx.git_ok(&p, &["rev-parse", "HEAD"])
+        );
+    }
+}

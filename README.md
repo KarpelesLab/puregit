@@ -128,6 +128,9 @@ matches git's HEAD, history, and checkout exactly).
   recounting and change summaries. Use `--reject` to apply matching text
   hunks and save the rest in new `.rej` files. Parse Git and unified diffs including
   binary data, modes, copies and renames. Validate preimages before writing.
+  `apply --3way` and `am -3` can reconstruct the original blob for content
+  merges. Inspect unresolved index stages with `ls-files -u` or select
+  `--ours`, `--theirs` or `--union` during three-way application.
 - **Interactive changes** use `add -p`, `commit -p`, `reset -p`,
   `restore -p`, `restore --staged -p` and `checkout -p` on text files.
   Split hunks, jump between them, search, edit and select changes. The

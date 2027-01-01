@@ -1,16 +1,24 @@
 //! Apply patches to the checkout, the index, or both. Read and validate
 //! the complete input before publishing any changes.
+mod threeway;
 use super::*;
+use puregit::diff::{ConflictStyle, Favor};
 use puregit::index::{EXT_INTENT_TO_ADD, EXT_SKIP_WORKTREE, Index, is_safe_index_path};
 use puregit::patch::{FilePatch, Line};
 use std::io::Read;
 
-const SYN: &str = "[--check] [--reject] [--index | --cached] [-R] [-p<n>] [--stat] [--numstat] [--summary] [<patch>...]";
+const SYN: &str = "[--check] [--reject | --3way] [--index | --cached] [-R] [-p<n>] [--stat] [--numstat] [--summary] [<patch>...]";
 
 #[derive(Default)]
 struct Options {
     index: bool,
     mail_base: Option<ObjectId>,
+    mail_subject: Option<String>,
+    threeway: bool,
+    style: ConflictStyle,
+    favor: Option<Favor>,
+    union: bool,
+    quiet: bool,
     cached: bool,
     check: bool,
     apply: bool,
@@ -60,6 +68,18 @@ impl Options {
                     break;
                 }
                 "--index" => opt.index = true,
+                "--3way" | "-3" => {
+                    opt.index = true;
+                    opt.threeway = true;
+                }
+                "--ours" | "--theirs" | "--union" => {
+                    opt.union = key == "--union";
+                    opt.favor = match key {
+                        "--ours" => Some(Favor::Ours),
+                        "--theirs" => Some(Favor::Theirs),
+                        _ => None,
+                    };
+                }
                 "--cached" => {
                     opt.index = true;
                     opt.cached = true;
@@ -76,7 +96,8 @@ impl Options {
                 "--recount" => opt.recount = true,
                 "--unidiff-zero" => opt.zero = true,
                 "-v" | "--verbose" => opt.verbose = true,
-                "--binary" | "--allow-binary-replacement" | "--quiet" | "-q" => (),
+                "--binary" | "--allow-binary-replacement" => (),
+                "--quiet" | "-q" => opt.quiet = true,
                 "--directory" => opt.directory = value()?.trim_end_matches('/').as_bytes().to_vec(),
                 "--whitespace" => {
                     let mode = value()?;
@@ -106,6 +127,14 @@ impl Options {
                 }
                 _ => patches.push(arg),
             }
+        }
+        if opt.threeway && opt.reject {
+            return Err(invalid(
+                "options '--reject' and '--3way' cannot be used together",
+            ));
+        }
+        if !opt.threeway && (opt.union || opt.favor.is_some()) {
+            return Err("--ours, --theirs, and --union require --3way".into());
         }
         if patches.is_empty() {
             patches.push("-");
@@ -408,6 +437,8 @@ struct Prepared {
     original: Images,
     ready: Images,
     rejects: Images,
+    conflicts: threeway::Conflicts,
+    mail_fallback: bool,
 }
 
 fn conflict(path: &[u8]) -> Fail {
@@ -446,30 +477,49 @@ fn prepare(
         }
     }
     for p in &paths {
-        let mut content = None;
-        if let (Some(repo), Some(entry)) = (repo, entries.get(*p)) {
-            let mode = FileMode::from_mode_bits(entry.mode)?;
-            if mode == FileMode::Gitlink {
-                return Err(problem("cannot patch submodule contents"));
-            }
-            let data = repo.history().read_typed(&entry.id, ObjectType::Blob)?;
-            content = Some(Image { mode, data });
+        let expected = entries.get(*p).map(|e| (e.mode, e.id));
+        if expected.is_some_and(|(mode, _)| mode == 0o160000) {
+            return Err(problem("cannot patch submodule contents"));
         }
-        if let Some(wd) = wd {
+        let content = if let Some(wd) = wd {
             let raw = read(wd, p)?;
-            let mut work = raw.clone();
-            if let Some(repo) = repo
-                && let Some(image) = &mut work
-                && image.mode != FileMode::Symlink
+            let work = raw
+                .as_ref()
+                .map(|image| -> Result<Image, Fail> {
+                    let mode = image.mode;
+                    let data = if let Some(repo) = repo
+                        && mode != FileMode::Symlink
+                    {
+                        repo.convert_to_repository(p, &image.data, false)?
+                    } else {
+                        image.data.clone()
+                    };
+                    Ok(Image { mode, data })
+                })
+                .transpose()?;
+            // Verify the normalized preimage by id. There is no need to
+            // inflate a second copy of every tracked blob to compare it.
+            if index.is_some()
+                && work.as_ref().map(|image| {
+                    (
+                        mode_num(image.mode),
+                        puregit::hash::hash_object(algo, ObjectType::Blob, &image.data),
+                    )
+                }) != expected
             {
-                image.data = repo.convert_to_repository(p, &image.data, false)?;
-            }
-            if index.is_some() && work != content {
                 return Err(conflict(p));
             }
             original.insert(p.to_vec(), raw);
-            content = work;
-        }
+            work
+        } else if let (Some(repo), Some((bits, id))) = (repo, expected) {
+            let mode = FileMode::from_mode_bits(bits)?;
+            Some(Image {
+                mode,
+                data: repo.history().read_typed(&id, ObjectType::Blob)?,
+            })
+        } else {
+            None
+        };
         result.insert(p.to_vec(), content);
     }
     let mut changed = BTreeSet::new();
@@ -492,9 +542,19 @@ fn prepare(
         } else {
             None
         };
+        if old
+            .iter()
+            .chain(&new)
+            .any(|p| state.conflicts.contains_key(p))
+        {
+            return Err(problem("cannot patch an unmerged path twice"));
+        }
+        let add_conflict =
+            opts.threeway && old.is_none() && new.as_ref().is_some_and(|p| result[p].is_some());
         if let Some(p) = new.as_ref()
             && old.as_ref() != Some(p)
             && result[p].is_some()
+            && !add_conflict
         {
             return Err(problem(format!(
                 "{}: already exists in working directory",
@@ -510,7 +570,28 @@ fn prepare(
             return Err(problem("unsupported patch mode"));
         }
         let base = prior.map_or(&[][..], |img| img.data.as_slice());
-        let bytes = transform(file, opts, base, algo, &mut state.rejects)?;
+        let bytes = if opts.threeway
+            && (add_conflict || (old == new && file.ids.is_some()))
+            && let (Some(repo), Some(ours)) = (repo, result[path(file)].as_ref())
+        {
+            let same_base = !changed.contains(path(file))
+                && entries.get(path(file)).is_some_and(|e| {
+                    file.ids.as_ref().is_some_and(|(prefix, _)| {
+                        prefix.len() >= 4 && e.id.to_hex().as_bytes().starts_with(prefix)
+                    })
+                });
+            if same_base {
+                let data = transform(file, opts, base, algo, &mut state.rejects)?;
+                if !opts.quiet && opts.mail_base.is_none() {
+                    eprintln!("Applied patch to '{}' cleanly.", lossy(path(file)));
+                }
+                data
+            } else {
+                threeway::apply(repo, file, ours, mode, opts, &mut state)?
+            }
+        } else {
+            transform(file, opts, base, algo, &mut state.rejects)?
+        };
         if new.is_none() && !bytes.is_empty() {
             return Err(problem("removal patch leaves file contents"));
         }
@@ -627,6 +708,8 @@ fn execute(
         mut original,
         mut ready,
         rejects,
+        conflicts,
+        ..
     } = prepare(repo, wd.as_ref(), index.as_ref(), files, opts)?;
     if opts.check {
         return Ok(None);
@@ -638,7 +721,16 @@ fn execute(
     {
         index.entries.retain(|e| !ready.contains_key(&e.path));
         for (p, image) in &ready {
-            if let Some(image) = image {
+            if let Some(stages) = conflicts.get(p) {
+                for (n, stage) in stages.iter().enumerate() {
+                    if let Some(image) = stage {
+                        let id = repo.write_object(ObjectType::Blob, &image.data)?;
+                        let mut entry = puregit::checkout::fresh_entry(p, image.mode, id);
+                        entry.stage = n as u8 + 1;
+                        index.entries.push(entry);
+                    }
+                }
+            } else if let Some(image) = image {
                 let id = repo.write_object(ObjectType::Blob, &image.data)?;
                 index
                     .entries
@@ -658,7 +750,7 @@ fn execute(
                 return Err(problem("patch would create a file/directory conflict"));
             }
         }
-        if opts.mail_base.is_some() {
+        if opts.mail_base.is_some() && conflicts.is_empty() {
             snapshot = Some(puregit::tree_builder::write_tree_from_index(
                 repo.objects(),
                 index,
@@ -708,6 +800,17 @@ fn execute(
         }
         return Err(e.into());
     }
+    if !conflicts.is_empty() {
+        if opts.mail_base.is_some() {
+            return Err(problem("Failed to merge in the changes."));
+        }
+        if !opts.quiet {
+            for p in conflicts.keys() {
+                eprintln!("U {}", lossy(p));
+            }
+        }
+        return Err(Fail::Code(1, String::new()));
+    }
     Ok(snapshot)
 }
 
@@ -717,17 +820,31 @@ pub(super) fn mail(
     data: &[u8],
     base: ObjectId,
     options: &[String],
+    fallback: Option<&str>,
+    quiet: bool,
 ) -> Result<ObjectId, Fail> {
     let (mut opts, _) = Options::parse(options)?;
+    opts.quiet = quiet;
     opts.mail_base = Some(base);
+    if let Some(title) = fallback {
+        opts.threeway = true;
+        opts.mail_subject = Some(title.to_owned());
+        threeway::configure(repo, &mut opts)?;
+    }
     opts.index = true;
     let mut files = opts.parse_files(data)?;
     execute(Some(repo), &opts, &mut files)?.ok_or_else(|| "missing mail snapshot".into())
 }
 
 pub(super) fn run(args: &[String]) -> CmdResult {
-    let (opts, patches) = Options::parse(args)?;
+    let (mut opts, patches) = Options::parse(args)?;
     let repo = open_optional()?;
+    if opts.threeway {
+        threeway::configure(
+            repo.as_ref().ok_or("--3way outside a repository")?,
+            &mut opts,
+        )?;
+    }
     let mut files = Vec::new();
     for name in patches {
         let mut data = Vec::new();

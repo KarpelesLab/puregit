@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Merge divergent file contents and concurrent additions with `apply -3`
+  and `am -3`. Store conflicts as separate index stages. Avoid inflating
+  index blobs when the worktree provides the preimage.
+
 - Add `apply --reject` and `patch::apply_with_rejects`. Restrict offset searches
   to the remaining input and avoid counting lines when trailing context
   already bounds the patch.

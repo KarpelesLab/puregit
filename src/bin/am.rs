@@ -13,6 +13,7 @@ const NO_SESSION: &str = "Resolve operation not in progress, we are not resuming
 struct Options {
     mail: mail::Options,
     quiet: bool,
+    threeway: bool,
     sign: bool,
     ignore_date: bool,
     same_date: bool,
@@ -99,7 +100,7 @@ impl Session<'_> {
             ("quiet", opts.quiet),
             ("messageid", opts.mail.message_id),
             ("utf8", true),
-            ("threeway", false),
+            ("threeway", opts.threeway),
             ("ignore-date", opts.ignore_date),
             ("committer-date-is-author-date", opts.same_date),
         ] {
@@ -132,6 +133,7 @@ impl Session<'_> {
         Ok(last)
     }
     fn load(&self, opts: &mut Options) -> CmdResult {
+        opts.threeway |= self.value("threeway")? == "t";
         opts.sign |= self.value("sign")? == "t";
         opts.quiet |= self.value("quiet")? == "t";
         opts.ignore_date |= self.value("ignore-date")? == "t";
@@ -302,9 +304,22 @@ impl Session<'_> {
             }
             tree
         } else {
-            apply::mail(repo, &mail.patch, base, &opts.apply)
-                .map_err(|e| stopped(e, n, &subject))?
+            apply::mail(
+                repo,
+                &mail.patch,
+                base,
+                &opts.apply,
+                opts.threeway.then_some(&subject),
+                opts.quiet,
+            )
+            .map_err(|e| stopped(e, n, &subject))?
         };
+        if opts.threeway && !continuing && !mail.patch.is_empty() && snapshot == base {
+            if !opts.quiet {
+                println!("No changes -- Patch already applied.");
+            }
+            return Ok(tip);
+        }
         self.current()?;
         let id = repo.commit_snapshot(snapshot, tip, false, &message, author, who)?;
         Ok(Some(id))
@@ -351,6 +366,7 @@ pub(super) fn run(args: &[String]) -> CmdResult {
     let admin = WorkDir::open(repo.git_dir())?;
     let config = repo.effective_config()?;
     let mut opts = Options {
+        threeway: config.get_bool("am", None, "threeway") == Some(true),
         keep_cr: config.get_bool("am", None, "keepcr") == Some(true),
         ..Options::default()
     };
@@ -397,7 +413,9 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             "--ignore-date" => opts.ignore_date = true,
             "--committer-date-is-author-date" => opts.same_date = true,
             "--patch-format=mboxrd" => opts.rd = true,
-            "--patch-format=mbox" | "--no-3way" | "-u" | "--utf8" => (),
+            "--3way" | "-3" => opts.threeway = true,
+            "--no-3way" => opts.threeway = false,
+            "--patch-format=mbox" | "-u" | "--utf8" => (),
             "--empty=drop" | "--empty=keep" | "--empty=stop" => opts.empty = arg[8..].to_owned(),
             _ if arg.starts_with("--whitespace=")
                 || arg.starts_with("--directory=")
