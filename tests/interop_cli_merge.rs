@@ -170,6 +170,7 @@ fn git_dir_state(d: &Path) -> String {
     let merging = d.join(".git/MERGE_HEAD").exists();
     for name in [
         "MERGE_HEAD",
+        "MERGE_AUTOSTASH",
         "MERGE_MSG",
         "MERGE_MODE",
         "ORIG_HEAD",
@@ -1599,6 +1600,7 @@ fn replay_cross_tool_and_staged_abort() {
             .code,
         1
     );
+    assert!(ctx.pure(&base, &["gc", "--prune=now"]).ok());
     assert!(ctx.pure(&base, &["cherry-pick", "--abort"]).ok());
     assert_eq!(ctx.state(&base), before);
     assert_eq!(std::fs::read(base.join("keep")).unwrap(), b"precious\n");
@@ -1709,5 +1711,83 @@ fn stash_protects_untracked() {
     ctx.git_ok(&d, &["stash", "push", "-u"]);
     assert!(ctx.pure(&d, &["stash", "pop", "--index"]).ok());
     assert_eq!(std::fs::read(d.join("loose")).unwrap(), b"saved\n");
+    ctx.git_ok(&d, &["fsck", "--strict"]);
+}
+
+#[test]
+fn merge_autostash() {
+    let ctx = ctx!("merge-autostash");
+    let d = repo(&ctx, &[], &[W("f1", TEN_A)], &[W("f1", TEN_B)]);
+    let begin = Run(&["merge", "--autostash", "side"]);
+    for steps in [
+        &[W("keep", "mine\n"), begin, Run(&["merge", "--abort"])][..],
+        &[
+            Git(&["reset", "--hard", "start^"]),
+            W("keep", "mine\n"),
+            Run(&["merge", "--squash", "--autostash", "side"]),
+        ],
+        &[
+            W("keep", "mine\n"),
+            Run(&["merge", "--squash", "--autostash", "-Xtheirs", "side"]),
+            Run(&["commit", "-m", "combined"]),
+        ],
+        &[
+            Git(&["config", "merge.autoStash", "true"]),
+            W("keep", "mine\n"),
+            Run(&["merge", "--no-autostash", "-Xours", "side"]),
+        ],
+        &[
+            W("keep", "mine\n"),
+            begin,
+            Run(&["merge", "--quit"]),
+            Run(&["stash", "list"]),
+        ],
+        &[
+            W("keep", "mine\n"),
+            begin,
+            W("f1", "resolved\n"),
+            Run(&["add", "f1"]),
+            Run(&["merge", "--continue"]),
+        ],
+        &[
+            Git(&["reset", "--hard", "start^"]),
+            W("keep", "mine\n"),
+            begin,
+        ],
+        &[
+            Git(&["reset", "--hard", "start^"]),
+            W("f1", "mine\n"),
+            begin,
+            Run(&["stash", "list"]),
+        ],
+        &[
+            W("keep", "mine\n"),
+            Git(&["add", "keep"]),
+            Run(&["merge", "--autostash", "-Xours", "side"]),
+        ],
+        &[
+            Git(&["config", "merge.autoStash", "true"]),
+            W("keep", "mine\n"),
+            Run(&["merge", "--no-commit", "-Xours", "side"]),
+            Run(&["commit"]),
+        ],
+    ] {
+        assert_eq!(case(&ctx, &d, "merge autostash", steps), 0);
+    }
+}
+
+#[test]
+fn gc_keeps_pending_autostash() {
+    let ctx = ctx!("gc-autostash");
+    let d = repo(&ctx, &[], &[W("f1", TEN_A)], &[W("f1", TEN_B)]);
+    write(&d, "keep", "local work\n");
+    assert_eq!(ctx.pure(&d, &["merge", "--autostash", "side"]).code, 1);
+    assert_eq!(std::fs::read(d.join("keep")).unwrap(), b"k\n");
+    for args in [["gc", "--prune=now"], ["merge", "--abort"]] {
+        let out = ctx.pure(&d, &args);
+        assert!(out.ok(), "{}", out.err());
+    }
+    assert_eq!(std::fs::read(d.join("keep")).unwrap(), b"local work\n");
+    assert!(!d.join(".git/MERGE_AUTOSTASH").exists());
     ctx.git_ok(&d, &["fsck", "--strict"]);
 }

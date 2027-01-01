@@ -10,6 +10,7 @@ struct MergeArgs {
     ours: bool,
     strategy: Option<String>,
     squash: bool,
+    autostash: Option<bool>,
     favor: Option<puregit::diff::Favor>,
     file: Option<String>,
     into_name: Option<String>,
@@ -34,6 +35,7 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
         ours: false,
         strategy: None,
         squash: false,
+        autostash: None,
         favor: None,
         messages: Vec::new(),
         file: None,
@@ -115,6 +117,8 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
                 m.commit = false;
                 explicit_commit = false;
             }
+            ("--autostash", _) => m.autostash = Some(true),
+            ("--no-autostash", _) => m.autostash = Some(false),
             ("--squash", _) => m.squash = true,
             ("--no-squash", _) => m.squash = false,
             ("--signoff", _) => m.signoff = true,
@@ -163,7 +167,10 @@ fn merge_in_progress(action: &str) -> CmdResult {
     work_tree(&repo, "merge")?;
     let merging = repo.merge_state()?.is_some();
     match action {
-        "--quit" => Ok(repo.clear_merge_state()?),
+        "--quit" => {
+            stash::finish_auto(&repo, false, false)?;
+            Ok(repo.clear_merge_state()?)
+        }
         "--abort" => {
             if !merging {
                 return Err("There is no merge to abort (MERGE_HEAD missing).".into());
@@ -171,7 +178,8 @@ fn merge_in_progress(action: &str) -> CmdResult {
             repo.abort_merge().map_err(|e| match e {
                 puregit::Error::WouldOverwrite(o) => reset_refused(&o, "HEAD"),
                 e => e.into(),
-            })
+            })?;
+            stash::finish_auto(&repo, true, false)
         }
         _ if !merging => Err("There is no merge in progress (MERGE_HEAD missing).".into()),
         _ => cmd_commit(&[]),
@@ -376,6 +384,17 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
     if opts.signoff {
         commit::signoff(&mut message, &committer);
     }
+    let auto = opts
+        .autostash
+        .unwrap_or(config.get_bool("merge", None, "autostash") == Some(true));
+    let saved = if auto
+        && let Some(head) = head
+        && (multi || !puregit::walk::is_ancestor(repo.history(), &their, &head)?)
+    {
+        stash::begin_auto(&repo, head, false)?
+    } else {
+        None
+    };
     let report = if multi {
         let tips: Vec<_> = ids
             .iter()
@@ -386,6 +405,24 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
     } else {
         repo.start_merge(&their, author, committer, &message, &options)
     };
+    if let Some(id) = saved {
+        if matches!(
+            report.as_ref().map(|r| r.status),
+            Ok(MergeStatus::FastForward(_))
+        ) && !opts.quiet
+            && let Some(h) = head
+        {
+            println!("Updating {}..{}", abbrev(&repo, &h), abbrev(&repo, &their));
+        }
+        println!("Created autostash: {}", abbrev(&repo, &id));
+        if !matches!(
+            report.as_ref().map(|r| r.status),
+            Ok(MergeStatus::Conflicted | MergeStatus::Uncommitted)
+        ) && repo.merge_state()?.is_none()
+        {
+            stash::finish_auto(&repo, true, false)?;
+        }
+    }
     let report = match report {
         Err(puregit::Error::WouldOverwrite(o)) => {
             return Err(merge_refused(&repo, &their, &o, opts.quiet)?);
@@ -433,6 +470,11 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
     {
         out.extend_from_slice(SQUASH);
     }
+    let pending = |out: &mut Vec<u8>| {
+        if saved.is_some() {
+            out.extend_from_slice(b"When finished, apply stashed changes with `git stash pop`\n");
+        }
+    };
     let new = match report.status {
         MergeStatus::AlreadyUpToDate => {
             if !opts.quiet {
@@ -462,6 +504,7 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
         }
         MergeStatus::Unrelated => return Err("refusing to merge unrelated histories".into()),
         MergeStatus::Uncommitted => {
+            pending(&mut out);
             if opts.commit {
                 emit(&out);
                 return Err(Fail::Code(
@@ -477,10 +520,12 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
         }
         MergeStatus::FastForward(id) => {
             if let Some(head) = head.as_ref().filter(|_| !opts.quiet) {
-                out.extend_from_slice(
-                    format!("Updating {}..{}\n", abbrev(&repo, head), abbrev(&repo, &id))
-                        .as_bytes(),
-                );
+                if saved.is_none() {
+                    out.extend_from_slice(
+                        format!("Updating {}..{}\n", abbrev(&repo, head), abbrev(&repo, &id))
+                            .as_bytes(),
+                    );
+                }
                 out.extend_from_slice(match have_message {
                     true => b"Fast-forward (no commit created; -m option ignored)\n",
                     false => b"Fast-forward\n",
@@ -507,6 +552,7 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
             out.extend_from_slice(
                 b"Automatic merge failed; fix conflicts and then commit the result.\n",
             );
+            pending(&mut out);
             emit(&out);
             return Err(Fail::Code(1, String::new()));
         }

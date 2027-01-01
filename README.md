@@ -98,6 +98,8 @@ matches git's HEAD, history, and checkout exactly).
   `--all` and `--independent`.
   Use `-Xours` or `-Xtheirs` to resolve conflicting regions, `-s ours` to keep
   the current tree, `--signoff` for a trailer and `--squash` to stage the result.
+  Use `merge --autostash` or `merge.autoStash` to set local changes aside
+  until you finish or abort the merge. Quitting keeps them on the stash stack.
   Save and restore local work with `stash push`, `list`, `show`, `apply`,
   `pop`, `drop` and `clear`. Use `-u` to save untracked files, `-k` to keep
   staged changes and `--index` to restore staging on apply or pop.

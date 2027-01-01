@@ -170,6 +170,41 @@ impl Repository {
         who: &Signature,
         opts: &StashOptions<'_>,
     ) -> Result<Option<ObjectId>> {
+        self.save_stash_inner(head, who, opts, None)
+    }
+
+    /// Save work for an in-progress operation. Record the id in the
+    /// worktree's private git directory instead of pushing a stash entry.
+    pub fn save_autostash(
+        &self,
+        head: &ObjectId,
+        who: &Signature,
+        description: &str,
+        message: &str,
+        rebase: bool,
+    ) -> Result<Option<ObjectId>> {
+        let file = if rebase {
+            "rebase-merge/autostash"
+        } else {
+            "MERGE_AUTOSTASH"
+        };
+        let opts = StashOptions {
+            description,
+            message,
+            include_untracked: false,
+            keep_index: false,
+            create_only: false,
+        };
+        self.save_stash_inner(head, who, &opts, Some(file))
+    }
+
+    fn save_stash_inner(
+        &self,
+        head: &ObjectId,
+        who: &Signature,
+        opts: &StashOptions<'_>,
+        autostash: Option<&str>,
+    ) -> Result<Option<ObjectId>> {
         let lock = self.lock_index()?;
         let index = self.index()?;
         refuse_unmerged(&index)?;
@@ -255,9 +290,19 @@ impl Repository {
         if self.head_id()? != *head {
             return Err(Error::Reference("HEAD changed while stashing".into()));
         }
-        self.store_stash(&id, opts.message)?;
+        if let Some(file) = autostash {
+            let dir = WorkDir::open(self.git_dir())?;
+            if dir.kind(file.as_bytes())?.is_some() {
+                return Err(Error::Reference("an autostash already exists".into()));
+            }
+            dir.write_atomic(file.as_bytes(), format!("{id}\n").as_bytes(), 0o666)?;
+        } else {
+            self.store_stash(&id, opts.message)?;
+        }
         plan.apply_locked(self, lock)?;
-        self.stash_reset_log(head)?;
+        if autostash.is_none() {
+            self.stash_reset_log(head)?;
+        }
         Ok(Some(id))
     }
 

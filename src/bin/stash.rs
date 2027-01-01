@@ -245,3 +245,60 @@ fn use_entry(repo: &Repository, cmd: &str, args: &[String]) -> CmdResult {
     }
     Ok(())
 }
+
+pub(super) fn begin_auto(
+    repo: &Repository,
+    head: ObjectId,
+    rebase: bool,
+) -> Result<Option<ObjectId>, Fail> {
+    let branch = head_branch(repo).unwrap_or_else(|| "(no branch)".into());
+    let name = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+    let description = format!("{name}: {}", one_line(repo, &head));
+    Ok(repo.save_autostash(
+        &head,
+        &repo.reflog_identity()?,
+        &description,
+        &format!("On {name}: autostash"),
+        rebase,
+    )?)
+}
+
+/// Keep the operation's recovery id until the changes have either been
+/// applied successfully or recorded on the stash stack.
+pub(super) fn finish_auto(repo: &Repository, apply: bool, rebase: bool) -> CmdResult {
+    let dir = WorkDir::open(repo.git_dir())?;
+    let file: &[u8] = if rebase {
+        b"rebase-merge/autostash"
+    } else {
+        b"MERGE_AUTOSTASH"
+    };
+    let Some(data) = dir.read_file(file)? else {
+        return Ok(());
+    };
+    let id = ObjectId::from_hex(repo.algo(), lossy(&data).trim())?;
+    let result = apply.then(|| repo.apply_stash(&id, false));
+    if matches!(&result, Some(Ok(m)) if m.conflicts.is_empty()) {
+        eprintln!("Applied autostash.");
+    } else {
+        repo.store_stash(&id, "autostash")?;
+        if let Some(Err(e)) = result {
+            eprintln!("error: could not apply autostash: {e}\nYour changes are safe in the stash.");
+        } else if apply {
+            eprintln!(
+                r#"Your local changes are stashed, however applying them
+resulted in conflicts.  You can either resolve the conflicts
+and then discard the stash with "git stash drop", or, if you
+do not want to resolve them now, run "git reset --hard" and
+apply the local changes later by running "git stash pop"."#
+            );
+        } else {
+            eprintln!(
+                r#"Autostash exists; creating a new stash entry.
+Your changes are safe in the stash.
+You can run "git stash pop" or "git stash drop" at any time."#
+            );
+        }
+    }
+    dir.remove_file(file)?;
+    Ok(())
+}

@@ -428,6 +428,7 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
     if let Some(lock) = lock {
         lock.publish()?;
     }
+    stash::finish_auto(&repo, true, false)?;
     if !opt.quiet {
         summary(
             &repo,

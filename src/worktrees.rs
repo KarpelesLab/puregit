@@ -28,6 +28,7 @@ use crate::oid::ObjectId;
 use crate::refs::{RefStore, Reference, is_per_worktree_ref};
 use crate::repository::{Repository, ResetMode};
 use crate::vfs::StdFs;
+use crate::worktree_fs::WorkDir;
 
 /// One worktree of a repository, as [`Repository::worktree_list`] finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +111,7 @@ impl NewWorktree {
 
 /// The files in a git directory, other than refs with a reflog, that name
 /// objects an operation in progress or a user may want back.
-const FILES_WITH_IDS: [&str; 15] = [
+const FILES_WITH_IDS: [&str; 19] = [
     "ORIG_HEAD",
     "FETCH_HEAD",
     "MERGE_HEAD",
@@ -119,6 +120,10 @@ const FILES_WITH_IDS: [&str; 15] = [
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
     "REBASE_HEAD",
+    "sequencer/head",
+    "sequencer/abort-safety",
+    "sequencer/start-index",
+    "sequencer/step-index",
     "rebase-merge/autostash",
     "rebase-merge/orig-head",
     "rebase-merge/onto",
@@ -616,11 +621,10 @@ impl Repository {
     pub(crate) fn recent_roots(&self) -> Result<Vec<ObjectId>> {
         let mut out = Vec::new();
         for dir in self.git_dirs()? {
+            let dir = WorkDir::open(&dir)?;
             for name in FILES_WITH_IDS {
-                let text = match std::fs::read(dir.join(name)) {
-                    Ok(text) => text,
-                    // Missing, or its directory is.
-                    Err(_) => continue,
+                let Some(text) = dir.read_file(name.as_bytes())? else {
+                    continue;
                 };
                 out.extend(
                     text.split(|&b| b == b'\n').filter_map(|line| {

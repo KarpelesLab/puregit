@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `merge --autostash` and `merge.autoStash` with recovery on abort, quit
+  and conflicts. Protect paused sequences and their original staged trees
+  during garbage collection, even with `--prune=now`.
+
 - Git-compatible stash commits, shared reflog management and three-way
   restoration. Include untracked files, preserve staged changes and retain
   the stash on conflicts or failed writes.

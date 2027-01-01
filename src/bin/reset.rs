@@ -36,6 +36,9 @@ pub(super) fn cmd_reset(args: &[String]) -> CmdResult {
             e => e.into(),
         });
     }
+    if mode != ResetMode::Soft {
+        stash::finish_auto(&repo, false, false)?;
+    }
     if quiet {
         return Ok(());
     }
