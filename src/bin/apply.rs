@@ -11,6 +11,7 @@ const SYN: &str =
 #[derive(Default)]
 struct Options {
     index: bool,
+    mail_base: Option<ObjectId>,
     cached: bool,
     check: bool,
     apply: bool,
@@ -489,6 +490,21 @@ fn prepare(
     Ok((original, result))
 }
 
+fn rollback<'a>(
+    wd: &WorkDir,
+    original: &Images,
+    ready: &Images,
+    paths: impl Iterator<Item = &'a Vec<u8>>,
+) {
+    for previous in paths {
+        if read(wd, previous).is_ok_and(|v| v == ready[previous])
+            && let Err(failure) = write(wd, previous, original[previous].as_ref())
+        {
+            eprintln!("error: could not restore {}: {failure:?}", lossy(previous));
+        }
+    }
+}
+
 fn worktree(wd: &WorkDir, original: &Images, ready: &Images) -> CmdResult {
     let mut written: Vec<&Vec<u8>> = Vec::new();
     // Put destinations in place before removing sources. Recheck preimages
@@ -505,13 +521,7 @@ fn worktree(wd: &WorkDir, original: &Images, ready: &Images) -> CmdResult {
             write(wd, path, image.as_ref())
         };
         if let Err(e) = install() {
-            for previous in written.into_iter().rev() {
-                if read(wd, previous).is_ok_and(|v| v == ready[previous])
-                    && let Err(failure) = write(wd, previous, original[previous].as_ref())
-                {
-                    eprintln!("error: could not restore {}: {failure:?}", lossy(previous));
-                }
-            }
+            rollback(wd, original, ready, written.into_iter().rev());
             return Err(e);
         }
         written.push(path);
@@ -519,7 +529,11 @@ fn worktree(wd: &WorkDir, original: &Images, ready: &Images) -> CmdResult {
     Ok(())
 }
 
-fn execute(repo: Option<&Repository>, opts: &Options, files: &mut [FilePatch]) -> CmdResult {
+fn execute(
+    repo: Option<&Repository>,
+    opts: &Options,
+    files: &mut [FilePatch],
+) -> Result<Option<ObjectId>, Fail> {
     let cwd = repo.map(Cwd::of).transpose()?;
     let root = cwd
         .as_ref()
@@ -544,9 +558,15 @@ fn execute(repo: Option<&Repository>, opts: &Options, files: &mut [FilePatch]) -
         None
     };
     let mut index = indexed.map(Repository::index).transpose()?;
+    let mut snapshot = None;
+    if let (Some(base), Some(repo), Some(index)) = (opts.mail_base, indexed, index.as_ref())
+        && puregit::tree_builder::write_tree_from_index(repo.objects(), index)? != base
+    {
+        return Err("Dirty index: cannot apply patches".into());
+    }
     let (original, mut ready) = prepare(repo, wd.as_ref(), index.as_ref(), files, opts)?;
     if opts.check {
-        return Ok(());
+        return Ok(None);
     }
     if let (Some(repo), Some(index), Some(lock)) = (indexed, index.as_mut(), lock.as_mut()) {
         index.entries.retain(|e| !ready.contains_key(&e.path));
@@ -571,9 +591,15 @@ fn execute(repo: Option<&Repository>, opts: &Options, files: &mut [FilePatch]) -
                 return Err(problem("patch would create a file/directory conflict"));
             }
         }
+        if opts.mail_base.is_some() {
+            snapshot = Some(puregit::tree_builder::write_tree_from_index(
+                repo.objects(),
+                index,
+            )?);
+        }
         lock.prepare(index)?;
     }
-    if let Some(wd) = wd {
+    if let Some(wd) = wd.as_ref() {
         if let Some(repo) = repo {
             for (path, image) in &mut ready {
                 if let Some(image) = image
@@ -584,12 +610,31 @@ fn execute(repo: Option<&Repository>, opts: &Options, files: &mut [FilePatch]) -
                 }
             }
         }
-        worktree(&wd, &original, &ready)?;
+        worktree(wd, &original, &ready)?;
     }
-    if let Some(lock) = lock {
-        lock.publish()?;
+    if let Some(lock) = lock
+        && let Err(e) = lock.publish()
+    {
+        if let Some(wd) = wd.as_ref() {
+            rollback(wd, &original, &ready, ready.keys().rev());
+        }
+        return Err(e.into());
     }
-    Ok(())
+    Ok(snapshot)
+}
+
+/// Capture precisely the tree prepared under the index lock for this mail.
+pub(super) fn mail(
+    repo: &Repository,
+    data: &[u8],
+    base: ObjectId,
+    options: &[String],
+) -> Result<ObjectId, Fail> {
+    let (mut opts, _) = Options::parse(options)?;
+    opts.mail_base = Some(base);
+    opts.index = true;
+    let mut files = opts.parse_files(data)?;
+    execute(Some(repo), &opts, &mut files)?.ok_or_else(|| "missing mail snapshot".into())
 }
 
 pub(super) fn run(args: &[String]) -> CmdResult {

@@ -119,6 +119,10 @@ matches git's HEAD, history, and checkout exactly).
   Existing output files are protected against replacement. Split mboxes
   with `mailsplit` and extract metadata, messages and patches with
   `mailinfo`, including folded headers, multipart and encoded messages.
+- **Mailbox imports** use `am` to apply patches as commits, preserving authors
+  and dates. Inspect a stopped patch with `--show-current-patch`, stage
+  resolutions and use `--continue`, or choose `--skip`, `--retry`, `--abort`
+  or `--quit`. Imports use per-worktree state and protect dirty index entries.
 - **Patch application** supports `apply` with `--check`, `--cached`,
   `--index`, `-R`, path stripping and selection, whitespace fixes,
   recounting and change summaries. Parse Git and unified diffs including

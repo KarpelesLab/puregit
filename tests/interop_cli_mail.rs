@@ -191,3 +191,159 @@ fn split_and_extract() {
     check(b"From: Example <a@b>\nSubject: Re: [list] [PATCH] =?UTF-8?B?Y2Fmw6k=?=\nContent-Transfer-Encoding: quoted-printable\n\nmy =C3=A9\n---\nhello\n","-b");
     check(b"From: Example <a@b>\nSubject: test\nContent-Transfer-Encoding: base64\n\naGVsbG8KLS0tCmJ5ZQo=\n","-u");
 }
+
+#[test]
+fn apply_series() {
+    let Some(ctx) = Ctx::new("am") else { return };
+    let d = history(&ctx);
+    for (extra, flag) in [
+        ("--no-signature", "--utf8"),
+        ("--attach", "-s"),
+        ("--inline", "--committer-date-is-author-date"),
+        ("--no-stat", "-k"),
+        ("--from=Us <us@ex.org>", "--ignore-date"),
+    ] {
+        let series = ctx.git(&d, &["format-patch", "--stdout", "--root", extra]);
+        let g = ctx.dir("git");
+        let p = ctx.dir("pure");
+        ctx.git_init(&g, &[]);
+        ctx.git_init(&p, &[]);
+        let args = ["am", flag];
+        let (a, b) = ctx.both_stdin(&g, &p, &args, &series.stdout);
+        assert_same(&args, &a, &b);
+        assert!(b.ok(), "{} {}", b.out(), b.err());
+        // --ignore-date uses the wall clock even under GIT_AUTHOR_DATE.
+        let history = if flag == "--ignore-date" {
+            for dst in [&g, &p] {
+                let times = ctx.git_ok(dst, &["log", "--format=%at"]);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                assert!(
+                    times
+                        .lines()
+                        .all(|s| s.parse::<u64>().unwrap().abs_diff(now) < 60)
+                );
+            }
+            &["log", "--format=%T %an %ae %ct %B"][..]
+        } else {
+            &["rev-parse", "HEAD"]
+        };
+        for args in [history, &["status", "--porcelain"], &["ls-files", "-s"]] {
+            assert_eq!(ctx.git_ok(&g, args), ctx.git_ok(&p, args), "{extra} {flag}");
+        }
+        assert!(!p.join(".git/rebase-apply").exists());
+    }
+}
+
+#[test]
+fn am_recovery() {
+    let Some(ctx) = Ctx::new("am-recovery") else {
+        return;
+    };
+    let d = history(&ctx);
+    let series = ctx.git(&d, &["format-patch", "--stdout", "--root"]);
+    for action in ["--continue", "--abort", "--quit", "--skip", "--retry"] {
+        let g = ctx.dir("git");
+        let p = ctx.dir("pure");
+        for dst in [&g, &p] {
+            ctx.git_init(dst, &[]);
+            write(dst, "extra", "base\n");
+            ctx.git_ok(dst, &["add", "."]);
+            ctx.git_ok(dst, &["commit", "-qm", "base"]);
+            write(dst, "extra", "local change\n");
+            write(dst, "binary", "keep me\n");
+        }
+        let (a, b) = ctx.both_stdin(&g, &p, &["am"], &series.stdout);
+        assert_same(&["am"], &a, &b);
+        assert_eq!(b.code, 128);
+        ctx.same(&g, &p, &["am", "--show-current-patch"]);
+        ctx.same(&g, &p, &["am", "--show-current-patch=diff"]);
+        for dst in [&g, &p] {
+            if action == "--continue" {
+                ctx.git_ok(dst, &["add", "binary"]);
+            }
+            if action == "--retry" {
+                std::fs::remove_file(dst.join("binary")).unwrap();
+            }
+        }
+        let (a, b) = ctx.same(&g, &p, &["am", action]);
+        assert!(a.ok() && b.ok(), "{} {}", a.err(), b.err());
+        for args in [
+            &["rev-parse", "HEAD"][..],
+            &["status", "--porcelain"],
+            &["ls-files", "-s"],
+        ] {
+            assert_eq!(ctx.git_ok(&g, args), ctx.git_ok(&p, args), "{action}");
+        }
+        assert_eq!(std::fs::read(p.join("extra")).unwrap(), b"local change\n");
+        assert!(!p.join(".git/rebase-apply").exists());
+    }
+}
+
+#[test]
+fn am_shared_state_and_dirty_index() {
+    let Some(ctx) = Ctx::new("am-shared") else {
+        return;
+    };
+    let d = history(&ctx);
+    let series = ctx.git(&d, &["format-patch", "--stdout", "-1"]);
+    for (start, end) in [(Tool::Pure, Tool::Git), (Tool::Git, Tool::Pure)] {
+        let dest = ctx.dir("dest");
+        ctx.git_init(&dest, &[]);
+        write(&dest, "binary", "my version\n");
+        ctx.git_ok(&dest, &["add", "binary"]);
+        ctx.git_ok(&dest, &["commit", "-qm", "base"]);
+        let out = ctx.run_full(start, &dest, &["am"], Some(&series.stdout), &[]);
+        assert_eq!(out.code, 128);
+        write(&dest, "binary", "combined\n");
+        ctx.git_ok(&dest, &["add", "binary"]);
+        let out = ctx.run_full(end, &dest, &["am", "--continue"], None, &[]);
+        assert!(out.ok(), "{} {}", out.out(), out.err());
+        assert_eq!(
+            ctx.git_ok(&dest, &["log", "-1", "--format=%s"]),
+            "new binary\n"
+        );
+        assert!(!dest.join(".git/rebase-apply").exists());
+    }
+    let dest = ctx.dir("dirty");
+    ctx.git_init(&dest, &[]);
+    write(&dest, "local", "staged\n");
+    ctx.git_ok(&dest, &["add", "local"]);
+    let before = ctx.git_ok(&dest, &["ls-files", "-s"]);
+    let out = ctx.run_full(Tool::Pure, &dest, &["am"], Some(&series.stdout), &[]);
+    assert_eq!(out.code, 128);
+    assert_eq!(ctx.git_ok(&dest, &["ls-files", "-s"]), before);
+    assert!(!dest.join("binary").exists());
+    assert!(!ctx.git(&dest, &["rev-parse", "--verify", "HEAD"]).ok());
+}
+
+#[test]
+fn am_abort_unborn_or_moved_head() {
+    let Some(ctx) = Ctx::new("am-abort") else {
+        return;
+    };
+    let d = history(&ctx);
+    let series = ctx.git(&d, &["format-patch", "--stdout", "--root"]);
+    let dest = ctx.dir("dest");
+    ctx.git_init(&dest, &[]);
+    write(&dest, "binary", "keep\n");
+    for moved in [false, true] {
+        let out = ctx.run_full(Tool::Pure, &dest, &["am"], Some(&series.stdout), &[]);
+        assert_eq!(out.code, 128);
+        if moved {
+            ctx.git_ok(&dest, &["checkout", "-qb", "elsewhere"]);
+            let before = ctx.git_ok(&dest, &["rev-parse", "HEAD"]);
+            assert_eq!(ctx.pure(&dest, &["am", "--abort"]).code, 128);
+            ctx.pure_ok(&dest, &["am", "--quit"]);
+            assert_eq!(ctx.git_ok(&dest, &["rev-parse", "HEAD"]), before);
+        } else {
+            ctx.pure_ok(&dest, &["am", "--abort"]);
+            assert!(!ctx.git(&dest, &["rev-parse", "--verify", "HEAD"]).ok());
+            assert!(!dest.join("file").exists());
+            assert_eq!(ctx.git_ok(&dest, &["ls-files"]), "");
+        }
+        assert_eq!(std::fs::read(dest.join("binary")).unwrap(), b"keep\n");
+    }
+}

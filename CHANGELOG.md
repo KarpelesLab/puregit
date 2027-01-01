@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Import mail series with `am`, including sign-offs, date options and
+  conflict recovery. Check the index under lock and save worktree-local
+  state that Git can resume. Roll back checkout edits on index publication
+  errors in `apply`.
+
 - Split mbox and mboxrd streams with `mailsplit` and decode mail headers,
   messages and patches with `mailinfo`. Accept RFC 2822 author dates.
 

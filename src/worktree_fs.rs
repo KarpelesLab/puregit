@@ -230,6 +230,11 @@ impl WorkDir {
         Ok(Some((file, metadata)))
     }
 
+    /// Create a new directory, failing if any entry already occupies its name.
+    pub fn create_dir(&self, rel: &[u8]) -> Result<()> {
+        self.root.create_dir(check_rel(rel)?, 0o777).map_err(fs_err)
+    }
+
     /// Creates the directory `rel` and any missing parents. An existing
     /// directory is fine; a link, or a file, in the way is an error.
     pub fn create_dir_all(&self, rel: &[u8]) -> Result<()> {

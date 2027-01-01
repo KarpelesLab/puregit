@@ -7,6 +7,7 @@
 //! rather than silently ignored.
 
 mod add;
+mod am;
 mod apply;
 mod archive;
 mod bisect;
@@ -316,6 +317,7 @@ fn main() -> ExitCode {
         "bisect" => bisect::run(rest),
         "blame" => blame::run(rest, false),
         "annotate" => blame::run(rest, true),
+        "am" => am::run(rest),
         "mailinfo" => mail::info(rest),
         "mailsplit" => mail::split(rest),
         "format-patch" => format_patch::run(rest),
@@ -443,6 +445,7 @@ commands:
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
     interpret-trailers [--parse] [--trailer <key>=<value>]... [<file>...]
+    am [<mbox>...] | --continue | --skip | --abort | --quit
     mailinfo [-k | -b] [-m] <msg> <patch>
     mailsplit [-b] [-o<directory>] [<mbox>...]
     format-patch [--stdout | -o <dir>] [--root] [-<n>] [<range>]
@@ -573,6 +576,7 @@ const SUBCOMMANDS: &[&str] = &[
     "bisect",
     "blame",
     "annotate",
+    "am",
     "mailinfo",
     "mailsplit",
     "format-patch",

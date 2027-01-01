@@ -288,7 +288,7 @@ impl Repository {
     /// The plan that undoes a merge in progress (`git reset --merge`): what
     /// differs between the index and `to`, the tree merged into, goes back to
     /// the latter, and everything else stays as it is.
-    pub(crate) fn plan_reset_merge(&self, to: &ObjectId) -> Result<SwitchPlan> {
+    pub fn plan_reset_merge(&self, to: &ObjectId) -> Result<SwitchPlan> {
         let target = crate::walk::flatten_tree(self.history(), to)?;
         if target.keys().any(|path| !is_safe_index_path(path)) {
             return Err(Error::Unsupported("reset: unsafe tree entry".into()));
