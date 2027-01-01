@@ -388,9 +388,11 @@ matches git's HEAD, history, and checkout exactly).
   or `tag -v`. SSH checks use `gpg.ssh.allowedSignersFile`, the signature
   timestamp and optional `gpg.ssh.revocationFile`. The Rust library can
   use an explicit signer via `Repository::commit_snapshot_with_signer`.
-  The optional `signing` feature supplies native Ed25519 SSH and OpenPGP
-  signing. Both verifiers also support RSA with SHA-2 and ECDSA on NIST
-  P-256, P-384 and P-521. With `std`, check a verified SSH key against
+  The optional `signing` feature supplies `SshSigningKey::sign_commit`
+  and `sign_tag` using caller-supplied Ed25519 seeds, RSA keys (2048 bits
+  or larger) or ECDSA keys on NIST P-256, P-384 and P-521. Native OpenPGP
+  signing supports Ed25519. Both verifiers support all these key types.
+  With `std`, check a verified SSH key against
   an OpenSSH allowed signers file using `SshSigner::is_allowed` with
   the principal and signature time. It supports plain keys, pattern
   lists, namespaces and validity windows. Callers handle revocation.

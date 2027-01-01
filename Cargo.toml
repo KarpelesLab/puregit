@@ -74,7 +74,7 @@ ssh = ["std", "dep:puressh"]
 # signed payload, via purecrypto's Ed25519, RSA and ECDSA with SHA-2.
 # Verification is `no_std + alloc`. Allowed signer rules use local time
 # and require `std`. Off by default.
-signing = ["purecrypto/ec", "purecrypto/rsa"]
+signing = ["purecrypto/ec", "purecrypto/rsa", "purecrypto/der"]
 
 # A C ABI (`libgit2`-shaped) surface: `#[no_mangle] extern "C"` entry points for
 # repository operations from C. See include/puregit.h. Off by default and

@@ -6,10 +6,10 @@
 //! tag). This module both **verifies** such a signature ([`verify_ssh`]) — parsing
 //! the `SSHSIG` structure, reconstructing the exact blob that was signed, and
 //! checking it with [`purecrypto`] — and **produces** one
-//! ([`sign_ssh_ed25519`] / [`sign_commit_ssh`]), so a caller can confirm *or*
+//! ([`SshSigningKey`] / [`sign_commit_ssh`]), so a caller can confirm *or*
 //! create a signature.
 //!
-//! SSH verification supports Ed25519, RSA with SHA-2, and ECDSA on the
+//! SSH signing and verification support Ed25519, RSA with SHA-2, and ECDSA on the
 //! NIST P-256, P-384 and P-521 curves.
 //! OpenPGP **EdDSA**, **RSA**, and **ECDSA** (NIST
 //! P-256/384/521) signatures are also verified ([`verify_pgp`]) — covering the
@@ -24,6 +24,7 @@
 #[cfg(feature = "std")]
 mod allowed;
 mod ssh;
+pub use ssh::SshSigningKey;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -139,34 +140,35 @@ pub fn verify_ssh(signed_message: &[u8], armor: &[u8]) -> Result<SshSigner> {
 /// the result in `-----BEGIN SSH SIGNATURE-----` armor. The produced signature
 /// verifies with `verify_ssh`, real `ssh-keygen -Y verify`, and `git`.
 pub fn sign_ssh_ed25519(message: &[u8], seed: &[u8; 32]) -> Vec<u8> {
-    const HASH_ALGORITHM: &[u8] = b"sha512";
     let key = Ed25519PrivateKey::from_bytes(*seed);
-    let public = key.public_key().to_bytes();
-
-    // The signed blob: MAGIC, namespace, reserved, hash_algorithm, H(message).
-    let message_hash = Sha512::digest(message).as_ref().to_vec();
-    let mut to_sign = Vec::new();
-    to_sign.extend_from_slice(b"SSHSIG");
-    write_ssh_string(&mut to_sign, GIT_NAMESPACE.as_bytes());
-    write_ssh_string(&mut to_sign, b"");
-    write_ssh_string(&mut to_sign, HASH_ALGORITHM);
-    write_ssh_string(&mut to_sign, &message_hash);
-    let signature = key.sign(&to_sign).to_bytes();
-
-    // The public-key blob (`string keytype, string key`).
+    let signature = key.sign(&ssh_input(message)).to_bytes();
     let mut public_blob = Vec::new();
     write_ssh_string(&mut public_blob, b"ssh-ed25519");
-    write_ssh_string(&mut public_blob, &public);
-    // The signature blob (`string sigtype, string signature`).
+    write_ssh_string(&mut public_blob, &key.public_key().to_bytes());
+    ssh_armor(&public_blob, b"ssh-ed25519", &signature)
+}
+
+const HASH_ALGORITHM: &[u8] = b"sha512";
+
+fn ssh_input(message: &[u8]) -> Vec<u8> {
+    let mut data = b"SSHSIG".to_vec();
+    write_ssh_string(&mut data, GIT_NAMESPACE.as_bytes());
+    write_ssh_string(&mut data, b"");
+    write_ssh_string(&mut data, HASH_ALGORITHM);
+    write_ssh_string(&mut data, Sha512::digest(message).as_ref());
+    data
+}
+
+fn ssh_armor(public_blob: &[u8], algorithm: &[u8], signature: &[u8]) -> Vec<u8> {
     let mut signature_blob = Vec::new();
-    write_ssh_string(&mut signature_blob, b"ssh-ed25519");
-    write_ssh_string(&mut signature_blob, &signature);
+    write_ssh_string(&mut signature_blob, algorithm);
+    write_ssh_string(&mut signature_blob, signature);
 
     // The SSHSIG structure.
     let mut sshsig = Vec::new();
     sshsig.extend_from_slice(b"SSHSIG");
     sshsig.extend_from_slice(&1u32.to_be_bytes()); // version
-    write_ssh_string(&mut sshsig, &public_blob);
+    write_ssh_string(&mut sshsig, public_blob);
     write_ssh_string(&mut sshsig, GIT_NAMESPACE.as_bytes());
     write_ssh_string(&mut sshsig, b""); // reserved
     write_ssh_string(&mut sshsig, HASH_ALGORITHM);

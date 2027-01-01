@@ -100,3 +100,95 @@ impl SshSig {
         }
     }
 }
+
+/// A caller-owned signing key. No key files or agents are consulted.
+/// For RSA and ECDSA, use the validated key constructors in `purecrypto`.
+pub enum SshSigningKey<'a> {
+    /// Ed25519 private seed, as for [sign_ssh_ed25519].
+    Ed25519(&'a [u8; 32]),
+    /// RSA (at least 2048 bits), signing with rsa-sha2-512.
+    Rsa(&'a purecrypto::rsa::BoxedRsaPrivateKey),
+    /// NIST P-256, P-384 or P-521.
+    Ecdsa(&'a purecrypto::ec::BoxedEcdsaPrivateKey),
+}
+
+/// RFC 4251 positive mpints use a leading zero when the top bit is set.
+fn write_positive(out: &mut Vec<u8>, value: &purecrypto::bignum::BoxedUint) {
+    let len = (value.bit_len() + 1).div_ceil(8);
+    write_ssh_string(out, &value.to_be_bytes(len));
+}
+
+impl SshSigningKey<'_> {
+    /// Return ASCII-armored SSHSIG bytes for Git's signature namespace.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        use purecrypto::ec::CurveId;
+        let failed = || Error::Protocol("ssh signature: signing failed".into());
+        let mut public = Vec::new();
+        match self {
+            Self::Ed25519(seed) => Ok(sign_ssh_ed25519(message, seed)),
+            Self::Rsa(key) => {
+                let pk = key.public_key();
+                if !(2048..=16384).contains(&pk.modulus().bit_len()) || pk.exponent().bit_len() > 64
+                {
+                    return Err(Error::Unsupported(
+                        "ssh signature: unsupported RSA key size".into(),
+                    ));
+                }
+                write_ssh_string(&mut public, b"ssh-rsa");
+                write_positive(&mut public, pk.exponent());
+                write_positive(&mut public, pk.modulus());
+                let signature = key
+                    .sign_pkcs1v15::<Sha512>(&ssh_input(message))
+                    .map_err(|_| failed())?;
+                Ok(ssh_armor(&public, b"rsa-sha2-512", &signature))
+            }
+            Self::Ecdsa(key) => {
+                let input = ssh_input(message);
+                let (curve, signature) = match key.curve() {
+                    CurveId::P256 => ("nistp256", key.sign::<Sha256>(&input)),
+                    CurveId::P384 => ("nistp384", key.sign::<Sha384>(&input)),
+                    CurveId::P521 => ("nistp521", key.sign::<Sha512>(&input)),
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "ssh signature: unsupported ECDSA curve".into(),
+                        ));
+                    }
+                };
+                let signature = signature.map_err(|_| failed())?;
+                let name = alloc::format!("ecdsa-sha2-{curve}");
+                write_ssh_string(&mut public, name.as_bytes());
+                write_ssh_string(&mut public, curve.as_bytes());
+                write_ssh_string(&mut public, &key.public_key().to_sec1());
+                let mut encoded = Vec::new();
+                write_positive(&mut encoded, signature.r());
+                write_positive(&mut encoded, signature.s());
+                Ok(ssh_armor(&public, name.as_bytes(), &encoded))
+            }
+        }
+    }
+
+    /// Sign an unsigned commit and append its multiline gpgsig header.
+    pub fn sign_commit(&self, commit: &crate::object::Commit) -> Result<crate::object::Commit> {
+        if commit.signature().is_some() {
+            return Err(Error::Protocol("commit already signed".into()));
+        }
+        let mut signed = commit.clone();
+        signed.append_signature(&self.sign(&commit.serialize())?);
+        Ok(signed)
+    }
+
+    /// Sign an unsigned annotated tag. Put the armor on a new line and
+    /// include the line ending in the signed payload.
+    pub fn sign_tag(&self, tag: &crate::object::Tag) -> Result<crate::object::Tag> {
+        if tag.signature().is_some() {
+            return Err(Error::Protocol("tag already signed".into()));
+        }
+        let mut signed = tag.clone();
+        if !signed.message.is_empty() && !signed.message.ends_with(b"\n") {
+            signed.message.push(b'\n');
+        }
+        let armor = self.sign(&signed.serialize())?;
+        signed.message.extend(armor);
+        Ok(signed)
+    }
+}

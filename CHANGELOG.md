@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Sign commits, tags and arbitrary Git SSH payloads with caller-supplied
+  Ed25519, RSA or NIST ECDSA keys, including in no_std builds.
+
 - Resolve previous checkouts with `@{-n}` in revisions, including suffixes
   and paths. Accept `-` in `switch`, `checkout` and `merge`. Read numeric
   reflog selectors from the end without allocating a separate line index.

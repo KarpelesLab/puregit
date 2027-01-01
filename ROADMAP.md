@@ -66,9 +66,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 5. Signing, library and C interface
 
-- [ ] Native SSH signing with RSA and ECDSA **[partial]**. The native
-      verifier supports these keys. Support SSH certificates and revocation
-      lists in native allowed signer checks. The CLI uses OpenSSH.
+- [ ] Native SSH trust checks **[partial]**. Support SSH certificates and
+      revocation lists in allowed signer checks. The CLI uses OpenSSH.
 
 ## 6. Quality
 

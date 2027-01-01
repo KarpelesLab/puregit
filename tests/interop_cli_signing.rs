@@ -271,3 +271,83 @@ fn native_ssh_checks_git_commits() {
         assert!(verify_ssh(&bytes, &armor).is_err());
     }
 }
+
+#[cfg(all(unix, feature = "signing"))]
+#[test]
+fn git_accepts_native_rsa_and_ecdsa_commits_and_tags() {
+    use purecrypto::{ec::BoxedEcdsaPrivateKey, rsa::BoxedRsaPrivateKey};
+    use puregit::{
+        Repository,
+        object::{Commit, ObjectType, Tag},
+        signing::{SshSigningKey, verify_ssh},
+    };
+    use std::{fs, process::Command};
+    let Some(c) = Ctx::new("ssh-output") else {
+        return;
+    };
+    let d = c.copy("repo");
+    let repo = Repository::open(&d).unwrap();
+    let raw = c.git(&d, &["cat-file", "commit", "HEAD"]).stdout;
+    let commit = Commit::parse(repo.algo(), &raw).unwrap();
+    let allowed = c.root().join("allowed");
+    c.git_ok(
+        &d,
+        &[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            allowed.to_str().unwrap(),
+        ],
+    );
+    for (kind, bits) in [
+        ("rsa", "2048"),
+        ("ecdsa", "256"),
+        ("ecdsa", "384"),
+        ("ecdsa", "521"),
+    ] {
+        let key = c.root().join(format!("{kind}-{bits}"));
+        let Ok(status) = Command::new("ssh-keygen")
+            .args(["-q", "-m", "PEM", "-t", kind, "-b", bits, "-N", "", "-f"])
+            .arg(&key)
+            .status()
+        else {
+            return;
+        };
+        assert!(status.success());
+        let public = fs::read_to_string(key.with_extension("pub")).unwrap();
+        fs::write(
+            &allowed,
+            format!("test@example.org namespaces=\"git\" {public}"),
+        )
+        .unwrap();
+        let pem = fs::read_to_string(key).unwrap();
+        let (rsa, ec);
+        let signing = if kind == "rsa" {
+            rsa = BoxedRsaPrivateKey::from_pkcs1_pem(&pem).unwrap();
+            SshSigningKey::Rsa(&rsa)
+        } else {
+            ec = BoxedEcdsaPrivateKey::from_sec1_pem(&pem).unwrap();
+            SshSigningKey::Ecdsa(&ec)
+        };
+        let signed = signing.sign_commit(&commit).unwrap();
+        assert!(signing.sign_commit(&signed).is_err());
+        let signer = verify_ssh(&raw, &signed.signature().unwrap()).unwrap();
+        assert!(public.starts_with(&signer.openssh_line()));
+        let id = repo
+            .write_object(ObjectType::Commit, &signed.serialize())
+            .unwrap();
+        c.git_ok(&d, &["verify-commit", &id.to_hex()]);
+        let tag = Tag {
+            name: b"demo".to_vec(),
+            object: id,
+            object_type: ObjectType::Commit,
+            tagger: Some(commit.committer.clone()),
+            message: b"annotated tag".to_vec(),
+        };
+        let tag = signing.sign_tag(&tag).unwrap();
+        assert!(signing.sign_tag(&tag).is_err());
+        let id = repo
+            .write_object(ObjectType::Tag, &tag.serialize())
+            .unwrap();
+        c.git_ok(&d, &["verify-tag", &id.to_hex()]);
+    }
+}
