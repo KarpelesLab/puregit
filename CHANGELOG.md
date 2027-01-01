@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Read Git v2 file-monitor tokens and dirty bitmaps. Use an explicit
+  hook or library callback to skip clean tracked files in status.
+
 - Cache untracked names per worktree on Unix when requested. Skip
   inserting tracked files into the untracked set on every platform.
 

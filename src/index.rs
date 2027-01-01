@@ -21,6 +21,8 @@
 //! accepts a loader for the base of a split index. [`Index::serialize`]
 //! always writes a self-contained index. Sparse directories use `sdir`.
 
+mod monitor;
+pub use monitor::FsMonitor;
 mod resolve;
 mod split;
 pub use resolve::ResolveUndo;

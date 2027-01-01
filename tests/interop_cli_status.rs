@@ -475,3 +475,85 @@ fn cached_untracked_names_follow_index_directories_and_ignore_files() {
     symlink(ctx.root(), &sub).unwrap();
     check();
 }
+
+#[test]
+#[cfg(all(unix, feature = "std"))]
+fn fsmonitor_uses_git_tokens_and_rechecks_previously_dirty_paths() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let ctx = ctx!("st-monitor");
+    let d = repo(&ctx, "monitor");
+    let hook = d.join(".git/watch");
+    fs::write(
+        &hook,
+        br#"#!/bin/sh
+test "$1" = 2 || exit 1
+printf '%s\n' "$2" >>.git/tokens
+cat .git/events
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    ctx.git_ok(&d, &["config", "core.ignorecase", "false"]);
+    ctx.git_ok(&d, &["config", "core.fsmonitor", ".git/watch"]);
+    let args = ["status", "--porcelain", "-uall"];
+    let events = d.join(".git/events");
+    fs::write(&events, b"git-clock\0/\0").unwrap();
+    ctx.git_ok(&d, &args);
+    let index = d.join(".git/index");
+    let bytes = fs::read(&index).unwrap();
+    let state = puregit::Repository::open(&d)
+        .unwrap()
+        .index()
+        .unwrap()
+        .fsmonitor()
+        .unwrap();
+    assert_eq!(state.token, b"git-clock");
+    fs::write(d.join(".git/tokens"), b"").unwrap();
+    let check = |data: &[u8]| {
+        fs::write(&events, data).unwrap();
+        let git = ctx.run_full(
+            Tool::Git,
+            &d,
+            &[
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain",
+                "-uall",
+            ],
+            None,
+            &[("GIT_OPTIONAL_LOCKS", "0")],
+        );
+        assert_same(&args, &git, &ctx.pure(&d, &args));
+    };
+    check(b"one\0");
+    write(&d, "dir/c.txt", "modified");
+    check(b"two\0dir/\0");
+    check(b"three\0");
+    assert_eq!(
+        fs::read_to_string(d.join(".git/tokens")).unwrap(),
+        "git-clock\none\ntwo\n"
+    );
+    fs::remove_file(d.join("a.txt")).unwrap();
+    check(b"four\0a.txt\0");
+    write(&d, "b.txt", "changed");
+    check(b"truncated");
+    check(b"five\0/\0");
+    assert_eq!(fs::read(&index).unwrap(), bytes);
+    // The hook is a reporting optimization, never an authority for edits.
+    let tokens = fs::read(d.join(".git/tokens")).unwrap();
+    ctx.pure_ok(&d, &["add", "b.txt"]);
+    assert_eq!(tokens, fs::read(d.join(".git/tokens")).unwrap());
+    let unsafe_path = d.join("checkout-hook");
+    fs::copy(&hook, &unsafe_path).unwrap();
+    ctx.pure_ok(
+        &d,
+        &[
+            "-c",
+            "core.fsmonitor=checkout-hook",
+            "status",
+            "--porcelain",
+        ],
+    );
+    assert_eq!(tokens, fs::read(d.join(".git/tokens")).unwrap());
+}

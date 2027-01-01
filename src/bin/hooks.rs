@@ -85,8 +85,11 @@ impl<'r> Hooks<'r> {
         {
             return Err("invalid hook name".into());
         }
-        let path = self.dir.join(name);
-        let meta = match oscall::fs::metadata(path.as_path()) {
+        self.program(&self.dir.join(name))
+    }
+
+    fn program(&self, path: &Path) -> Result<Option<PathBuf>, Fail> {
+        let meta = match oscall::fs::metadata(path) {
             Ok(m) if m.is_file() => m,
             Ok(_) => return Ok(None),
             Err(e)
@@ -103,12 +106,12 @@ impl<'r> Hooks<'r> {
             if advice(self.repo, "ignoredHook")? {
                 eprintln!(
                     "hint: The '{}' hook was ignored because it's not set as executable.\nhint: You can disable this warning with `git config set advice.ignoredHook false`.",
-                    path.strip_prefix(self.root).unwrap_or(&path).display()
+                    path.strip_prefix(self.root).unwrap_or(path).display()
                 );
             }
             return Ok(None);
         }
-        let real = discovery::real_path(&path)?;
+        let real = discovery::real_path(path)?;
         if let Some(tree) = self.repo.work_tree() {
             let root = discovery::real_path(tree)?;
             if real.starts_with(&root) && !real.starts_with(root.join(".git")) {
@@ -120,6 +123,11 @@ impl<'r> Hooks<'r> {
             }
         }
         Ok(Some(real))
+    }
+
+    pub(super) fn monitor_path(&self, configured: &str) -> Option<PathBuf> {
+        let path = self.root.join(configured);
+        self.program(&path).ok().flatten()
     }
 
     pub(super) fn installed(&self, name: &str) -> Result<bool, Fail> {

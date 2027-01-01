@@ -1045,6 +1045,43 @@ fn ahead_behind(
     Ok((count(0b01), count(0b10)))
 }
 
+fn report(
+    repo: &Repository,
+    config: &StatusConfig,
+    options: &puregit::status::StatusOptions,
+) -> puregit::Result<puregit::status::StatusReport> {
+    use puregit::status::{Monitor, status_with, status_with_monitor};
+    let Some(name) = config
+        .get("core", None, "fsmonitor")
+        .filter(|v| status_bool(v).is_none())
+        .filter(|_| {
+            matches!(
+                config.get("core", None, "fsmonitorhookversion"),
+                None | Some("2")
+            )
+        })
+    else {
+        return status_with(repo, options);
+    };
+    let Some(path) = hooks::Hooks::new(repo)
+        .ok()
+        .and_then(|h| h.monitor_path(name))
+    else {
+        return status_with(repo, options);
+    };
+    let identity = [
+        path.as_os_str().as_encoded_bytes(),
+        b"\0",
+        config.0.serialize().as_bytes(),
+    ]
+    .concat();
+    let monitor = Monitor {
+        identity: &identity,
+        query: &|token| external::monitor(repo, &path, token),
+    };
+    status_with_monitor(repo, options, Some(&monitor))
+}
+
 /// The part of a status report that the pathspecs in `spec` select.
 ///
 /// A rename counts as one only if both of its ends are selected; with one of
@@ -1053,16 +1090,17 @@ fn ahead_behind(
 /// such (`dir`, `dir/*`), while `dir/*.c` names files in it.
 fn status_of(
     repo: &Repository,
+    config: &StatusConfig,
     options: &puregit::status::StatusOptions,
     spec: &Pathspec,
 ) -> Result<puregit::status::StatusReport, Fail> {
-    use puregit::status::{ChangeKind, UntrackedFiles, status_with};
+    use puregit::status::{ChangeKind, UntrackedFiles};
     let mut options = options.clone();
     let collapse = options.untracked == UntrackedFiles::Normal;
     if collapse {
         options.untracked = UntrackedFiles::All;
     }
-    let mut report = status_with(repo, &options)?;
+    let mut report = report(repo, config, &options)?;
     for list in [&mut report.staged, &mut report.unstaged] {
         list.retain_mut(|change| {
             if let Some(old) = change.old_path.take_if(|old| !spec.matches(old)) {
@@ -1205,12 +1243,12 @@ pub(super) fn cmd_status(args: &[Vec<u8>]) -> CmdResult {
 
     let report = if spec.is_empty() {
         // Without the prefix for errors in settings, which git does not have.
-        puregit::status::status_with(&repo, &options).map_err(|e| match e {
+        report(&repo, &config, &options).map_err(|e| match e {
             puregit::Error::Config(message) => Fail::Fatal(message),
             e => e.into(),
         })?
     } else {
-        status_of(&repo, &options, &spec)?
+        status_of(&repo, &config, &options, &spec)?
     };
     let mut view = config.view(&repo)?;
     if let Some(on) = ahead_behind {

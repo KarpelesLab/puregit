@@ -47,13 +47,33 @@ pub(super) fn run_in(
     extra: &[(&str, OsString)],
 ) -> Result<(i32, Vec<u8>), Fail> {
     let exe = global::program(repo, program)?;
+    run_resolved(repo, &exe, program, args, input, quiet, extra)
+}
+
+// Run a hook after the same location and ownership checks as other Git hooks.
+pub(super) fn monitor(repo: &Repository, path: &Path, token: &[u8]) -> Option<Vec<u8>> {
+    let args = ["2".into(), os_path(token).into_os_string()];
+    let (code, bytes) =
+        run_resolved(Some(repo), path, path.to_str()?, &args, &[], true, &[]).ok()?;
+    (code == 0).then_some(bytes)
+}
+
+fn run_resolved(
+    repo: Option<&Repository>,
+    exe: &Path,
+    program: &str,
+    args: &[OsString],
+    input: &[u8],
+    quiet: bool,
+    extra: &[(&str, OsString)],
+) -> Result<(i32, Vec<u8>), Fail> {
     let cwd = std::env::current_dir()?;
     let root = repo
         .map(|r| r.work_tree().unwrap_or(r.git_dir()))
         .unwrap_or(&cwd);
     let (stdin, writer) = oscall::io::pipe().map_err(|e| e.to_string())?;
     let (reader, stdout) = oscall::io::pipe().map_err(|e| e.to_string())?;
-    let command = Command::new(exe.as_path())
+    let command = Command::new(exe)
         .arg0(program)
         .args(args)
         .current_dir(root)

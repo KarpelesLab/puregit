@@ -172,6 +172,15 @@ matches git's HEAD, history, and checkout exactly).
   the worktree's Git directory as `puregit-untracked`. It checks the
   index checksum, directory identity and both timestamps. Ignore files
   are read on every scan. `GIT_OPTIONAL_LOCKS=0` prevents cache writes.
+- **File monitor** — point `core.fsmonitor` at a trusted Git v2 hook to
+  have `status` skip clean tracked files on case-sensitive worktrees.
+  The hook runs in the worktree root and must report every change since
+  the token, or return `/` to request a full scan. The CLI can start
+  from Git's `FSMN` index extension and keeps its own token and dirty
+  bitmap in `puregit-fsmonitor` in the worktree's Git directory.
+  Split and sparse indexes, hook failures and unsupported configurations
+  fall back to ordinary scans. Library users can opt in with
+  `status::status_with_monitor`.
 - **Worktree diffs** read the index once and skip regular file contents
   when exact, non-racy stat data matches. Status, diffs and index refresh
   can check large unconverted files and basic LFS files in a fixed-size

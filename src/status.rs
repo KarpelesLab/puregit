@@ -26,6 +26,8 @@
 //!   selects what is looked for.
 
 mod cache;
+mod monitor;
+pub use monitor::Monitor;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -78,7 +80,7 @@ impl Status {
 /// untracked file is named individually. See [`status_with`] for all that.
 pub fn status(repo: &Repository) -> Result<Status> {
     // Submodules are left out below, so there is no need to look into them.
-    let c = compare(repo, true, Some(IgnoreSubmodules::None), None, None)?;
+    let c = compare(repo, true, Some(IgnoreSubmodules::None), None, None, None)?;
     // The plain lists predate type changes and submodule checks; keep to what
     // they have always held. A staged deletion with an intent-to-add entry
     // put back in its place is not in them either.
@@ -301,12 +303,24 @@ impl StatusReport {
 /// This reads no `status.*` or `diff.*` configuration: `options` alone decides.
 /// The exception are submodules, which are examined under their own.
 pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusReport> {
+    status_with_monitor(repo, options, None)
+}
+
+/// Compute a status report with an optional v2 file monitor. Only reporting
+/// with `trust_stat` enabled can skip clean paths. A failed query or invalid
+/// response falls back to the ordinary comparison.
+pub fn status_with_monitor(
+    repo: &Repository,
+    options: &StatusOptions,
+    monitor: Option<&Monitor<'_>>,
+) -> Result<StatusReport> {
     let mut c = compare(
         repo,
         options.untracked != UntrackedFiles::No,
         options.ignore_submodules,
         Some(options.submodule_default),
         Some(options),
+        monitor,
     )?;
     if options.ignore_submodules == Some(IgnoreSubmodules::All) {
         // Not even what is staged. A file in the place of a submodule is not
@@ -505,6 +519,7 @@ fn compare<'r>(
     ignore_submodules: Option<IgnoreSubmodules>,
     submodule_default: Option<IgnoreSubmodules>,
     options: Option<&StatusOptions>,
+    monitor: Option<&Monitor<'_>>,
 ) -> Result<Comparison<'r>> {
     let work = repo
         .work_tree()
@@ -523,6 +538,9 @@ fn compare<'r>(
         } else {
             None
         };
+    let mut monitor = monitor
+        .filter(|_| trust_stat)
+        .and_then(|m| monitor::State::start(repo, &index, m));
     let mut omitted = BTreeSet::new();
     // HEAD tree, flattened to path → (mode, id) (empty on an unborn branch).
     let head_map: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = match repo.head_id() {
@@ -667,7 +685,7 @@ fn compare<'r>(
     let mut unstaged = Vec::new();
     // Read when the first submodule comes along.
     let mut rules: Option<SubmoduleRules> = None;
-    for (&path, &e) in &index_map {
+    for (position, (&path, &e)) in index_map.iter().enumerate() {
         // Defense in depth (D4): `Index::parse` rejects unsafe paths, but
         // re-validate so a stray unvalidated path is skipped rather than
         // looked up (the lookup itself refuses `..` and links regardless).
@@ -734,11 +752,23 @@ fn compare<'r>(
             }
             continue;
         }
+        if matches!(index_mode, FileMode::Regular | FileMode::Executable)
+            && e.extended_flags == 0
+            && monitor.as_ref().is_some_and(|m| m.unchanged(position))
+        {
+            continue;
+        }
         use crate::worktree_fs::WorkRead;
         let entry = match compare.read_compared(&wd, e, index.read_from, false, |meta| {
             trust_stat && trusted_stat(e, written, meta)
         }) {
-            Ok(WorkRead::Unchanged | WorkRead::Compared { matches: true, .. }) => continue,
+            Ok(WorkRead::Unchanged) => {
+                if let Some(state) = &mut monitor {
+                    state.clean(position);
+                }
+                continue;
+            }
+            Ok(WorkRead::Compared { matches: true, .. }) => continue,
             Ok(WorkRead::Compared { metadata, .. }) => {
                 let mode = crate::worktree::file_mode_of(&metadata);
                 change(
@@ -781,6 +811,9 @@ fn compare<'r>(
         }
     }
 
+    if let Some(monitor) = monitor {
+        monitor.save(&index);
+    }
     staged.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Comparison {
         work: wd,

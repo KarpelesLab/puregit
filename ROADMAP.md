@@ -41,7 +41,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 - [ ] Untracked cache **[partial]**. Share Git's `UNTR` index extension
       and support systems without Unix directory change times.
-- [ ] File system monitor **[new]**.
+- [ ] File system monitor **[partial]**. Add the built-in daemon and
+      support split, sparse and case-insensitive indexes.
 
 ## 3. Network and server
 

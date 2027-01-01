@@ -134,10 +134,7 @@ impl Cache {
     }
 
     pub(super) fn save(&self) {
-        if !self.changed
-            || std::env::var("GIT_OPTIONAL_LOCKS")
-                .is_ok_and(|v| matches!(v.as_str(), "0" | "false" | "off" | "no"))
-        {
+        if !self.changed || !optional_locks() {
             return;
         }
         let mut data = [MAGIC, self.id.as_bytes()].concat();
@@ -239,4 +236,13 @@ pub(super) fn entries(
         cache.changed = true;
     }
     Ok(entries)
+}
+
+pub(super) fn optional_locks() -> bool {
+    !std::env::var("GIT_OPTIONAL_LOCKS").is_ok_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
 }
