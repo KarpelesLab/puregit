@@ -406,18 +406,35 @@ impl Repository {
         &self,
         select: impl Fn(&[u8]) -> bool,
     ) -> Result<BTreeMap<Vec<u8>, Option<WorkFile>>> {
-        let index = self.index()?;
-        let mut entries: BTreeMap<&[u8], &IndexEntry> = BTreeMap::new();
-        for e in index.entries.iter().filter(|e| select(&e.path)) {
-            let kept = entries.entry(&e.path).or_insert(e);
-            if e.stage == 2 {
-                *kept = e;
-            }
-        }
+        self.compare_work_files(&self.index()?, None, select)
+    }
+
+    /// Read one snapshot of the index and compare the selected working files
+    /// to it for reporting. Reuse exact, non-racy metadata as in status.
+    /// Before overwriting files use [`Self::work_tree_changes`] instead,
+    /// which checks content even if the cached metadata looks valid.
+    pub fn work_tree_diff(&self, select: impl Fn(&[u8]) -> bool) -> Result<(Index, WorkChanges)> {
+        let (index, written) = self.timed_index()?;
+        let changes = self.compare_work_files(&index, written, select)?;
+        Ok((index, changes))
+    }
+
+    fn compare_work_files(
+        &self,
+        index: &Index,
+        written: Option<std::time::Duration>,
+        select: impl Fn(&[u8]) -> bool,
+    ) -> Result<WorkChanges> {
+        use crate::worktree_fs::WorkRead;
         let wd = open_work_dir(self)?;
         let compare = WorkCompare::new(self)?;
         let mut out = BTreeMap::new();
-        for (path, e) in entries {
+        for stages in index.entries.chunk_by(|a, b| a.path == b.path) {
+            let e = stages.iter().find(|e| e.stage == 2).unwrap_or(&stages[0]);
+            let path = e.path.as_slice();
+            if !select(path) {
+                continue;
+            }
             if e.assume_valid {
                 continue;
             }
@@ -428,11 +445,17 @@ impl Repository {
                 continue;
             }
             // An unreadable file counts as missing, as in `status`.
-            let Some(file) = wd.read(path).ok().flatten() else {
-                if e.extended_flags & EXT_SKIP_WORKTREE == 0 {
-                    out.insert(path.to_vec(), None);
+            let file = match wd.read_unless(path, |meta| {
+                e.stage == 0 && crate::status::trusted_stat(e, written, meta)
+            }) {
+                Ok(WorkRead::Unchanged) => continue,
+                Ok(WorkRead::Entry(file)) => file,
+                _ => {
+                    if e.extended_flags & EXT_SKIP_WORKTREE == 0 {
+                        out.insert(path.to_vec(), None);
+                    }
+                    continue;
                 }
-                continue;
             };
             let recorded = FileMode::from_mode_bits(e.mode)?;
             if !is_intent_to_add(e) && compare.entry_matches(index.read_from, e, &file)? {
@@ -1002,6 +1025,9 @@ pub struct WorkFile {
     /// pointer.
     pub content: Vec<u8>,
 }
+
+/// Changes since staging, keyed by path. A missing value means a deletion.
+pub type WorkChanges = BTreeMap<Vec<u8>, Option<WorkFile>>;
 
 /// Compares work-tree files with what the index records for them, as git does:
 /// by the content that staging the file would store, i.e. after the Git LFS

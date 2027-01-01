@@ -12,12 +12,21 @@ use super::*;
 /// Paths are relative to the current directory and limit the output, which
 /// always covers the whole tree otherwise and names files from its root.
 pub(super) fn cmd_diff(args: &[String]) -> CmdResult {
+    run("diff", args)
+}
+
+pub(super) fn run(command: &str, args: &[String]) -> CmdResult {
+    let plumbing = command != "diff";
     let mut quiet = false;
     let mut exit_code = false;
     let mut cached = false;
     let mut before = Vec::new();
     let repo = open_here()?;
-    let mut opts = DiffOpts::porcelain(&repo)?;
+    let mut opts = if plumbing {
+        DiffOpts::plumbing(&repo)?
+    } else {
+        DiffOpts::porcelain(&repo)?
+    };
     let mut merges = MergeDiff::Dense;
     let dashes = args.iter().position(|a| a == "--");
     for a in &args[..dashes.unwrap_or(args.len())] {
@@ -35,7 +44,11 @@ pub(super) fn cmd_diff(args: &[String]) -> CmdResult {
             }
         }
     }
-    let formats = opts.formats(Formats::PATCH)?;
+    let formats = opts.formats(if plumbing {
+        Formats::RAW
+    } else {
+        Formats::PATCH
+    })?;
     let exit_code = exit_code || quiet;
     if quiet {
         // Nobody will see what is renamed.
@@ -44,6 +57,18 @@ pub(super) fn cmd_diff(args: &[String]) -> CmdResult {
     let cwd = Cwd::of(&repo)?;
     let (revs, spec) =
         split_revs_and_paths(&repo, &cwd, &before, dashes.map(|at| &args[at + 1..]))?;
+    match command {
+        "diff-files" if !revs.is_empty() || cached => {
+            return Err(usage(command, "[<options>] [--] [<path>...]"));
+        }
+        "diff-index" if revs.len() != 1 => {
+            return Err(usage(
+                command,
+                "[--cached] [<options>] <tree-ish> [--] [<path>...]",
+            ));
+        }
+        _ => (),
+    }
     if opts.mnemonic {
         let (old, new) = match (revs.len(), cached) {
             (0, false) => ("i/", "w/"),
@@ -101,19 +126,18 @@ pub(super) fn cmd_diff(args: &[String]) -> CmdResult {
         if !cached {
             Cwd::in_work_tree(&repo)?;
         }
-        let index = repo.index()?;
+        let (index, mut edited) = if cached {
+            (repo.index()?, BTreeMap::new())
+        } else {
+            repo.work_tree_diff(|path| spec.matches(path))?
+        };
+        if base.is_none() && edited.is_empty() && !index.entries.iter().any(|e| e.stage != 0) {
+            return Ok(());
+        }
         let mut entries: BTreeMap<&[u8], Vec<&puregit::index::IndexEntry>> = BTreeMap::new();
         for e in index.entries.iter().filter(|e| spec.matches(&e.path)) {
             entries.entry(&e.path).or_default().push(e);
         }
-        // What the work tree has in place of the index entries; only files that
-        // differ from their entry are in here, as staging them would record
-        // them (so an LFS file is compared, and shown, as its pointer).
-        let mut edited = if cached {
-            BTreeMap::new()
-        } else {
-            repo.work_tree_changes(|path| spec.matches(path))?
-        };
         let in_base = base.iter().flat_map(|b| b.keys().map(|p| &p[..]));
         let paths: BTreeSet<&[u8]> = entries.keys().copied().chain(in_base).collect();
         for path in paths {
@@ -176,7 +200,7 @@ pub(super) fn cmd_diff(args: &[String]) -> CmdResult {
 
     let differs = !changes.is_empty();
     if !quiet {
-        if exit_code {
+        if exit_code && !plumbing {
             // git then compares the files themselves, and has their ids.
             changes.iter_mut().for_each(|c| c.hashed = true);
         }

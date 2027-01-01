@@ -106,6 +106,9 @@ matches git's HEAD, history, and checkout exactly).
   to inspect their sources or `config --file <path> --edit` to open a file.
 - **Tree walks** use `walk::visit_tree` for ordered traversal with optional
   subtree skipping and detection of cyclic replacement trees.
+- **Worktree diffs** read the index once and skip regular file contents
+  when exact, non-racy stat data matches. The raw and name formats
+  support `-z` and patches accept `--abbrev` and `--full-index`.
 - **Batch staging** uses `Repository::stage_paths` to apply many edits in memory.
   Acquire `Repository::lock_index` before reading, then prepare and publish once.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename
@@ -191,7 +194,7 @@ matches git's HEAD, history, and checkout exactly).
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
   `rev-list`, `cherry`, `shortlog`, `check-mailmap`, `describe`, `name-rev`, `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),
-  `check-ref-format`, `symbolic-ref`, `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
+  `check-ref-format`, `symbolic-ref`, `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-files`, `diff-index`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
   `checkout`/`switch`, `checkout-index`, `restore`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, git://, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
   (`tests/interop_cli*.rs`). `commit` supports amending, selected paths,

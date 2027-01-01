@@ -339,6 +339,7 @@ fn main() -> ExitCode {
         "tag" => cmd_tag(rest),
         "ls-tree" => cmd_ls_tree(rest),
         "diff-tree" => cmd_diff_tree(rest),
+        "diff-files" | "diff-index" => diff::run(command, rest),
         "diff" => cmd_diff(rest),
         "pack-objects" => packs::pack_objects(rest),
         "index-pack" => packs::index_pack(rest),
@@ -490,6 +491,8 @@ commands:
                                 create, delete, or list tags
     ls-tree [-r] [-t] [-d] [--name-only] <tree-ish> [<path>...]
                                 list the entries of a tree
+    diff-files [<options>] [--] [<path>...]
+    diff-index [--cached] [<options>] <tree-ish> [--] [<path>...]
     diff-tree [-r] [-M] [--name-only|--name-status|-p] <a> <b> [--] [<path>...]
                                 compare two trees
     diff [--cached] [<commit> [<commit>]] [--] [<path>...]
@@ -573,6 +576,8 @@ const SUBCOMMANDS: &[&str] = &[
     "tag",
     "ls-tree",
     "diff-tree",
+    "diff-files",
+    "diff-index",
     "diff",
     "index-pack",
     "pack-objects",
@@ -2711,6 +2716,9 @@ struct DiffOpts {
     quote_high: bool,
     /// Whether `--raw` shows object ids in full (`diff-tree`).
     full_ids: bool,
+    nul: bool,
+    abbrev: usize,
+    full_index: bool,
     /// The `<width>`, `<name-width>` and `<count>` of `--stat`.
     stat: [Option<usize>; 3],
 }
@@ -2744,6 +2752,9 @@ impl DiffOpts {
             mnemonic: false,
             quote_high: on("core", "quotePath")?,
             full_ids: true,
+            nul: false,
+            abbrev: 7,
+            full_index: false,
             stat: [None; 3],
         })
     }
@@ -2795,6 +2806,21 @@ impl DiffOpts {
         match arg {
             "-p" | "-u" | "--patch" => formats(self, &|f| f.patch = true),
             "-s" | "--no-patch" => self.formats = None,
+            "-z" => self.nul = true,
+            "--full-index" => self.full_index = true,
+            "--no-full-index" => self.full_index = false,
+            "--abbrev" => {
+                self.full_ids = false;
+                self.abbrev = 7;
+            }
+            "--no-abbrev" => {
+                self.full_ids = true;
+                self.abbrev = usize::MAX;
+            }
+            _ if arg.starts_with("--abbrev=") => {
+                self.full_ids = false;
+                self.abbrev = number(&arg[9..], "invalid abbreviation length")?.max(4);
+            }
             "--raw" => formats(self, &|f| f.raw = true),
             "--numstat" => formats(self, &|f| f.numstat = true),
             "--stat" => formats(self, &|f| f.stat = true),
@@ -3118,20 +3144,41 @@ impl<'r> Differ<'r> {
         Ok((side_content(self.repo, c.old)?, new))
     }
 
+    fn listed_path(&self, path: &[u8]) -> Vec<u8> {
+        if self.opts.nul {
+            path.to_vec()
+        } else {
+            self.path(path)
+        }
+    }
+
+    fn field_separator(&self) -> u8 {
+        if self.opts.nul { 0 } else { b'\t' }
+    }
+
+    fn terminator(&self) -> u8 {
+        if self.opts.nul { 0 } else { b'\n' }
+    }
+
+    fn raw_id(&self, side: Option<Side>) -> String {
+        let id = side.map_or_else(|| ObjectId::zero(self.repo.algo()), |s| s.1);
+        if self.opts.full_ids {
+            id.to_hex()
+        } else if id.is_zero() {
+            "0".repeat(self.opts.abbrev.min(self.repo.algo().raw_len() * 2))
+        } else {
+            abbrev_len(self.repo, &id, self.opts.abbrev)
+        }
+    }
+
     /// Prints ordinary changes in every format but the patch.
     fn lists(&self, changes: &[Change], formats: Formats, out: &mut Vec<u8>) -> CmdResult {
         for c in changes {
             if formats.names {
-                out.extend(self.path(&c.path));
+                out.extend(self.listed_path(&c.path));
             } else if formats.name_status {
                 out.extend(self.status_and_path(c));
             } else if formats.raw {
-                let zero = ObjectId::zero(self.repo.algo());
-                let id = |side: Option<Side>| match (self.opts.full_ids, side) {
-                    (true, side) => side.map_or(zero, |s| s.1).to_hex(),
-                    (false, Some((_, id))) if id != zero => abbrev(self.repo, &id),
-                    (false, _) => "0".repeat(7),
-                };
                 let (old, new) = c.modes();
                 // What is in the work tree has no id that git would know.
                 let in_work = c.content.is_some() && !c.hashed;
@@ -3140,8 +3187,8 @@ impl<'r> Differ<'r> {
                         ":{:06o} {:06o} {} {} ",
                         old.unwrap_or(0),
                         new.unwrap_or(0),
-                        id(c.old),
-                        id(c.new.filter(|_| !in_work)),
+                        self.raw_id(c.old),
+                        self.raw_id(c.new.filter(|_| !in_work)),
                     )
                     .bytes(),
                 );
@@ -3149,7 +3196,7 @@ impl<'r> Differ<'r> {
             } else {
                 break;
             }
-            out.push(b'\n');
+            out.push(self.terminator());
         }
         if !(formats.numstat || formats.stat || formats.shortstat || formats.summary) {
             return Ok(());
@@ -3160,14 +3207,23 @@ impl<'r> Differ<'r> {
             Vec::new()
         };
         if formats.numstat {
-            for s in &stats {
+            for (s, c) in stats.iter().zip(changes) {
                 match s.counts {
                     Counts::Lines(ins, del) => out.extend(format!("{ins}\t{del}\t").bytes()),
                     Counts::Binary(..) => out.extend(b"-\t-\t"),
                     Counts::Unmerged => out.extend(b"0\t0\t"),
                 }
-                out.extend(&s.name);
-                out.push(b'\n');
+                if self.opts.nul {
+                    if let Some(from) = &c.from {
+                        out.push(0);
+                        out.extend(&from.path);
+                        out.push(0);
+                    }
+                    out.extend(&c.path);
+                } else {
+                    out.extend(&s.name);
+                }
+                out.push(self.terminator());
             }
         }
         if formats.stat {
@@ -3203,11 +3259,12 @@ impl<'r> Differ<'r> {
     fn status_and_path(&self, c: &Change) -> Vec<u8> {
         let mut out = c.letter().to_string().into_bytes();
         if let Some(from) = &c.from {
-            out.extend(format!("{:03}\t", from.similarity.percent()).bytes());
-            out.extend(self.path(&from.path));
+            out.extend(format!("{:03}", from.similarity.percent()).bytes());
+            out.push(self.field_separator());
+            out.extend(self.listed_path(&from.path));
         }
-        out.push(b'\t');
-        out.extend(self.path(&c.path));
+        out.push(self.field_separator());
+        out.extend(self.listed_path(&c.path));
         out
     }
 
@@ -3441,7 +3498,7 @@ impl<'r> Differ<'r> {
         self.lists(changes, formats, out)?;
         if formats.patch {
             if out.len() > start {
-                out.push(b'\n');
+                out.push(self.terminator());
             }
             self.load_attributes(changes.iter().flat_map(|c| [c.old_path(), &c.path]))?;
             for c in changes {
@@ -3473,33 +3530,28 @@ impl<'r> Differ<'r> {
         for c in changes {
             let Some(one) = c.first() else { continue };
             if formats.raw {
-                let id = |side: Option<Side>| match (self.opts.full_ids, side) {
-                    (true, Some((_, id))) => id.to_hex(),
-                    (true, None) => ObjectId::zero(self.repo.algo()).to_hex(),
-                    (false, _) => self.short_id(side.map(|s| s.1)),
-                };
                 out.extend(std::iter::repeat_n(b':', c.len()));
                 for old in c {
                     out.extend(format!("{:06o} ", old.modes().0.unwrap_or(0)).bytes());
                 }
                 out.extend(format!("{:06o} ", one.modes().1.unwrap_or(0)).bytes());
                 for old in c {
-                    out.extend(format!("{} ", id(old.old)).bytes());
+                    out.extend(format!("{} ", self.raw_id(old.old)).bytes());
                 }
-                out.extend(format!("{} ", id(one.new)).bytes());
+                out.extend(format!("{} ", self.raw_id(one.new)).bytes());
             }
             if formats.raw || formats.name_status {
                 out.extend(c.iter().map(|c| c.letter() as u8));
-                out.push(b'\t');
+                out.push(self.field_separator());
             }
             if formats.raw || formats.name_status || formats.names {
-                out.extend(self.path(&one.path));
-                out.push(b'\n');
+                out.extend(self.listed_path(&one.path));
+                out.push(self.terminator());
             }
         }
         if formats.patch {
             if formats != Formats::PATCH && !changes.is_empty() {
-                out.push(b'\n');
+                out.push(self.terminator());
             }
             for c in changes {
                 let Some(one) = c.first() else { continue };
@@ -3512,7 +3564,13 @@ impl<'r> Differ<'r> {
 
     /// An object id as patches show it; zeros for an absent side.
     fn short_id(&self, id: Option<ObjectId>) -> String {
-        id.map_or_else(|| "0".repeat(7), |id| abbrev(self.repo, &id))
+        let len = self.repo.algo().raw_len() * 2;
+        let len = if self.opts.full_index {
+            len
+        } else {
+            self.opts.abbrev.min(len)
+        };
+        id.map_or_else(|| "0".repeat(len), |id| abbrev_len(self.repo, &id, len))
     }
 
     /// The combined diff of one path against several older sides, as git prints

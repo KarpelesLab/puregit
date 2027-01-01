@@ -629,3 +629,73 @@ const ALGORITHM_CASES: &[(&str, &str)] = &[
     ("aa\ncc\ncc\ncc\naa\n", "cc\naa\ncc\ncc\naa"),
     ("a\nb\nc\nd\ne\nf\n", "b\nd\ne\na\nb\nc\n"),
 ];
+
+#[test]
+fn index_and_worktree_plumbing() {
+    let ctx = ctx!("diff-index-files");
+    let d = repo(&ctx, "repo");
+    for file in ["a", "d/file", "gone", "move"] {
+        write(&d, file, file);
+    }
+    #[cfg(unix)]
+    write(&d, "some\nname", "before\n");
+    commit(&ctx, &d, "initial", 1);
+    write(&d, "d/file", "staged\n");
+    write(&d, "new", "new\n");
+    ctx.git_ok(&d, &["add", "."]);
+    ctx.git_ok(&d, &["mv", "move", "renamed file"]);
+    write(&d, "a", "changed\n");
+    write(&d, "d/file", "unstaged\n");
+    #[cfg(unix)]
+    write(&d, "some\nname", "after\n");
+    std::fs::remove_file(d.join("gone")).unwrap();
+    for base in [
+        &["diff-files"][..],
+        &["diff-index", "HEAD"],
+        &["diff-index", "--cached", "HEAD"],
+    ] {
+        for opts in [
+            &[][..],
+            &["-p"],
+            &["--name-only", "-z"],
+            &["--name-status", "-z", "-M"],
+            &["--numstat", "-z", "-M"],
+            &["--stat"],
+            &["--quiet"],
+            &["--exit-code"],
+            &["--abbrev=10"],
+            &["-p", "--full-index"],
+            &["--", "d"],
+        ] {
+            ctx.same(&d, &d, &[base, opts].concat());
+        }
+    }
+    for command in [
+        &["diff", "-z", "--raw", "-p"][..],
+        &["diff", "--cached", "-z", "--numstat"],
+        &["diff-index"],
+    ] {
+        ctx.same(&d, &d, command);
+    }
+}
+
+#[test]
+fn diff_checks_same_size_edits_even_with_restored_mtime() {
+    let ctx = ctx!("diff-restored-mtime");
+    let d = repo(&ctx, "checkout");
+    write(&d, "tracked", "old\n");
+    commit(&ctx, &d, "add", 1);
+    let p = d.join("tracked");
+    let original = std::fs::metadata(&p).unwrap().modified().unwrap();
+    write(&d, "tracked", "new\n");
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(original)
+        .unwrap();
+    let out = ctx.pure(&d, &["diff", "--quiet"]);
+    assert_eq!(out.code, 1);
+    let out = ctx.pure(&d, &["diff-files", "-p"]);
+    assert!(out.out().contains("+new"));
+}

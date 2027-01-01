@@ -724,7 +724,7 @@ fn compare(
 /// mtime by itself cannot detect same-size edits with a restored mtime.
 /// On backends without inode change time always compare contents.
 #[cfg(unix)]
-fn trusted_stat(
+pub(crate) fn trusted_stat(
     e: &crate::index::IndexEntry,
     written: Option<std::time::Duration>,
     meta: &std::fs::Metadata,
@@ -759,7 +759,7 @@ fn trusted_stat(
 }
 
 #[cfg(not(unix))]
-fn trusted_stat(
+pub(crate) fn trusted_stat(
     _: &crate::index::IndexEntry,
     _: Option<std::time::Duration>,
     _: &std::fs::Metadata,

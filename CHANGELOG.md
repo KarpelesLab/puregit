@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Implement `diff-files` and `diff-index`, NUL-terminated diff formats,
+  `--abbrev` and `--full-index`. Reuse a single index snapshot and
+  skip rereading unchanged files in reporting commands.
+
 - Add `clone --recurse-submodules`, `submodule add`, `init`, `status`, `sync`,
   `foreach` and checkout-based `update`. Check module names, worktree paths,
   repository ownership, update strategies and allowed transports before use.
