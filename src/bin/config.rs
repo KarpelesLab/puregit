@@ -5,19 +5,25 @@ use puregit::vfs::{StdFs, Vfs};
 const SYN: &str =
     "[--global|--system|--local|--worktree|--file <path>] [--show-origin] <name> [<value>]";
 
-fn origin(path: Option<&Path>, repo: Option<&Repository>) -> String {
+fn origin(path: Option<&Path>, repo: Option<&Repository>, null: bool) -> String {
     let Some(path) = path else {
         return "command line:".into();
     };
-    if let Some(repo) = repo
+    let name = if let Some(repo) = repo
         && let Some(root) = repo.work_tree()
         && std::env::current_dir().is_ok_and(|cwd| cwd == root)
         && let Ok(short) = path.strip_prefix(root)
         && short.starts_with(".git")
     {
-        return format!("file:{}", short.display().to_string().replace('\\', "/"));
+        lossy(&path_bytes(short)).into_owned()
+    } else {
+        path.display().to_string()
+    };
+    if null {
+        format!("file:{name}")
+    } else {
+        format!("file:{}", quote_path(name.as_bytes()))
     }
-    format!("file:{}", path.display())
 }
 
 pub(super) fn read(path: &Path) -> Result<String, Fail> {
@@ -311,6 +317,7 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
                     path.as_deref()
                         .or_else(|| origins.get(i).and_then(Option::as_deref)),
                     repo.as_ref(),
+                    null,
                 ));
                 out.push(if null { '\0' } else { '\t' });
             }

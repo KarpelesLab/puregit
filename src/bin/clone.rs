@@ -379,10 +379,8 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
         }
         let stored_url =
             if (local.is_some() || Path::new(&url).is_file()) && plain && original == &url {
-                std::env::current_dir()?
-                    .join(original)
-                    .display()
-                    .to_string()
+                // Git uses slashes for local remote URLs on Windows too.
+                lossy(&path_bytes(&std::env::current_dir()?.join(original))).into_owned()
             } else {
                 original.clone()
             };
@@ -630,6 +628,9 @@ fn copy_tree(src: &Path, dst: &Path) -> CmdResult {
 /// Whether `url` looks like an scp-style SSH target (`user@host:path`) rather
 /// than a local path — i.e. it has a `:` before any `/`.
 pub(super) fn is_scp_like(url: &str) -> bool {
+    if cfg!(windows) && Path::new(url).has_root() {
+        return false;
+    }
     match (url.find(':'), url.find('/')) {
         (Some(colon), Some(slash)) => colon < slash,
         (Some(_), None) => true,

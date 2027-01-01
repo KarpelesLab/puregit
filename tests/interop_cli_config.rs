@@ -50,6 +50,7 @@ fn config_sources_and_multivalues() {
         &["config", "--local", "cow.color"],
         &["config", "--global", "cow.color", "blue"],
         &["config", "--global", "--show-origin", "cow.color"],
+        &["config", "--global", "--null", "--show-origin", "cow.color"],
         &["config", "--get-all", "cow.color"],
     ] {
         c.same(&g, &p, args);
@@ -66,6 +67,25 @@ fn config_sources_and_multivalues() {
     let pure = c.run_full(Tool::Pure, &p, &args, None, &env);
     assert_same(&args, &git, &pure);
     assert!(pure.out().ends_with("command line:\tyellow\n"));
+}
+
+#[test]
+#[cfg(unix)]
+fn origin_quotes_only_text_records() {
+    let Some(c) = Ctx::new("config-quote") else {
+        return;
+    };
+    let (g, p) = c.pair("quote");
+    let path = "test\\with\tquotes\".cfg";
+    for dir in [&g, &p] {
+        write(dir, path, "[foo]\nbar = value\n");
+    }
+    for args in [
+        &["config", "--file", path, "--show-origin", "foo.bar"][..],
+        &["config", "--file", path, "--show-origin", "-z", "foo.bar"],
+    ] {
+        c.same(&g, &p, args);
+    }
 }
 
 #[test]

@@ -118,6 +118,9 @@ fn resolve_url(repo: &Repository, cfg: &Config, url: &str) -> Result<String, Fai
         .get("remote", Some(&remote), "url")
         .map(str::to_string)
         .unwrap_or_else(|| root.to_string_lossy().replace('\\', "/"));
+    if cfg!(windows) && Path::new(&base).is_absolute() {
+        base = base.replace('\\', "/");
+    }
     let mut rest = url;
     while rest.starts_with("../") || rest.starts_with("./") {
         if let Some(up) = rest.strip_prefix("../") {
@@ -219,7 +222,9 @@ fn list(repo: &Repository, wd: &WorkDir, paths: &[String]) -> Result<Vec<Module>
 }
 
 fn open(repo: &Repository, wd: &WorkDir, m: &Module) -> Result<Option<Repository>, Fail> {
-    let path = work_tree(repo, "submodule")?.join(&m.path);
+    // Compare both sides in the same spelling, including when the parent
+    // was opened by its Windows 8.3 name. Keep the module path confined.
+    let path = discovery::real_path(work_tree(repo, "submodule")?)?.join(&m.path);
     let dot = format!("{}/.git", m.path);
     match wd.kind(dot.as_bytes())? {
         None => return Ok(None),

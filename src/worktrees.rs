@@ -229,7 +229,9 @@ impl Repository {
 
     /// The directories in `worktrees/`, whatever state they are in.
     fn linked_git_dirs(&self) -> Result<Vec<PathBuf>> {
-        let entries = match std::fs::read_dir(self.common_dir().join("worktrees")) {
+        // Match the canonical parent checked when opening the paired
+        // gitfiles, even for a repository reached through an 8.3 name.
+        let entries = match std::fs::read_dir(real_path(self.common_dir())?.join("worktrees")) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
