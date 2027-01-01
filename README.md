@@ -146,7 +146,9 @@ matches git's HEAD, history, and checkout exactly).
   `rev-list` accepts `--bisect`, `--bisect-all` and `--bisect-vars`.
 - **Line history** uses `blame` and `annotate` to trace lines through renames
   and merges. Use `--reverse A..B` to find the last commit that still held
-  each line of a file in A. Select ranges with `-L`, compare
+  each line of a file in A. Trace moved lines with `-M` or copies with `-C`.
+  Repeat `-C` to consider unchanged files at file creation or in every
+  commit. Select line, pattern and function ranges with `-L`, compare
   external text with `--contents`, or request `--porcelain`,
   `--line-porcelain` or `--incremental`. Changed-path Bloom filters let
   the walk skip runs of commits that leave the file alone. Skip formatting

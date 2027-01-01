@@ -1,6 +1,7 @@
 //! Pass unresolved lines to their parents. Skip the diff altogether for
 //! unchanged blobs and only widen the tree comparison at a possible rename.
 mod ignored;
+mod movement;
 use super::*;
 use puregit::diff::{HunkOptions, Whitespace};
 use std::io::Read;
@@ -12,6 +13,7 @@ const SYN: &str = "[<options>] [-L <start>,<end>] [<rev>] [--] <file>";
 struct Options {
     mode: Mode,
     reverse: bool,
+    movement: movement::Detection,
     ignored: BTreeSet<ObjectId>,
     mark_ignored: bool,
     mark_unblamable: bool,
@@ -269,6 +271,7 @@ fn trace(
             (source.commit.parents.as_slice(), false)
         };
         let mut parents = Vec::new();
+        let mut copy_parents = Vec::new();
         for &id in neighbors {
             let commit = read_commit(repo, &id)?;
             let mut path = source.path.clone();
@@ -290,6 +293,13 @@ fn trace(
                     path = rename.old_path().to_vec();
                     previous = rename.old.map(|side| side.1);
                 }
+            }
+            if opts.movement.copies > 0 {
+                copy_parents.push(movement::Parent {
+                    id,
+                    tree: commit.tree,
+                    path: previous.map(|_| path.clone()),
+                });
             }
             if let Some(blob) = previous {
                 parents.push(Source {
@@ -313,7 +323,7 @@ fn trace(
         }
         let previous = parents.first().map(|p| (p.id, p.path.clone()));
         let ignore = !parents.is_empty() && opts.ignored.contains(&source.id);
-        let data = if parents.is_empty() {
+        let data = if parents.is_empty() && copy_parents.is_empty() {
             Vec::new()
         } else {
             lines_from_bytes(&bytes)
@@ -331,19 +341,31 @@ fn trace(
                 bytes: old,
                 lines: inherited,
             };
-            if ignore {
-                comparisons.push((task, edits));
+            if ignore || opts.movement.within.is_some() {
+                comparisons.push((task, if ignore { edits } else { vec![] }));
             } else if !task.lines.is_empty() {
                 todo.push(task);
             }
         }
         for (mut parent, edits) in comparisons {
-            if !lines.is_empty() {
+            if ignore && !lines.is_empty() {
                 ignored::reassign(&mut lines, &mut parent, &data, &edits);
             }
+            movement::within(&mut lines, &mut parent, &data, opts)?;
             if !parent.lines.is_empty() {
                 todo.push(parent);
             }
+        }
+        if !copy_parents.is_empty() && !lines.is_empty() {
+            movement::across(
+                repo,
+                opts,
+                &source,
+                &copy_parents,
+                &mut lines,
+                &data,
+                &mut todo,
+            )?;
         }
         if ignore {
             for line in &mut lines {
@@ -602,6 +624,19 @@ fn porcelain(
 ) -> CmdResult {
     let mode = &opts.mode;
     let incremental = *mode == Mode::Incremental;
+    let mut paths = BTreeMap::new();
+    let mut multiple = BTreeSet::new();
+    if *mode == Mode::Porcelain && opts.movement.copies > 0 {
+        for block in blocks {
+            let src = &block.origin.source;
+            if paths
+                .insert(src.id, &src.path)
+                .is_some_and(|old| *old != src.path)
+            {
+                multiple.insert(src.id);
+            }
+        }
+    }
     let mut out = Vec::new();
     for block in blocks {
         let Source {
@@ -639,7 +674,7 @@ fn porcelain(
                     out.extend(b"boundary\n");
                 }
             }
-            if details || incremental {
+            if details || incremental || (i == 0 && multiple.contains(id)) {
                 if let Some((previous, path)) = &block.origin.previous {
                     writeln!(out, "previous {previous} {}", quote_path(path))?;
                 }
@@ -812,6 +847,7 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
             "-p" | "--porcelain" => opts.mode = Mode::Porcelain,
             "--line-porcelain" => opts.mode = Mode::Line,
             "--incremental" => opts.mode = Mode::Incremental,
+            _ if arg.starts_with("-C") || arg.starts_with("-M") => opts.movement.parse(arg),
             "-w" => opts.diff.whitespace = Whitespace::All,
             "--diff-algorithm" => {
                 opts.diff.algorithm = puregit::diff::Algorithm::parse(value()?).ok_or_else(bad)?

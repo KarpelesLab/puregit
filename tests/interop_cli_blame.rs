@@ -277,3 +277,53 @@ fn ignore_line_splits_and_reformatting() {
         ctx.same(&d, &d, &["blame", arg, "--ignore-rev=HEAD", "f"]);
     }
 }
+
+#[test]
+fn moved_lines_and_copy_search_depths() {
+    let Some(ctx) = Ctx::new("blame-moves") else {
+        return;
+    };
+    let d = ctx.dir("repo");
+    ctx.git_init(&d, &[]);
+    let a = "alpha bravo charlie delta echo foxtrot golf hotel india\n";
+    let b = "abcdefghijklmnopqrst\n";
+    let c = "1234567890123456789\n";
+    let s = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n";
+    let files = [("f", a), ("g", b), ("h", c)];
+    for (path, line) in files {
+        write(&d, path, &format!("{line}{s}"));
+    }
+    write(&d, "keep", &format!("{a}{b}{c}{s}"));
+    ctx.git_ok(&d, &["add", "."]);
+    ctx.git_ok(&d, &["commit", "-qm", "first"]);
+    for (path, line) in files {
+        write(&d, path, &format!("{s}{line}"));
+    }
+    write(&d, "new", &format!("{a}{b}{c}"));
+    ctx.git_ok(&d, &["add", "."]);
+    ctx.git_ok(&d, &["commit", "-qm", "moves and copies"]);
+    write(&d, "new", &format!("{a}{b}{c}{s}"));
+    ctx.git_ok(&d, &["commit", "-qam", "another copy"]);
+    for args in [
+        &["-M", "f"][..],
+        &["-M", "g"],
+        &["-M", "h"],
+        &["-M19", "h"],
+        &["-M0", "h"],
+        &["-M", "-L10,10", "f"],
+        &["-C", "HEAD~1", "new"],
+        &["-C20", "HEAD~1", "new"],
+        &["-C1", "HEAD~1", "new"],
+        &["-C", "-C", "HEAD~1", "new"],
+        &["-C", "-C1", "new"],
+        &["-C", "-C", "-C1", "new"],
+        &["-M", "--reverse", "HEAD~2..HEAD", "f"],
+    ] {
+        for opt in ["-p", "-n", "--line-porcelain"] {
+            let command = [&["blame", opt][..], args].concat();
+            assert!(ctx.same(&d, &d, &command).0.ok());
+        }
+    }
+    write(&d, "g", &format!("{s}  {b}"));
+    ctx.same(&d, &d, &["blame", "-M", "-w", "-n", "g"]);
+}

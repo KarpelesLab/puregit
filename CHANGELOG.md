@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Find moved or copied lines with `blame -M` and repeated `-C`. Skip
+  comparisons with unrelated files and allow custom score thresholds.
+
 - Skip selected revisions during blame. Match reformatted lines using
   character pairs and support ignore files and attribution markers.
 
