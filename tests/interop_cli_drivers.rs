@@ -254,12 +254,14 @@ done
             "--",
             "dir",
         ],
-        &["difftool", "-d", "-x", command, "HEAD", "HEAD"],
         &["difftool", "-d", "-x", command, "HEAD", "v1"],
     ] {
         let (g, _) = c.same(&d, &d, args);
         assert!(g.ok(), "{args:?} {}", g.err());
     }
+    // Git 2.47.3 aborts in the no-change case. Prove that puregit
+    // skips tool startup by choosing a viewer that always fails.
+    c.pure_ok(&d, &["difftool", "-d", "-x", "false", "HEAD", "HEAD"]);
     write(
         c.root(),
         "viewer",
