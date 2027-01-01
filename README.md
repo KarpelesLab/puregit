@@ -479,8 +479,12 @@ matches git's HEAD, history, and checkout exactly).
   and `lfs unlock <path>` with an HTTP(S) endpoint. Listings support
   pagination, `--verify`, `--limit`, `--json` and path or ID filters.
   Select a remote with `--remote` or configure `lfs.url` or
-  `remote.<name>.lfsurl`. Explicit locks do not change file permissions
-  or enforce a push policy.
+  `remote.<name>.lfsurl`. On push, HTTP-enabled builds check other
+  users' locks for outgoing commits when a local LFS store or an explicit
+  endpoint is present. The default is advisory. Set
+  `lfs.<endpoint>.locksverify=true` to refuse conflicting updates and
+  failures to verify, or `false` to skip verification. The global
+  `lfs.locksverify` is the fallback. `push --no-verify` skips this step.
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
   `rev-list`, `cherry`, `range-diff`, `shortlog`, `check-mailmap`, `describe`, `name-rev`, `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),

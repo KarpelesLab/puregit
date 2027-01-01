@@ -25,6 +25,9 @@ fn run(
     listener.set_nonblocking(true).unwrap();
     let remote = format!("http://{}/project", listener.local_addr().unwrap());
     c.git_ok(dir, &["config", "remote.origin.url", &remote]);
+    if args.first() == Some(&"push") {
+        c.git_ok(dir, &["config", "lfs.url", &remote]);
+    }
     let done = Arc::new(AtomicBool::new(false));
     let stop = done.clone();
     let worker = std::thread::spawn(move || {
@@ -256,4 +259,80 @@ fn fetch_streams_verified_batches_without_changing_the_checkout() {
         second_data.as_bytes()
     );
     assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"local edit");
+}
+
+#[test]
+fn push_verifies_the_outgoing_commits_before_updating_refs() {
+    let Some(c) = Ctx::new("push-locks") else {
+        return;
+    };
+    let dir = c.fixture();
+    let target = c.dir("target.git");
+    c.git_ok(&target, &["init", "--bare", "-q"]);
+    c.git_ok(dir, &["remote", "add", "origin", target.to_str().unwrap()]);
+    c.git_ok(
+        dir,
+        &["config", "remote.origin.pushurl", target.to_str().unwrap()],
+    );
+    c.git_ok(dir, &["push", "origin", "main"]);
+    let head = || c.git_ok(&target, &["rev-parse", "refs/heads/main"]);
+    let initial = head();
+    let commit = |name, data| {
+        write(dir, name, data);
+        c.git_ok(dir, &["add", name]);
+        c.git_ok(dir, &["commit", "-qm", name]);
+    };
+    commit("dir/locked", "content");
+    // The change to the locked path is in an intermediate commit.
+    commit("unrelated", "more");
+    let lock = LOCK.replace("asset file", "dir/locked");
+    let theirs = format!(r#"{{"ours":[],"theirs":[{lock}]}}"#);
+    let ours = format!(r#"{{"ours":[{lock}],"theirs":[]}}"#);
+    let args = ["push", "origin", "main"];
+    c.git_ok(dir, &["config", "lfs.locksverify", "true"]);
+    let (result, requests) = run(
+        &c,
+        Tool::Pure,
+        &args,
+        vec![
+            r#"{"ours":[],"theirs":[],"next_cursor":"continue"}"#.into(),
+            theirs.clone(),
+        ],
+    );
+    assert!(!result.ok());
+    assert!(result.err().contains("dir/locked"), "{}", result.err());
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, "POST /project/locks/verify");
+    assert!(requests[0].1.contains("refs/heads/main"));
+    assert!(requests[1].1.contains("continue"));
+    assert_eq!(head(), initial);
+    let (result, _) = run(&c, Tool::Pure, &args, vec!["{}".into()]);
+    assert!(!result.ok());
+    assert_eq!(head(), initial);
+    let (result, _) = run(&c, Tool::Pure, &args, vec![ours]);
+    assert!(result.ok(), "{}", result.err());
+    assert_ne!(head(), initial);
+    // Locks on pre-existing unchanged content do not reject further pushes.
+    commit("unrelated", "other");
+    let (result, _) = run(&c, Tool::Pure, &args, vec![theirs.clone()]);
+    assert!(result.ok(), "{}", result.err());
+    c.git_ok(dir, &["config", "--unset", "lfs.locksverify"]);
+    commit("dir/locked", "warn");
+    let (result, _) = run(&c, Tool::Pure, &args, vec![theirs]);
+    assert!(
+        result.ok() && result.err().contains("warning:"),
+        "{}",
+        result.err()
+    );
+    for (verify, args) in [
+        ("false", &args[..]),
+        ("true", &["push", "--no-verify", "origin", "main"]),
+    ] {
+        commit("dir/locked", verify);
+        c.git_ok(dir, &["config", "lfs.locksverify", verify]);
+        let (result, requests) = run(&c, Tool::Pure, args, vec![]);
+        assert!(result.ok(), "{}", result.err());
+        assert!(requests.is_empty());
+        assert_eq!(head(), c.git_ok(dir, &["rev-parse", "HEAD"]));
+    }
 }

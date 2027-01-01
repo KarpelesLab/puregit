@@ -460,7 +460,13 @@ pub(super) fn run(args: &[String]) -> CmdResult {
                     }
                 }
             }
+            let commands: Vec<_> = updates
+                .iter()
+                .filter(|u| u.send())
+                .map(|u| u.command.clone())
+                .collect();
             if !opts.no_verify {
+                lfs::verify::check(&repo, &cfg, &remote, &url, &refs, &commands)?;
                 let hooks = hooks::Hooks::new(&repo)?;
                 if hooks.installed("pre-push")? {
                     let mut input = Vec::new();
@@ -483,11 +489,6 @@ pub(super) fn run(args: &[String]) -> CmdResult {
                         })?;
                 }
             }
-            let commands: Vec<_> = updates
-                .iter()
-                .filter(|u| u.send())
-                .map(|u| u.command.clone())
-                .collect();
             let changed = !commands.is_empty();
             if changed && opts.progress && !opts.quiet && !opts.dry_run {
                 eprintln!("Sending {} ref updates to {shown}", commands.len());

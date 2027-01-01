@@ -1,3 +1,4 @@
+pub(super) mod verify;
 use super::*;
 
 #[cfg(feature = "http")]

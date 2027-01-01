@@ -55,7 +55,11 @@ fn print_locks(page: LockPage, verify: bool, as_json: bool) {
     }
 }
 
-fn collect(client: &LfsClient, query: LockQuery<'_>, verify: bool) -> Result<LockPage, Fail> {
+pub(super) fn collect(
+    client: &LfsClient,
+    query: LockQuery<'_>,
+    verify: bool,
+) -> Result<LockPage, Fail> {
     let mut result = LockPage::default();
     let mut cursor = None;
     let mut seen = BTreeSet::new();

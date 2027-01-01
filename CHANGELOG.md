@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Verify LFS locks across outgoing commits before pushing. Check all
+  pages, skip unchanged subtrees, and honor per-endpoint and global
+  `locksverify` settings. Avoid an ancestry walk for a single new commit.
+
 - Add `credential fill`, `approve`, `reject` and `capability`. Support
   ordered, URL-scoped helpers and reset entries, credential expiry and
   state. Smart HTTP Basic challenges consult configured helpers once
