@@ -29,6 +29,8 @@ jobs:
             git: '2.47'
     container: rust:1-${{ matrix.suite }}
     env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
       PUREGIT_REQUIRE_GIT: "1"
       GIT_CONFIG_NOSYSTEM: "1"
     steps:

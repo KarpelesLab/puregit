@@ -15,6 +15,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Each runner starts clean and links many separate test binaries. Keep
+  # debug assertions, skip the incremental cache and debug symbols.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # The interop tests skip when `git` is not on PATH so a bare dev box can
   # still run `cargo test`; in CI a missing git must fail instead of passing
   # vacuously.
