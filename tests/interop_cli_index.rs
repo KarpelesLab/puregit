@@ -307,6 +307,42 @@ fn write_tree_prefix_and_missing_objects() {
 }
 
 #[test]
+fn staging_with_filemode_disabled() {
+    let Some(ctx) = Ctx::new("index-filemode") else {
+        return;
+    };
+    setup(&ctx);
+    for name in ["g", "p"] {
+        let d = ctx.root().join(name);
+        ctx.git_ok(&d, &["config", "core.filemode", "false"]);
+        ctx.git_ok(&d, &["update-index", "--chmod=+x", "a", "d/b"]);
+        write(&d, "a", "small update\n");
+        write(&d, "d/b", &"b".repeat(160 * 1024));
+        set_exec(&d.join("new"));
+    }
+    check(&ctx, &["add", "a", "d/b", "new"], None);
+    check(&ctx, &["update-index", "--chmod=-x", "a"], None);
+    check(&ctx, &["add", "--renormalize", "a", "d/b"], None);
+
+    // Resolve with our version, the common ancestor, or only their
+    // version available. The settings apply even without an executable bit.
+    let id = ctx.git_ok(&ctx.root().join("g"), &["rev-parse", "HEAD:a"]);
+    let info = format!(
+        "0 {z}\ta\n100755 {id} 1\ta\n100644 {id} 3\ta\n\
+         0 {z}\td/b\n100755 {id} 3\td/b\n\
+         0 {z}\tnew\n100644 {id} 1\tnew\n100755 {id} 2\tnew\n",
+        z = "0".repeat(40),
+        id = id.trim(),
+    );
+    check(
+        &ctx,
+        &["update-index", "--index-info"],
+        Some(info.as_bytes()),
+    );
+    check(&ctx, &["add", "a", "d/b", "new"], None);
+}
+
+#[test]
 fn resolve_undo_cross_tool_round_trip() {
     let Some(ctx) = Ctx::new("resolve-undo") else {
         return;

@@ -127,10 +127,6 @@ fn files(repo: &Repository, index: &mut Index, paths: &[Vec<u8>], opts: &Options
         .iter_mut()
         .map(|e| (e.path.clone(), e))
         .collect();
-    let honor_mode = repo
-        .effective_config()?
-        .get_bool("core", None, "filemode")
-        .unwrap_or(cfg!(unix));
     for p in paths {
         let old = tracked.get_mut(p);
         if opts.assume.is_some() || opts.skip.is_some() {
@@ -175,11 +171,6 @@ fn files(repo: &Repository, index: &mut Index, paths: &[Vec<u8>], opts: &Options
             } else {
                 if let Some(exec) = opts.chmod {
                     modes.insert(p.clone(), if exec { 0o100755 } else { 0o100644 });
-                } else if !honor_mode
-                    && let Some(e) = old
-                    && e.mode & 0o170000 == 0o100000
-                {
-                    modes.insert(p.clone(), e.mode);
                 }
                 Stage::File
             }

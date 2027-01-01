@@ -138,13 +138,24 @@ impl Repository {
             .iter()
             .filter(|(_, how)| matches!(how, Stage::File | Stage::Renormalize))
             .map(|(p, _)| p.as_slice());
-        let converter = Converter::for_paths(self, self.effective_config()?, Some(index), paths)?;
-        let previous: BTreeMap<_, _> = index
+        let config = self.effective_config()?;
+        let filemode = config
+            .get_bool("core", None, "filemode")
+            .unwrap_or(cfg!(unix));
+        let converter = Converter::for_paths(self, config, Some(index), paths)?;
+        let mut previous: BTreeMap<_, _> = index
             .entries
             .iter()
             .filter(|e| matches!(e.stage, 0 | 2))
             .map(|e| (e.path.as_slice(), e))
             .collect();
+        // For unmerged paths, inherit the mode from our side (stage 2)
+        // or the first available stage (1 before 3).
+        if !filemode || !converter.symlinks() {
+            for e in index.entries.iter().filter(|e| matches!(e.stage, 1 | 3)) {
+                previous.entry(e.path.as_slice()).or_insert(e);
+            }
+        }
         let mut entries = Vec::with_capacity(changes.len());
         for (path, action) in changes {
             match action {
@@ -231,6 +242,17 @@ impl Repository {
                 self.odb.write(ObjectType::Blob, &blob)?
             };
             entries.push(build_index_entry(&entry.metadata, is_link, path, id));
+        }
+        if !filemode {
+            // Apply this equally to buffered, streamed and converted blobs.
+            for entry in &mut entries {
+                if entry.mode & 0o170000 == 0o100000 {
+                    entry.mode = match previous.get(entry.path.as_slice()) {
+                        Some(old) if old.mode == 0o100755 => 0o100755,
+                        _ => 0o100644,
+                    };
+                }
+            }
         }
         let conflicts = index.conflict_stages(|path| changes.contains_key(path));
         if !conflicts.is_empty() {
