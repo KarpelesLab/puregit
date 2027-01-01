@@ -11,7 +11,7 @@
 //! - [`Pack`] — random access to objects by offset, resolving delta chains
 //!   (using a caller-supplied resolver for `REF_DELTA` bases that live outside
 //!   the pack).
-//! - [`PackIndex`] — parsing and id→offset lookup for the v2 `.idx` format.
+//! - [`PackIndex`] — parsing and id→offset lookup for v1 and v2 `.idx` files.
 //! - [`PackWriter`] — serializing objects into a v2 pack and matching `.idx`.
 //! - [`explode_pack`] — sequentially decoding a received pack (no index needed)
 //!   into fully-resolved objects, the ingest path for clone/fetch/push.
@@ -431,10 +431,14 @@ pub fn pack_frame_end(data: &[u8], offset: usize, algo: HashAlgo) -> Result<usiz
     Ok(offset + consumed)
 }
 
-/// A parsed v2 pack index (`*.idx`): the id→offset map for a [`Pack`].
+/// A parsed v1 or v2 pack index (`*.idx`): the id→offset map for a [`Pack`].
 #[derive(Debug, Clone)]
 pub struct PackIndex {
     algo: HashAlgo,
+    /// V1 stores an unsigned 32-bit offset, including its high bit.
+    v1: bool,
+    /// Cumulative counts, for narrowing the binary search to one byte bucket.
+    fanout: [u32; 256],
     /// Sorted object ids (raw, `count * id_len` bytes).
     oids: Vec<u8>,
     /// 4-byte big-endian offsets, one per object (high bit ⇒ large-offset idx).
@@ -445,26 +449,56 @@ pub struct PackIndex {
 }
 
 impl PackIndex {
-    /// Parses a v2 `.idx` file.
+    /// Parses a v1 or v2 `.idx` file. Both end in pack and index hashes.
     pub fn parse(algo: HashAlgo, data: &[u8]) -> Result<Self> {
         let id_len = algo.raw_len();
-        if data.len() < 8 + 256 * 4 {
+        let v1 = !data.starts_with(IDX_MAGIC);
+        let fanout_start: usize = if v1 { 0 } else { 8 };
+        if data.len() < fanout_start + 256 * 4 + 2 * id_len {
             return Err(Error::Pack("idx: too short".into()));
         }
-        if &data[..4] != IDX_MAGIC {
-            return Err(Error::Pack(
-                "idx: bad magic (v1 indexes unsupported)".into(),
-            ));
+        if !v1 && be32(&data[4..8]) != 2 {
+            return Err(Error::Pack(alloc::format!(
+                "idx: unsupported version {}",
+                be32(&data[4..8])
+            )));
         }
-        let version = be32(&data[4..8]);
-        if version != 2 {
-            use alloc::format;
-            return Err(Error::Pack(format!("idx: unsupported version {version}")));
+        let mut fanout = [0; 256];
+        let mut prev = 0;
+        for (slot, bytes) in fanout
+            .iter_mut()
+            .zip(data[fanout_start..].as_chunks::<4>().0)
+        {
+            *slot = be32(bytes);
+            if *slot < prev {
+                return Err(Error::Pack("idx: invalid fanout".into()));
+            }
+            prev = *slot;
         }
-        // Fanout table: 256 cumulative counts; the last is the total.
-        let fanout_start = 8;
-        let count = be32(&data[fanout_start + 255 * 4..fanout_start + 256 * 4]) as usize;
-
+        let count = fanout[255] as usize;
+        if v1 {
+            // V1 interleaves 32-bit offsets and ids, with no CRC table.
+            let entries = &data[1024..data.len() - 2 * id_len];
+            let stride = 4 + id_len;
+            if count.checked_mul(stride) != Some(entries.len()) {
+                return Err(Error::Pack("idx: incorrect v1 length".into()));
+            }
+            let mut oids = Vec::with_capacity(count * id_len);
+            let mut offsets = Vec::with_capacity(count * 4);
+            for entry in entries.chunks_exact(stride) {
+                offsets.extend_from_slice(&entry[..4]);
+                oids.extend_from_slice(&entry[4..]);
+            }
+            return Ok(Self {
+                algo,
+                v1,
+                fanout,
+                oids,
+                offsets,
+                large_offsets: Vec::new(),
+                count,
+            });
+        }
         // These products and running offsets can overflow `usize` on 32-bit
         // targets when `count` is large, which would wrap to a small value that
         // spuriously passes the bounds check below and then panics on slicing.
@@ -484,10 +518,15 @@ impl PackIndex {
         // The large-offset table sits between the small offsets and the two
         // trailing hashes (pack hash + idx hash).
         let large_end = data.len().saturating_sub(2 * id_len);
-        let large_offsets = data[large_start..large_end.max(large_start)].to_vec();
+        if large_end < large_start || !(large_end - large_start).is_multiple_of(8) {
+            return Err(Error::Pack("idx: invalid large offset table".into()));
+        }
+        let large_offsets = data[large_start..large_end].to_vec();
 
         Ok(PackIndex {
             algo,
+            v1,
+            fanout,
             oids: data[oids_start..oids_start + oids_len].to_vec(),
             offsets: data[off_start..off_start + off_len].to_vec(),
             large_offsets,
@@ -512,19 +551,7 @@ impl PackIndex {
 
     /// Looks up the pack offset of an object id, or `None` if not in this pack.
     pub fn offset_of(&self, id: &ObjectId) -> Option<usize> {
-        let idx = self.position_of(id)?;
-        let raw = be32(&self.offsets[idx * 4..idx * 4 + 4]);
-        if raw & 0x8000_0000 == 0 {
-            return Some(raw as usize);
-        }
-        // High bit set: index into the 8-byte large-offset table.
-        let large_idx = (raw & 0x7fff_ffff) as usize;
-        let off = large_idx * 8;
-        if off + 8 > self.large_offsets.len() {
-            return None;
-        }
-        let v = be64(&self.large_offsets[off..off + 8]);
-        Some(v as usize)
+        usize::try_from(self.offset_at(self.position_of(id)?)?).ok()
     }
 
     /// Whether the index contains an object id.
@@ -535,18 +562,24 @@ impl PackIndex {
     /// The object id at a row (0..[`len`](PackIndex::len)), in sorted order.
     pub fn id_at(&self, row: usize) -> Option<ObjectId> {
         let id_len = self.algo.raw_len();
+        if row >= self.count {
+            return None;
+        }
         let bytes = self.oids.get(row * id_len..row * id_len + id_len)?;
         ObjectId::from_bytes(self.algo, bytes).ok()
     }
 
     /// The pack offset of the object at a row, resolving the large-offset table.
     pub fn offset_at(&self, row: usize) -> Option<u64> {
+        if row >= self.count {
+            return None;
+        }
         let raw = be32(self.offsets.get(row * 4..row * 4 + 4)?);
-        if raw & 0x8000_0000 == 0 {
+        if self.v1 || raw & 0x8000_0000 == 0 {
             return Some(raw as u64);
         }
-        let off = (raw & 0x7fff_ffff) as usize * 8;
-        Some(be64(self.large_offsets.get(off..off + 8)?))
+        let off = ((raw & 0x7fff_ffff) as usize).checked_mul(8)?;
+        Some(be64(self.large_offsets.get(off..off.checked_add(8)?)?))
     }
 
     /// Binary-searches the sorted id table for `id`, returning its row index.
@@ -556,7 +589,13 @@ impl PackIndex {
         }
         let id_len = self.algo.raw_len();
         let needle = id.as_bytes();
-        let (mut lo, mut hi) = (0usize, self.count);
+        let bucket = needle[0] as usize;
+        let mut lo = if bucket == 0 {
+            0
+        } else {
+            self.fanout[bucket - 1] as usize
+        };
+        let mut hi = self.fanout[bucket] as usize;
         while lo < hi {
             let mid = (lo + hi) / 2;
             let row = &self.oids[mid * id_len..mid * id_len + id_len];
@@ -878,6 +917,25 @@ mod tests {
             |_: &ObjectId| -> Result<(ObjectType, Vec<u8>)> { Err(Error::Pack("unused".into())) };
         let err = explode_pack(&data, HashAlgo::Sha1, &never).unwrap_err();
         assert!(matches!(err, Error::Pack(_)));
+    }
+
+    #[test]
+    fn v1_uses_full_width_offsets_and_bounds_checks_rows() {
+        for algo in [HashAlgo::Sha1, HashAlgo::Sha256] {
+            let mut data = alloc::vec![0;1024];
+            data[1023] = 1;
+            data.extend_from_slice(&u32::MAX.to_be_bytes());
+            let id = ObjectId::from_bytes(algo, &alloc::vec![255;algo.raw_len()]).unwrap();
+            data.extend_from_slice(id.as_bytes());
+            data.resize(data.len() + 2 * algo.raw_len(), 0);
+            let idx = PackIndex::parse(algo, &data).unwrap();
+            assert_eq!(idx.offset_of(&id), Some(u32::MAX as usize));
+            assert_eq!(idx.id_at(0), Some(id));
+            assert_eq!(idx.id_at(usize::MAX), None);
+            assert_eq!(idx.offset_at(usize::MAX), None);
+            data.pop();
+            assert!(PackIndex::parse(algo, &data).is_err());
+        }
     }
 
     #[test]

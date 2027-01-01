@@ -60,7 +60,7 @@ matches git's HEAD, history, and checkout exactly).
   serialize (signed commits and annotated tags round-trip byte-for-byte); the
   combined loose + packed object database with delta resolution across backends,
   nested alternates and `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
-- **Packfiles** — read (random access + delta chains, v2 `.idx`), write
+- **Packfiles** — read (random access + delta chains, v1/v2 `.idx`), write
   (`PackWriter` + `.idx` generation), and ingest a received pack with no index
   (`explode_pack`) — verified against real `git repack` output.
 - **Reachability** — object-graph closure, the fetch/push object set, and a
@@ -111,8 +111,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   `rebase`, `cherry-pick`, `revert`, `stash`, `bisect`,
   `checkout -- <path>`/`restore`, and the `submodule` command. `merge` has no
   octopus, `--squash` or `-X`.
-- **Formats** — a split index (`core.splitIndex`) and version 1 pack indexes are
-  refused with an error.
+- **Formats** — a split index (`core.splitIndex`) is refused with an error.
 - **Hooks and external programs** — on-disk hooks, clean/smudge filters other than
   LFS, textconv and external merge or diff drivers are not run. A filter that the
   configuration says is required (`filter.<driver>.required`) is an error.

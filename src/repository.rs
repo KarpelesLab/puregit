@@ -578,7 +578,7 @@ impl Repository {
         let mut writer = crate::pack::PackWriter::new(self.algo);
         for id in &ids {
             let (ty, payload) = self.odb.raw.read(id)?;
-            writer.add(ty, &payload);
+            writer.add_owned(ty, payload);
         }
         let out = writer.finish()?;
         self.write_pack(&out)?;
@@ -618,7 +618,7 @@ impl Repository {
             if ty == crate::object::ObjectType::Commit {
                 commits.push(*id);
             }
-            writer.add(ty, &payload);
+            writer.add_owned(ty, payload);
         }
         let out = writer.finish()?;
         self.write_pack(&out)?;

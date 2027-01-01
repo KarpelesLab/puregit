@@ -635,7 +635,7 @@ pub fn push(
     let mut writer = PackWriter::new(repo.algo());
     for id in &to_send {
         let (ty, payload) = repo.objects().read(id)?;
-        writer.add(ty, &payload);
+        writer.add_owned(ty, payload);
     }
     // Thin pack: offer the objects the remote already has (reachable from its
     // advertised refs) as REF_DELTA bases, so a modified blob/tree can be sent

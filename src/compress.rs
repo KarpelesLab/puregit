@@ -48,42 +48,14 @@ pub fn inflate_capped(data: &[u8], max: usize) -> Result<Vec<u8>> {
 }
 
 /// Decompresses one zlib stream and returns the output plus the *exact*
-/// compressed length, suitable for packfile iteration.
-///
-/// Packfile objects are stored back-to-back with no length prefix, so after
-/// decoding one object the next begins at `object_offset + header_len +
-/// compressed_len`. The underlying decoder ([`inflate_counted`]) may report a
-/// few extra lookahead bytes past the true stream end when trailing data
-/// follows (it pulls bytes into its bit buffer), so this recovers the exact end
-/// by shrinking the input until it no longer decodes to the same output. The
-/// over-read is only a handful of bytes, so this costs a small, bounded number
-/// of re-inflations.
+/// compressed length, suitable for packfile iteration. Since compcol 0.7.9
+/// guarantees that bytes after the trailer are never counted as consumed,
+/// there is no need to inflate shorter prefixes to recover the boundary.
 pub fn inflate_exact(data: &[u8], max: usize) -> Result<(Vec<u8>, usize)> {
-    let (out, over) = inflate_counted(data, max)?;
-    // The true compressed length is the smallest prefix that still decodes to
-    // the same bytes. Shrink down from the (possibly over-reported) length;
-    // the over-read is tiny, so cap the search to stay cheap and bounded.
-    const MAX_OVERREAD: usize = 64;
-    let floor = over.saturating_sub(MAX_OVERREAD);
-    let mut exact = over;
-    let mut len = over;
-    while len > floor && len > 0 {
-        let cand = len - 1;
-        match inflate_counted(&data[..cand], max) {
-            Ok((o, _)) if o == out => {
-                exact = cand;
-                len = cand;
-            }
-            _ => break,
-        }
-    }
-    Ok((out, exact))
+    inflate_counted(data, max)
 }
 
-/// Like [`inflate_capped`], but also returns how many bytes of `data` the
-/// decoder consumed. The count may include a few lookahead bytes past the true
-/// zlib stream end when trailing data is present; use [`inflate_exact`] when the
-/// precise compressed length is required (packfile iteration).
+/// Like [`inflate_capped`], but also returns the consumed zlib stream length.
 pub fn inflate_counted(data: &[u8], max: usize) -> Result<(Vec<u8>, usize)> {
     use compcol::zlib::Decoder as ZlibDecoder;
     use compcol::{Decoder, Status};

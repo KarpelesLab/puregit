@@ -643,7 +643,7 @@ pub(crate) fn build_pack<D: ObjectDatabase>(
         if !wanted.contains(id) && !filter.keeps(ty, payload.len()) {
             continue;
         }
-        writer.add(ty, &payload);
+        writer.add_owned(ty, payload);
     }
     if thin {
         for id in plan.client_has.iter().take(THIN_PACK_BASE_CAP) {

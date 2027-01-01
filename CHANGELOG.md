@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Read version 1 pack indexes. Use the fanout table for both index versions,
+  decode each zlib stream once and reuse compcol's CRC-32 implementation.
+
 - `replace` can list, create, change and delete replacements and graft commits.
   History honours `refs/replace`, `info/grafts`, `core.useReplaceRefs` and
   `GIT_NO_REPLACE_OBJECTS`. Packing, transfers and fsck use physical objects.

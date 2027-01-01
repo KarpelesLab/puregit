@@ -174,3 +174,21 @@ fn replacement_does_not_change_pack_contents_or_mask_a_missing_object() {
     c.fsck_clean(&p);
     c.same(&p, &p, &["--no-replace-objects", "cat-file", "-p", id]);
 }
+
+#[test]
+fn git_v1_pack_index() {
+    let Some(c) = Ctx::new("idx-v1") else { return };
+    let p = c.copy("packed");
+    c.git_ok(&p, &["-c", "pack.indexVersion=1", "repack", "-ad"]);
+    let path = std::fs::read_dir(p.join(".git/objects/pack"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|v| v == "idx"))
+        .unwrap();
+    assert_ne!(&std::fs::read(&path).unwrap()[..4], b"\xfftOc");
+    c.same(&p, &p, &["log", "--oneline"]);
+    c.same(&p, &p, &["cat-file", "-p", "HEAD:dir/sub/c.txt"]);
+    c.same(&p, &p, &["verify-pack", path.to_str().unwrap()]);
+    c.pure_ok(&p, &["fsck"]);
+}

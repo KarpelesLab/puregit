@@ -148,7 +148,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 ## 5. Formats and storage
 
 - [ ] Split index (`core.splitIndex`) **[new]**: refused with an error.
-- [ ] Version 1 pack indexes **[new]**: refused with an error.
 - [ ] Reftable **[new]**.
 - [ ] Commit-graph **[partial]**: generation data version 2, Bloom filters and split
       graphs are ignored.

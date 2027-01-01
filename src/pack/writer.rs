@@ -13,8 +13,9 @@
 //! The `.idx` carries the per-object CRC-32 git stores for integrity, computed
 //! over each object's on-pack bytes (header + compressed data).
 
+use crate::hash::hash_bytes;
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use purecrypto::hash::{Digest, Sha1, Sha256};
 
 use crate::compress;
 use crate::error::Result;
@@ -27,6 +28,7 @@ pub struct PackWriter {
     algo: HashAlgo,
     /// Unique objects to write, keyed by id (dedup on insert).
     entries: Vec<Entry>,
+    ids: BTreeSet<ObjectId>,
     /// Objects the *receiver* already has, offered as `REF_DELTA` bases but not
     /// written to the pack — this is what makes a "thin" pack (see
     /// [`PackWriter::add_external_base`]).
@@ -59,7 +61,6 @@ const DELTA_WINDOW: usize = 10;
 /// A candidate delta base: a full (undeltified) object already written to the
 /// pack, referenced by its type, byte offset, and index into `entries`.
 struct BaseCand {
-    ty: ObjectType,
     offset: u64,
     idx: usize,
 }
@@ -84,6 +85,7 @@ impl PackWriter {
         PackWriter {
             algo,
             entries: Vec::new(),
+            ids: BTreeSet::new(),
             external_bases: Vec::new(),
         }
     }
@@ -96,7 +98,12 @@ impl PackWriter {
     /// response packs the peer will unpack against its existing objects.
     pub fn add_external_base(&mut self, ty: ObjectType, payload: &[u8]) -> ObjectId {
         let id = hash_object(self.algo, ty, payload);
-        if !self.external_bases.iter().any(|e| e.id == id) {
+        // Only the first window of eligible bases of each type can ever
+        // be selected. Don't retain the entire history of the remote.
+        if payload.len() <= MAX_DELTA_SIZE
+            && self.external_bases.iter().filter(|e| e.ty == ty).count() < EXTERNAL_BASE_WINDOW
+            && !self.external_bases.iter().any(|e| e.id == id)
+        {
             self.external_bases.push(Entry {
                 id,
                 ty,
@@ -110,12 +117,21 @@ impl PackWriter {
     /// no-op (the pack contains one copy).
     pub fn add(&mut self, ty: ObjectType, payload: &[u8]) -> ObjectId {
         let id = hash_object(self.algo, ty, payload);
-        if !self.entries.iter().any(|e| e.id == id) {
+        if self.ids.insert(id) {
             self.entries.push(Entry {
                 id,
                 ty,
                 payload: payload.to_vec(),
             });
+        }
+        id
+    }
+
+    /// As [`Self::add`], taking ownership of an inflated object without copying it.
+    pub fn add_owned(&mut self, ty: ObjectType, payload: Vec<u8>) -> ObjectId {
+        let id = hash_object(self.algo, ty, &payload);
+        if self.ids.insert(id) {
+            self.entries.push(Entry { id, ty, payload });
         }
         id
     }
@@ -148,11 +164,12 @@ impl PackWriter {
         // OFS_DELTA's base must be earlier in the pack and — since the reader
         // takes the delta object's type from its base — of the same type. We
         // only base on full objects, keeping delta chains at depth 1.
-        let mut bases: Vec<BaseCand> = Vec::new();
+        let mut windows: [Vec<BaseCand>; 4] = core::array::from_fn(|_| Vec::new());
         for (k, e) in self.entries.iter().enumerate() {
             let offset = pack.len() as u64;
             let entry_start = pack.len();
             let raw = compress::deflate(&e.payload)?;
+            let bases = &mut windows[pack_tag(e.ty) as usize - 1];
 
             // Consider deltifying against a small window of same-type bases:
             // recent in-pack full objects (OFS_DELTA) and receiver-held external
@@ -160,7 +177,7 @@ impl PackWriter {
             // encoding that beats the raw stream. `best` holds
             // (compressed delta, prefix bytes, uncompressed delta len, tag).
             let mut best: Option<(Vec<u8>, Vec<u8>, usize, u8)> = None;
-            if e.payload.len() <= MAX_DELTA_SIZE {
+            if (50..=MAX_DELTA_SIZE).contains(&e.payload.len()) {
                 let better = |z: &[u8], pfx: &[u8], cur: &Option<(Vec<u8>, Vec<u8>, usize, u8)>| {
                     z.len() + pfx.len() < raw.len()
                         && cur
@@ -168,16 +185,8 @@ impl PackWriter {
                             .is_none_or(|b| z.len() + pfx.len() < b.0.len() + b.1.len())
                 };
                 // In-pack OFS_DELTA candidates.
-                for cand in bases
-                    .iter()
-                    .rev()
-                    .filter(|c| c.ty == e.ty)
-                    .take(DELTA_WINDOW)
-                {
+                for cand in bases.iter().rev() {
                     let base = &self.entries[cand.idx].payload;
-                    if base.len() > MAX_DELTA_SIZE {
-                        continue;
-                    }
                     let delta = super::delta::create_delta(base, &e.payload);
                     let zdelta = compress::deflate(&delta)?;
                     let ofs = encode_ofs(offset - cand.offset);
@@ -214,11 +223,12 @@ impl PackWriter {
                 None => {
                     write_entry_header(&mut pack, pack_tag(e.ty), e.payload.len());
                     pack.extend_from_slice(&raw);
-                    bases.push(BaseCand {
-                        ty: e.ty,
-                        offset,
-                        idx: k,
-                    });
+                    if (50..=MAX_DELTA_SIZE).contains(&e.payload.len()) {
+                        if bases.len() == DELTA_WINDOW {
+                            bases.remove(0);
+                        }
+                        bases.push(BaseCand { offset, idx: k });
+                    }
                 }
             }
             let crc = crc32(&pack[entry_start..]);
@@ -330,24 +340,11 @@ fn pack_tag(ty: ObjectType) -> u8 {
     }
 }
 
-fn hash_bytes(algo: HashAlgo, data: &[u8]) -> Vec<u8> {
-    match algo {
-        HashAlgo::Sha1 => Sha1::digest(data).as_ref().to_vec(),
-        HashAlgo::Sha256 => Sha256::digest(data).as_ref().to_vec(),
-    }
-}
-
 /// CRC-32 (IEEE 802.3 / zlib polynomial), the variant git stores in `.idx`.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+pub(super) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = compcol::checksum::Crc32::new();
+    crc.update(data);
+    crc.finalize()
 }
 
 #[cfg(test)]

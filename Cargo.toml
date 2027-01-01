@@ -98,7 +98,7 @@ purecrypto = { version = "0.10.1", default-features = false, features = ["alloc"
 # contents of packfiles. `compcol` is our pure-Rust compression collection; we
 # take only its `zlib` codec (inflate + deflate) over `alloc`. No `*-sys` C
 # crate, so the no-C-toolchain guarantee holds.
-compcol = { version = "0.7", default-features = false, features = ["alloc", "zlib"] }
+compcol = { version = "0.7.9", default-features = false, features = ["alloc", "zlib", "checksum"] }
 
 # Optional network transports. Kept out of the default build so a consumer who
 # only needs the object/pack/ref engine (or who brings their own transport)
