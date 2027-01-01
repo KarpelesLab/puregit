@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Name commits with `describe` and `name-rev`, including annotated and
+  lightweight tags, pattern selection, merge-parent paths, dirty markers
+  and annotation of object ids on stdin.
+
 - Write incremental multi-pack-index chains, verify pack offsets and
   refresh indexes before GC retires packs. Merge sorted indexes in one
   pass and use the multi-pack index to guide object lookups.

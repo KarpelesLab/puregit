@@ -222,3 +222,69 @@ fn graph_with_three_parents() {
     c.git_ok(&p, &["merge", "-m", "octopus", "side1", "side2"]);
     c.same(&p, &p, &["log", "--oneline", "--graph", "--decorate"]);
 }
+
+#[test]
+fn describe_by_tag_and_distance() {
+    let Some(c) = Ctx::new("describe") else {
+        return;
+    };
+    let p = c.copy("p");
+    for args in [
+        &["describe"][..],
+        &["describe", "--first-parent"],
+        &["describe", "--tags", "--match", "v1"],
+        &["describe", "--exclude=v2", "--always"],
+        &["describe", "--abbrev=10", "--tags"],
+        &["describe", "--abbrev=0"],
+        &["describe", "--all"],
+        &["describe", "--all", "HEAD^2"],
+        &["describe", "--long", "v2", "v2^{}"],
+        &["describe", "--exact-match", "v2"],
+        &["describe", "--exact-match", "HEAD"],
+        &["describe", "--tags", "HEAD~2"],
+        &["describe", "--always", "--tags", "v1"],
+        &["describe", "--contains", "HEAD~2", "v2", "v1"],
+        &["describe", "--contains", "--all", "HEAD", "HEAD^2"],
+        &["describe", "--contains", "--always", "HEAD"],
+        &["describe", "--dirty"],
+    ] {
+        c.same_err(&p, &p, args);
+    }
+    support::write(&p, "untracked", "ignore this");
+    c.same(&p, &p, &["describe", "--dirty"]);
+    support::write(&p, "a.txt", "change");
+    c.same(&p, &p, &["describe", "--dirty=+"]);
+    c.git_ok(&p, &["add", "a.txt"]);
+    c.same(&p, &p, &["describe", "--dirty"]);
+}
+
+#[test]
+fn names_from_descendant_refs() {
+    let Some(c) = Ctx::new("name-rev") else {
+        return;
+    };
+    let p = c.fixture();
+    for flags in [
+        &[][..],
+        &["--tags"],
+        &["--tags", "--name-only"],
+        &["--name-only"],
+        &["--refs=refs/heads/*"],
+        &["--exclude=refs/tags/*"],
+        &["--refs=refs/heads/main"],
+        &["--tags", "--no-undefined", "--always"],
+    ] {
+        let mut args = vec!["name-rev"];
+        args.extend(flags);
+        args.extend(["HEAD", "HEAD^", "HEAD^2", "HEAD~2", "v1", "v2", "v2^{}"]);
+        c.same(p, p, &args);
+    }
+    let input = format!(
+        "test {} here\n{}\n",
+        c.git_ok(p, &["rev-parse", "HEAD"]).trim(),
+        c.git_ok(p, &["rev-parse", "HEAD~2"]).trim()
+    );
+    let args = ["name-rev", "--annotate-stdin"];
+    let (g, r) = c.both_stdin(p, p, &args, input.as_bytes());
+    support::assert_same(&args, &g, &r);
+}

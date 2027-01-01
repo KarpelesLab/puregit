@@ -40,6 +40,7 @@ mod merge_tree;
 mod mktree;
 mod multi_pack_index;
 mod mv;
+mod names;
 mod network;
 mod packs;
 mod push;
@@ -290,6 +291,8 @@ fn main() -> ExitCode {
         "mktree" => cmd_mktree(rest),
         "commit-tree" => cmd_commit_tree(rest),
         "log" => cmd_log(rest),
+        "describe" => names::describe(rest),
+        "name-rev" => names::name_rev(rest),
         "rev-list" => log::rev_list(rest),
         "reflog" => cmd_reflog(rest),
         "show" => cmd_show(rest),
@@ -412,6 +415,8 @@ commands:
     commit [--amend] [-as] [-m <msg>|-F <file>] [--] [<pathspec>...]
                                 commit the index or selected paths
     grep [-inw] [--cached] <pattern> [<tree>...] [-- <path>...]
+    describe [--tags] [<rev>]    describe a commit using a reachable tag
+    name-rev [--tags] <rev>...   name commits relative to refs
     rev-list [--count] [--parents] [--objects] <rev>... [-- <path>...]
     log [<rev>] [-n <n>] [--oneline] [--format=<fmt>] [-p|--cc|-c] [--] [<path>...]
                                 show commit history
@@ -508,6 +513,8 @@ const SUBCOMMANDS: &[&str] = &[
     "commit-tree",
     "commit",
     "log",
+    "describe",
+    "name-rev",
     "grep",
     "rev-list",
     "reflog",
