@@ -69,8 +69,11 @@ matches git's HEAD, history, and checkout exactly).
   (`PackWriter` + `.idx` generation), and complete and index received thin packs
   (`index_pack_prefix`, `index_pack_file`, `fetch.unpackLimit`). Large existing
   packs are read on demand. `stream_pack` emits one object at a time and
-  keeps a window of delta bases. TCP and SSH transfers use this writer
-  and stage received packs on disk. HTTP bodies are still buffered.
+  keeps a window of delta bases. With `std`, full entries over 1 MiB
+  stream through the compressor and indexer. A delta can still require
+  its entire base in memory. TCP and SSH transfers use this writer
+  and stage received packs on disk. Smart HTTP pushes spill large
+  request bodies to a temporary file for replay.
 - **Maintenance** — `repack -ad` consolidates packs, excluding kept, promisor
   and cruft packs. `gc` and `gc --auto` pack refs, expire reflogs, and check
   the indexes, HEADs and reflogs of linked worktrees. Per-ref retention patterns

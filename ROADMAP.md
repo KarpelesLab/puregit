@@ -48,7 +48,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 - [ ] `http.*` **[partial]**: encrypted client key prompts and remaining
       TLS and proxy options.
-- [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
+- [ ] Streaming **[partial]**: delta reconstruction, external thin-pack bases
+      and some checkout and conversion paths still need full objects in memory.
 - [ ] LFS **[partial]**: lockable file permissions on Windows, shared
       lock state with Git LFS, `prune`, `migrate` and transfers other than `basic`.
 

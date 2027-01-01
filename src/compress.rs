@@ -100,26 +100,98 @@ pub(crate) fn read_member(
     max: usize,
     collect: bool,
 ) -> Result<(Vec<u8>, usize)> {
-    struct Stream<'a, R>(&'a mut R);
-    impl<R: std::io::BufRead> Input for Stream<'_, R> {
-        fn bytes(&mut self) -> Result<&[u8]> {
-            Ok(self.0.fill_buf()?)
-        }
-        fn advance(&mut self, n: usize) {
-            self.0.consume(n);
-        }
-    }
     decode_counted(compcol::zlib::Decoder::new(), Stream(reader), max, collect)
 }
 
+#[cfg(feature = "std")]
+struct Stream<'a, R>(&'a mut R);
+#[cfg(feature = "std")]
+impl<R: std::io::BufRead> Input for Stream<'_, R> {
+    fn bytes(&mut self) -> Result<&[u8]> {
+        Ok(self.0.fill_buf()?)
+    }
+    fn advance(&mut self, n: usize) {
+        self.0.consume(n);
+    }
+}
+
+// Count the exact compressed input while hashing an entire pack member.
+// Passing the original bytes through the callback avoids allocating a
+// buffer as large as the uncompressed object during indexing.
+fn hash_member(
+    input: impl Input,
+    algo: crate::HashAlgo,
+    ty: crate::object::ObjectType,
+    size: usize,
+) -> Result<(crate::ObjectId, usize)> {
+    use purecrypto::hash::{Digest, Sha1, Sha256};
+    fn run<D: Digest>(
+        input: impl Input,
+        algo: crate::HashAlgo,
+        ty: crate::object::ObjectType,
+        size: usize,
+    ) -> Result<(crate::ObjectId, usize)> {
+        let mut digest = D::new();
+        digest.update(&crate::hash::loose_header(ty, size));
+        let (written, consumed) =
+            visit_counted(compcol::zlib::Decoder::new(), input, size, |bytes| {
+                digest.update(bytes)
+            })?;
+        if written != size {
+            return Err(Error::Pack("pack: incorrect object length".into()));
+        }
+        Ok((
+            crate::ObjectId::from_bytes(algo, digest.finalize().as_ref())?,
+            consumed,
+        ))
+    }
+    match algo {
+        crate::HashAlgo::Sha1 => run::<Sha1>(input, algo, ty, size),
+        crate::HashAlgo::Sha256 => run::<Sha256>(input, algo, ty, size),
+    }
+}
+
+pub(crate) fn hash_slice(
+    data: &[u8],
+    algo: crate::HashAlgo,
+    ty: crate::object::ObjectType,
+    size: usize,
+) -> Result<(crate::ObjectId, usize)> {
+    hash_member(data, algo, ty, size)
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn hash_reader(
+    reader: &mut impl std::io::BufRead,
+    algo: crate::HashAlgo,
+    ty: crate::object::ObjectType,
+    size: usize,
+) -> Result<(crate::ObjectId, usize)> {
+    hash_member(Stream(reader), algo, ty, size)
+}
+
 fn decode_counted(
-    mut dec: impl compcol::Decoder,
-    mut data: impl Input,
+    dec: impl compcol::Decoder,
+    data: impl Input,
     max: usize,
     collect: bool,
 ) -> Result<(Vec<u8>, usize)> {
-    use compcol::Status;
     let mut out = Vec::new();
+    let (_, consumed) = visit_counted(dec, data, max, |bytes| {
+        if collect {
+            out.extend_from_slice(bytes);
+        }
+    })?;
+    Ok((out, consumed))
+}
+
+fn visit_counted(
+    mut dec: impl compcol::Decoder,
+    mut data: impl Input,
+    max: usize,
+    mut visit: impl FnMut(&[u8]),
+) -> Result<(usize, usize)> {
+    use compcol::Status;
     // A real (non-empty) scratch buffer means `OutputFull` always reflects a
     // full *scratch* — guaranteeing forward progress — never an exhausted
     // budget that would stall.
@@ -135,15 +207,13 @@ fn decode_counted(
         let (progress, status) = dec.decode(chunk, &mut scratch).map_err(map_err)?;
         data.advance(progress.consumed);
         written = written.saturating_add(progress.written);
-        if collect {
-            out.extend_from_slice(&scratch[..progress.written]);
-        }
+        visit(&scratch[..progress.written]);
         consumed += progress.consumed;
         if written > max {
             return Err(Error::Compression("inflate exceeded declared size".into()));
         }
         match status {
-            Status::StreamEnd => return Ok((out, consumed)),
+            Status::StreamEnd => return Ok((written, consumed)),
             Status::InputEmpty if progress.consumed != 0 => continue,
             Status::InputEmpty => break,
             Status::OutputFull => {
@@ -162,14 +232,12 @@ fn decode_counted(
     loop {
         let (progress, status) = dec.finish(&mut scratch).map_err(map_err)?;
         written = written.saturating_add(progress.written);
-        if collect {
-            out.extend_from_slice(&scratch[..progress.written]);
-        }
+        visit(&scratch[..progress.written]);
         if written > max {
             return Err(Error::Compression("inflate exceeded declared size".into()));
         }
         match status {
-            Status::StreamEnd => return Ok((out, consumed)),
+            Status::StreamEnd => return Ok((written, consumed)),
             _ if progress.written == 0 => {
                 return Err(Error::Compression("truncated zlib stream".into()));
             }

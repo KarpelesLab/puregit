@@ -64,6 +64,14 @@ pub(super) trait Source {
     fn frame(&self, offset: usize, algo: HashAlgo) -> Result<Frame>;
     fn inflate(&self, body: usize, size: usize) -> Result<(Vec<u8>, usize)>;
 
+    fn hash_full(
+        &self,
+        body: usize,
+        algo: HashAlgo,
+        ty: ObjectType,
+        size: usize,
+    ) -> Result<(ObjectId, usize)>;
+
     fn resolve(
         &self,
         algo: HashAlgo,
@@ -105,6 +113,16 @@ pub(super) trait Source {
 }
 
 impl Source for [u8] {
+    fn hash_full(
+        &self,
+        body: usize,
+        algo: HashAlgo,
+        ty: ObjectType,
+        size: usize,
+    ) -> Result<(ObjectId, usize)> {
+        compress::hash_slice(&self[body..], algo, ty, size)
+    }
+
     fn frame(&self, offset: usize, algo: HashAlgo) -> Result<Frame> {
         Frame::parse(self.get(offset..).unwrap_or_default(), offset, algo)
     }
@@ -194,6 +212,16 @@ pub(crate) mod disk {
     }
 
     impl Source for FilePack {
+        fn hash_full(
+            &self,
+            body: usize,
+            algo: HashAlgo,
+            ty: ObjectType,
+            size: usize,
+        ) -> Result<(ObjectId, usize)> {
+            compress::hash_reader(&mut *self.at(body)?, algo, ty, size)
+        }
+
         fn frame(&self, offset: usize, algo: HashAlgo) -> Result<Frame> {
             let mut reader = self.at(offset)?;
             let mut buf = [0; 48];

@@ -615,3 +615,74 @@ fn object_streams_check_loose_and_packed_content() {
         }
     }
 }
+
+#[test]
+fn large_pack_entries_stream_in_both_directions() {
+    use puregit::{ObjectId, Repository, pack::stream_pack};
+    let Some(c) = Ctx::new("stream-pack-big") else {
+        return;
+    };
+    for format in ["sha1", "sha256"] {
+        let src = c.dir(&format!("{format}-src"));
+        let g = c.dir(&format!("{format}-g"));
+        let p = c.dir(&format!("{format}-p"));
+        for path in [&src, &g, &p] {
+            c.git_init(path, &[&format!("--object-format={format}")]);
+        }
+        // More than one MiB uncompressed and enough data to exercise
+        // several compressed writes. A second version can use a delta.
+        let mut seed = 1u32;
+        let mut body: Vec<_> = (0..1_200_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        for i in [0, 100_000] {
+            body[i] ^= 7;
+            std::fs::write(src.join("data.bin"), &body).unwrap();
+            c.git_ok(&src, &["add", "data.bin"]);
+            c.git_ok(&src, &["commit", "-qm", "large"]);
+        }
+        let repo = Repository::open(&src).unwrap();
+        let name = c.git_ok(&src, &["rev-parse", "HEAD:data.bin"]);
+        let id = ObjectId::from_hex(repo.algo(), name.trim()).unwrap();
+        let mut calls = 0;
+        let err = stream_pack(repo.objects(), &[id].into(), [], |chunk| {
+            if chunk.len() > 32 {
+                calls += 1;
+                return Err(puregit::Error::Io("cancel upload".into()));
+            }
+            Ok(())
+        });
+        assert!(matches!(err, Err(puregit::Error::Io(msg)) if msg == "cancel upload"));
+        assert_eq!(calls, 1);
+        for tool in [Tool::Git, Tool::Pure] {
+            let out = c.run_full(
+                tool,
+                &src,
+                &["pack-objects", "--stdout", "--revs"],
+                Some(b"HEAD\n"),
+                &[],
+            );
+            assert!(out.ok(), "{}", out.err());
+            let args = &["index-pack", "--stdin"];
+            let (git, pure) = c.both_stdin(&g, &p, args, &out.stdout);
+            assert!(git.ok(), "{}", git.err());
+            assert_same(args, &git, &pure);
+            let idx = format!(
+                ".git/objects/pack/pack-{}.idx",
+                git.out().split_ascii_whitespace().last().unwrap()
+            );
+            assert_eq!(
+                std::fs::read(g.join(&idx)).unwrap(),
+                std::fs::read(p.join(&idx)).unwrap()
+            );
+            c.git_ok(&p, &["verify-pack", &idx]);
+            let contents = c.pure(&p, &["cat-file", "blob", name.trim()]);
+            assert!(contents.ok() && contents.stdout == body);
+        }
+    }
+}

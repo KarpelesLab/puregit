@@ -116,18 +116,17 @@ impl<S: Source + ?Sized> Decoder<'_, S> {
         &mut self,
         row: usize,
         ty: ObjectType,
-        bytes: Vec<u8>,
-        mut known: Option<ObjectId>,
+        bytes: Option<Vec<u8>>,
+        id: ObjectId,
     ) -> Result<()> {
         let mut ready = Vec::new();
-        let mut next = (row, bytes);
+        let mut next = (row, bytes, id);
         loop {
-            let (row, bytes) = next;
-            let id = known
-                .take()
-                .unwrap_or_else(|| hash_object(self.algo, ty, &bytes));
+            let (row, bytes, id) = next;
             self.entries[row].resolved = Some((id, ty));
-            self.cache(row, bytes);
+            if let Some(bytes) = bytes {
+                self.cache(row, bytes);
+            }
             self.ids.insert(id, row);
             for key in [Key::Row(row), Key::Id(id)] {
                 if let Some(children) = self.waiting.remove(&key) {
@@ -137,7 +136,9 @@ impl<S: Source + ?Sized> Decoder<'_, S> {
             let Some((child, base)) = ready.pop() else {
                 return Ok(());
             };
-            next = (child, self.delta(child, base, &self.inflate(child)?)?);
+            let bytes = self.delta(child, base, &self.inflate(child)?)?;
+            let id = hash_object(self.algo, ty, &bytes);
+            next = (child, Some(bytes), id);
         }
     }
 
@@ -160,7 +161,8 @@ impl<S: Source + ?Sized> Decoder<'_, S> {
         if let Some(base) = base {
             let ty = self.entries[base].resolved.unwrap().1;
             let data = self.delta(row, base, &bytes)?;
-            self.resolve(row, ty, data, None)
+            let id = hash_object(self.algo, ty, &data);
+            self.resolve(row, ty, Some(data), id)
         } else {
             self.waiting.entry(key).or_default().push(row);
             Ok(())
@@ -192,7 +194,7 @@ impl<S: Source + ?Sized> Decoder<'_, S> {
             }
             let row = self.entries.len();
             self.entries.push(Entry::new(start, body, bytes.len()));
-            self.resolve(row, ty, bytes, Some(id))?;
+            self.resolve(row, ty, Some(bytes), id)?;
         }
         if !self.waiting.is_empty() {
             return Err(Error::Pack("pack: unresolved delta base".into()));
@@ -252,6 +254,19 @@ fn decode_from<S: Source + ?Sized>(
         let frame = data.frame(start, algo)?;
         let size = frame.size;
         pos = frame.body;
+        // Full objects larger than the delta window rarely serve as a
+        // base. Keep only their offset and ID. A later delta can reload
+        // one on demand using the ordinary cache miss path.
+        if window.is_some()
+            && size > writer::MAX_DELTA_SIZE
+            && let Base::Full(ty) = frame.base
+        {
+            let (id, consumed) = data.hash_full(pos, algo, ty, size)?;
+            decoder.entries.push(Entry::new(start, pos, size));
+            pos += consumed;
+            decoder.resolve(row, ty, None, id)?;
+            continue;
+        }
         let (content, len) = data.inflate(pos, size)?;
         if content.len() != size {
             return Err(Error::Pack("pack: incorrect object length".into()));
@@ -259,7 +274,10 @@ fn decode_from<S: Source + ?Sized>(
         decoder.entries.push(Entry::new(start, pos, size));
         pos += len;
         match frame.base {
-            Base::Full(ty) => decoder.resolve(row, ty, content, None)?,
+            Base::Full(ty) => {
+                let id = hash_object(algo, ty, &content);
+                decoder.resolve(row, ty, Some(content), id)?;
+            }
             Base::Id(id) => decoder.push_delta(row, Key::Id(id), content)?,
             Base::Offset(offset) => {
                 let base = decoder

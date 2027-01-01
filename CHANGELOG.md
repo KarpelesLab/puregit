@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compress and index large full pack entries in bounded memory.
+  Load a large base into the delta cache only when another object uses it.
+
 - Stream loose and packed objects with size and ID verification. Read
   metadata directly for `cat-file` queries and skip large non-pointer
   blobs when scanning for Git LFS objects.

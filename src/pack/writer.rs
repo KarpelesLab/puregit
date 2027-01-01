@@ -44,6 +44,12 @@ struct Entry {
     payload: Vec<u8>,
 }
 
+enum Input<'a> {
+    Buffered(Cow<'a, Entry>),
+    #[cfg(feature = "std")]
+    Stream(crate::odb::ObjectStream),
+}
+
 /// The packfile type tag for an `OFS_DELTA` entry.
 const OFS_DELTA_TAG: u8 = 6;
 
@@ -56,7 +62,7 @@ const EXTERNAL_BASE_WINDOW: usize = 16;
 /// Objects larger than this are never deltified (and never used as a base): the
 /// `create_delta` base index holds one entry per base byte, so we bound its cost
 /// and memory. Larger objects are stored raw — still correct, just not deltified.
-const MAX_DELTA_SIZE: usize = 1 << 20;
+pub(super) const MAX_DELTA_SIZE: usize = 1 << 20;
 
 /// How many recent same-type bases to try deltifying each object against.
 const DELTA_WINDOW: usize = 10;
@@ -155,7 +161,10 @@ impl PackWriter {
     /// matched pair: write them as `pack-<hash>.pack` / `pack-<hash>.idx`.
     pub fn finish(&self) -> Result<PackOutput> {
         let mut pack = Vec::new();
-        let entries = self.entries.iter().map(|entry| Ok(Cow::Borrowed(entry)));
+        let entries = self
+            .entries
+            .iter()
+            .map(|entry| Ok(Input::Buffered(Cow::Borrowed(entry))));
         let (hash, idx) = self.encode(entries, true, |bytes| {
             pack.extend_from_slice(bytes);
             Ok(())
@@ -165,7 +174,7 @@ impl PackWriter {
 
     fn encode<'a>(
         &self,
-        entries: impl ExactSizeIterator<Item = Result<Cow<'a, Entry>>>,
+        entries: impl ExactSizeIterator<Item = Result<Input<'a>>>,
         indexed: bool,
         emit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<(ObjectId, Vec<u8>)> {
@@ -177,7 +186,7 @@ impl PackWriter {
 
     fn encode_with<'a, D: Digest>(
         &self,
-        entries: impl ExactSizeIterator<Item = Result<Cow<'a, Entry>>>,
+        entries: impl ExactSizeIterator<Item = Result<Input<'a>>>,
         indexed: bool,
         mut emit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<(ObjectId, Vec<u8>)> {
@@ -195,9 +204,29 @@ impl PackWriter {
         let mut windows: [Vec<BaseCand<'_>>; 4] = core::array::from_fn(|_| Vec::new());
         let mut offset = 12u64;
         for e in entries {
-            let e = e?;
-            let id = e.id;
             header.clear();
+            #[cfg(not(feature = "std"))]
+            let Input::Buffered(e) = e?;
+            #[cfg(feature = "std")]
+            let e = match e? {
+                Input::Buffered(entry) => entry,
+                Input::Stream(stream) => {
+                    // Only the index-free writer queues streams. Large
+                    // objects never enter the delta window.
+                    debug_assert!(!indexed && stream.size() > MAX_DELTA_SIZE);
+                    write_entry_header(&mut header, pack_tag(stream.object_type()), stream.size());
+                    let mut send = |bytes: &[u8]| {
+                        emit(bytes)?;
+                        hash.update(bytes);
+                        offset += bytes.len() as u64;
+                        Ok(())
+                    };
+                    send(&header)?;
+                    compress_stream(stream, send)?;
+                    continue;
+                }
+            };
+            let id = e.id;
             let raw = compress::deflate(&e.payload)?;
             let bases = &mut windows[pack_tag(e.ty) as usize - 1];
 
@@ -294,19 +323,91 @@ pub fn stream_pack<'a>(
     let mut writer = PackWriter::new(odb.algo());
     if !ids.is_empty() {
         for id in external {
-            if !ids.contains(id)
-                && let Ok((ty, payload)) = odb.read(id)
-            {
+            if ids.contains(id) {
+                continue;
+            }
+            #[cfg(feature = "std")]
+            if let Ok(stream) = odb.open_stream(id) {
+                let ty = stream.object_type();
+                if writer
+                    .external_bases
+                    .iter()
+                    .filter(|base| base.ty == ty)
+                    .count()
+                    < EXTERNAL_BASE_WINDOW
+                    && let Ok(Some(payload)) = stream.read_if_small(MAX_DELTA_SIZE)
+                {
+                    writer.add_external_base(ty, &payload);
+                }
+            }
+            #[cfg(not(feature = "std"))]
+            if let Ok((ty, payload)) = odb.read(id) {
                 writer.add_external_base(ty, &payload);
             }
         }
     }
     let entries = ids.iter().map(|&id| {
-        let (ty, payload) = odb.read(&id)?;
-        crate::hash::verify(&id, ty, &payload)?;
-        Ok(Cow::Owned(Entry { id, ty, payload }))
+        #[cfg(feature = "std")]
+        let (ty, payload) = {
+            let stream = odb.open_stream(&id)?;
+            if stream.id() != id {
+                return Err(crate::Error::InvalidOid(alloc::format!(
+                    "pack: replaced object {id}"
+                )));
+            }
+            if stream.size() > MAX_DELTA_SIZE {
+                return Ok(Input::Stream(stream));
+            }
+            let ty = stream.object_type();
+            let mut bytes = Vec::with_capacity(stream.size());
+            stream.copy_to(&mut bytes)?;
+            (ty, bytes)
+        };
+        #[cfg(not(feature = "std"))]
+        let (ty, payload) = {
+            let (ty, payload) = odb.read(&id)?;
+            crate::hash::verify(&id, ty, &payload)?;
+            (ty, payload)
+        };
+        Ok(Input::Buffered(Cow::Owned(Entry { id, ty, payload })))
     });
     writer.encode(entries, false, emit).map(|(hash, _)| hash)
+}
+
+// Bridge the streaming zlib writer to the fallible pack consumer. Keep
+// the original error, and prevent finish-on-drop from retrying a failed
+// callback or sending any more data after cancellation.
+#[cfg(feature = "std")]
+fn compress_stream(
+    stream: crate::odb::ObjectStream,
+    emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    struct Sink<F> {
+        emit: F,
+        error: Option<crate::Error>,
+    }
+    impl<F: FnMut(&[u8]) -> Result<()>> std::io::Write for Sink<F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.error.is_none() {
+                match (self.emit)(bytes) {
+                    Ok(()) => return Ok(bytes.len()),
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Err(std::io::Error::other("pack output stopped"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink { emit, error: None };
+    let result = (|| {
+        let mut encoder = compcol::io::EncoderWriter::new(&mut sink, compcol::zlib::Encoder::new());
+        stream.copy_to(&mut encoder)?;
+        encoder.finish()?;
+        Ok(())
+    })();
+    sink.error.map_or(result, Err)
 }
 
 /// The result of [`PackWriter::finish`]: the two files and their shared name.
