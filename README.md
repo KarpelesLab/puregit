@@ -430,6 +430,13 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
 
+## Git compatibility tests
+
+The platform CI runs the complete suite with each runner's Git version.
+The [version matrix](.github/workflows/git-versions.yml) also checks disk
+formats and selected CLI operations with Git 2.39 and 2.47 from Debian.
+Older releases differ in some messages, interactive prompts and defaults.
+
 ## Usage
 
 ```rust

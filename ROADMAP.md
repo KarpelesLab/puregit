@@ -79,8 +79,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 - [ ] Fuzzing of everything that parses untrusted bytes: packs, pkt-lines, the index,
       trees, patterns, configuration and signatures.
-- [ ] Interop tests against several versions of git in CI, as messages and defaults
-      change between them.
 
 ## Not planned
 

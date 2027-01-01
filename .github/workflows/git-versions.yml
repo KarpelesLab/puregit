@@ -1,0 +1,52 @@
+name: Git version compatibility
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interop:
+    name: Git ${{ matrix.git }} on Debian ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: bookworm
+            git: '2.39'
+          - suite: trixie
+            git: '2.47'
+    container: rust:1-${{ matrix.suite }}
+    env:
+      PUREGIT_REQUIRE_GIT: "1"
+      GIT_CONFIG_NOSYSTEM: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install distribution Git and fixture programs
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git openssh-client gnupg python3
+          git --version
+          git --version | grep -F "git version ${{ matrix.git }}."
+          rustc --version
+      # Keep exact current-version message tests in the full CI job.
+      # Here we check cross-version formats, state and stable command output.
+      - name: Compare disk formats and CLI operations
+        run: |
+          cargo test --features full --no-fail-fast \
+            --test interop_git_disk --test interop_git_disk_write \
+            --test interop_cli_archive --test interop_cli_bundle \
+            --test interop_cli_commit --test interop_cli_drivers \
+            --test interop_cli_filters --test interop_cli_fsck \
+            --test interop_cli_notes --test interop_cli_objects \
+            --test interop_cli_restore --test interop_cli_signing
