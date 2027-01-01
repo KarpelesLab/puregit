@@ -179,7 +179,8 @@ fn use_entry(repo: &Repository, cmd: &str, args: &[String]) -> CmdResult {
             .get(n)
             .ok_or_else(|| {
                 Fail::Code(
-                    1,
+                    // Git 2.56 reserves status 1 for application conflicts.
+                    128,
                     if entries.is_empty() && name.is_none() {
                         "No stash entries found.".into()
                     } else {

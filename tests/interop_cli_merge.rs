@@ -256,8 +256,24 @@ fn case_with(ctx: &Ctx, base: &Path, name: &str, steps: &[Do], advice: &str) -> 
         let env = [("GIT_ADVICE", advice), ("GIT_EDITOR", "true")];
         let a = ctx.run_full(Tool::Git, &g, args, None, &env);
         let b = ctx.run_full(Tool::Pure, &p, args, None, &env);
+        // Git 2.56 began distinguishing missing entries from conflicts.
+        // Check the legacy result as well, and still compare both messages
+        // and every file, index and ref below.
+        let expected = if matches!(*args, ["stash", "pop" | "apply" | "drop" | "show"])
+            && a.err().trim() == "No stash entries found."
+        {
+            let version = ctx.git_ok(ctx.root(), &["--version"]);
+            let legacy = version
+                .strip_prefix("git version 2.")
+                .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+                .is_some_and(|minor| minor < 56);
+            assert_eq!(a.code, if legacy { 1 } else { 128 });
+            128
+        } else {
+            a.code
+        };
         assert_eq!(
-            a.code,
+            expected,
             b.code,
             "{name}: exit code of {args:?}\n git: {}\npure: {}",
             a.err(),
@@ -1672,6 +1688,7 @@ fn stash_roundtrip() {
         &["stash", "list"][..],
         &["stash"],
         &["stash", "pop"],
+        &["stash", "apply"],
         &["stash", "show"],
         &["stash", "drop"],
     ] {
