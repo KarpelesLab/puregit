@@ -313,28 +313,40 @@ impl Repository {
             let written = index
                 .read_from
                 .map(|t| std::time::Duration::from_secs(u64::from(t)));
-            let verified = match check.read_compared(&wd, e, index.read_from, false, |meta| {
-                crate::status::trusted_stat(e, written, meta)
-            })? {
-                WorkRead::Handled => continue,
-                WorkRead::Compared { matches, metadata } => matches.then_some((metadata, false)),
-                WorkRead::Entry(file) => (e.extended_flags & EXT_INTENT_TO_ADD == 0
-                    && check.entry_matches(index.read_from, e, &file)?)
-                .then_some((file.metadata, file.mode == FileMode::Symlink)),
-                WorkRead::Missing => {
-                    if !ignore_missing {
-                        dirty.push(e.path.clone());
+            let (matches, metadata, symlink) =
+                match check.read_compared(&wd, e, index.read_from, false, |meta| {
+                    crate::status::trusted_stat(e, written, meta)
+                })? {
+                    WorkRead::Handled => continue,
+                    WorkRead::Compared { matches, metadata } => (matches, metadata, false),
+                    WorkRead::Entry(file) => (
+                        e.extended_flags & EXT_INTENT_TO_ADD == 0
+                            && check.entry_matches(index.read_from, e, &file)?,
+                        file.metadata,
+                        file.mode == FileMode::Symlink,
+                    ),
+                    WorkRead::Missing => {
+                        if !ignore_missing {
+                            dirty.push(e.path.clone());
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
-            if let Some((metadata, symlink)) = verified {
+                };
+            if matches {
                 let mut fresh = build_index_entry(&metadata, symlink, &e.path, e.id);
                 fresh.mode = e.mode;
                 fresh.assume_valid = e.assume_valid;
                 fresh.extended_flags = e.extended_flags;
                 *e = fresh;
             } else {
+                // Git for Windows uses creation time as ctime. When an edit
+                // preserves both mtime and length, Git could trust the old
+                // stat data even after we verified that the contents differ.
+                if metadata.len() == u64::from(e.size)
+                    && modified_seconds(&metadata) == Some(e.mtime.0)
+                {
+                    e.size = 0;
+                }
                 if really {
                     e.assume_valid = false;
                 }

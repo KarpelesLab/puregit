@@ -764,10 +764,22 @@ fn large_file_comparisons_preserve_same_size_edits() {
     };
     let (d, have_lfs) = lfs_repo(&c, "large");
     let mut bytes = b"payload\n".repeat(32769);
-    for name in ["raw", "asset.bin"] {
-        write(&d, name, &bytes);
-    }
-    c.pure_ok(&d, &["add", ".gitattributes", "asset.bin", "raw"]);
+    // Keep the files older than the index, so a same-second index write
+    // can't accidentally force Git to recheck their contents.
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let put = |name: &str, data: &[u8]| {
+        write(&d, name, data);
+        std::fs::File::options()
+            .write(true)
+            .open(d.join(name))
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    put("small", b"original\n");
+    put("raw", &bytes);
+    put("asset.bin", &bytes);
+    c.pure_ok(&d, &["add", ".gitattributes", "asset.bin", "raw", "small"]);
     c.pure_ok(&d, &["commit", "-qm", "large"]);
     let repo = Repository::open(&d).unwrap();
     let mut index = repo.index().unwrap();
@@ -786,29 +798,34 @@ fn large_file_comparisons_preserve_same_size_edits() {
     }
     let n = bytes.len();
     bytes[n - 3] = b'X';
-    for name in ["raw", "asset.bin"] {
-        let path = d.join(name);
-        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-        write(&d, name, &bytes);
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(modified)
-            .unwrap();
-    }
+    put("small", b"modified\n");
+    put("raw", &bytes);
+    put("asset.bin", &bytes);
     let mut index = repo.index().unwrap();
     let dirty = repo.refresh_index(&mut index, false, false, false).unwrap();
-    assert_eq!(dirty, [b"asset.bin".to_vec(), b"raw".to_vec()]);
+    assert_eq!(
+        dirty,
+        [b"asset.bin".to_vec(), b"raw".to_vec(), b"small".to_vec()]
+    );
     repo.write_index(&index).unwrap();
+    let saved = repo.index().unwrap();
+    for path in &dirty {
+        assert_eq!(saved.get(path).unwrap().size, 0, "{path:?}");
+    }
     assert_eq!(
         c.pure_ok(&d, &["status", "--porcelain"]),
-        " M asset.bin\n M raw\n"
+        " M asset.bin\n M raw\n M small\n"
     );
-    assert_eq!(c.pure_ok(&d, &["diff", "--name-only"]), "asset.bin\nraw\n");
+    assert_eq!(
+        c.pure_ok(&d, &["diff", "--name-only"]),
+        "asset.bin\nraw\nsmall\n"
+    );
     if have_lfs {
         c.same(&d, &d, &["status", "--porcelain"]);
         c.same(&d, &d, &["diff"]);
+    } else {
+        c.same(&d, &d, &["status", "--porcelain", "--", "raw", "small"]);
+        c.same(&d, &d, &["diff", "--", "raw", "small"]);
     }
 }
 
