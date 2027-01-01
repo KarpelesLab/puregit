@@ -112,6 +112,8 @@ struct Loader<'a> {
     requests: usize,
     list_bytes: usize,
     installed: bool,
+    previous: Option<u64>,
+    token: Option<u64>,
 }
 
 impl Loader<'_> {
@@ -169,29 +171,37 @@ impl Loader<'_> {
             (Some("1"), Some("any")) => true,
             _ => return Err("invalid bundle list".into()),
         };
+        let track = depth == 0
+            && !any
+            && value("heuristic").is_some_and(|v| v.eq_ignore_ascii_case("creationtoken"));
         let ids = list.subsections("bundle");
         if ids.len() > 256 {
             return Err("too many bundles".into());
         }
-        let mut pending: Vec<_> = ids
-            .into_iter()
-            .filter_map(|id| {
-                let value = |key| list.get("bundle", Some(id), key);
-                if value("filter").is_some() && !self.matches(value("filter")) {
-                    return None;
-                }
-                let token = value("creationtoken")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or_default();
-                let url = resolve(uri, value("uri")?)?;
-                Some((token, url))
-            })
-            .collect();
+        let mut pending = Vec::new();
+        let mut complete = track;
+        for id in ids {
+            let value = |key| list.get("bundle", Some(id), key);
+            if (track || value("filter").is_some()) && !self.matches(value("filter")) {
+                continue;
+            }
+            let token = value("creationtoken").and_then(|s| s.parse::<u64>().ok());
+            if track && token.is_some_and(|t| self.previous.is_some_and(|p| t <= p)) {
+                continue;
+            }
+            let Some(url) = value("uri").and_then(|item| resolve(uri, item)) else {
+                complete = false;
+                continue;
+            };
+            complete &= token.is_some();
+            pending.push((token.unwrap_or_default(), url));
+        }
         if !any {
             pending.sort_by_key(|entry| entry.0)
         }
         let mark = self.deferred.len();
         let mut success = false;
+        let newest = pending.last().map(|entry| entry.0);
         for (_, url) in pending {
             if self.visit(&url, depth + 1).is_ok() {
                 if any {
@@ -199,7 +209,14 @@ impl Loader<'_> {
                     return Ok(());
                 }
                 success = true;
+            } else {
+                complete = false;
             }
+        }
+        // A failed download must remain eligible on the next fetch, even
+        // if a later bundle could be installed independently.
+        if complete {
+            self.token = newest;
         }
         if success {
             Ok(())
@@ -208,7 +225,7 @@ impl Loader<'_> {
         }
     }
 
-    fn finish(mut self) -> CmdResult {
+    fn finish(&mut self) -> CmdResult {
         // Reopen only the bundles whose prerequisites are now present.
         // Recheck the header before installing in case the file changed.
         while self.requests < 512 {
@@ -236,6 +253,14 @@ impl Loader<'_> {
     }
 }
 
+pub(crate) fn refresh(repo: &Repository, cfg: &Config, filter: Option<&str>) {
+    if let Some(uri) = cfg.get("fetch", None, "bundleuri") {
+        // Bundle acceleration is optional. Origin negotiation still runs
+        // when a list is unavailable or has no new entries.
+        let _ = load(repo, cfg, uri, filter, None);
+    }
+}
+
 pub(super) fn load(
     repo: &Repository,
     cfg: &Config,
@@ -243,6 +268,14 @@ pub(super) fn load(
     filter: Option<&str>,
     advertised: Option<&Config>,
 ) -> CmdResult {
+    let before = repo.config()?;
+    let previous = if before.get("fetch", None, "bundleuri") == Some(uri) {
+        before
+            .get("fetch", None, "bundlecreationtoken")
+            .and_then(|s| s.parse().ok())
+    } else {
+        None
+    };
     let mut loader = Loader {
         repo,
         cfg,
@@ -252,6 +285,8 @@ pub(super) fn load(
         requests: 0,
         list_bytes: 0,
         installed: false,
+        previous,
+        token: None,
     };
     if let Some(list) = advertised {
         if !web(uri) {
@@ -262,5 +297,28 @@ pub(super) fn load(
     } else {
         loader.visit(uri, 0)?;
     }
-    loader.finish()
+    loader.finish()?;
+    if advertised.is_none()
+        && let Some(token) = loader.token
+    {
+        let stored = if web(uri) {
+            // Keep signed query strings and embedded credentials out of
+            // the persistent local config.
+            if uri.contains(['?', '#', '@']) {
+                return Ok(());
+            }
+            uri.to_owned()
+        } else {
+            std::env::current_dir()?
+                .join(file_path(uri))
+                .to_str()
+                .ok_or("invalid bundle list path")?
+                .to_owned()
+        };
+        let mut after = before.clone();
+        after.set("fetch", None, "bundleuri", &stored);
+        after.set("fetch", None, "bundlecreationtoken", &token.to_string());
+        config::save(repo, &before, &after)?;
+    }
+    Ok(())
 }

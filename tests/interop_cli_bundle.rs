@@ -469,3 +469,58 @@ fn filtered_lists_only_install_matching_promisor_packs() {
     );
     c.git_ok(&fallback, &["fsck", "--strict"]);
 }
+
+#[test]
+fn creation_tokens_skip_old_bundles_and_retry_unavailable_updates() {
+    let Some(c) = Ctx::new("seed-tokens") else {
+        return;
+    };
+    let src = source(&c, &[]);
+    c.git_ok(&src, &["bundle", "create", "old.bundle", "main"]);
+    let initial = "[bundle]\nversion=1\nmode=all\nheuristic=creationToken\n[bundle \"old\"]\nuri=old.bundle\ncreationToken=10\n";
+    write(&src, "list", initial);
+    let dest = c.dir("tokens");
+    c.pure_ok(
+        &dest,
+        &[
+            "clone",
+            "-q",
+            "--bundle-uri",
+            src.join("list").to_str().unwrap(),
+            src.to_str().unwrap(),
+            ".",
+        ],
+    );
+    let get_token = || c.git_ok(&dest, &["config", "fetch.bundleCreationToken"]);
+    assert_eq!(get_token(), "10\n");
+    assert_eq!(
+        c.git_ok(&dest, &["config", "fetch.bundleURI"]).trim(),
+        src.join("list").to_str().unwrap()
+    );
+    let prev = c.git_ok(&src, &["rev-parse", "main"]);
+    let bundled = || c.git_ok(&dest, &["rev-parse", "refs/bundles/heads/main"]);
+    assert_eq!(bundled(), prev);
+    // Old entries are unavailable, but the previously recorded token
+    // makes them unnecessary. An unavailable new bundle must be retried.
+    std::fs::remove_file(src.join("old.bundle")).unwrap();
+    write(&src, "a", "third\n");
+    c.git_ok(&src, &["commit", "-qam", "third"]);
+    write(
+        &src,
+        "list",
+        &format!("{initial}[bundle \"new\"]\nuri=new.bundle\ncreationToken=20\n"),
+    );
+    c.pure_ok(&dest, &["fetch", "-q"]);
+    let next = c.git_ok(&src, &["rev-parse", "main"]);
+    assert_eq!(c.git_ok(&dest, &["rev-parse", "origin/main"]), next);
+    assert_eq!(get_token(), "10\n");
+    assert_eq!(bundled(), prev);
+    c.git_ok(&src, &["bundle", "create", "new.bundle", "main~1..main"]);
+    c.pure_ok(&dest, &["fetch", "--dry-run"]);
+    assert_eq!(get_token(), "10\n");
+    assert_eq!(bundled(), prev);
+    c.pure_ok(&dest, &["fetch", "-q"]);
+    assert_eq!(get_token(), "20\n");
+    assert_eq!(bundled(), next);
+    c.git_ok(&dest, &["fsck", "--strict"]);
+}

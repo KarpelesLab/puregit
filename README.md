@@ -106,7 +106,10 @@ matches git's HEAD, history, and checkout exactly).
   before fetching from the origin. Shallow options are incompatible.
   Enable `transfer.bundleURI` for protocol v2 discovery during smart HTTP
   clones. The server advertises its configured list when
-  `uploadpack.advertiseBundleURIs` is true.
+  `uploadpack.advertiseBundleURIs` is true. For an explicit list using
+  `bundle.heuristic=creationToken`, ordinary fetches reuse
+  `fetch.bundleURI` and `fetch.bundleCreationToken`. Dry runs, atomic
+  updates, appended fetches and shallow fetches skip this optimization.
   History reads in partial clones fetch missing objects from configured
   promisor remotes. Use `--no-lazy-fetch` before the command or set
   `GIT_NO_LAZY_FETCH=1` to disable automatic downloads. Library callers

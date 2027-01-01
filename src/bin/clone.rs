@@ -1,5 +1,5 @@
 use super::*;
-mod seed;
+pub(super) mod seed;
 use puregit::config::Config;
 use puregit::transport::Service;
 use puregit::vfs::{StdFs, Vfs};

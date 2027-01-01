@@ -407,15 +407,24 @@ fn fetch_one(
             .map(|_| true);
         }
         ad.refs = selected.iter().map(|s| s.source.clone()).collect();
+        let filter = opts.filter.clone().or_else(|| {
+            cfg.get("remote", Some(name), "partialclonefilter")
+                .map(str::to_owned)
+        });
+        if !opts.dry
+            && opts.depth.is_none()
+            && !opts.atomic
+            && !append
+            && repo.shallow()?.is_empty()
+        {
+            clone::seed::refresh(repo, cfg, filter.as_deref());
+        }
         let outcome = puregit::client::fetch_advertised_with_tags(
             repo,
             transport,
             ad,
             opts.depth.filter(|_| !opts.dry),
-            opts.filter.clone().or_else(|| {
-                cfg.get("remote", Some(name), "partialclonefilter")
-                    .map(str::to_owned)
-            }),
+            filter,
             !follow.is_empty(),
         )?;
         if opts.progress && !opts.quiet && outcome.received_objects > 0 {
