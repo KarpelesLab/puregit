@@ -282,7 +282,12 @@ impl HttpTransport {
             if let Some(Body::Bytes(body)) = body {
                 req = req.body(body.to_vec());
             }
-            match send(req) {
+            let result = if body.is_some() {
+                self.settings.with_upload(req, &send)
+            } else {
+                send(req)
+            };
+            match result {
                 Err(e) if idempotent && attempts < MAX_EINTR_RETRIES && is_interrupted(&e) => {
                     attempts += 1;
                 }

@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Apply HTTP low-speed limits to Git and LFS uploads. Measure the
+  response separately from the request body and reset progress on replay.
+
 - Compute tree IDs from the index without writing any objects. Skip
   expanding HEAD for a matching index in status.
 

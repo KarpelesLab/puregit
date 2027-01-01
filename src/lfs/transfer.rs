@@ -101,9 +101,12 @@ impl LfsClient {
     fn json_response(&self, request: rsurl::Request, url: &str, operation: &str) -> Result<String> {
         use std::io::Read;
         const LIMIT: u64 = 16 << 20;
-        let response = request
-            .header("Accept-Encoding", "identity")
-            .send_reader()
+        let response = self
+            .settings
+            .with_upload(
+                request.header("Accept-Encoding", "identity"),
+                rsurl::Request::send_reader,
+            )
             .map_err(map_err)?;
         self.settings
             .record_cookies(&self.endpoint, url, &response.head().headers)?;
@@ -197,7 +200,7 @@ impl LfsClient {
         }
         let response = self
             .settings
-            .send(req.body(content.to_vec()))
+            .with_upload(req.body(content.to_vec()), |req| self.settings.send(req))
             .map_err(map_err)?;
         self.settings
             .record_cookies(&self.endpoint, &action.href, &response.headers)?;

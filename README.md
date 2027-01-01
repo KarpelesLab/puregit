@@ -427,10 +427,11 @@ matches git's HEAD, history, and checkout exactly).
   the original origin. With these settings, discovery only follows
   redirects within that origin.
   Set both `http.lowSpeedLimit` (bytes per second) and `http.lowSpeedTime`
-  (seconds) to abort slow HTTP responses. The environment variables
+  (seconds) to abort slow HTTP uploads and responses. The environment variables
   `GIT_HTTP_LOW_SPEED_LIMIT` and `GIT_HTTP_LOW_SPEED_TIME` take precedence.
-  The client measures successive response windows, excluding processing
-  time between reads of streamed packs.
+  The client measures upload speed between successful writes, restarting
+  on replay. Response windows exclude processing time between reads of
+  streamed packs.
   A remote's proxy overrides the HTTP default. HTTPS proxies have separate
   `http.proxySSLCAInfo`, `http.proxySSLCert` and `http.proxySSLKey` settings.
   CGI and stateless RPC commands stream outgoing packs and stage incoming
