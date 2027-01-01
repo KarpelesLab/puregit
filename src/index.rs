@@ -80,6 +80,13 @@ pub struct IndexEntry {
     pub path: Vec<u8>,
 }
 
+impl IndexEntry {
+    /// Whether this entry represents the whole excluded subtree at `path/`.
+    pub fn is_sparse_directory(&self) -> bool {
+        self.mode == 0o040000 && self.path.ends_with(b"/")
+    }
+}
+
 /// The parsed index.
 #[derive(Debug, Clone)]
 pub struct Index {
@@ -165,7 +172,14 @@ impl Index {
 
         // Whatever remains (before the checksum) is extension data.
         let extensions = body[pos..].to_vec();
-        for (sig, _) in extension_blocks(&extensions) {
+        let mut sparse = false;
+        for (sig, block) in extension_blocks(&extensions) {
+            if &sig == b"sdir" {
+                if sparse || block.len() != 8 {
+                    return Err(Error::Parse("index: invalid sparse extension".into()));
+                }
+                sparse = true;
+            }
             if &sig == b"link" {
                 return Err(Error::Unsupported(
                     "index: split index (core.splitIndex) is not supported".into(),
@@ -173,6 +187,32 @@ impl Index {
             }
         }
 
+        if entries.iter().any(IndexEntry::is_sparse_directory) {
+            if !sparse || !entries.is_sorted_by(|a, b| a.path <= b.path) {
+                return Err(Error::Parse("index: invalid sparse index".into()));
+            }
+            for (i, e) in entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.is_sparse_directory())
+            {
+                // No path can both denote a subtree and be represented by
+                // an ordinary entry. A file named "x-" can separate "x"
+                // and "x/" in byte order, so checking just i-1 won't do.
+                if entries
+                    .get(i + 1)
+                    .is_some_and(|next| next.path.starts_with(&e.path))
+                    || e.path.iter().enumerate().any(|(j, &b)| {
+                        b == b'/'
+                            && entries[..i]
+                                .binary_search_by(|other| other.path.as_slice().cmp(&e.path[..j]))
+                                .is_ok()
+                    })
+                {
+                    return Err(Error::Parse("index: overlapping sparse paths".into()));
+                }
+            }
+        }
         Ok(Index {
             version,
             algo,
@@ -224,11 +264,32 @@ impl Index {
                     out.extend_from_slice(block);
                 }
             }
+            if self.is_sparse() {
+                out.extend_from_slice(b"sdir\0\0\0\0");
+            }
         }
 
         let checksum = hash_bytes(self.algo, &out);
         out.extend_from_slice(&checksum);
         out
+    }
+
+    /// Whether any directories are represented by tree IDs.
+    pub fn is_sparse(&self) -> bool {
+        self.entries.iter().any(IndexEntry::is_sparse_directory)
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn without_entries(&self) -> Self {
+        let mut empty = Self::new(self.algo);
+        empty.version = self.version;
+        empty.read_from = self.read_from;
+        for (sig, block) in extension_blocks(&self.extensions) {
+            if &sig == b"REUC" {
+                empty.extensions.extend_from_slice(block);
+            }
+        }
+        empty
     }
 
     /// Looks up an entry by path at stage 0.
@@ -361,7 +422,16 @@ fn parse_entry(
     // (absolute, `..`, `.git/…`); every filesystem sink that trusts these
     // paths — LFS smudge writes, status reads — would then read or write
     // outside the tree. Reject them at the parse boundary (D4).
-    if !is_safe_index_path(&path) {
+    let safe = if mode & 0o170000 == 0o040000 {
+        mode == 0o040000
+            && stage == 0
+            && extended_flags == EXT_SKIP_WORKTREE
+            && !assume_valid
+            && path.strip_suffix(b"/").is_some_and(is_safe_index_path)
+    } else {
+        is_safe_index_path(&path)
+    };
+    if !safe {
         return Err(Error::Parse("index: unsafe entry path".into()));
     }
 
@@ -699,6 +769,34 @@ mod tests {
             .map(|(s, _)| s)
             .collect();
         assert_eq!(sigs, alloc::vec![*b"REUC"]);
+    }
+
+    #[test]
+    fn sparse_index_requires_safe_disjoint_directories() {
+        let mut idx = Index::new(HashAlgo::Sha1);
+        let mut directory = entry(b"d/", 1);
+        directory.mode = 0o040000;
+        directory.extended_flags = EXT_SKIP_WORKTREE;
+        idx.entries.push(directory);
+        let data = idx.serialize();
+        let parsed = Index::parse(idx.algo, &data).unwrap();
+        assert!(parsed.is_sparse());
+        assert_eq!(data, parsed.serialize());
+        let mut missing = data[..data.len() - 28].to_vec();
+        missing.extend_from_slice(&[0; 20]);
+        assert!(Index::parse(idx.algo, &missing).is_err());
+        for name in [b"d/child".as_slice(), b"d", b"../d", b"d/"] {
+            idx.entries.push(entry(name, 2));
+            assert!(Index::parse(idx.algo, &idx.serialize()).is_err());
+            idx.entries.pop();
+        }
+        for name in [b".git/".as_slice(), b"d/../", b"d", b"/"] {
+            idx.entries[0].path = name.to_vec();
+            assert!(Index::parse(idx.algo, &idx.serialize()).is_err());
+        }
+        idx.entries[0].path = b"d/".to_vec();
+        idx.entries[0].extended_flags = 0;
+        assert!(Index::parse(idx.algo, &idx.serialize()).is_err());
     }
 
     #[test]

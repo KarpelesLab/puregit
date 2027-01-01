@@ -7,6 +7,7 @@ pub(super) fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
     const SYN: &str = "ls-files [<options>] [<file>...]";
     let mut stage = false;
     let (mut tagged, mut lower, mut unmerged, mut deduplicate) = (false, false, false, false);
+    let mut sparse = false;
     let mut nul = false;
     let mut full_name = false;
     let mut only_paths = false;
@@ -26,6 +27,7 @@ pub(super) fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
                 stage = true;
                 unmerged = true;
             }
+            "--sparse" => sparse = true,
             "--deduplicate" => deduplicate = true,
             "-c" | "--cached" => {}
             "--full-name" => full_name = true,
@@ -37,7 +39,24 @@ pub(super) fn cmd_ls_files(args: &[Vec<u8>]) -> CmdResult {
     let repo = open_here()?;
     let cwd = Cwd::of(&repo)?;
     let spec = cwd.pathspec(&paths)?.or_beneath(&cwd.prefix);
-    let mut index = repo.index()?;
+    let mut index = if sparse {
+        repo.sparse_index()?
+    } else {
+        repo.index()?
+    };
+    if sparse
+        && index
+            .entries
+            .iter()
+            .filter(|e| e.is_sparse_directory())
+            .any(|e| {
+                spec.included().any(|item| {
+                    item.path().starts_with(&e.path) && item.path().len() > e.path.len()
+                })
+            })
+    {
+        index = repo.expand_index(index)?;
+    }
     index
         .entries
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));

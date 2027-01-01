@@ -10,7 +10,7 @@ pub(super) fn cmd_write_tree(args: &[String]) -> CmdResult {
         ));
     }
     let repo = open_here()?;
-    let index = repo.index()?;
+    let index = repo.sparse_index()?;
     let id = write_tree_from_index(repo.objects(), &index)?;
     println!("{id}");
     Ok(())

@@ -85,7 +85,7 @@ matches git's HEAD, history, and checkout exactly).
   `--changed-paths` to compute Bloom filters for faster history walks
   limited to one file or directory.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
-  v2/v3 index with `write-tree`; the `.git/config` INI format.
+  v2/v3/v4 index with `write-tree`; the `.git/config` INI format.
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
   `--shared` and `--reference` borrow objects from another local repository.
   The source must keep those objects for as long as the clone needs them.
@@ -168,7 +168,10 @@ matches git's HEAD, history, and checkout exactly).
   patterns with `--no-cone`. Use `sparse-checkout set`, `add`, `list`,
   `check-rules`, `reapply` and `disable` to manage a worktree. Local edits
   stay visible when narrowing the checkout. Branch switches and hard
-  resets honor the selection.
+  resets honor the selection. In cone mode, `--sparse-index` represents
+  excluded directories by tree ID. Inspect the compact form using
+  `ls-files --sparse` or `Repository::sparse_index`. Normal index reads
+  expand directories into individual tracked files.
 - **Index plumbing** includes `update-index` with batch stdin and index-info
   records, cache entries, refresh, chmod, assume-unchanged, skip-worktree,
   add and remove. Inspect stages and flags with `ls-files -sv`.

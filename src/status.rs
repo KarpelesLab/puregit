@@ -502,6 +502,12 @@ fn compare(
         .ok_or_else(|| Error::Io("status: bare repository has no work tree".into()))?
         .to_path_buf();
 
+    // Skip a sparse directory altogether when its tree ID matches HEAD
+    // and no checkout has appeared there. A differing tree or a visible
+    // directory must still be compared file by file.
+    let wd = crate::worktree_fs::WorkDir::open(&work)?;
+    let (mut index, written) = repo.disk_index()?;
+    let mut omitted = BTreeSet::new();
     // HEAD tree, flattened to path → (mode, id) (empty on an unborn branch).
     let head_map: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = match repo.head_id() {
         Ok(commit_id) => {
@@ -509,13 +515,38 @@ fn compare(
                 Object::Commit(c) => c,
                 _ => return Err(Error::Parse("HEAD is not a commit".into())),
             };
-            crate::walk::flatten_tree(repo.history(), &commit.tree)?
+            if !index.is_sparse() {
+                crate::walk::flatten_tree(repo.history(), &commit.tree)?
+            } else {
+                let sparse: BTreeMap<_, _> = index
+                    .entries
+                    .iter()
+                    .filter(|e| e.is_sparse_directory())
+                    .map(|e| (&e.path[..e.path.len() - 1], e.id))
+                    .collect();
+                let mut files = BTreeMap::new();
+                crate::walk::visit_tree(repo.history(), &commit.tree, |path, item| {
+                    if item.mode != FileMode::Tree {
+                        files.insert(path.to_vec(), (item.mode, item.id));
+                    } else if sparse.get(path) == Some(&item.id) && wd.kind(path)?.is_none() {
+                        omitted.insert([path, b"/"].concat());
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+                files
+            }
         }
         Err(_) => BTreeMap::new(),
     };
 
     // Index (stage 0), path → entry. Every stage counts as tracked.
-    let (index, written) = repo.timed_index()?;
+    if !omitted.is_empty() {
+        index
+            .entries
+            .retain(|e| !e.is_sparse_directory() || !omitted.contains(&e.path));
+    }
+    let index = repo.expand_index(index)?;
     let index_map: BTreeMap<&[u8], &crate::index::IndexEntry> = index
         .entries
         .iter()
@@ -599,7 +630,6 @@ fn compare(
     // One race-free handle on the work tree serves both the walk and the
     // per-entry comparison below: every path is looked up beneath it with
     // symbolic links refused, so neither can be led outside the work tree.
-    let wd = crate::worktree_fs::WorkDir::open(&work)?;
     let mut found = Found::default();
     if walk {
         let mut ignore = base_ignore(repo, &work, ExcludesFile::Default)?;

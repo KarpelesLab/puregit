@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Read and write sparse indexes in SHA-1 and SHA-256 repositories.
+  Reuse excluded tree IDs in `write-tree`, `ls-files --sparse` and
+  `status` when the directory is absent and unchanged.
+
 - Select files and directories with `sparse-checkout`. Manage worktree-local
   rules, protect modified files during updates and keep omitted files
   tracked across switches, status checks and staging.

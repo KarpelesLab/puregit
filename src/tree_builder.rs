@@ -37,7 +37,12 @@ pub fn write_tree_from_index<D: ObjectDatabase>(odb: &D, index: &Index) -> Resul
         if e.extended_flags & crate::index::EXT_INTENT_TO_ADD != 0 {
             continue;
         }
-        flat.push((e.path.clone(), FileMode::from_mode_bits(e.mode)?, e.id));
+        let path = if e.is_sparse_directory() {
+            &e.path[..e.path.len() - 1]
+        } else {
+            &e.path
+        };
+        flat.push((path.to_vec(), FileMode::from_mode_bits(e.mode)?, e.id));
     }
     write_tree_from_entries(odb, flat)
 }

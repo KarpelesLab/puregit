@@ -55,7 +55,9 @@ impl IndexLock<'_> {
             .file
             .as_mut()
             .ok_or_else(|| Error::Io("index already prepared".into()))?;
-        file.write_all(&checked.as_ref().unwrap_or(index).serialize())?;
+        let index = checked.as_ref().unwrap_or(index);
+        let compact = self.repo.compact_index(index)?;
+        file.write_all(&compact.as_ref().unwrap_or(index).serialize())?;
         self.file.take();
         Ok(())
     }

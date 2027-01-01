@@ -240,9 +240,6 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
         "disable" if !enabled => return Ok(()),
         _ => (),
     }
-    if opt.sparse == Some(true) {
-        return Err("sparse index is not supported".into());
-    }
     let active = action != "disable";
     let patterns = if active {
         definition(&repo, &opt, action, raw, cone)?
@@ -268,8 +265,8 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
         ("core", "sparseCheckout", active),
         ("core", "sparseCheckoutCone", active && cone),
     ];
-    if !active || opt.sparse == Some(false) {
-        keys.push(("index", "sparse", false));
+    if !active || opt.sparse.is_some() {
+        keys.push(("index", "sparse", active && opt.sparse == Some(true)));
     }
     let shared = config::read(&common)?;
     let local = config::read(&private)?;

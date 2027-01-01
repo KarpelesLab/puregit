@@ -22,6 +22,7 @@ pub mod identity;
 pub(crate) mod incoming;
 mod maintenance;
 pub(crate) mod midx;
+mod sparse_index;
 mod staging;
 pub use staging::{IndexLock, Stage};
 pub(crate) mod submodule;
@@ -427,6 +428,17 @@ impl Repository {
     /// Capture timestamps and bytes from the same index even if another
     /// writer replaces it during the read.
     pub(crate) fn timed_index(&self) -> Result<(Index, Option<std::time::Duration>)> {
+        let (index, time) = self.disk_index()?;
+        Ok((self.expand_index(index)?, time))
+    }
+
+    /// Read the staging index retaining any sparse directory entries. Use
+    /// [`Self::index`] to obtain one entry per tracked file instead.
+    pub fn sparse_index(&self) -> Result<Index> {
+        Ok(self.disk_index()?.0)
+    }
+
+    pub(crate) fn disk_index(&self) -> Result<(Index, Option<std::time::Duration>)> {
         use std::io::Read;
         let mut file = match std::fs::File::open(self.git_path("index")) {
             Ok(file) => file,

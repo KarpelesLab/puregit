@@ -207,3 +207,84 @@ fn linked_checkout_isolation() {
     assert!(!other.join("top/x").exists());
     assert!(!p.join(".git/info/sparse-checkout").exists());
 }
+
+#[test]
+fn sparse_index_both_directions() {
+    let Some(ctx) = Ctx::new("sparse-index") else {
+        return;
+    };
+    let g = fixture(&ctx, "git");
+    let p = fixture(&ctx, "pure");
+    let setup = ["sparse-checkout", "set", "--sparse-index", "a/b"];
+    if !ctx.git(&g, &setup).ok() {
+        return;
+    }
+    ctx.pure_ok(&p, &setup);
+    let raw = ["ls-files", "--sparse", "-ts"];
+    let verify = || {
+        let want = ctx.git_ok(&g, &raw);
+        assert!(want.contains("S 040000"));
+        assert_eq!(want, ctx.pure_ok(&p, &raw));
+        assert_eq!(want, ctx.git_ok(&p, &raw));
+        ctx.same(&g, &p, &["write-tree"]);
+        compare(&ctx, &g, &p);
+        ctx.git_ok(&p, &["fsck", "--no-dangling"]);
+    };
+    verify();
+    ctx.same(&g, &p, &["switch", "-q", "other"]);
+    verify();
+    for d in [&g, &p] {
+        ctx.git_ok(d, &["update-index", "--index-version=4"]);
+        write(d, "a/b/file", "edited in cone\n");
+    }
+    ctx.same(&g, &p, &["add", "a/b/file"]);
+    verify();
+    ctx.same(&g, &p, &["commit", "-qm", "inside"]);
+    verify();
+    ctx.same(&g, &p, &["sparse-checkout", "reapply", "--no-sparse-index"]);
+    assert!(!ctx.pure_ok(&p, &raw).contains("S 040000"));
+    compare(&ctx, &g, &p);
+    ctx.same(&g, &p, &["sparse-checkout", "reapply", "--sparse-index"]);
+    verify();
+    ctx.same(&g, &p, &["sparse-checkout", "disable"]);
+    compare(&ctx, &g, &p);
+}
+
+#[test]
+fn compact_sha256() {
+    let Some(ctx) = Ctx::new("sparse256") else {
+        return;
+    };
+    let p = ctx.dir("repo");
+    if !ctx.git(&p, &["init", "-q", "--object-format=sha256"]).ok() {
+        return;
+    }
+    ctx.pin_config(&p);
+    write(&p, "dir/sub/file", "example\n");
+    write(&p, "root", "root\n");
+    ctx.git_ok(&p, &["add", "."]);
+    ctx.git_ok(&p, &["commit", "-qm", "one"]);
+    if !ctx
+        .git(&p, &["sparse-checkout", "set", "--sparse-index"])
+        .ok()
+    {
+        return;
+    }
+    let raw = ["ls-files", "--sparse", "-ts"];
+    let orig = std::fs::read(p.join(".git/index")).unwrap();
+    let idx = puregit::index::Index::parse(puregit::oid::HashAlgo::Sha256, &orig).unwrap();
+    assert!(idx.is_sparse());
+    assert_eq!(idx.serialize(), orig);
+    assert_eq!(ctx.git_ok(&p, &raw), ctx.pure_ok(&p, &raw));
+    let tree = ctx.git_ok(&p, &["write-tree"]);
+    assert_eq!(tree, ctx.pure_ok(&p, &["write-tree"]));
+    ctx.pure_ok(&p, &["sparse-checkout", "reapply"]);
+    assert!(ctx.git_ok(&p, &raw).contains("S 040000"));
+    assert_eq!(tree, ctx.git_ok(&p, &["write-tree"]));
+    assert!(ctx.pure_ok(&p, &["status", "--porcelain"]).is_empty());
+    write(&p, "dir/sub/file", "visible edit\n");
+    assert_eq!(
+        ctx.pure_ok(&p, &["status", "--porcelain"]),
+        " M dir/sub/file\n"
+    );
+}

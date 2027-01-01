@@ -463,9 +463,11 @@ impl StatusView {
         }
         let cfg = repo.effective_config()?;
         if cfg.get_bool("core", None, "sparseCheckout") == Some(true) {
-            let index = repo.index()?;
+            let index = repo.sparse_index()?;
             let total = index.entries.len();
-            if cfg.get_bool("index", None, "sparse") == Some(true) {
+            if cfg.get_bool("index", None, "sparse") == Some(true)
+                && cfg.get_bool("core", None, "sparseCheckoutCone") == Some(true)
+            {
                 say("You are in a sparse checkout.\n");
             } else if total > 0 {
                 let visible = index
