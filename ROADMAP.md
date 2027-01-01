@@ -63,8 +63,9 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] `~/.ssh/config` **[partial]**: `Include`, `Match`, token expansion, `ProxyJump`.
 - [ ] Signed pushes **[new]**.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
-- [ ] `bundle-uri`, and partial clones that fetch missing objects on demand in every
-      command rather than only at checkout **[partial]**.
+- [ ] `bundle-uri` **[new]**.
+- [ ] Partial clones **[partial]**. Batch more history reads and support
+      promisor-aware connectivity checks during maintenance.
 - [ ] LFS **[partial]**: locking, `prune`, `migrate`, pointer extensions, and transfers
       other than `basic`.
 

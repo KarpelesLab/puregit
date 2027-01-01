@@ -13,6 +13,7 @@ pub(super) fn parse(args: &mut Vec<Vec<u8>>) -> CmdResult {
             })
         };
         match arg.as_slice() {
+            b"--no-lazy-fetch" => set("GIT_NO_LAZY_FETCH", "1"),
             b"--no-replace-objects" => NO_REPLACE.set(true),
             b"--no-pager" | b"-P" => PAGINATE.set(Some(false)),
             b"--paginate" | b"-p" => PAGINATE.set(Some(true)),

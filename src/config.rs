@@ -70,6 +70,30 @@ pub struct Config {
 }
 
 impl Config {
+    /// Configured promisor remotes in fetch order. Git tries the original
+    /// partial clone remote last, after any additional mirrors.
+    pub fn promisor_remotes(&self) -> Vec<&str> {
+        let origin = self
+            .get("extensions", None, "partialclone")
+            .filter(|s| !s.is_empty());
+        let mut names: Vec<_> = self
+            .subsections("remote")
+            .into_iter()
+            .filter(|&n| {
+                Some(n) != origin
+                    && (self.get_bool("remote", Some(n), "promisor") == Some(true)
+                        || self.get("remote", Some(n), "partialclonefilter").is_some())
+            })
+            .collect();
+        names.extend(origin);
+        names
+    }
+
+    /// Whether some objects can be supplied by a promisor remote.
+    pub fn is_partial_clone(&self) -> bool {
+        !self.promisor_remotes().is_empty()
+    }
+
     /// An empty configuration.
     pub fn new() -> Self {
         Config::default()

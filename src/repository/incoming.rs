@@ -95,7 +95,7 @@ impl Repository {
             .unwrap_or("100")
             .parse::<u32>()
             .map_err(|_| Error::Config("invalid unpack limit".into()))?;
-        let promisor = cfg.get("extensions", None, "partialclone").is_some();
+        let promisor = cfg.is_partial_clone();
         Ok((limit, promisor))
     }
 

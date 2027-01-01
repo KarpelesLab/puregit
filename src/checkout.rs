@@ -751,6 +751,11 @@ impl<'a> Planner<'a> {
         if refusal.paths().next().is_some() {
             return Err(Error::WouldOverwrite(alloc::boxed::Box::new(refusal)));
         }
+        self.repo.prefetch_objects(
+            self.write
+                .iter()
+                .filter_map(|(_, mode, id)| (*mode != FileMode::Gitlink).then_some(*id)),
+        )?;
         for (path, mode, id) in &self.write {
             if ancestors(path).any(|dir| self.target.contains_key(dir)) {
                 return Err(Error::Unsupported(alloc::format!(

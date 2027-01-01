@@ -271,3 +271,39 @@ pub(super) fn follow_tags(
     }
     Ok(refs)
 }
+
+/// Only enable network reads after ownership checks. The callback gets an
+/// isolated repository view so negotiation cannot trigger another lazy fetch.
+pub(super) fn enable_promisors(repo: &mut Repository) -> CmdResult {
+    if std::env::var("GIT_NO_LAZY_FETCH").is_ok_and(|s| !is_false(&s)) {
+        return Ok(());
+    }
+    let cfg = repo.effective_config()?;
+    let sources: Vec<_> = cfg
+        .promisor_remotes()
+        .into_iter()
+        .filter_map(|name| {
+            let url = urls(&cfg, name, false).into_iter().next()?;
+            Some((name.to_owned(), url))
+        })
+        .collect();
+    if sources.is_empty() {
+        return Ok(());
+    }
+    repo.set_promisor_handler(Some(std::sync::Arc::new(move |view, wants| {
+        for (name, url) in &sources {
+            let result = connect(url, view.algo(), &cfg, name, |transport, _| {
+                puregit::client::fetch_objects(view, transport, wants)?;
+                Ok(())
+            });
+            if result.is_ok() && wants.iter().all(|id| view.objects().contains(id)) {
+                return Ok(());
+            }
+        }
+        Err(puregit::Error::Protocol(format!(
+            "could not fetch {} from promisor remote",
+            wants[0]
+        )))
+    })));
+    Ok(())
+}

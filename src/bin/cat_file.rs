@@ -52,7 +52,7 @@ pub(super) fn cmd_cat_file(args: &[String]) -> CmdResult {
     let repo = open_here()?;
     if flag == "-e" {
         return match resolve(&repo, spec) {
-            Ok(id) if repo.objects().contains(&id) => Ok(()),
+            Ok(id) if repo.objects().contains(&id) || repo.history().contains(&id) => Ok(()),
             Ok(_) => Err(Fail::Code(1, String::new())),
             Err(e) => Err(Fail::Fatal(e.object_message(spec))),
         };

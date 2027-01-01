@@ -18,6 +18,7 @@ pub(crate) mod conversion;
 mod graph;
 pub use graph::{GraphLayout, GraphOptions};
 mod history;
+pub use history::PromisorHandler;
 pub mod identity;
 pub(crate) mod incoming;
 mod maintenance;
@@ -199,13 +200,22 @@ impl Repository {
             algo,
             &location.alternates,
         )?;
+        let mut repo = Self::with_store(location, odb.into());
+        repo.reload_history()?;
+        Ok(repo)
+    }
+
+    // A promisor fetch shares the installed packs with the reader but must
+    // never recursively invoke the reader's missing-object handler.
+    fn with_store(location: Location, odb: std::sync::Arc<CombinedOdb<StdFs>>) -> Self {
+        let algo = odb.algo();
         let own = StdFs::new(location.git_dir());
         let refs = if location.git_dir() == location.common_dir() {
             RefStore::new(own, algo)
         } else {
             RefStore::with_common(own, StdFs::new(location.common_dir()), algo)
         };
-        let mut repo = Repository {
+        Repository {
             location,
             algo,
             odb: history::History::new(odb),
@@ -215,9 +225,7 @@ impl Repository {
             merge_driver: None,
             #[cfg(any(feature = "client", feature = "server"))]
             receive_hooks: None,
-        };
-        repo.reload_history()?;
-        Ok(repo)
+        }
     }
 
     /// Reloads the object database, picking up packs added since `open`.
@@ -230,7 +238,8 @@ impl Repository {
             StdFs::new(self.location.object_directory()),
             self.algo,
             &self.location.alternates,
-        )?;
+        )?
+        .into();
         Ok(())
     }
 
@@ -732,10 +741,7 @@ impl Repository {
         let mut roots = self.roots()?;
         roots.extend(self.recent_roots()?);
         let report = crate::fsck::check_from(self, &roots)?;
-        let partial = self
-            .config()?
-            .get("extensions", None, "partialclone")
-            .is_some();
+        let partial = self.config()?.is_partial_clone();
         if let Some(p) = (report.problems.iter()).find(|p| !partial || !p.is_missing()) {
             return Err(Error::Io(alloc::format!(
                 "prune: not deleting anything, as the repository is damaged: {} {}",

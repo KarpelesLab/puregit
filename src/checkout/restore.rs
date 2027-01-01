@@ -123,6 +123,11 @@ impl Repository {
             }
         }
         if opts.worktree {
+            self.prefetch_objects(
+                desired
+                    .values()
+                    .filter_map(|(mode, id)| (*mode != FileMode::Gitlink).then_some(*id)),
+            )?;
             let wd = open_work_dir(self)?;
             let converter = match source {
                 RestoreSource::Tree(tree) => Converter::for_checkout(self, &tree, &wd)?,

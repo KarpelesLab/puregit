@@ -412,7 +412,10 @@ fn fetch_one(
             transport,
             ad,
             opts.depth.filter(|_| !opts.dry),
-            opts.filter.clone(),
+            opts.filter.clone().or_else(|| {
+                cfg.get("remote", Some(name), "partialclonefilter")
+                    .map(str::to_owned)
+            }),
             !follow.is_empty(),
         )?;
         if opts.progress && !opts.quiet && outcome.received_objects > 0 {

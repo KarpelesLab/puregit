@@ -5,20 +5,62 @@ use super::*;
 use crate::object::Commit;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use std::sync::{Arc, Mutex};
+
+/// Called to install missing objects in the given repository. The handle
+/// shares the calling repository's physical store and has no promisor
+/// handler or history overrides. It may be used with a client transport.
+pub type PromisorHandler = Arc<
+    dyn Fn(&mut Repository, &[ObjectId]) -> Result<()> + Send + Sync + core::panic::RefUnwindSafe,
+>;
+
+struct Promisor {
+    location: Location,
+    fetch: PromisorHandler,
+    lock: Mutex<()>,
+}
 
 pub(super) struct History {
-    pub(super) raw: CombinedOdb<StdFs>,
+    pub(super) raw: Arc<CombinedOdb<StdFs>>,
+    promisor: Option<Promisor>,
     replacements: BTreeMap<ObjectId, ObjectId>,
     grafts: BTreeMap<ObjectId, Vec<ObjectId>>,
 }
 
 impl History {
-    pub(super) fn new(raw: CombinedOdb<StdFs>) -> Self {
+    pub(super) fn new(raw: Arc<CombinedOdb<StdFs>>) -> Self {
         Self {
             raw,
+            promisor: None,
             replacements: BTreeMap::new(),
             grafts: BTreeMap::new(),
         }
+    }
+
+    fn demand(&self, ids: &[ObjectId]) -> Result<()> {
+        let Some(p) = &self.promisor else {
+            return Ok(());
+        };
+        let _guard = p
+            .lock
+            .lock()
+            .map_err(|_| Error::Io("promisor handler failed".into()))?;
+        let mut missing: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| !id.is_zero() && id.algo() == self.raw.algo() && !self.raw.contains(id))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        let mut view = Repository::with_store(p.location.clone(), self.raw.clone());
+        (p.fetch)(&mut view, &missing)?;
+        if let Some(id) = missing.iter().find(|id| !self.raw.contains(id)) {
+            return Err(Error::Protocol(format!("promisor did not provide {id}")));
+        }
+        Ok(())
     }
 
     fn resolve(&self, mut id: ObjectId) -> Result<ObjectId> {
@@ -40,6 +82,38 @@ impl History {
 }
 
 impl Repository {
+    /// Enable retrieval of missing objects on history reads and queries.
+    /// Disabled by default. Physical reads via [`Self::objects`] remain
+    /// local, including connectivity checks and transport negotiation.
+    /// Calls are serialized. The handler should use the supplied handle
+    /// and must not re-enter the original handle.
+    pub fn set_promisor_handler(&mut self, handler: Option<PromisorHandler>) {
+        self.odb.promisor = handler.map(|fetch| Promisor {
+            location: self.location.clone(),
+            fetch,
+            lock: Mutex::new(()),
+        });
+    }
+
+    /// Fetch missing objects in one batch, honoring replacement refs.
+    /// Without a handler the iterator is never consumed.
+    pub fn prefetch_objects(&self, ids: impl IntoIterator<Item = ObjectId>) -> Result<()> {
+        if self.odb.promisor.is_none() {
+            return Ok(());
+        }
+        let mut wanted = Vec::new();
+        for id in ids {
+            let target = self.odb.resolve(id)?;
+            if !self.objects().contains_packed(&target) {
+                wanted.push(target);
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        self.odb.demand(&wanted)
+    }
+
     /// Reads through replace refs. Parsed commits and revision walks also
     /// honour parent lists in `info/grafts`. For the actual objects, including
     /// the bases of pack deltas, use [`Repository::objects`].
@@ -100,17 +174,29 @@ impl ObjectDatabase for History {
         self.raw.algo()
     }
     fn contains(&self, id: &ObjectId) -> bool {
-        self.resolve(*id)
-            .is_ok_and(|target| self.raw.contains(&target))
+        self.resolve(*id).is_ok_and(|target| {
+            self.raw.contains(&target)
+                || (self.promisor.is_some()
+                    && self.demand(&[target]).is_ok()
+                    && self.raw.contains(&target))
+        })
     }
     fn read(&self, id: &ObjectId) -> Result<(ObjectType, Vec<u8>)> {
-        self.raw.read(&self.resolve(*id)?)
+        let target = self.resolve(*id)?;
+        match self.raw.read(&target) {
+            Err(Error::NotFound(_)) if self.promisor.is_some() => {
+                self.demand(&[target])?;
+                self.raw.read(&target)
+            }
+            result => result,
+        }
     }
     fn write(&self, ty: ObjectType, payload: &[u8]) -> Result<ObjectId> {
         self.raw.write(ty, payload)
     }
     fn read_object(&self, id: &ObjectId) -> Result<Object> {
-        let mut object = self.raw.read_object(&self.resolve(*id)?)?;
+        let (ty, payload) = self.read(id)?;
+        let mut object = Object::parse(self.algo(), ty, &payload)?;
         if let Object::Commit(c) = &mut object
             && let Some(parents) = self.grafts.get(id)
         {
@@ -119,7 +205,10 @@ impl ObjectDatabase for History {
         Ok(object)
     }
     fn read_typed(&self, id: &ObjectId, expected: ObjectType) -> Result<Vec<u8>> {
-        let bytes = self.raw.read_typed(&self.resolve(*id)?, expected)?;
+        let (actual, bytes) = self.read(id)?;
+        if actual != expected {
+            return Err(Error::UnexpectedType { expected, actual });
+        }
         if expected == ObjectType::Commit
             && let Some(parents) = self.grafts.get(id)
         {

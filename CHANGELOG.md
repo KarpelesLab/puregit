@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Retrieve missing history objects from promisor remotes, including
+  fallback mirrors. Batch checkout, restore and patch reads. Add
+  `--no-lazy-fetch`, honor `GIT_NO_LAZY_FETCH` and retain configured fetch
+  filters. Library users can opt in with a serialized Rust callback.
+
 - Compare trees in path order with `walk::visit_tree_changes`. Skip
   identical subtrees, borrow entry names from the tree payload and allow
   callbacks to prune or end the walk. Share the implementation between

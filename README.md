@@ -88,6 +88,11 @@ matches git's HEAD, history, and checkout exactly).
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3/v4 index with `write-tree`; the `.git/config` INI format.
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
+  History reads in partial clones fetch missing objects from configured
+  promisor remotes. Use `--no-lazy-fetch` before the command or set
+  `GIT_NO_LAZY_FETCH=1` to disable automatic downloads. Library callers
+  opt in with `Repository::set_promisor_handler` and can batch requests
+  with `prefetch_objects`. Physical object store queries stay local.
   `--shared` and `--reference` borrow objects from another local repository.
   The source must keep those objects for as long as the clone needs them.
 - **Remotes** can be added, renamed, inspected or removed with `remote`.

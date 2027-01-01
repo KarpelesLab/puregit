@@ -759,6 +759,7 @@ fn open_optional() -> Result<Option<Repository>, Fail> {
     }
     let mut repo = Repository::open_at(location).map_err(plain)?;
     filters::enable(&mut repo);
+    network::enable_promisors(&mut repo)?;
     merge_driver::enable(&mut repo);
     print_notices(&mut repo, true);
     Ok(Some(repo))
@@ -3769,6 +3770,17 @@ impl<'r> Differ<'r> {
 
     /// Prints ordinary changes.
     fn print(&self, changes: &[Change], formats: Formats, out: &mut Vec<u8>) -> CmdResult {
+        if formats.patch || formats.stat || formats.shortstat || formats.numstat {
+            self.repo
+                .prefetch_objects(changes.iter().filter(|c| !c.unmerged).flat_map(|c| {
+                    [c.old, c.new.filter(|_| c.content.is_none())]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(mode, id)| {
+                            matches!(mode, 0o100644 | 0o100755 | 0o120000).then_some(id)
+                        })
+                }))?;
+        }
         let start = out.len();
         self.lists(changes, formats, out)?;
         if formats.patch {

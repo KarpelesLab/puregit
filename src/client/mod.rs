@@ -153,11 +153,7 @@ pub fn fetch_advertised_with_tags(
     // Request only capabilities the server actually advertised (the negotiated
     // intersection of our preferences with its offer), then echo our
     // object-format so a SHA-256 exchange is unambiguous.
-    let partial = req.filter.is_some()
-        || repo
-            .config()?
-            .get("extensions", None, "partialclone")
-            .is_some();
+    let partial = req.filter.is_some() || repo.config()?.is_partial_clone();
     let flags: &[&str] = if partial {
         &["ofs-delta", "multi_ack", "side-band-64k"]
     } else {
@@ -211,6 +207,9 @@ pub fn fetch_objects(
     }
 
     let advert = transport.discover(Service::UploadPack)?;
+    if advert.object_format != repo.algo() || wanted.iter().any(|id| id.algo() != repo.algo()) {
+        return Err(Error::Protocol("mismatched object format".into()));
+    }
     let haves: Vec<ObjectId> = repo.refs().list()?.into_values().collect();
     let mut req = FetchRequest {
         wants: wanted,

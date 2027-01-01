@@ -750,6 +750,41 @@ fn partial_clone_backfills_the_selected_tree_only() {
                 .flatten()
                 .any(|e| e.path().extension().is_some_and(|ext| ext == "promisor"))
         );
+        // Raw library reads are local by default. The CLI can also be
+        // explicitly restricted to objects already installed.
+        assert!(repo.history().read(&old).is_err());
+        assert!(
+            !c.pure(&pd, &["--no-lazy-fetch", "cat-file", "-e", &old.to_hex()])
+                .ok()
+        );
+        assert!(
+            !c.run_full(
+                Tool::Pure,
+                &pd,
+                &["cat-file", "-e", &old.to_hex()],
+                None,
+                &[("GIT_NO_LAZY_FETCH", "1")]
+            )
+            .ok()
+        );
+        assert!(
+            !puregit::Repository::open(&pd)
+                .unwrap()
+                .objects()
+                .contains(&old)
+        );
+        let expected = c.git_ok(src, &["cat-file", "-p", "v1:a.txt"]);
+        assert_eq!(c.pure_ok(&pd, &["cat-file", "-p", "v1:a.txt"]), expected);
+        assert!(
+            puregit::Repository::open(&pd)
+                .unwrap()
+                .objects()
+                .contains(&old)
+        );
+        assert_eq!(
+            c.pure_ok(&pd, &["--no-lazy-fetch", "cat-file", "-p", &old.to_hex()]),
+            expected
+        );
         c.git_ok(&pd, &["fsck", "--strict"]);
     }
 }
@@ -876,4 +911,88 @@ fn clean_does_not_follow_symlinks() {
     ctx.same(&g, &p, &["clean", "-fdx"]);
     assert_eq!(read(&outside, "secret").unwrap(), b"precious");
     assert!(!p.join("loose").is_symlink());
+}
+
+#[test]
+fn partial_clone_history_and_restore_with_fallback_remote() {
+    use puregit::odb::ObjectDatabase;
+    let c = ctx!("partial-lazy");
+    let src = c.fixture();
+    c.git_ok(src, &["config", "uploadpack.allowFilter", "true"]);
+    c.git_ok(src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let url = file_url(src);
+    for command in [
+        &["diff", "v1", "HEAD", "--", "a.txt"][..],
+        &["restore", "--source=v1", "--", "a.txt"],
+        &["cat-file", "-e", "v1:a.txt"],
+        &["show", "v1:a.txt"],
+    ] {
+        let pd = c.dir(command[0]);
+        // Use a Git-created clone with remote.origin.promisor but no
+        // extensions.partialClone, and an unreachable additional mirror.
+        c.git_ok(&pd, &["clone", "-q", "--filter=blob:none", &url, "."]);
+        c.git_ok(&pd, &["config", "remote.mirror.url", "../absent"]);
+        c.git_ok(&pd, &["config", "remote.mirror.promisor", "true"]);
+        c.git_ok(&pd, &["config", "remote.origin.url", "../missing"]);
+        c.git_ok(&pd, &["config", "remote.backup.url", &url]);
+        c.git_ok(&pd, &["config", "remote.backup.promisor", "true"]);
+        let old = c.git_ok(src, &["rev-parse", "v1:a.txt"]);
+        let repo = puregit::Repository::open(&pd).unwrap();
+        let old = puregit::ObjectId::from_hex(repo.algo(), old.trim()).unwrap();
+        assert!(!repo.objects().contains(&old));
+        let actual = c.pure_ok(&pd, command);
+        if command[0] == "restore" {
+            assert_eq!(
+                std::fs::read(pd.join("a.txt")).unwrap(),
+                c.git(src, &["show", "v1:a.txt"]).stdout
+            );
+        } else {
+            assert_eq!(actual, c.git_ok(src, command));
+        }
+        assert!(
+            puregit::Repository::open(&pd)
+                .unwrap()
+                .objects()
+                .contains(&old)
+        );
+    }
+}
+
+#[test]
+fn promisor_batch_is_deduplicated_and_shared() {
+    use puregit::{ObjectType, odb::ObjectDatabase};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let c = ctx!("lazy-batch");
+    let mut repo = puregit::Repository::init(c.dir("lazy")).unwrap();
+    let all = [b"first".as_slice(), b"second", b"third"];
+    let [a, b, d] = all.map(|s| puregit::hash::hash_object(repo.algo(), ObjectType::Blob, s));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    repo.set_promisor_handler(Some(Arc::new(move |view, wants| {
+        let n = count.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(wants.len(), if n == 0 { 2 } else { 1 });
+        for id in wants {
+            assert!(!view.history().contains(id));
+            let data = all
+                .iter()
+                .find(|s| puregit::hash::hash_object(view.algo(), ObjectType::Blob, s) == *id)
+                .unwrap();
+            view.write_object(ObjectType::Blob, data)?;
+        }
+        Ok(())
+    })));
+    assert!(repo.objects().read(&d).is_err());
+    repo.prefetch_objects([a, b, a, b]).unwrap();
+    repo.prefetch_objects([a, b]).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| assert_eq!(repo.history().read(&d).unwrap().1, b"third"));
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(repo.objects().contains(&d));
 }
