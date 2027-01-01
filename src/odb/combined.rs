@@ -449,7 +449,9 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
     pub fn object_ids(&self) -> Result<Vec<ObjectId>> {
         let mut ids = BTreeSet::new();
         for db in core::iter::once(self).chain(&self.alternates) {
-            ids.extend(db.packed_object_ids());
+            for pack in db.packs().iter() {
+                ids.extend((0..pack.index.len()).filter_map(|i| pack.index.id_at(i)));
+            }
             let fs = db.loose.vfs();
             if !fs.exists("") {
                 continue;

@@ -501,7 +501,7 @@ commands:
     hash-object [-w] [-t <type>] [--path=<file>|--no-filters] [--stdin] <file>...
                                 compute an object id (and optionally store it)
     cat-file -t|-p|-s|-e <object>  show an object's type, contents, or size
-    cat-file --batch[-check]    print type/size[/contents] for names on stdin
+    cat-file --batch[-check] | --batch-command [--buffer] [-Z] [--batch-all-objects]
     rev-parse <rev>...          resolve revisions to object ids
     add [-i|-p|-A|-u|--renormalize] [-f] [-n] [-N] <pathspec>...
                                 stage working-tree files (or deletions)
@@ -1266,6 +1266,11 @@ fn rev_path(repo: &Repository, path: &str) -> Result<String, RevErr> {
 /// where a path starting with `./` or `../` is relative to the current
 /// directory.
 fn resolve(repo: &Repository, spec: &str) -> Result<ObjectId, RevErr> {
+    resolve_with_mode(repo, spec).map(|(id, _)| id)
+}
+
+/// Keep the file mode for path expressions used by cat-file batch formats.
+fn resolve_with_mode(repo: &Repository, spec: &str) -> Result<(ObjectId, Option<u32>), RevErr> {
     if let Some((stage, path)) = split_stage(spec) {
         let path = rev_path(repo, path)?;
         let index = repo.index().map_err(|_| RevErr::Unknown)?;
@@ -1273,7 +1278,7 @@ fn resolve(repo: &Repository, spec: &str) -> Result<ObjectId, RevErr> {
             .entries
             .iter()
             .find(|e| e.stage == stage && e.path == path.as_bytes())
-            .map(|e| e.id)
+            .map(|e| (e.id, Some(e.mode)))
             .ok_or(RevErr::PathNotInIndex(path));
     }
     if let Some((rev, path)) = spec.split_once(':') {
@@ -1281,7 +1286,7 @@ fn resolve(repo: &Repository, spec: &str) -> Result<ObjectId, RevErr> {
         let tree = peel_to(repo, id, ObjectType::Tree)?;
         let path = rev_path(repo, path)?;
         return tree_lookup(repo, tree, &path)
-            .map(|(_, id)| id)
+            .map(|(mode, id)| (id, (!path.is_empty()).then(|| mode_num(mode))))
             .ok_or_else(|| RevErr::PathNotInTree {
                 path,
                 rev: rev.to_string(),
@@ -1337,7 +1342,7 @@ fn resolve(repo: &Repository, spec: &str) -> Result<ObjectId, RevErr> {
             return Err(RevErr::Unknown);
         }
     }
-    Ok(id)
+    Ok((id, None))
 }
 
 /// Resolves `spec` for a command that needs an existing object.

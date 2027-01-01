@@ -214,6 +214,14 @@ matches git's HEAD, history, and checkout exactly).
   `unbundle` for full or incremental v2 and v3 bundles. Clone and fetch
   directly from a local bundle. Pack bytes stream through the on-disk
   indexer. Filtered bundles require a promisor remote and cannot be cloned.
+- **Object queries** stream responses using `cat-file --batch` and
+  `--batch-check`. With `--batch-command`, send `info` or `contents`
+  followed by an object name. Add `--buffer` to queue commands until
+  `flush` or EOF. Use `-Z` for NUL-delimited input and output.
+  `--batch-all-objects` includes alternates and ignores replacements.
+  Formats support `objectname`, `objecttype`, `objectsize`, `objectmode`
+  and `rest`. Filter with `blob:none`, `blob:limit=<size>` or
+  `object:type=<type>`.
 - **Repository information** includes `var` for logical variables and
   `count-objects -vH` for loose and packed storage, garbage, redundant
   loose objects and alternates.

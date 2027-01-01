@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream cat-file responses before EOF. Add batch command mode, explicit
+  flush, NUL framing, object filters and physical object enumeration.
+  Skip inflation for name-only queries over all objects.
+
 - Batch missing blobs for selected archive entries, grep, blame copy
   candidates and pickaxe searches. Keep quiet searches lazy and exclude
   ignored archive entries from downloads.

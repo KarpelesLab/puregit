@@ -391,3 +391,141 @@ fn streaming_index_completes_thin_packs_and_cleans_up_errors() {
         }
     }
 }
+
+#[test]
+fn cat_file_batch_formats_commands_and_physical_objects() {
+    let Some(c) = Ctx::new("cat-batch") else {
+        return;
+    };
+    let d = c.copy("query");
+    let query = |args: &[&str], data: &[u8]| {
+        let (git, pure) = c.both_stdin(&d, &d, args, data);
+        // Git before 2.41 has no -Z and older versions recognize
+        // --filter only as an abbreviation of --filters.
+        if (git.code == 129 && git.err().contains("unknown") && args.contains(&"-Z"))
+            || git.err_line() == "error: option `filters' takes no value"
+            || git.err().contains("bad cat-file format: %(objectmode)")
+            || git.err_line() == "fatal: unknown format element: objectmode"
+        {
+            return;
+        }
+        assert_same(args, &git, &pure);
+        if git.err_line() == "fatal: unknown format element: unknown" {
+            assert_eq!(pure.err_line(), "fatal: bad cat-file format: %(unknown)");
+        } else if !git.ok() {
+            assert_eq!(git.err_line(), pure.err_line());
+        }
+    };
+    query(
+        &[
+            "cat-file",
+            "--batch-check=%(objectname):%(rest) %% %(objecttype)",
+        ],
+        b"HEAD  a b\nHEAD:a.txt\t\tc\nnotthere extra\nHEAD\r\n",
+    );
+    query(
+        &["cat-file", "--batch-check=%(objectmode) %(objectname)"],
+        b"HEAD\nHEAD:a.txt\n:a.txt\nHEAD:\n",
+    );
+    query(
+        &["cat-file", "--batch-command"],
+        b"info HEAD\ncontents HEAD:a.txt\ninfo missing\n",
+    );
+    query(
+        &[
+            "cat-file",
+            "--batch-command=%(objecttype) %(rest)",
+            "--buffer",
+        ],
+        b"info HEAD x\ncontents HEAD:a.txt y\nflush\nflush\ninfo missing z\ninfo HEAD\n",
+    );
+    query(
+        &["cat-file", "--batch", "-Z"],
+        b"HEAD:a.txt\0no\nsuch\0HEAD\0",
+    );
+    query(&["cat-file", "--batch-check", "-z"], b"HEAD:a.txt\0HEAD\0");
+    query(
+        &["cat-file", "--batch-command", "--buffer", "-Z"],
+        b"info HEAD\0contents HEAD:a.txt\0flush\0",
+    );
+    for filter in [
+        "--filter=blob:none",
+        "--filter=blob:limit=5",
+        "--filter=object:type=blob",
+    ] {
+        query(
+            &["cat-file", "--batch-check", filter],
+            b"HEAD\nHEAD:a.txt\nno\n",
+        );
+    }
+    for data in [
+        "flush\n",
+        "info\n",
+        "xyz\n",
+        "info HEAD\nflush x\n",
+        "\n",
+        " info HEAD\n",
+    ] {
+        query(&["cat-file", "--batch-command"], data.as_bytes());
+    }
+    query(&["cat-file", "--batch-check=%(unknown)"], b"");
+    c.git_ok(&d, &["repack", "-ad"]);
+    c.run_full(
+        Tool::Git,
+        &d,
+        &["hash-object", "-w", "--stdin"],
+        Some(b"extra"),
+        &[],
+    );
+    c.git_ok(&d, &["replace", "HEAD", "HEAD^"]);
+    for mode in ["--batch-check", "--batch", "--batch-check=%(objectname)"] {
+        c.same(&d, &d, &["cat-file", mode, "--batch-all-objects"]);
+    }
+}
+
+#[test]
+fn cat_file_replies_before_eof() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let Some(c) = Ctx::new("cat-interactive") else {
+        return;
+    };
+    for (mode, request) in [
+        (&["--batch-check=%(objecttype)"][..], "HEAD\n"),
+        (
+            &["--batch-command=%(objecttype)", "--buffer"],
+            "info HEAD\nflush\n",
+        ),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_puregit"))
+            .current_dir(c.fixture())
+            .env("HOME", c.root())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("cat-file")
+            .args(mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (send, recv) = mpsc::channel();
+        let mut pipe = BufReader::new(child.stdout.take().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut line = String::new();
+            pipe.read_line(&mut line).unwrap();
+            send.send(line).unwrap();
+        });
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        let result = recv.recv_timeout(Duration::from_secs(10));
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), "commit\n");
+    }
+}
