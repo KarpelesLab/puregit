@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Render ASCII history graphs, select topological, date or author-date order,
+  and list child commits with `rev-list --children`.
+
 - Follow files across renames with `log --follow`. Search for changed lines
   with `-G` or a change in occurrence counts with `-S`, including regular
   expressions, matching paths and whole changesets.

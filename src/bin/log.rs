@@ -1,5 +1,8 @@
 //! Shared revision selection for log and rev-list.
 use super::*;
+#[path = "log_graph.rs"]
+mod graph;
+use graph::Order;
 use regex::bytes::Regex;
 use search::Syntax;
 
@@ -231,6 +234,7 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
     let (mut reverse, mut negative, mut first_parent) = (false, false, false);
     let mut decoration = None;
     let mut raw = plumbing;
+    let (mut graph, mut children, mut order) = (false, false, None);
     let mut abbrev = 7;
     let mut show_short = None;
     let mut patterns = Vec::new();
@@ -257,6 +261,11 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
             "--max-count" | "-n" => max = number(value()?)?,
             "--skip" => skip = number(value()?)?,
             "--reverse" => reverse = true,
+            "--graph" => graph = true,
+            "--children" if plumbing => children = true,
+            "--topo-order" => order = Some(Order::Topo),
+            "--date-order" => order = Some(Order::Date),
+            "--author-date-order" => order = Some(Order::Author),
             "--follow" => follow = true,
             "--no-follow" => follow = false,
             "--pickaxe-all" => all = true,
@@ -411,6 +420,27 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
     } else {
         BTreeSet::new()
     };
+    if graph && reverse {
+        return Err("options '--reverse' and '--graph' cannot be used together".into());
+    }
+    if graph && order.is_none() {
+        order = Some(Order::Topo);
+    }
+    let mut child_map = graph::Children::new();
+    let mut ordered = if children || order.is_some() {
+        Some(graph::ordered(&mut walk, order, &mut child_map)?.into_iter())
+    } else {
+        None
+    };
+    let visible: BTreeSet<_> = ordered
+        .as_ref()
+        .filter(|_| graph)
+        .into_iter()
+        .flat_map(|commits| commits.as_slice())
+        .filter(|(_, c)| filter.matches(c))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut drawing = graph::Graph::default();
     let mut deferred = Vec::new();
     let mut trees = Vec::new();
     let (mut count, mut left_count) = (0, 0);
@@ -425,40 +455,67 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
         if listing.count || listing.quiet {
             return Ok(());
         }
+        let mut buf = Vec::new();
         if listing.timestamp {
-            write!(out, "{} ", c.committer.time)?;
+            write!(buf, "{} ", c.committer.time)?;
         }
-        if listing.left_right {
-            write!(out, "{}", if is_left { '<' } else { '>' })?;
+        let mark = if !listing.left_right {
+            b'*'
+        } else if is_left {
+            b'<'
+        } else {
+            b'>'
+        };
+        if listing.left_right && !graph {
+            buf.push(mark);
         }
         let hash = |id: &ObjectId| {
             listing
                 .abbrev
                 .map_or_else(|| id.to_hex(), |n| abbrev_len(&repo, id, n))
         };
+        let parents: Vec<_> = if graph {
+            c.parents
+                .iter()
+                .take(if first_parent { 1 } else { usize::MAX })
+                .filter(|p| visible.contains(*p))
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
         if raw {
-            if !listing.no_commits {
-                write!(out, "{}", hash(&id))?;
-                if listing.parents {
-                    for p in &c.parents {
-                        write!(out, " {}", hash(p))?;
-                    }
+            write!(buf, "{}", hash(&id))?;
+            if listing.parents {
+                for p in &c.parents {
+                    write!(buf, " {}", hash(p))?;
                 }
-                writeln!(out)?;
             }
+            if children && let Some(ids) = child_map.get(&id) {
+                for p in ids.iter().rev() {
+                    write!(buf, " {}", hash(p))?;
+                }
+            }
+            writeln!(buf)?;
         } else {
             if plumbing && !listing.no_commits && matches!(printer.pretty, Pretty::Format { .. }) {
-                writeln!(out, "commit {}", hash(&id))?;
+                writeln!(buf, "commit {}", hash(&id))?;
             }
-            let mut buf = Vec::new();
             printer.selected_commit(&id, c, selected.as_deref(), &mut buf)?;
+        }
+        if graph {
+            drawing.print(&mut out, id, &parents, &buf, mark)?;
+        } else {
             out.write_all(&buf)?;
         }
         Ok(())
     };
-    while max > 0
-        && let Some((id, c)) = walk.next()?
-    {
+    while max > 0 {
+        let item = match &mut ordered {
+            Some(commits) => commits.next(),
+            None => walk.next()?,
+        };
+        let Some((id, c)) = item else { break };
         let selected = if let Some(files) = &files
             && !(reverse && follow)
         {

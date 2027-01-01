@@ -124,7 +124,8 @@ matches git's HEAD, history, and checkout exactly).
   Editor commands accept quoted arguments without shell expansion.
   `log` and `rev-list` share range, date, parent, author and message filters.
   `rev-list` can count, show parents and enumerate objects. `log` supports
-  decorations, reverse output and the short, full and fuller formats.
+  ASCII graphs, decorations, reverse output, topological and date ordering,
+  and the short, full and fuller formats.
   Follow renames with `--follow` and search changes with `-S` or `-G`.
   Branches and tags can be filtered by ancestry, sorted and formatted.
   `branch -m` moves the reflog and tracking configuration with the branch.

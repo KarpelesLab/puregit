@@ -174,3 +174,51 @@ fn changes_to_matching_lines_and_rename_history() {
         c.same(&p, &p, &flags);
     }
 }
+
+#[test]
+fn graph_and_order() {
+    let Some(c) = Ctx::new("log-graph") else {
+        return;
+    };
+    let p = c.fixture();
+    for args in [
+        &["log", "--graph", "--oneline"][..],
+        &["log", "--graph"],
+        &["log", "--graph", "--pretty=fuller"],
+        &["log", "--graph", "--format=%s"],
+        &["log", "--graph", "--first-parent", "--oneline"],
+        &["log", "--graph", "--oneline", "-2", "--all", "--decorate"],
+        &["log", "--graph", "--oneline", "feature..main"],
+        &["log", "--graph", "--oneline", "--no-merges"],
+        &["log", "--graph", "--merges", "--oneline"],
+        &["log", "--graph", "--oneline", "--grep=feature"],
+        &["log", "--date-order", "--oneline"],
+        &["log", "--author-date-order", "--oneline"],
+        &["log", "--topo-order", "--oneline"],
+        &["log", "--graph", "--reverse"],
+        &["rev-list", "--graph", "--all"],
+        &["rev-list", "--children", "HEAD"],
+        &["rev-list", "--topo-order", "--parents", "HEAD"],
+    ] {
+        c.same(p, p, args);
+    }
+}
+
+#[test]
+fn graph_with_three_parents() {
+    let Some(c) = Ctx::new("log-octopus") else {
+        return;
+    };
+    let p = c.copy("octopus");
+    c.git_ok(&p, &["branch", "side1"]);
+    c.git_ok(&p, &["branch", "side2"]);
+    for branch in ["main", "side1", "side2"] {
+        c.git_ok(&p, &["checkout", "-q", branch]);
+        support::write(&p, &format!("{branch}.new"), "added");
+        c.git_ok(&p, &["add", "."]);
+        c.git_ok(&p, &["commit", "-m", branch]);
+    }
+    c.git_ok(&p, &["checkout", "-q", "main"]);
+    c.git_ok(&p, &["merge", "-m", "octopus", "side1", "side2"]);
+    c.same(&p, &p, &["log", "--oneline", "--graph", "--decorate"]);
+}

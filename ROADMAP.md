@@ -48,7 +48,6 @@ Each item is marked with what there is to build on:
 
 ### History and search
 
-- [ ] `log` **[partial]**: `--graph`.
 - [ ] `blame` **[new]**.
 - [ ] `grep` **[new]**.
 - [ ] `bisect` **[new]**.
