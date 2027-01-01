@@ -88,6 +88,11 @@ matches git's HEAD, history, and checkout exactly).
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3/v4 index with `write-tree`; the `.git/config` INI format.
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
+  Use `clone --bundle-uri=<uri>` to seed a clone from a local or HTTP(S)
+  bundle or a v1 list of bundles. The list supports `all` and `any`
+  modes, relative links and creation token ordering. Web lists are limited
+  to the same origin. The CLI publishes verified tips under `refs/bundles/`
+  before fetching from the origin. Shallow options are incompatible.
   History reads in partial clones fetch missing objects from configured
   promisor remotes. Use `--no-lazy-fetch` before the command or set
   `GIT_NO_LAZY_FETCH=1` to disable automatic downloads. Library callers

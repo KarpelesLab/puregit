@@ -847,6 +847,13 @@ impl HttpTransport {
                 "packfile-uris: refusing non-https uri".into(),
             ));
         }
+        self.open_bundle(uri)
+    }
+
+    /// Stream a user-selected HTTP(S) bundle or bundle list. Only a
+    /// direct, unencoded response is accepted. The caller must validate
+    /// any additional URI selected by a downloaded list.
+    pub fn open_bundle(&mut self, uri: &str) -> Result<Box<dyn std::io::Read>> {
         validate_base_url(uri)?;
         let target = rsurl::Url::parse(uri).map_err(map_rsurl_err)?;
         if target.userinfo.is_some() {

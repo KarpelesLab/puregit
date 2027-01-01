@@ -169,3 +169,160 @@ fn sha256_and_invalid_tips() {
         assert_ne!(out.code, 0);
     }
 }
+
+#[test]
+fn clone_seeds_bundles_before_origin() {
+    let Some(c) = Ctx::new("seed-bundle") else {
+        return;
+    };
+    let src = source(&c, &[]);
+    c.git_ok(&src, &["branch", "previous", "base"]);
+    c.git_ok(
+        &src,
+        &["bundle", "create", "base.bundle", "previous", "base"],
+    );
+    c.git_ok(&src, &["bundle", "create", "more.bundle", "base..main"]);
+    write(
+        &src,
+        "list",
+        r#"[bundle]
+    version = 1
+    mode = all
+[bundle "more"]
+    uri = more.bundle
+[bundle "base"]
+    uri = base.bundle
+"#,
+    );
+    let (g, p) = (c.dir("git"), c.dir("pure"));
+    for file in ["base.bundle", "list"] {
+        let uri = src.join(file);
+        let args = [
+            "clone",
+            "-q",
+            "--no-local",
+            "--bundle-uri",
+            uri.to_str().unwrap(),
+            src.to_str().unwrap(),
+            file,
+        ];
+        let git = c.git(&g, &args);
+        if git.code == 129 {
+            return;
+        } // Git before 2.38
+        assert!(git.ok(), "{}", git.err());
+        c.pure_ok(&p, &args);
+        let (gd, pd) = (g.join(file), p.join(file));
+        assert_eq!(c.git_ok(&gd, &["show-ref"]), c.git_ok(&pd, &["show-ref"]));
+        assert_eq!(std::fs::read(pd.join("a")).unwrap(), b"second\n");
+        c.git_ok(&pd, &["fsck", "--strict"]);
+    }
+    let uri = src.join("base.bundle");
+    let result = c.pure(
+        &p,
+        &[
+            "clone",
+            "--depth=1",
+            "--bundle-uri",
+            uri.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "bad",
+        ],
+    );
+    assert_eq!(result.code, 128);
+    assert!(!p.join("bad").exists());
+}
+
+#[test]
+fn broken_bundle_cannot_supply_a_false_tip() {
+    let Some(c) = Ctx::new("seed-broken") else {
+        return;
+    };
+    let src = source(&c, &[]);
+    c.git_ok(&src, &["bundle", "create", "source.bundle", "main"]);
+    let mut data = std::fs::read(src.join("source.bundle")).unwrap();
+    let start = data.iter().position(|&b| b == b'\n').unwrap() + 1;
+    data[start..start + 40].fill(b'1');
+    let uri = src.join("broken.bundle");
+    std::fs::write(&uri, data).unwrap();
+    let p = c.dir("pure");
+    let res = c.pure(
+        &p,
+        &[
+            "clone",
+            "-q",
+            "--bundle-uri",
+            uri.to_str().unwrap(),
+            src.to_str().unwrap(),
+            ".",
+        ],
+    );
+    assert!(res.ok(), "{}", res.err());
+    assert!(
+        res.err()
+            .contains("failed to fetch objects from bundle URI")
+    );
+    assert!(c.git_ok(&p, &["for-each-ref", "refs/bundles"]).is_empty());
+    assert_eq!(
+        c.git_ok(&src, &["rev-parse", "HEAD"]),
+        c.git_ok(&p, &["rev-parse", "HEAD"])
+    );
+    c.git_ok(&p, &["fsck", "--strict"]);
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn http_bundle_list_uses_same_origin_relative_links() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let Some(c) = Ctx::new("http-seed") else {
+        return;
+    };
+    let src = source(&c, &[]);
+    c.git_ok(&src, &["bundle", "create", "source.bundle", "main"]);
+    let body = std::fs::read(src.join("source.bundle")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}/dir/list", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let list=b"[bundle]\nversion=1\nmode=any\n[bundle \"first\"]\nuri=file:///absent\n[bundle \"next\"]\nuri=seed.bundle\n";
+        for (path, bytes) in [
+            ("/dir/list", list.as_slice()),
+            ("/dir/seed.bundle", body.as_slice()),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let first = lines.next().unwrap().unwrap();
+            assert!(first.starts_with(&format!("GET {path} ")), "{first}");
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            )
+            .unwrap();
+            stream.write_all(bytes).unwrap();
+        }
+    });
+    let p = c.dir("pure");
+    let res = c.pure(
+        &p,
+        &[
+            "clone",
+            "-q",
+            "--bundle-uri",
+            &uri,
+            src.to_str().unwrap(),
+            ".",
+        ],
+    );
+    assert!(res.ok(), "{}", res.err());
+    assert_eq!(
+        c.git_ok(&src, &["rev-parse", "HEAD"]),
+        c.git_ok(&p, &["rev-parse", "refs/bundles/heads/main"])
+    );
+    worker.join().unwrap();
+}

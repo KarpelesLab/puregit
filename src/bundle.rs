@@ -140,6 +140,37 @@ impl Header {
             .collect())
     }
 
+    /// Stream the pack following this header, verify connectivity in a
+    /// private view, then publish the pack and its index. Does not edit
+    /// refs. The stream must be positioned just after [`Self::read`].
+    pub fn install(&self, repo: &Repository, mut input: impl Read) -> Result<()> {
+        if self.filter.is_some() || self.refs.is_empty() || !self.missing(repo)?.is_empty() {
+            return Err(Error::Protocol("bundle is incomplete or filtered".into()));
+        }
+        let prepared = repo.prepare_pack(
+            |out| {
+                std::io::copy(&mut input, out)?;
+                Ok(())
+            },
+            true,
+        )?;
+        let incoming = crate::odb::Incoming::from_file(prepared.pack, prepared.index);
+        let tips: Vec<_> = self.refs.iter().map(|r| r.id).collect();
+        let boundary: Vec<_> = self.prerequisites.iter().map(|p| p.0).collect();
+        repo.objects().during_hook(incoming.clone(), || {
+            crate::walk::check_connected(
+                repo.objects(),
+                &tips,
+                &boundary,
+                &BTreeSet::new(),
+                &|_| true,
+            )
+        })?;
+        prepared.pending.publish(false)?;
+        incoming.attach(repo.objects());
+        Ok(())
+    }
+
     /// Write the header followed by a pack containing the selected history.
     /// This writes a complete pack relative to the given prerequisites.
     pub fn write(&self, repo: &Repository, output: &mut impl Write) -> Result<()> {

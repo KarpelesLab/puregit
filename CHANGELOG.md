@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Seed clones with `--bundle-uri` from local or HTTP(S) bundles and
+  v1 lists. Check connectivity before publishing a pack, accept incremental
+  bundles in dependency order and fall back to the origin on failure.
+
 - Retrieve missing history objects from promisor remotes, including
   fallback mirrors. Batch checkout, restore and patch reads. Add
   `--no-lazy-fetch`, honor `GIT_NO_LAZY_FETCH` and retain configured fetch

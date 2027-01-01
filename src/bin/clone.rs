@@ -1,4 +1,5 @@
 use super::*;
+mod seed;
 use puregit::config::Config;
 use puregit::transport::Service;
 use puregit::vfs::{StdFs, Vfs};
@@ -19,6 +20,7 @@ struct Options {
     references: Vec<String>,
     depth: Option<u32>,
     filter: Option<String>,
+    bundle: Option<String>,
     branch: Option<String>,
     origin: String,
     no_local: bool,
@@ -78,6 +80,7 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
                         .ok_or("depth must be a positive number")?,
                 )
             }
+            "--bundle-uri" => opts.bundle = Some(value()?),
             "--filter" => {
                 let filter = value()?;
                 if !puregit::object_filter::ObjectFilter::parse(&filter).is_active() {
@@ -102,6 +105,9 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
         return Err(Fail::Usage(format!(
             "fatal: You must specify a repository to clone.\n\nusage: git clone {SYN}"
         )));
+    }
+    if opts.bundle.is_some() && opts.depth.is_some() {
+        return Err("options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together".into());
     }
     if opts.mirror && opts.single == Some(true) {
         return Err("--mirror cannot be used with --single-branch".into());
@@ -258,7 +264,7 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
             let src = local.ok_or("--shared requires a local source")?;
             alternates.push(alternate(src.git_dir(), algo)?);
         }
-        let quick = plain && local.is_some();
+        let quick = plain && local.is_some() && opts.bundle.is_none();
         let depth = if quick { None } else { opts.depth };
         let filter = opts
             .filter
@@ -413,6 +419,14 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
             cfg.set("remote", Some(origin), "partialclonefilter", filter);
         }
         repo.write_config(&cfg)?;
+        if let Some(uri) = &opts.bundle
+            && seed::load(&repo, &config, uri).is_err()
+        {
+            eprintln!(
+                "warning: failed to fetch objects from bundle URI '{}'",
+                network::display_url(uri)
+            );
+        }
         let mut refs = if opts.shared {
             ad.refs
         } else if let Some(source) = local
@@ -526,7 +540,12 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
 /// The local repository path a clone URL names (`file://` or a plain path to
 /// an existing repository), if any.
 pub(super) fn local_clone_source(url: &str) -> Option<PathBuf> {
-    let path = match url.strip_prefix("file://") {
+    let path = file_path(url);
+    matches!(Location::at(&path), Ok(Some(_))).then_some(path)
+}
+
+fn file_path(url: &str) -> PathBuf {
+    match url.strip_prefix("file://") {
         Some(rest) => {
             // `file:///C:/x` on Windows: drop the slash before the drive letter.
             let b = rest.as_bytes();
@@ -537,8 +556,7 @@ pub(super) fn local_clone_source(url: &str) -> Option<PathBuf> {
             }
         }
         None => PathBuf::from(url),
-    };
-    matches!(Location::at(&path), Ok(Some(_))).then_some(path)
+    }
 }
 
 /// A local object copy still needs confinement on both sides. Stream each
