@@ -59,6 +59,8 @@ pub struct GraphOptions {
     pub layout: GraphLayout,
     /// Include previous graph contents even if no longer reachable.
     pub append: bool,
+    /// Compute changed-path filters. By default preserve the current setting.
+    pub changed_paths: Option<bool>,
     /// Explicit starting points. Default to all refs and worktree heads.
     pub tips: Option<Vec<ObjectId>>,
 }
@@ -157,11 +159,20 @@ impl Repository {
             roots.extend(self.refs.list()?.into_values());
             roots
         };
-        let mut base = if options.layout == GraphLayout::Split || options.append {
+        let incremental = options.layout == GraphLayout::Split || options.append;
+        let existing = if incremental {
             read(fs, algo)?
+        } else if options.changed_paths.is_none() {
+            read(fs, algo).ok().flatten()
         } else {
             None
         };
+        let changed_paths = options.changed_paths.unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .is_some_and(CommitGraph::has_changed_paths)
+        });
+        let mut base = existing.filter(|_| incremental);
         if let Some(graph) = &base
             && (options.layout != GraphLayout::Split || graph.checksums().len() >= 255)
         {
@@ -198,7 +209,21 @@ impl Repository {
             fs.write(&layer(hash), &fs.read(FILE)?)?;
         }
         if !records.is_empty() {
-            let bytes = write_layer(&self.odb, records, base.as_ref(), generation_v2)?;
+            let version =
+                match self
+                    .effective_config()?
+                    .get("commitgraph", None, "changedpathsversion")
+                {
+                    Some("2") => 2,
+                    _ => 1,
+                };
+            let bytes = write_layer(
+                &self.odb,
+                records,
+                base.as_ref(),
+                generation_v2,
+                changed_paths.then_some(version),
+            )?;
             if options.layout == GraphLayout::Single {
                 fs.write(FILE, &bytes)?;
                 if fs.exists(CHAIN) {

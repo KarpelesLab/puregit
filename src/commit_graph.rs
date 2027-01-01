@@ -14,8 +14,10 @@
 //! chunks store corrected committer dates, including 64-bit overflow offsets.
 //! Split graphs address parents in the concatenation of all layers.
 
+mod bloom;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use bloom::Filters;
 
 use crate::error::{Error, Result};
 use crate::object::{Commit, ObjectType};
@@ -28,6 +30,8 @@ const CHUNK_OIDL: u32 = 0x4f49_444c; // "OIDL"
 const CHUNK_CDAT: u32 = 0x4344_4154; // "CDAT"
 const CHUNK_GDA2: u32 = u32::from_be_bytes(*b"GDA2");
 const CHUNK_GDO2: u32 = u32::from_be_bytes(*b"GDO2");
+const CHUNK_BIDX: u32 = u32::from_be_bytes(*b"BIDX");
+const CHUNK_BDAT: u32 = u32::from_be_bytes(*b"BDAT");
 const CHUNK_BASE: u32 = u32::from_be_bytes(*b"BASE");
 const CHUNK_EDGE: u32 = 0x4544_4745; // "EDGE"
 
@@ -51,7 +55,7 @@ pub fn write_commit_graph<D: ObjectDatabase>(odb: &D, commits: &[ObjectId]) -> R
         }
         records.insert(id, Record::from(Commit::parse(odb.algo(), &payload)?));
     }
-    write_layer(odb, records, None, true)
+    write_layer(odb, records, None, true, None)
 }
 
 /// Only keep graph metadata during construction, even for large messages.
@@ -138,6 +142,7 @@ pub(crate) fn write_layer<D: ObjectDatabase>(
     records: BTreeMap<ObjectId, Record>,
     base: Option<&CommitGraph>,
     generation_v2: bool,
+    bloom_version: Option<u32>,
 ) -> Result<Vec<u8>> {
     let algo = odb.algo();
     let hlen = algo.raw_len();
@@ -181,6 +186,20 @@ pub(crate) fn write_layer<D: ObjectDatabase>(
                 diff as u32
             };
             gda.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+    let mut filters = Filters::default();
+    if let Some(version) = bloom_version {
+        filters = Filters::new(version);
+        for (c, ps) in parsed.iter().zip(&parents) {
+            let old = ps.first().and_then(|&p| {
+                if (p as usize) < offset {
+                    base?.tree_at(p as usize)
+                } else {
+                    Some(parsed[p as usize - offset].tree)
+                }
+            });
+            filters.push(odb, old, c.tree)?;
         }
     }
     let mut bases = Vec::new();
@@ -256,6 +275,10 @@ pub(crate) fn write_layer<D: ObjectDatabase>(
     if !gdo.is_empty() {
         chunks.push((CHUNK_GDO2, &gdo));
     }
+    if !filters.index.is_empty() {
+        chunks.push((CHUNK_BIDX, &filters.index));
+        chunks.push((CHUNK_BDAT, &filters.data));
+    }
     if !bases.is_empty() {
         chunks.push((CHUNK_BASE, &bases));
     }
@@ -300,6 +323,7 @@ pub struct CommitGraph {
 struct Layer {
     start: usize,
     hash: ObjectId,
+    filters: Filters,
     gda: Vec<u8>,
     gdo: Vec<u8>,
     /// Sorted object ids (raw), `count * hlen` bytes.
@@ -437,6 +461,7 @@ impl CommitGraph {
             cdat,
             edge,
             count,
+            filters: Filters::parse(chunk(CHUNK_BIDX), chunk(CHUNK_BDAT), count)?,
             gda: gda.to_vec(),
             gdo: gdo.to_vec(),
         };
@@ -546,6 +571,24 @@ impl CommitGraph {
         let layer = self.layer(pos);
         self.commit_time_at(pos)
             .checked_add(layer.date_offset(pos - layer.start)?)
+    }
+
+    /// Whether a commit may have changed a literal relative path against
+    /// its first parent. True also covers unavailable filters and unknown
+    /// versions. A false result allows a history walk to skip the tree diff.
+    pub fn may_change_path(&self, pos: usize, path: &[u8]) -> bool {
+        if pos >= self.count {
+            return true;
+        }
+        let layer = self.layer(pos);
+        layer
+            .filters
+            .maybe(pos - layer.start, path.strip_suffix(b"/").unwrap_or(path))
+    }
+
+    /// Whether any layer has changed-path filters.
+    pub fn has_changed_paths(&self) -> bool {
+        self.layers.iter().any(|l| !l.filters.index.is_empty())
     }
 
     /// The root tree id of the commit at `pos`.

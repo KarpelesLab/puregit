@@ -15,6 +15,8 @@ pub(super) fn cmd_commit_graph(args: &[String]) -> CmdResult {
             "--progress" | "--no-progress" => (),
             "--shallow" if sub == "verify" => (),
             _ if sub != "write" => return Err(usage("commit-graph", SYN)),
+            "--changed-paths" => options.changed_paths = Some(true),
+            "--no-changed-paths" => options.changed_paths = Some(false),
             "--reachable" => reachable = true,
             "--stdin-commits" => stdin = true,
             "--append" => options.append = true,

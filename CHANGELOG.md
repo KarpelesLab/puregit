@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Write and read Git's version 1 and 2 changed-path Bloom filters.
+  Skip first-parent tree comparisons when a filter rules out a change
+  to a literal file or directory in a path-limited history walk.
+
 - Build generation v2 commit graphs in one traversal of parent links.
   Read and write split chains, verify against commit objects, and accelerate
   revision counts and range exclusions. Distinguish `--since` from

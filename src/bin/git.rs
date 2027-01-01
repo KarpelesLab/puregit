@@ -1956,6 +1956,7 @@ struct LogWalk<'r> {
     first_parent: bool,
     shallow: BTreeSet<ObjectId>,
     cutoff: Option<i64>,
+    graph: Option<puregit::commit_graph::CommitGraph>,
     queue: std::collections::BinaryHeap<(i64, std::cmp::Reverse<u64>, ObjectId)>,
     /// The commits in `queue`.
     pending: BTreeMap<ObjectId, Commit>,
@@ -1969,6 +1970,7 @@ impl<'r> LogWalk<'r> {
             spec: spec.clone(),
             shallow: repo.shallow()?.into_iter().collect(),
             cutoff: None,
+            graph: None,
             first_parent: false,
             queue: Default::default(),
             pending: BTreeMap::new(),
@@ -1998,6 +2000,22 @@ impl<'r> LogWalk<'r> {
                 continue;
             };
             if self.cutoff.is_some_and(|t| c.committer.time < t) {
+                continue;
+            }
+            // A negative filter means TREESAME to the first parent.
+            // This is also the only parent that simplification follows.
+            if let Some(graph) = &self.graph
+                && let Some(pos) = graph.position_of(&id)
+                && let [item] = self.spec.items()
+                && item.is_plain()
+                && !item.magic().exclude
+                && !graph.may_change_path(pos, item.path())
+            {
+                if let Some(p) = c.parents.first()
+                    && !self.seen.contains(p)
+                {
+                    self.push(*p, read_commit(self.repo, p)?);
+                }
                 continue;
             }
             // A missing parent (at the boundary of a shallow clone) ends that

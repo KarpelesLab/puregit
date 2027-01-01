@@ -556,3 +556,79 @@ fn revision_counts_from_graph_and_newer_tips() {
         c.git_ok(p, &["commit", "--allow-empty", "-m", "after graph"]);
     }
 }
+
+fn graph_chunk<'a>(graph: &'a [u8], key: &[u8]) -> &'a [u8] {
+    let at = |pos: usize| u64::from_be_bytes(graph[pos..pos + 8].try_into().unwrap()) as usize;
+    for i in 0..graph[6] as usize {
+        let n = 8 + 12 * i;
+        if &graph[n..n + 4] == key {
+            return &graph[at(n + 4)..at(n + 16)];
+        }
+    }
+    panic!("missing graph chunk {key:?}");
+}
+
+#[test]
+fn changed_paths_bloom_filters() {
+    let Some(c) = Ctx::new("bloom") else { return };
+    let p = &c.copy("paths");
+    for file in [
+        "a",
+        "b",
+        "c",
+        "dir/with space",
+        "dir/ñ/日本",
+        "αβγ",
+        "foo/bar/baz",
+    ] {
+        write(p, file, "content\n");
+        c.git_ok(p, &["add", file]);
+        c.git_ok(p, &["commit", "-m", file]);
+    }
+    c.git_ok(p, &["commit", "--allow-empty", "-m", "unchanged"]);
+    let file = p.join(".git/objects/info/commit-graph");
+    let check = || {
+        for path in [
+            "a",
+            "b",
+            "dir",
+            "dir/",
+            "dir/with space",
+            "dir/ñ/日本",
+            "foo",
+            "foo/bar",
+            "foo/bar/baz",
+            "αβγ",
+            "f.txt",
+            "*.txt",
+            ":(icase)DIR",
+            ":!dir",
+        ] {
+            c.same(p, p, &["log", "--oneline", "--", path]);
+            c.same(p, p, &["rev-list", "--count", "HEAD", "--", path]);
+        }
+    };
+    for version in ["1", "2"] {
+        c.git_ok(p, &["config", "commitGraph.changedPathsVersion", version]);
+        let args = &[
+            "commit-graph",
+            "write",
+            "--reachable",
+            "--changed-paths",
+            "--no-progress",
+        ];
+        c.git_ok(p, args);
+        check();
+        let g = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        c.pure_ok(p, args);
+        let data = fs::read(&file).unwrap();
+        c.git_ok(p, &["commit-graph", "verify", "--no-progress"]);
+        assert_eq!(graph_chunk(&g, b"BIDX"), graph_chunk(&data, b"BIDX"));
+        if graph_chunk(&g, b"BDAT")[3] == version.as_bytes()[0] - b'0' {
+            assert_eq!(graph_chunk(&g, b"BDAT"), graph_chunk(&data, b"BDAT"));
+        }
+        check();
+        fs::remove_file(&file).unwrap();
+    }
+}

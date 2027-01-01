@@ -454,7 +454,16 @@ pub(super) fn run(
         && skip == 0
         && max == usize::MAX;
     // A cache may be missing, corrupt, or behind the newest tip.
-    let cache = if count_from_graph || !revisions.exclude.is_empty() || !revisions.left.is_empty() {
+    let filter_paths = matches!(spec.items(),[item] if item.is_plain() && !item.magic().exclude)
+        && repo
+            .effective_config()?
+            .get_bool("commitgraph", None, "readchangedpaths")
+            != Some(false);
+    let cache = if filter_paths
+        || count_from_graph
+        || !revisions.exclude.is_empty()
+        || !revisions.left.is_empty()
+    {
         repo.commit_graph().ok().flatten()
     } else {
         None
@@ -493,6 +502,9 @@ pub(super) fn run(
     walk.seen.extend(&excluded);
     walk.pending.retain(|id, _| !excluded.contains(id));
     let left = history(&revisions.left)?;
+    if filter_paths {
+        walk.graph = cache.filter(|graph| graph.has_changed_paths());
+    }
     let compare = (listing.cherry_pick || listing.cherry_mark) && !left.is_empty();
     if graph && reverse {
         return Err("options '--reverse' and '--graph' cannot be used together".into());

@@ -81,7 +81,9 @@ matches git's HEAD, history, and checkout exactly).
   `commit-graph write --reachable` caches levels, parents and corrected commit
   dates. Add `--split` for incremental layers, or `--split=replace` to rebuild
   a chain. `commit-graph verify` compares metadata with the stored objects.
-  Revision counts and range exclusions can use this cache.
+  Revision counts and range exclusions can use this cache. Add
+  `--changed-paths` to compute Bloom filters for faster history walks
+  limited to one file or directory.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3 index with `write-tree`; the `.git/config` INI format.
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
