@@ -68,8 +68,7 @@ Each item is marked with what there is to build on:
 
 ### Merge, diff and status
 
-- [ ] `merge` **[partial]**: `--squash`, `-X ours`/`theirs`, `-s ours`, `--signoff`, more
-      than one branch at once (octopus).
+- [ ] `merge` **[partial]**: more than one branch at once (octopus).
 - [ ] `diff` **[partial]**: word diff, `--patience` and `--histogram`, whitespace options,
       language-specific hunk headings (`diff=rust`).
 - [ ] `status` **[partial]**: the state of a `rebase`.

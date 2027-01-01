@@ -1147,3 +1147,86 @@ fn random_merges_match() {
         }
     }
 }
+
+#[test]
+fn strategy_selection_signoff_and_squashing() {
+    let ctx = ctx!("merge-strategies");
+    let b = repo(
+        &ctx,
+        &[],
+        &[W("f1", TEN_A), W("only-main", "our work\n")],
+        &[W("f1", TEN_B), W("only-side", "their work\n")],
+    );
+    for (name, steps) in [
+        ("favor ours", &[Run(&["merge", "-Xours", "side"])][..]),
+        (
+            "favor theirs",
+            &[Run(&["merge", "-X", "theirs", "--signoff", "side"])],
+        ),
+        ("keep our tree", &[Run(&["merge", "-s", "ours", "side"])]),
+        (
+            "ours stop",
+            &[
+                Run(&["merge", "-s", "ours", "--no-commit", "side"]),
+                Run(&["merge", "--abort"]),
+            ],
+        ),
+        ("squash conflict", &[Run(&["merge", "--squash", "side"])]),
+        (
+            "squash favor",
+            &[
+                Run(&["merge", "--squash", "-Xtheirs", "side"]),
+                Run(&["commit", "-q", "-m", "result"]),
+            ],
+        ),
+        (
+            "squash ff",
+            &[
+                Git(&["reset", "--hard", "-q", "HEAD^"]),
+                Run(&["merge", "--squash", "side"]),
+            ],
+        ),
+        (
+            "squash quiet",
+            &[
+                Git(&["reset", "--hard", "-q", "HEAD^"]),
+                Run(&["merge", "-q", "--squash", "side"]),
+            ],
+        ),
+        ("squash nothing", &[Run(&["merge", "--squash", "HEAD^"])]),
+        (
+            "squash no-ff",
+            &[Run(&["merge", "--squash", "--no-ff", "side"])],
+        ),
+        (
+            "squash commit",
+            &[Run(&["merge", "--squash", "--commit", "side"])],
+        ),
+    ] {
+        case(&ctx, &b, name, steps);
+    }
+}
+
+#[test]
+fn strategy_preserves_nonconflicting_hunks_and_binary_files() {
+    let ctx = ctx!("merge-hunks");
+    let b = repo(
+        &ctx,
+        &[W("bin", "base\0x\n")],
+        &[
+            W("bin", "ours\0x\n"),
+            W("f1", "ours\n11\n12\n13\n14\n15\n16\n17\nours\n19\n"),
+        ],
+        &[
+            W("bin", "theirs\0x\n"),
+            W("f1", "10\n11\n12\ntheirs\n14\n15\n16\n17\ntheirs\n19\n"),
+        ],
+    );
+    case(&ctx, &b, "hunks ours", &[Run(&["merge", "-Xours", "side"])]);
+    case(
+        &ctx,
+        &b,
+        "hunks theirs",
+        &[Run(&["merge", "-Xtheirs", "side"])],
+    );
+}

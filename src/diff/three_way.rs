@@ -38,6 +38,8 @@ pub struct Merge3 {
     /// Whether any region conflicted (both sides changed the same base region
     /// differently).
     pub conflicted: bool,
+    /// Number of unresolved regions in the output.
+    pub conflicts: usize,
 }
 
 /// What a conflict shows (git's `merge.conflictStyle`).
@@ -56,6 +58,15 @@ pub enum ConflictStyle {
     ZDiff3,
 }
 
+/// Which side wins a content conflict. Clean edits on either side survive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Favor {
+    /// Prefer our side in a conflicting region.
+    Ours,
+    /// Prefer their side in a conflicting region.
+    Theirs,
+}
+
 /// Settings for [`merge3_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -70,6 +81,8 @@ pub struct Merge3Options<'a> {
     /// Resolve conflicts by keeping the lines of both sides, ours first,
     /// without markers (the `union` merge driver of gitattributes(5)).
     pub union: bool,
+    /// Resolve conflicting regions in favor of one side.
+    pub favor: Option<Favor>,
 }
 
 impl Default for Merge3Options<'_> {
@@ -79,6 +92,7 @@ impl Default for Merge3Options<'_> {
             labels: [b"ours", b"base", b"theirs"],
             marker_size: 7,
             union: false,
+            favor: None,
         }
     }
 }
@@ -106,6 +120,12 @@ impl<'a> Merge3Options<'a> {
     /// Sets [`marker_size`](Self::marker_size).
     pub fn with_marker_size(mut self, size: usize) -> Self {
         self.marker_size = size;
+        self
+    }
+
+    /// Sets [`favor`](Self::favor).
+    pub fn with_favor(mut self, favor: Option<Favor>) -> Self {
+        self.favor = favor;
         self
     }
 
@@ -148,7 +168,7 @@ pub fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], options: &Merge3Opti
     }
 
     let mut out = Vec::with_capacity(ours.len().max(theirs.len()));
-    let mut conflicted = false;
+    let mut conflicts = 0;
     let mut done = 0;
     for r in &regions {
         append(&mut out, &text[1][done..r.ours.start]);
@@ -161,8 +181,14 @@ pub fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], options: &Merge3Opti
                 append_closed(&mut out, &text[1][r.ours.clone()], cr);
                 append(&mut out, &text[2][r.theirs.clone()]);
             }
+            Take::Both if options.favor == Some(Favor::Ours) => {
+                append(&mut out, &text[1][r.ours.clone()])
+            }
+            Take::Both if options.favor == Some(Favor::Theirs) => {
+                append(&mut out, &text[2][r.theirs.clone()])
+            }
             Take::Both => {
-                conflicted = true;
+                conflicts += 1;
                 write_conflict(&mut out, &text, r, options);
             }
         }
@@ -170,7 +196,8 @@ pub fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], options: &Merge3Opti
     append(&mut out, &text[1][done..]);
     Merge3 {
         merged: out,
-        conflicted,
+        conflicted: conflicts != 0,
+        conflicts,
     }
 }
 

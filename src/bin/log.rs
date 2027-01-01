@@ -576,7 +576,7 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
     Ok(())
 }
 
-fn ancestors(repo: &Repository, tips: &[ObjectId]) -> Result<BTreeSet<ObjectId>, Fail> {
+pub(super) fn ancestors(repo: &Repository, tips: &[ObjectId]) -> Result<BTreeSet<ObjectId>, Fail> {
     let mut seen = BTreeSet::new();
     if !tips.is_empty() {
         let mut walk = LogWalk::new(repo, tips, &Pathspec::default())?;

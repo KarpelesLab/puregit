@@ -93,6 +93,8 @@ matches git's HEAD, history, and checkout exactly).
   detection, `log`, checkout and `reset`. Checkout and merge refuse to overwrite
   uncommitted or untracked work. Merges follow renamed files and directories,
   leave conflicts in the index and work tree, and can be continued or aborted.
+  Use `-Xours` or `-Xtheirs` to resolve conflicting regions, `-s ours` to keep
+  the current tree, `--signoff` for a trailer and `--squash` to stage the result.
 - **Work tree safety** — every path is looked up beneath the open work tree with
   symbolic links refused (`toctou`), so a hostile tree or a directory swapped for
   a link cannot redirect a read or a write outside it.
@@ -144,8 +146,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   creates signatures with a key the caller supplies, and keeps no keyring.
 - **Commands not there yet** —
   `rebase`, `cherry-pick`, `revert`, `stash`, `bisect`,
-  and the `submodule` command. `merge` has no
-  octopus, `--squash` or `-X`.
+  and the `submodule` command.
 - **Formats** — a split index (`core.splitIndex`) is refused with an error.
 - **Hooks and external programs** — on-disk hooks, clean/smudge filters other than
   LFS, textconv and external merge or diff drivers are not run. A filter that the

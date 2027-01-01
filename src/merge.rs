@@ -93,6 +93,12 @@ pub struct MergeOptions<'a> {
     pub allow_unrelated: bool,
     /// What conflicts show; `None` goes by `merge.conflictStyle`.
     pub style: Option<ConflictStyle>,
+    /// Resolve only conflicting content in favor of this side.
+    pub favor: Option<crate::diff::Favor>,
+    /// Keep our entire tree and record the merge (`-s ours`).
+    pub ours: bool,
+    /// Stage the result without moving HEAD and prepare this squash message.
+    pub squash: Option<&'a [u8]>,
     /// What the ancestor is called in the conflict styles that show it; `None`
     /// for an abbreviated commit id.
     pub ancestor_name: Option<&'a [u8]>,
@@ -110,6 +116,9 @@ impl<'a> MergeOptions<'a> {
             commit: true,
             allow_unrelated: false,
             style: None,
+            favor: None,
+            ours: false,
+            squash: None,
             ancestor_name: None,
             explicit_message: false,
         }
@@ -334,6 +343,9 @@ impl Repository {
         let ours = match self.head_id() {
             Ok(id) => id,
             Err(Error::NotFound(_)) if run.leave_in_progress => {
+                if options.squash.is_some() {
+                    return Err(Error::Reference("squash into empty head".into()));
+                }
                 let tree = self.commit_tree(theirs)?;
                 self.plan_trees(None, &tree, run.mode, false)?.apply(self)?;
                 self.move_head(None, theirs, "initial pull")?;
@@ -351,7 +363,8 @@ impl Repository {
         let ours_tree = self.commit_tree(&ours)?;
         let theirs_tree = self.commit_tree(theirs)?;
         // If ours is an ancestor of theirs, fast-forward.
-        if options.fast_forward != FastForward::Never
+        if !options.ours
+            && options.fast_forward != FastForward::Never
             && walk::is_ancestor(self.history(), &ours, theirs)?
         {
             if has_work {
@@ -362,7 +375,11 @@ impl Repository {
                 true => "Fast-forward (no commit created; -m option ignored)",
                 false => "Fast-forward",
             };
-            self.move_head(Some(&ours), theirs, &action(what))?;
+            if let Some(squash) = options.squash {
+                self.write_state_file("SQUASH_MSG", squash)?;
+            } else {
+                self.move_head(Some(&ours), theirs, &action(what))?;
+            }
             if !guarded {
                 self.clear_merge_state()?;
             }
@@ -379,7 +396,16 @@ impl Repository {
         if guarded {
             checkout::refuse_staged(self, &self.index()?, &ours_tree)?;
         }
-        let merged = self.merge_histories(&bases, &ours_tree, &theirs_tree, options)?;
+        let merged = if options.ours {
+            TreeMerge {
+                tree: ours_tree,
+                conflicts: Vec::new(),
+                messages: Vec::new(),
+                rename_limit_needed: None,
+            }
+        } else {
+            self.merge_histories(&bases, &ours_tree, &theirs_tree, options)?
+        };
 
         let clean = merged.conflicts.is_empty();
         // Checked before conflicts are reported, as git does: resolving them
@@ -397,7 +423,7 @@ impl Repository {
         if !clean && !run.leave_in_progress {
             return Ok(result);
         }
-        if clean && options.commit {
+        if clean && options.commit && options.squash.is_none() {
             let commit = crate::object::Commit {
                 tree: merged.tree,
                 parents: alloc::vec![ours, *theirs],
@@ -412,7 +438,11 @@ impl Repository {
             if let Some(plan) = plan {
                 plan.apply(self)?;
             }
-            let what = action("Merge made by the 'ort' strategy.");
+            let what = action(if options.ours {
+                "Merge made by the 'ours' strategy."
+            } else {
+                "Merge made by the 'ort' strategy."
+            });
             self.move_head(Some(&ours), &id, &what)?;
             if !guarded {
                 self.clear_merge_state()?;
@@ -428,8 +458,12 @@ impl Repository {
         }
         // The state comes first: should writing the files fail half way, it is
         // at least clear what was going on.
-        let mut message = run.message.to_vec();
-        if !message.ends_with(b"\n") {
+        let mut message = if options.squash.is_some() {
+            Vec::new()
+        } else {
+            run.message.to_vec()
+        };
+        if options.squash.is_none() && !message.ends_with(b"\n") {
             message.push(b'\n');
         }
         if !clean {
@@ -444,11 +478,20 @@ impl Repository {
             FastForward::Never => b"no-ff",
             _ => b"",
         };
-        self.write_state_file("MERGE_MSG", &message)?;
-        self.write_state_file("MERGE_MODE", mode)?;
-        let tree = alloc::format!("{}\n", merged.tree);
-        self.write_state_file("AUTO_MERGE", tree.as_bytes())?;
-        self.write_state_file("MERGE_HEAD", alloc::format!("{theirs}\n").as_bytes())?;
+        if let Some(squash) = options.squash {
+            self.write_state_file("SQUASH_MSG", squash)?;
+            if !clean {
+                self.write_state_file("MERGE_MSG", &message)?;
+            }
+        } else {
+            self.write_state_file("MERGE_MSG", &message)?;
+            self.write_state_file("MERGE_MODE", mode)?;
+            self.write_state_file("MERGE_HEAD", alloc::format!("{theirs}\n").as_bytes())?;
+        }
+        if !options.ours {
+            let tree = alloc::format!("{}\n", merged.tree);
+            self.write_state_file("AUTO_MERGE", tree.as_bytes())?;
+        }
         if let Some(plan) = plan {
             plan.apply(self)?;
         }
@@ -534,6 +577,7 @@ impl Repository {
         let options = TreeMergeOptions::new()
             .with_labels(ancestor, b"HEAD", options.name)
             .with_style(style)
+            .with_favor(options.favor)
             .with_renames(renames.as_ref())
             .with_directory_renames(directory_renames)
             .with_attributes(Some(&converter.attributes))

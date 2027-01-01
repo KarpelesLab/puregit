@@ -38,7 +38,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::diff::{ConflictStyle, Merge3Options, merge3_with};
+use crate::diff::{ConflictStyle, Favor, Merge3Options, merge3_with};
 use crate::error::{Error, Result};
 use crate::lfs::Pointer;
 use crate::lfs::attributes::{AttributeValue, Attributes};
@@ -156,6 +156,8 @@ pub struct TreeMergeOptions<'a> {
     pub labels: [&'a [u8]; 3],
     /// What a content conflict shows.
     pub style: ConflictStyle,
+    /// Preferred side for content conflicts in the final merge.
+    pub favor: Option<Favor>,
     /// How renames are detected; `None` turns that off.
     pub renames: Option<&'a RenameOptions>,
     /// Whether files follow a directory the other side renamed.
@@ -178,6 +180,7 @@ impl core::fmt::Debug for TreeMergeOptions<'_> {
         f.debug_struct("TreeMergeOptions")
             .field("labels", &self.labels.map(String::from_utf8_lossy))
             .field("style", &self.style)
+            .field("favor", &self.favor)
             .field("renames", &self.renames)
             .field("directory_renames", &self.directory_renames)
             .field("submodules", &self.submodules.is_some())
@@ -195,6 +198,7 @@ impl Default for TreeMergeOptions<'_> {
         TreeMergeOptions {
             labels: [b"base", b"ours", b"theirs"],
             style: ConflictStyle::default(),
+            favor: None,
             renames: None,
             directory_renames: DirectoryRenames::default(),
             attributes: None,
@@ -214,6 +218,12 @@ impl<'a> TreeMergeOptions<'a> {
     /// Sets the [`labels`](Self::labels).
     pub fn with_labels(mut self, base: &'a [u8], ours: &'a [u8], theirs: &'a [u8]) -> Self {
         self.labels = [base, ours, theirs];
+        self
+    }
+
+    /// Sets [`favor`](Self::favor).
+    pub fn with_favor(mut self, favor: Option<Favor>) -> Self {
+        self.favor = favor;
         self
     }
 
@@ -1363,6 +1373,12 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         if ancestor.is_some_and(|o| o.1 == a.1) {
             return done(b.1, true);
         }
+        let favor = if self.depth == 0 {
+            self.options.favor
+        } else {
+            None
+        };
+        let preferred = favor.map(|side| if side == Favor::Ours { a.1 } else { b.1 });
         let fallback = match ancestor {
             Some(o) if self.depth > 0 => o.1,
             _ => a.1,
@@ -1397,7 +1413,7 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                     }
                 };
             }
-            _ => return done(fallback, false),
+            _ => return done(preferred.unwrap_or(fallback), preferred.is_some()),
         }
 
         let read = |id: ObjectId| {
@@ -1440,6 +1456,10 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         let clean;
         let id;
         if binary || pointers || [&old, &ours, &theirs].iter().any(|c| is_binary(c)) {
+            if let Some(id) = preferred {
+                self.say(path, &[b"Auto-merging ", path]);
+                return done(id, true);
+            }
             self.say(
                 path,
                 &[
@@ -1465,6 +1485,7 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                 .with_style(self.options.style)
                 .with_labels(&labels[1], &labels[0], &labels[2])
                 .with_marker_size(size.unwrap_or(7) + 2 * self.depth + nested)
+                .with_favor(favor)
                 .with_union(union);
             let merged = merge3_with(&old, &ours, &theirs, &options);
             id = self.odb.write(ObjectType::Blob, &merged.merged)?;

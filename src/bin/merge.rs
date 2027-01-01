@@ -6,6 +6,10 @@ const MERGE_SYN: &str =
 /// The options of `merge`.
 struct MergeArgs {
     messages: Vec<String>,
+    signoff: bool,
+    ours: bool,
+    squash: bool,
+    favor: Option<puregit::diff::Favor>,
     file: Option<String>,
     into_name: Option<String>,
     fast_forward: Option<puregit::merge::FastForward>,
@@ -23,7 +27,12 @@ const MERGE_LOG: usize = 20;
 
 fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
     use puregit::merge::FastForward;
+    let mut explicit_commit = false;
     let mut m = MergeArgs {
+        signoff: false,
+        ours: false,
+        squash: false,
+        favor: None,
         messages: Vec::new(),
         file: None,
         into_name: None,
@@ -53,7 +62,7 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
             _ if !arg.starts_with("--") && arg.starts_with('-') && arg.len() > 2 => {
                 // `-mtext`; other letters can be combined, but are few.
                 match arg.get(..2) {
-                    Some(name @ ("-m" | "-F" | "-s")) => (name, Some(&arg[2..])),
+                    Some(name @ ("-m" | "-F" | "-s" | "-X")) => (name, Some(&arg[2..])),
                     _ => (&arg[..], None),
                 }
             }
@@ -70,7 +79,8 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
             }
             ("-s" | "--strategy", v) => {
                 let strategy = value(v)?;
-                if !["ort", "recursive"].contains(&&strategy[..]) {
+                m.ours = strategy == "ours";
+                if !["ort", "recursive", "ours"].contains(&&strategy[..]) {
                     return Err(Fail::Code(
                         1,
                         format!(
@@ -80,6 +90,13 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
                     ));
                 }
             }
+            ("-X" | "--strategy-option", v) => {
+                m.favor = Some(match value(v)?.as_str() {
+                    "ours" => puregit::diff::Favor::Ours,
+                    "theirs" => puregit::diff::Favor::Theirs,
+                    other => return Err(format!("unknown strategy option: -X{other}").into()),
+                });
+            }
             (_, Some(_)) => return Err(unknown_option("merge", arg, MERGE_SYN)),
             ("--no-message", _) => m.messages.clear(),
             ("--log", _) => m.log = Some(MERGE_LOG),
@@ -87,8 +104,18 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
             ("--ff", _) => m.fast_forward = Some(FastForward::Allowed),
             ("--no-ff", _) => m.fast_forward = Some(FastForward::Never),
             ("--ff-only", _) => m.fast_forward = Some(FastForward::Only),
-            ("--commit", _) => m.commit = true,
-            ("--no-commit", _) => m.commit = false,
+            ("--commit", _) => {
+                m.commit = true;
+                explicit_commit = true;
+            }
+            ("--no-commit", _) => {
+                m.commit = false;
+                explicit_commit = false;
+            }
+            ("--squash", _) => m.squash = true,
+            ("--no-squash", _) => m.squash = false,
+            ("--signoff", _) => m.signoff = true,
+            ("--no-signoff", _) => m.signoff = false,
             ("--stat" | "--summary", _) => m.stat = Some(true),
             ("-n" | "--no-stat" | "--no-summary", _) => m.stat = Some(false),
             ("-q" | "--quiet", _) => m.quiet = true,
@@ -96,11 +123,8 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
             ("--allow-unrelated-histories", _) => m.allow_unrelated = true,
             ("--no-allow-unrelated-histories", _) => m.allow_unrelated = false,
             // What happens anyway: there is no editor, hook, signing,
-            // squashing or progress display here.
-            (
-                "--no-edit" | "--no-verify" | "--no-gpg-sign" | "--no-squash" | "--no-progress",
-                _,
-            ) => {}
+            // or progress display here.
+            ("--no-edit" | "--no-verify" | "--no-gpg-sign" | "--no-progress", _) => {}
             ("--", _) => {
                 m.commits.extend(rest.cloned());
                 break;
@@ -110,6 +134,22 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
             }
             (s, _) => m.commits.push(s.to_string()),
         }
+    }
+    if m.ours {
+        m.fast_forward = Some(FastForward::Never);
+    }
+    if m.squash {
+        let incompatible = if explicit_commit {
+            Some("--commit")
+        } else if m.fast_forward == Some(FastForward::Never) {
+            Some("--no-ff")
+        } else {
+            None
+        };
+        if let Some(flag) = incompatible {
+            return Err(format!("options '--squash' and '{flag}.' cannot be used together").into());
+        }
+        m.commit = false;
     }
     Ok(m)
 }
@@ -187,6 +227,9 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
         opts.commits.push(upstream);
     }
     if head.is_none() {
+        if opts.squash {
+            return Err("Squash commit into empty head not supported yet".into());
+        }
         if fast_forward == FastForward::Never {
             return Err("Non-fast-forward commit does not make sense into an empty head".into());
         }
@@ -265,7 +308,12 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
         }
         _ => None,
     };
-    let options = MergeOptions::new(name.as_bytes())
+    let squash = if opts.squash {
+        Some(squash_message(&repo, &head.unwrap(), &ids)?)
+    } else {
+        None
+    };
+    let mut options = MergeOptions::new(name.as_bytes())
         .with_fast_forward(fast_forward)
         .with_commit(opts.commit && !message.is_empty())
         .with_allow_unrelated(opts.allow_unrelated)
@@ -292,6 +340,12 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
             (who.clone(), who)
         }
     };
+    options.ours = opts.ours;
+    options.favor = opts.favor;
+    options.squash = squash.as_deref();
+    if opts.signoff {
+        commit::signoff(&mut message, &committer);
+    }
     let report = repo.start_merge(&their, author, committer, &message, &options);
     let report = match report {
         Err(puregit::Error::WouldOverwrite(o)) => {
@@ -315,10 +369,23 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
         out.extend_from_slice(line);
         out.push(b'\n');
     }
+    const SQUASH: &[u8] = b"Squash commit -- not updating HEAD\n";
+    if opts.squash
+        && matches!(
+            report.status,
+            MergeStatus::Uncommitted | MergeStatus::Conflicted
+        )
+    {
+        out.extend_from_slice(SQUASH);
+    }
     let new = match report.status {
         MergeStatus::AlreadyUpToDate => {
             if !opts.quiet {
-                println!("Already up to date.");
+                if opts.squash {
+                    println!("Already up to date. (nothing to squash)");
+                } else {
+                    println!("Already up to date.");
+                }
             }
             return Ok(());
         }
@@ -364,11 +431,18 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
                     false => b"Fast-forward\n",
                 });
             }
+            if opts.squash {
+                out.extend_from_slice(SQUASH);
+            }
             id
         }
         MergeStatus::Merged(id) => {
             if !opts.quiet {
-                out.extend_from_slice(b"Merge made by the 'ort' strategy.\n");
+                out.extend_from_slice(if opts.ours {
+                    b"Merge made by the 'ours' strategy.\n"
+                } else {
+                    b"Merge made by the 'ort' strategy.\n"
+                });
             }
             id
         }
@@ -593,4 +667,27 @@ fn merge_refused(
     }
     emit_err(&report);
     Ok(Fail::Code(2, FAILED.into()))
+}
+
+fn squash_message(repo: &Repository, head: &ObjectId, tips: &[ObjectId]) -> Result<Vec<u8>, Fail> {
+    let spec = Pathspec::default();
+    let mut walk = LogWalk::new(repo, tips, &spec)?;
+    let exclude = log::ancestors(repo, &[*head])?;
+    walk.seen.extend(&exclude);
+    walk.pending.retain(|id, _| !exclude.contains(id));
+    let mut printer = CommitPrinter::new(
+        repo,
+        DiffOpts::porcelain(repo)?,
+        Pretty::Medium,
+        MergeDiff::Omit,
+        Formats::NONE,
+        spec,
+    )?;
+    let mut out = b"Squashed commit of the following:\n\n".to_vec();
+    while let Some((id, c)) = walk.next()? {
+        if c.parents.len() <= 1 {
+            printer.commit(&id, c, &mut out)?;
+        }
+    }
+    Ok(out)
 }

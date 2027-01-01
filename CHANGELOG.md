@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Merge strategies `-s ours`, `-Xours` and `-Xtheirs`, signoffs, squash merges
+  and conflict counts in the three-way file merger.
+
 - Skip unchanged regular-file contents during Unix status reporting when
   index and file timestamps, ownership, inode, size and mode agree. Read
   index metadata and bytes through the same handle and avoid duplicating
