@@ -73,8 +73,6 @@ Each item is marked with what there is to build on:
       rename and directory messages. Only the primary path is included.
 
 - [ ] `update-index`, `diff-index`, `diff-files` **[new]**.
-- [ ] `upload-pack`, `receive-pack`, `http-backend`,
-      `daemon` **[cli]**.
 - [ ] `var`,
       `count-objects`, `interpret-trailers` **[new]**.
 - [ ] `archive`, `bundle`, `fast-export` and `fast-import` **[new]**.
@@ -133,7 +131,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
       settings **[new]**.
 - [ ] `~/.ssh/config` **[partial]**: `Include`, `Match`, token expansion, `ProxyJump`.
 - [ ] Push options, signed pushes and `receive.shallowUpdate` **[new]**.
-- [ ] `git://` daemon **[partial]**: serves one connection at a time, fetches only.
 - [ ] Streaming **[partial]**: packs are built, sent and received in memory, which
       limits how large a repository can be served or cloned.
 - [ ] `bundle-uri`, and partial clones that fetch missing objects on demand in every

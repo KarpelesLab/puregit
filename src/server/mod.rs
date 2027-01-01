@@ -591,7 +591,17 @@ where
         crate::error::Error::Io(alloc::format!("ssh: repository {path:?} not found"))
     })?;
 
-    let advert = advertise_refs(&repo, service, RECEIVE_PACK_CAPABILITIES)?;
+    serve_receive_pack_stream(&repo, &mut stream, hook)
+}
+
+/// Advertise and serve one push over a bidirectional stream. Read the pack
+/// up to its trailer so a client can wait for status without closing stdin.
+pub fn serve_receive_pack_stream<S: std::io::Read + std::io::Write>(
+    repo: &Repository,
+    stream: &mut S,
+    hook: &UpdateHook<'_>,
+) -> Result<()> {
+    let advert = advertise_refs(repo, Service::ReceivePack, RECEIVE_PACK_CAPABILITIES)?;
     stream
         .write_all(&advert)
         .map_err(|e| crate::error::Error::Io(e.to_string()))?;
@@ -599,12 +609,12 @@ where
         .flush()
         .map_err(|e| crate::error::Error::Io(e.to_string()))?;
 
-    let limit = receive::Policy::of(&repo)?.max_input();
-    let request = read_receive_request(&mut stream, repo.algo(), limit)?;
+    let limit = receive::Policy::of(repo)?.max_input();
+    let request = read_receive_request(stream, repo.algo(), limit)?;
     if request.is_empty() {
         return Ok(()); // client sent a flush with no commands — nothing to do
     }
-    let response = receive_pack_with(&repo, &request, hook)?;
+    let response = receive_pack_with(repo, &request, hook)?;
     stream
         .write_all(&response)
         .map_err(|e| crate::error::Error::Io(e.to_string()))?;

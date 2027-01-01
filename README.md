@@ -138,6 +138,15 @@ matches git's HEAD, history, and checkout exactly).
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP
   handler and a `git://` daemon.
+  Build with `--features server` for the `upload-pack`, `receive-pack`,
+  `http-backend` and `daemon` commands. The daemon defaults to
+  `127.0.0.1:9418`, eight workers and read-only access. Set `--base-path`
+  to the export directory and put a `git-daemon-export-ok` file in each
+  exported git directory. Use `--export-all` only for a dedicated export
+  root. `--enable=receive-pack` allows unauthenticated pushes.
+  The CGI handler uses `GIT_PROJECT_ROOT` and the same marker unless
+  `GIT_HTTP_EXPORT_ALL` is set. Pushes require the web server to provide
+  `REMOTE_USER` unless `http.receivepack` overrides the default.
 - **Git LFS** — pointer format, the local `.git/lfs/objects` store, clean/smudge
   filters wired into `add`/checkout, `.gitattributes` tracking, and the batch
   API + object transfer over HTTP — with a dependency-free JSON reader. The

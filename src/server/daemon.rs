@@ -8,9 +8,9 @@
 //!
 //! [`serve_upload_pack`] handles one connection over any `Read + Write`, so it
 //! works on a `TcpStream` or an in-memory pipe; [`Daemon`] binds a
-//! [`TcpListener`] and serves connections. Only the read-only `git-upload-pack`
-//! service is offered — anonymous `git://` push is virtually never enabled, and
-//! `git-receive-pack` is rejected.
+//! [`TcpListener`] and serves connections. The default is read-only. A caller
+//! of [`serve_connection`] or [`Daemon::serve_concurrent`] can opt into push
+//! by resolving a receive-pack request to a writable repository.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -105,10 +105,23 @@ pub fn parse_request(line: &[u8]) -> Result<DaemonRequest> {
 /// included), and writes the pack after `done` — see
 /// [`serve_upload_pack_stream`]. `resolve` returning `None` sends a git `ERR`
 /// line and closes.
-pub fn serve_upload_pack<S, F>(mut stream: S, resolve: F) -> Result<()>
+pub fn serve_upload_pack<S, F>(stream: S, resolve: F) -> Result<()>
 where
     S: Read + Write,
     F: FnOnce(&str) -> Option<Repository>,
+{
+    serve_connection(stream, |req| match req.service {
+        Service::UploadPack => resolve(&req.path),
+        Service::ReceivePack => None,
+    })
+}
+
+/// Serve one fetch or push. The resolver must authorize the requested service
+/// and path. The git protocol provides no authentication or confidentiality.
+pub fn serve_connection<S, F>(mut stream: S, resolve: F) -> Result<()>
+where
+    S: Read + Write,
+    F: FnOnce(&DaemonRequest) -> Option<Repository>,
 {
     let (packet, _raw) = read_pktline(&mut stream)?;
     let line = match packet {
@@ -117,19 +130,17 @@ where
     };
     let req = parse_request(&line)?;
 
-    if req.service != Service::UploadPack {
-        write_err(&mut stream, "service not enabled")?;
-        return Ok(());
-    }
-    let repo = match resolve(&req.path) {
-        Some(r) => r,
-        None => {
-            write_err(&mut stream, "repository not found")?;
-            return Ok(());
-        }
+    let Some(repo) = resolve(&req) else {
+        let message = match req.service {
+            Service::UploadPack => "repository not found",
+            Service::ReceivePack => "service not enabled",
+        };
+        return write_err(&mut stream, message);
     };
-
-    serve_upload_pack_stream(&repo, &mut stream, req.protocol_version)
+    match req.service {
+        Service::UploadPack => serve_upload_pack_stream(&repo, &mut stream, req.protocol_version),
+        Service::ReceivePack => super::serve_receive_pack_stream(&repo, &mut stream, &|_| Ok(())),
+    }
 }
 
 /// A blocking `git://` daemon over a [`TcpListener`].
@@ -151,25 +162,47 @@ impl Daemon {
             .map_err(|e| Error::Io(e.to_string()))
     }
 
-    /// Accepts and serves connections forever, resolving each request's path to
-    /// a repository with `resolve` (cloned per connection). Errors on a single
-    /// connection are logged-and-skipped rather than stopping the daemon.
+    /// Serve read-only requests with a bounded number of workers.
     pub fn serve<F>(&self, resolve: F) -> Result<()>
     where
-        F: Fn(&str) -> Option<Repository>,
+        F: Fn(&str) -> Option<Repository> + Sync,
     {
-        for stream in self.listener.incoming() {
-            match stream {
-                Ok(s) => {
-                    // Apply a read timeout so a stalled (slowloris) client cannot
-                    // hold a serving thread forever. Best-effort: if the platform
-                    // rejects it we still serve, bounded by the negotiation caps.
-                    let _ = s.set_read_timeout(Some(READ_TIMEOUT));
-                    let _ = serve_upload_pack(s, |p| resolve(p));
-                }
-                Err(_) => continue,
-            }
+        self.serve_concurrent(8, |req| match req.service {
+            Service::UploadPack => resolve(&req.path),
+            Service::ReceivePack => None,
+        })
+    }
+
+    /// Serve at most `workers` concurrent sessions. Each worker accepts
+    /// directly from the listener, leaving backpressure to the socket queue.
+    /// Resolve the service and repository afresh for each session. Return
+    /// `None` for unauthorized paths or services, especially receive-pack.
+    pub fn serve_concurrent<F>(&self, workers: usize, resolve: F) -> Result<()>
+    where
+        F: Fn(&DaemonRequest) -> Option<Repository> + Sync,
+    {
+        if !(1..=1024).contains(&workers) {
+            return Err(Error::Protocol("daemon: expected 1 to 1024 workers".into()));
         }
+        std::thread::scope(|scope| {
+            let serve = || {
+                for stream in self.listener.incoming() {
+                    let Ok(stream) = stream else { continue };
+                    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+                    let _ = serve_connection(stream, &resolve);
+                }
+            };
+            for _ in 1..workers {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, serve)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            serve();
+        });
         Ok(())
     }
 }

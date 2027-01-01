@@ -1068,6 +1068,15 @@ impl GitHttpBackend {
 
     /// Serves every repository under `project_root`.
     pub fn start(env: &GitEnv, project_root: &Path, proto: ProtocolOverride) -> GitHttpBackend {
+        Self::start_program(env, project_root, proto, "git")
+    }
+
+    pub fn start_program(
+        env: &GitEnv,
+        project_root: &Path,
+        proto: ProtocolOverride,
+        program: &'static str,
+    ) -> GitHttpBackend {
         // Capture the hermetic environment once, as (key, value) pairs.
         let mut template = Command::new("git");
         env.apply(&mut template);
@@ -1082,7 +1091,7 @@ impl GitHttpBackend {
             .collect();
         let root = project_root.to_path_buf();
         let handler = move |req: &HttpRequest| -> HttpReply {
-            let mut cmd = Command::new("git");
+            let mut cmd = Command::new(program);
             for (k, v) in &envs {
                 match v {
                     Some(v) => cmd.env(k, v),

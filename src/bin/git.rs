@@ -55,6 +55,8 @@ mod restore;
 mod rev_parse;
 mod rm;
 mod search;
+#[cfg(feature = "server")]
+mod serve;
 mod show;
 mod stash;
 mod status;
@@ -272,6 +274,12 @@ fn main() -> ExitCode {
         ))));
     }
     let result = match command.as_str() {
+        #[cfg(feature = "server")]
+        "upload-pack" | "receive-pack" => serve::pack(command, rest),
+        #[cfg(feature = "server")]
+        "daemon" => serve::daemon(rest),
+        #[cfg(feature = "server")]
+        "http-backend" => serve::http_backend(rest),
         "init" => cmd_init(rest),
         "hash-object" => cmd_hash_object(rest),
         "cat-file" => cmd_cat_file(rest),
@@ -472,6 +480,10 @@ commands:
                                 unified diff of the work tree, index, or commits
     index-pack [--stdin] [<pack>]  verify and index a pack
     pack-objects [--revs] (--stdout | <base-name>)
+    daemon [--base-path=<path>] serve git protocol requests (server feature)
+    http-backend                handle a smart HTTP CGI request (server feature)
+    upload-pack <directory>     serve a fetch (server feature)
+    receive-pack <directory>    accept a push (server feature)
     unpack-objects [<pack>]     explode a packfile (default: stdin) into objects
     verify-pack <pack>          check a packfile against its .idx
     clone [-b <name>] [--depth <n>] [--filter=<spec>] [--single-branch] [--mirror] <url> [<dir>]
@@ -542,6 +554,14 @@ const SUBCOMMANDS: &[&str] = &[
     "diff",
     "index-pack",
     "pack-objects",
+    #[cfg(feature = "server")]
+    "daemon",
+    #[cfg(feature = "server")]
+    "http-backend",
+    #[cfg(feature = "server")]
+    "upload-pack",
+    #[cfg(feature = "server")]
+    "receive-pack",
     "unpack-objects",
     "verify-pack",
     "clone",

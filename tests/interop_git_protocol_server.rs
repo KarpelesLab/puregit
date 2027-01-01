@@ -882,3 +882,198 @@ fn harness_git_servers_work() {
         assert_clone_matches(&env, &fx.bare, &dest, "git daemon");
     }
 }
+
+#[test]
+#[cfg(feature = "client")]
+fn cli_pack_services() {
+    require_git!();
+    let env = GitEnv::new("pack-cli");
+    let bin = env!("CARGO_BIN_EXE_puregit")
+        .replace('\\', "/")
+        .replace('\'', "'\"'\"'");
+    let upload = format!("--upload-pack='{bin}' upload-pack");
+    let receive = format!("--receive-pack='{bin}' receive-pack");
+    for algo in algos(&env) {
+        let mut fixture = make_fixture(&env, &format!("source-{algo}.git"), algo, 12);
+        let path = fixture.bare.to_str().unwrap().to_owned();
+        for version in VERSIONS {
+            let dest = env.path(&format!("client-{algo}-{version}"));
+            let protocol = format!("protocol.version={version}");
+            env.git(
+                env.root(),
+                &[
+                    "-c",
+                    &protocol,
+                    "clone",
+                    "-q",
+                    "--no-local",
+                    &upload,
+                    &path,
+                    dest.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(
+                env.rev_parse(&dest, "HEAD"),
+                env.rev_parse(&fixture.bare, "main")
+            );
+            advance_main(&env, &mut fixture, 2);
+            env.git(&dest, &["-c", &protocol, "fetch", "-q", &upload, "origin"]);
+            assert_eq!(
+                env.rev_parse(&dest, "origin/main"),
+                env.rev_parse(&fixture.bare, "main")
+            );
+            env.write_and_add(&dest, "fresh", "from the real git client\n");
+            env.commit_at(&dest, "pushed", 40);
+            env.git(
+                &dest,
+                &[
+                    "-c",
+                    &protocol,
+                    "push",
+                    "-q",
+                    &receive,
+                    "origin",
+                    "HEAD:refs/heads/pushed",
+                ],
+            );
+            assert_eq!(
+                env.rev_parse(&dest, "HEAD"),
+                env.rev_parse(&fixture.bare, "pushed")
+            );
+            env.git(
+                &dest,
+                &["push", "-q", &receive, "origin", ":refs/heads/pushed"],
+            );
+            env.fsck(&dest, "client of CLI upload-pack");
+            env.fsck(&fixture.bare, "CLI receive-pack");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "client")]
+fn cli_smart_http() {
+    require_git!();
+    let env = GitEnv::new("puregit-cgi");
+    let backend = GitHttpBackend::start_program(
+        &env,
+        env.root(),
+        ProtocolOverride::PassThrough,
+        env!("CARGO_BIN_EXE_puregit"),
+    );
+    for version in VERSIONS {
+        let name = format!("repo-{version}.git");
+        let fx = make_fixture(&env, &name, "sha1", 14);
+        let url = backend.url(&name);
+        let d = env.path(&format!("clone-{version}"));
+        let protocol = format!("protocol.version={version}");
+        env.git(
+            env.root(),
+            &["-c", &protocol, "clone", "-q", &url, d.to_str().unwrap()],
+        );
+        assert_eq!(env.rev_parse(&d, "HEAD"), env.rev_parse(&fx.bare, "main"));
+        env.write_and_add(&d, "new", "pushed over CGI\n");
+        env.commit_at(&d, "pushed", 30);
+        env.git(&d, &["-c", &protocol, "push", "-q", "origin", "main"]);
+        assert_eq!(env.rev_parse(&d, "HEAD"), env.rev_parse(&fx.bare, "main"));
+        env.fsck(&fx.bare, "puregit CGI");
+    }
+}
+
+#[test]
+#[cfg(feature = "client")]
+fn cli_export_policy() {
+    require_git!();
+    let env = GitEnv::new("puregit-exports");
+    let fx = make_fixture(&env, "public.git", "sha1", 6);
+    let status = |path: &str, service: &str| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_puregit"));
+        env.apply(&mut cmd);
+        cmd.arg("http-backend")
+            .env("REQUEST_METHOD", "GET")
+            .env("GIT_PROJECT_ROOT", env.root())
+            .env_remove("GIT_HTTP_EXPORT_ALL")
+            .env_remove("REMOTE_USER")
+            .env("PATH_INFO", format!("/{path}/info/refs"))
+            .env("QUERY_STRING", format!("service=git-{service}"));
+        let out = run_with_timeout(cmd, Duration::from_secs(10), "export policy");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(status("public.git", "upload-pack"), "Status: 404 Not Found");
+    std::fs::write(fx.bare.join("git-daemon-export-ok"), "").unwrap();
+    assert_eq!(status("public.git", "upload-pack"), "Status: 200 OK");
+    assert_eq!(
+        status("public.git", "receive-pack"),
+        "Status: 403 Forbidden"
+    );
+    assert_eq!(
+        status("sub/../public.git", "upload-pack"),
+        "Status: 404 Not Found"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&fx.bare, env.path("alias.git")).unwrap();
+        assert_eq!(status("alias.git", "upload-pack"), "Status: 404 Not Found");
+    }
+}
+
+#[test]
+#[cfg(feature = "client")]
+fn cli_daemon_concurrent_and_opt_in_push() {
+    require_git!();
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let env = GitEnv::new("puregit-daemon-cli");
+    let fx = make_fixture(&env, "public.git", "sha1", 8);
+    std::fs::write(fx.bare.join("git-daemon-export-ok"), b"").unwrap();
+    for writable in [false, true] {
+        let port = free_port();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_puregit"));
+        env.apply(&mut cmd);
+        cmd.current_dir(env.root())
+            .args(["daemon", "--listen=127.0.0.1", "--max-connections=3"])
+            .arg(format!("--port={port}"))
+            .arg(format!("--base-path={}", env.root().display()));
+        if writable {
+            cmd.arg("--enable=receive-pack");
+        }
+        let mut child = Running(cmd.spawn().unwrap());
+        let start = std::time::Instant::now();
+        // Hold an incomplete request open while another client clones and pushes.
+        let _waiting = loop {
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+                break s;
+            }
+            assert!(child.0.try_wait().unwrap().is_none());
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let url = format!("git://127.0.0.1:{port}/public.git");
+        let d = env.path(&format!("client-{port}"));
+        env.git(env.root(), &["clone", "-q", &url, d.to_str().unwrap()]);
+        assert_eq!(env.rev_parse(&d, "HEAD"), env.rev_parse(&fx.bare, "main"));
+        env.write_and_add(&d, "another", "from git\n");
+        env.commit_at(&d, "new change", 30);
+        let out = env.try_git(&d, &["push", "-q", "origin", "main"]);
+        assert_eq!(
+            out.status.success(),
+            writable,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            env.rev_parse(&d, "HEAD") == env.rev_parse(&fx.bare, "main"),
+            writable
+        );
+        env.fsck(&fx.bare, "daemon CLI");
+    }
+}

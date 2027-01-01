@@ -57,10 +57,25 @@ pub fn inflate_exact(data: &[u8], max: usize) -> Result<(Vec<u8>, usize)> {
 
 /// Like [`inflate_capped`], but also returns the consumed zlib stream length.
 pub fn inflate_counted(data: &[u8], max: usize) -> Result<(Vec<u8>, usize)> {
-    use compcol::zlib::Decoder as ZlibDecoder;
-    use compcol::{Decoder, Status};
+    decode_counted(compcol::zlib::Decoder::new(), data, max)
+}
 
-    let mut dec = ZlibDecoder::new();
+/// Decode a gzip member, bounding the expanded body of a smart HTTP request.
+#[cfg(feature = "server")]
+pub fn gunzip_capped(data: &[u8], max: usize) -> Result<Vec<u8>> {
+    let (bytes, consumed) = decode_counted(compcol::gzip::Decoder::new(), data, max)?;
+    if consumed != data.len() {
+        return Err(Error::Compression("trailing data after gzip stream".into()));
+    }
+    Ok(bytes)
+}
+
+fn decode_counted(
+    mut dec: impl compcol::Decoder,
+    data: &[u8],
+    max: usize,
+) -> Result<(Vec<u8>, usize)> {
+    use compcol::Status;
     let mut out = Vec::new();
     // A real (non-empty) scratch buffer means `OutputFull` always reflects a
     // full *scratch* — guaranteeing forward progress — never an exhausted
@@ -117,6 +132,16 @@ fn map_err(e: compcol::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn bounded_gzip() {
+        let data = [7u8; 40960];
+        let z = compcol::vec::compress_to_vec::<compcol::gzip::Gzip>(&data).unwrap();
+        assert_eq!(gunzip_capped(&z, data.len()).unwrap(), data);
+        assert!(gunzip_capped(&z, data.len() - 1).is_err());
+        assert!(gunzip_capped(&z[..z.len() - 1], data.len()).is_err());
+    }
 
     #[test]
     fn roundtrip() {

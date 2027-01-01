@@ -8,6 +8,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pack service commands, a smart HTTP CGI backend with bounded gzip
+  decoding and a concurrent `git://` daemon under the server feature.
+  The daemon serves pushes only when enabled explicitly. `Daemon::serve`
+  now requires a `Sync` resolver. Use `serve_concurrent` to set the worker
+  count and authorize individual services.
+
 - Follow annotated tags during network fetch and single-branch clone.
   Preserve symbolic HEAD and peeled targets for `ls-remote`. The public
   `RefAdvertisement` struct now has a `peeled` map. Callers constructing
