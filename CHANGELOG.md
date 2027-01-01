@@ -6,6 +6,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `replace` can list, create, change and delete replacements and graft commits.
+  History honours `refs/replace`, `info/grafts`, `core.useReplaceRefs` and
+  `GIT_NO_REPLACE_OBJECTS`. Packing, transfers and fsck use physical objects.
+
 ### Fixed
 
 - Follow nested and environment object alternates, including abbreviated ids.

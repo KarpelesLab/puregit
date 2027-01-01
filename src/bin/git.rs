@@ -6,6 +6,8 @@
 //! the two side by side); unimplemented options are rejected as usage errors
 //! rather than silently ignored.
 
+mod replace;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::ops::Bound;
@@ -108,8 +110,16 @@ fn emit(bytes: &[u8]) {
     let _ = out.flush();
 }
 
+thread_local! {
+    static NO_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn main() -> ExitCode {
-    let raw: Vec<Vec<u8>> = std::env::args_os().skip(1).map(arg_bytes).collect();
+    let mut raw: Vec<Vec<u8>> = std::env::args_os().skip(1).map(arg_bytes).collect();
+    if raw.first().is_some_and(|v| v == b"--no-replace-objects") {
+        NO_REPLACE.set(true);
+        raw.remove(0);
+    }
     let args: Vec<String> = raw
         .iter()
         .map(|a| String::from_utf8_lossy(a).into_owned())
@@ -158,6 +168,7 @@ fn main() -> ExitCode {
         "init" => cmd_init(rest),
         "hash-object" => cmd_hash_object(rest),
         "cat-file" => cmd_cat_file(rest),
+        "replace" => replace::run(rest),
         "rev-parse" => cmd_rev_parse(rest),
         "write-tree" => cmd_write_tree(rest),
         "read-tree" => cmd_read_tree(rest),
@@ -266,6 +277,7 @@ commands:
     commit -m <msg>             commit the staged index
     log [<rev>] [-n <n>] [--oneline] [--format=<fmt>] [-p|--cc|-c] [--] [<path>...]
                                 show commit history
+    replace [-f] <old> <new>    replace an object, or use -l, -d or --graft
     reflog [<ref>]              show the update log of a ref (default HEAD)
     show [--cc|-c] [<object>] [--] [<path>...]
                                 show a commit (with patch), tag, tree, or blob
@@ -426,6 +438,7 @@ const SUBCOMMANDS: &[&str] = &[
     "init",
     "hash-object",
     "cat-file",
+    "replace",
     "rev-parse",
     "add",
     "rm",
@@ -495,7 +508,8 @@ fn cmd_completion(args: &[String]) -> CmdResult {
 /// the one that `GIT_DIR` and the other variables of [`Environment`] name.
 fn open_here() -> Result<Repository, Fail> {
     let cwd = std::env::current_dir()?;
-    let env = Environment::from_process();
+    let mut env = Environment::from_process();
+    env.no_replace_objects |= NO_REPLACE.get();
     let location = Location::from_environment(&cwd, &env)
         .map_err(plain)?
         .ok_or("not a git repository (or any of the parent directories): .git")?;
@@ -627,7 +641,7 @@ fn work_tree(repo: &Repository, what: &str) -> Result<PathBuf, Fail> {
 
 /// Reads an object's raw `(type, payload)`.
 fn read_raw(repo: &Repository, id: &ObjectId) -> puregit::Result<(ObjectType, Vec<u8>)> {
-    repo.objects().read(id)
+    repo.history().read(id)
 }
 
 /// Reads and parses a commit.
@@ -1076,7 +1090,7 @@ fn resolve(repo: &Repository, spec: &str) -> Result<ObjectId, RevErr> {
 /// Resolves `spec` for a command that needs an existing object.
 fn resolve_object(repo: &Repository, spec: &str) -> Result<ObjectId, Fail> {
     let id = resolve(repo, spec).map_err(|e| Fail::Fatal(e.object_message(spec)))?;
-    if !repo.objects().contains(&id) {
+    if !repo.objects().contains(&id) && !repo.history().contains(&id) {
         return Err(Fail::Fatal(RevErr::Unknown.object_message(spec)));
     }
     Ok(id)
@@ -3052,7 +3066,7 @@ fn refuse_lossy_rm(
     cached: bool,
 ) -> CmdResult {
     let head = match repo.head_id() {
-        Ok(h) => puregit::walk::flatten_tree(repo.objects(), &read_commit(repo, &h)?.tree)?,
+        Ok(h) => puregit::walk::flatten_tree(repo.history(), &read_commit(repo, &h)?.tree)?,
         Err(_) => BTreeMap::new(),
     };
     let edited = repo.work_tree_changes(|p| doomed.contains(p))?;
@@ -5043,7 +5057,7 @@ impl<'r> Differ<'r> {
         self.find_renames(changes, || {
             let mut all = BTreeMap::new();
             if let Some(old) = &old {
-                all = puregit::walk::flatten_tree(self.repo.objects(), old)?;
+                all = puregit::walk::flatten_tree(self.repo.history(), old)?;
             }
             Ok(all
                 .into_iter()
@@ -5879,7 +5893,7 @@ fn cmd_diff(args: &[String]) -> CmdResult {
     // The whole old side, for `--find-copies-harder`.
     let mut old_side: Vec<(Vec<u8>, Side)> = Vec::new();
     let tree_map = |id: &ObjectId| -> Result<BTreeMap<Vec<u8>, Entry>, Fail> {
-        let mut map = puregit::walk::flatten_tree(repo.objects(), id)?;
+        let mut map = puregit::walk::flatten_tree(repo.history(), id)?;
         map.retain(|p, _| spec.matches(p));
         Ok(map)
     };
@@ -7026,7 +7040,7 @@ fn cmd_branch(args: &[String]) -> CmdResult {
             }
             if !(anyway || force)
                 && let Some(h) = head
-                && !puregit::walk::is_ancestor(repo.objects(), &id, &h)?
+                && !puregit::walk::is_ancestor(repo.history(), &id, &h)?
             {
                 errors.push(format!(
                     "error: the branch '{name}' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D {name}'"
@@ -8382,7 +8396,7 @@ fn cmd_merge(args: &[String]) -> CmdResult {
     // Only needed where conflicts show the ancestor.
     let ancestor = match (&head, config.get("merge", None, "conflictstyle")) {
         (Some(head), Some(style)) if style != "merge" => {
-            puregit::walk::merge_base(repo.objects(), head, &their)?.map(|id| abbrev(&repo, &id))
+            puregit::walk::merge_base(repo.history(), head, &their)?.map(|id| abbrev(&repo, &id))
         }
         _ => None,
     };
@@ -8396,7 +8410,7 @@ fn cmd_merge(args: &[String]) -> CmdResult {
         (Ok(committer), Ok(author)) => (author, committer),
         (Err(e), _) | (_, Err(e)) => {
             // That is no obstacle as long as no commit is to be made.
-            let odb = repo.objects();
+            let odb = repo.history();
             let moves_only = match &head {
                 None => true,
                 Some(head) => {
@@ -8705,7 +8719,7 @@ fn merge_refused(
         return Ok(Fail::Code(2, FAILED.into()));
     }
     let report = overwrite_report(repo, o, "merge", "merge");
-    if puregit::walk::is_ancestor(repo.objects(), &ours, their)? {
+    if puregit::walk::is_ancestor(repo.history(), &ours, their)? {
         if !quiet {
             println!("Updating {}..{}", abbrev(repo, &ours), abbrev(repo, their));
         }
@@ -8742,14 +8756,14 @@ fn cmd_merge_base(args: &[String]) -> CmdResult {
     if is_ancestor {
         // `--is-ancestor <a> <b>`: exit 0 if a is an ancestor of b, else 1 —
         // no output, matching git.
-        return if puregit::walk::is_ancestor(repo.objects(), &a, &b)? {
+        return if puregit::walk::is_ancestor(repo.history(), &a, &b)? {
             Ok(())
         } else {
             Err(Fail::Code(1, String::new()))
         };
     }
 
-    match puregit::walk::merge_base(repo.objects(), &a, &b)? {
+    match puregit::walk::merge_base(repo.history(), &a, &b)? {
         Some(base) => {
             println!("{base}");
             Ok(())
@@ -8856,7 +8870,9 @@ fn cmd_fsck(_args: &[String]) -> CmdResult {
         }
     }
     for id in &report.dangling {
-        let ty = read_raw(&repo, id)
+        let ty = repo
+            .objects()
+            .read(id)
             .map(|(t, _)| t.as_str())
             .unwrap_or("object");
         out.push_str(&format!("dangling {ty} {id}\n"));

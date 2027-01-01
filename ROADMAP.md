@@ -20,16 +20,6 @@ Each item is marked with what there is to build on:
 
 ## 1. Next
 
-### Wrong results
-
-Where puregit answers differently from git without saying so. These come first.
-
-- [ ] `refs/replace` and grafts **[new]**: ignored, so `log`, `merge-base` and everything
-      built on them can see another history than git. Apply replacements when reading
-      objects, but not in `fsck`, `prune`, packing and transfers, which need the real
-      ones; honour `GIT_NO_REPLACE_OBJECTS` and `core.useReplaceRefs`, do not use the
-      commit-graph while replacements exist, and add the `replace` command.
-
 ### Large repositories
 
 - [ ] Keep fetched packs as packs **[partial]**: clone and fetch hold a pack in memory

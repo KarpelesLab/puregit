@@ -345,14 +345,14 @@ impl Repository {
             self.write_state_file("ORIG_HEAD", alloc::format!("{ours}\n").as_bytes())?;
         }
         // If theirs is already an ancestor of ours, we're up to date.
-        if ours == *theirs || walk::is_ancestor(self.objects(), theirs, &ours)? {
+        if ours == *theirs || walk::is_ancestor(self.history(), theirs, &ours)? {
             return Ok(report(MergeStatus::AlreadyUpToDate));
         }
         let ours_tree = self.commit_tree(&ours)?;
         let theirs_tree = self.commit_tree(theirs)?;
         // If ours is an ancestor of theirs, fast-forward.
         if options.fast_forward != FastForward::Never
-            && walk::is_ancestor(self.objects(), &ours, theirs)?
+            && walk::is_ancestor(self.history(), &ours, theirs)?
         {
             if has_work {
                 self.plan_trees(Some(&ours_tree), &theirs_tree, run.mode, false)?
@@ -372,7 +372,7 @@ impl Repository {
             return Ok(report(MergeStatus::NotFastForward));
         }
 
-        let bases = walk::merge_bases(self.objects(), &ours, theirs)?;
+        let bases = walk::merge_bases(self.history(), &ours, theirs)?;
         if bases.is_empty() && !options.allow_unrelated {
             return Ok(report(MergeStatus::Unrelated));
         }
@@ -407,7 +407,7 @@ impl Repository {
                 message: run.message.to_vec(),
             };
             let id = self
-                .objects()
+                .history()
                 .write(ObjectType::Commit, &commit.serialize())?;
             if let Some(plan) = plan {
                 plan.apply(self)?;
@@ -493,8 +493,8 @@ impl Repository {
 
         // The attributes of the files that differ; as git does, those of the
         // work tree, before the merge changes any.
-        let ours_flat = walk::flatten_tree(self.objects(), ours)?;
-        let theirs_flat = walk::flatten_tree(self.objects(), theirs)?;
+        let ours_flat = walk::flatten_tree(self.history(), ours)?;
+        let theirs_flat = walk::flatten_tree(self.history(), theirs)?;
         let differing = ours_flat
             .iter()
             .filter(|(p, v)| theirs_flat.get(*p) != Some(v))
@@ -532,8 +532,8 @@ impl Repository {
             .with_attributes(Some(&converter.attributes))
             .with_renormalize(renormalizer)
             .with_submodules(&submodules);
-        let base = tree::ancestor_tree(self.objects(), bases, &options)?;
-        merge_trees_with(self.objects(), base.as_ref(), ours, theirs, &options)
+        let base = tree::ancestor_tree(self.history(), bases, &options)?;
+        merge_trees_with(self.history(), base.as_ref(), ours, theirs, &options)
     }
 
     /// Whether, of two commits of the submodule at `path`, one contains the
@@ -560,7 +560,7 @@ impl Repository {
             return failed(" (commits not present)");
         }
         let contains = |new: &ObjectId, old: &ObjectId| {
-            walk::is_ancestor(sub.objects(), old, new).unwrap_or(false)
+            walk::is_ancestor(sub.history(), old, new).unwrap_or(false)
         };
         if !contains(&ours, &base) || !contains(&theirs, &base) {
             return failed(" (commits don't follow merge-base)");

@@ -96,3 +96,81 @@ fn alternate_depth_limit() {
         }
     }
 }
+
+#[test]
+fn replacements_and_grafts() {
+    let Some(c) = Ctx::new("replace") else { return };
+    let (g, p) = c.pair("replaced");
+    for args in [
+        &["replace", "HEAD", "v1"][..],
+        &["replace", "-l"],
+        &["replace", "--format=medium"],
+        &["replace", "--format=long"],
+        &["replace", "HEAD", "v1"],
+        &["log", "--oneline"],
+        &["cat-file", "-p", "HEAD"],
+        &["merge-base", "--is-ancestor", "feature", "HEAD"],
+        &["--no-replace-objects", "log", "--oneline"],
+        &["replace", "-f", "HEAD", "feature"],
+        &["log", "--oneline"],
+    ] {
+        c.same_err(&g, &p, args);
+    }
+    for dir in [&g, &p] {
+        c.git_ok(dir, &["pack-refs", "--all"]);
+    }
+    c.same(&g, &p, &["log", "--oneline"]);
+    for flag in ["0", "1"] {
+        let run = |tool, path| {
+            c.run_full(
+                tool,
+                path,
+                &["log", "--oneline"],
+                None,
+                &[("GIT_NO_REPLACE_OBJECTS", flag)],
+            )
+        };
+        assert_same(&["log"], &run(Tool::Git, &g), &run(Tool::Pure, &p));
+    }
+    for args in [
+        &["config", "core.useReplaceRefs", "false"][..],
+        &["log", "--oneline"],
+        &["config", "core.useReplaceRefs", "true"],
+        &["replace", "-d", "HEAD"],
+        &["replace", "--graft", "HEAD", "v1"],
+        &["log", "--oneline"],
+        &["replace", "--format=medium"],
+        &["merge-base", "--is-ancestor", "feature", "HEAD"],
+        &["replace", "-d", "HEAD"],
+    ] {
+        c.same(&g, &p, args);
+    }
+    let head = c.git_ok(&g, &["rev-parse", "HEAD"]);
+    for dir in [&g, &p] {
+        write(dir, ".git/info/grafts", &head);
+    }
+    c.same(&g, &p, &["log", "--oneline"]);
+    c.same(&g, &p, &["merge-base", "--is-ancestor", "v1", "HEAD"]);
+    c.same(&g, &p, &["cat-file", "-p", "HEAD"]);
+}
+
+#[test]
+fn replacement_does_not_change_pack_contents_or_mask_a_missing_object() {
+    let Some(c) = Ctx::new("raw-objects") else {
+        return;
+    };
+    let p = c.copy("objects");
+    let id = c.git_ok(&p, &["rev-parse", "HEAD:a.txt"]);
+    let id = id.trim();
+    c.pure_ok(&p, &["replace", id, "HEAD:dir/b.txt"]);
+    c.same(&p, &p, &["cat-file", "-p", id]);
+    let path = p.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let backup = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(!c.pure(&p, &["fsck"]).ok());
+    assert!(!c.pure(&p, &["prune"]).ok());
+    std::fs::write(&path, backup).unwrap();
+    c.pure_ok(&p, &["gc"]);
+    c.fsck_clean(&p);
+    c.same(&p, &p, &["--no-replace-objects", "cat-file", "-p", id]);
+}

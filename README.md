@@ -64,7 +64,8 @@ matches git's HEAD, history, and checkout exactly).
   (`PackWriter` + `.idx` generation), and ingest a received pack with no index
   (`explode_pack`) — verified against real `git repack` output.
 - **Reachability** — object-graph closure, the fetch/push object set, and a
-  commit `RevWalk`.
+  commit `RevWalk`. Use `Repository::history()` for revision walks with replacement
+  refs and grafts, and `Repository::objects()` to read the physical objects.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3 index with `write-tree`; the `.git/config` INI format.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename
@@ -93,7 +94,7 @@ matches git's HEAD, history, and checkout exactly).
   pointers it writes are byte-compatible with `git lfs`.
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
-  `show`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
+  `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
   `checkout`/`switch`, `reset`, `worktree`, `config`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
   (`tests/interop_cli*.rs`).

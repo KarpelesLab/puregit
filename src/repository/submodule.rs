@@ -140,7 +140,7 @@ fn read_modules(repo: &Repository, wd: &WorkDir) -> Result<Option<Config>> {
         Some(content) => content,
         None => match repo.index()?.get(FILE) {
             Some(entry) => repo
-                .objects()
+                .history()
                 .read_typed(&entry.id, crate::object::ObjectType::Blob)?,
             None => return Ok(None),
         },

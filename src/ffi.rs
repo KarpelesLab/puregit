@@ -288,7 +288,7 @@ pub unsafe extern "C" fn git_object_lookup(
             Ok(id) => id,
             Err(e) => return fail(GIT_EINVALID, format!("bad oid {hex}: {e}")),
         };
-        let (ty, payload) = match repo.objects().read(&id) {
+        let (ty, payload) = match repo.history().read(&id) {
             Ok(o) => o,
             Err(e) => return fail(GIT_ENOTFOUND, format!("lookup {hex}: {e}")),
         };

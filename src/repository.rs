@@ -15,6 +15,7 @@ use alloc::string::{String, ToString};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod conversion;
+mod history;
 pub mod identity;
 pub(crate) mod submodule;
 
@@ -48,7 +49,7 @@ pub struct Repository {
     /// The git directory, the common directory and the work tree.
     location: Location,
     algo: HashAlgo,
-    odb: CombinedOdb<StdFs>,
+    odb: history::History,
     refs: RefStore<StdFs>,
     /// Told about the conversion of files; see `set_notice_handler`.
     pub(crate) notices: Option<NoticeHandler>,
@@ -188,13 +189,15 @@ impl Repository {
         } else {
             RefStore::with_common(own, StdFs::new(location.common_dir()), algo)
         };
-        Ok(Repository {
+        let mut repo = Repository {
             location,
             algo,
-            odb,
+            odb: history::History::new(odb),
             refs,
             notices: None,
-        })
+        };
+        repo.reload_history()?;
+        Ok(repo)
     }
 
     /// Reloads the object database, picking up packs added since `open`.
@@ -203,7 +206,7 @@ impl Repository {
     /// after this repository was opened (e.g. by a just-completed fetch) is not
     /// visible until the store is rebuilt. Call this after ingesting a pack.
     pub fn reload_odb(&mut self) -> Result<()> {
-        self.odb = CombinedOdb::open_with_alternates(
+        self.odb.raw = CombinedOdb::open_with_alternates(
             StdFs::new(self.location.object_directory()),
             self.algo,
             &self.location.alternates,
@@ -337,10 +340,11 @@ impl Repository {
         self.algo
     }
 
-    /// The object database (loose + packed; reads consult both, writes land
+    /// The physical object database, without replacement refs or grafts
+    /// (loose + packed; reads consult both, writes land
     /// as loose objects).
     pub fn objects(&self) -> &CombinedOdb<StdFs> {
-        &self.odb
+        &self.odb.raw
     }
 
     /// The reference store.
@@ -573,7 +577,7 @@ impl Repository {
 
         let mut writer = crate::pack::PackWriter::new(self.algo);
         for id in &ids {
-            let (ty, payload) = self.odb.read(id)?;
+            let (ty, payload) = self.odb.raw.read(id)?;
             writer.add(ty, &payload);
         }
         let out = writer.finish()?;
@@ -602,7 +606,7 @@ impl Repository {
         if tips.is_empty() {
             return Ok(0);
         }
-        let reachable = crate::walk::reachable_objects(&self.odb, &tips)?;
+        let reachable = crate::walk::reachable_objects(self.objects(), &tips)?;
         if reachable.is_empty() {
             return Ok(0);
         }
@@ -610,7 +614,7 @@ impl Repository {
         let mut writer = crate::pack::PackWriter::new(self.algo);
         let mut commits = alloc::vec::Vec::new();
         for id in &reachable {
-            let (ty, payload) = self.odb.read(id)?;
+            let (ty, payload) = self.odb.raw.read(id)?;
             if ty == crate::object::ObjectType::Commit {
                 commits.push(*id);
             }
@@ -621,7 +625,7 @@ impl Repository {
 
         // Write the bitmap and its reverse index next to the pack.
         let idx = crate::pack::PackIndex::parse(self.algo, &out.idx)?;
-        let bitmap = crate::pack::bitmap::write_bitmap(&self.odb, &idx, &out.hash, &commits)?;
+        let bitmap = crate::pack::bitmap::write_bitmap(self.objects(), &idx, &out.hash, &commits)?;
         let rev = crate::pack::bitmap::write_reverse_index(&idx, &out.hash)?;
         let fs = StdFs::new(self.git_path("objects"));
         let stem = alloc::format!("pack/pack-{}", out.hash.to_hex());
@@ -642,6 +646,9 @@ impl Repository {
     /// indexed. Annotated tags are peeled to their commit; the graph is a
     /// parent-closed set (BFS follows parents), so it is a valid full graph.
     pub fn write_commit_graph(&self) -> Result<usize> {
+        if self.odb.modified() {
+            return Ok(0);
+        }
         use alloc::collections::{BTreeSet, VecDeque};
 
         let mut roots: alloc::vec::Vec<ObjectId> = alloc::vec::Vec::new();
@@ -767,7 +774,7 @@ impl Repository {
     /// path used by clone/fetch; storing the pack verbatim with a generated
     /// index is a later optimization.
     pub fn ingest_pack(&self, pack: &[u8]) -> Result<alloc::vec::Vec<ObjectId>> {
-        let resolver = |id: &ObjectId| self.odb.read(id);
+        let resolver = |id: &ObjectId| self.odb.raw.read(id);
         let mut written = alloc::vec::Vec::new();
         // Usually a single packfile, but a `packfile-uris` fetch hands us the
         // inline pack followed by each downloaded pack, concatenated. Decode them

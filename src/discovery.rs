@@ -53,6 +53,8 @@ pub struct Environment {
     pub index_file: Option<PathBuf>,
     /// `GIT_OBJECT_DIRECTORY`: the directory in the place of `objects`.
     pub object_directory: Option<PathBuf>,
+    /// Disable object replacements, as with `GIT_NO_REPLACE_OBJECTS`.
+    pub no_replace_objects: bool,
     /// Additional object stores from `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
     pub alternate_object_directories: Vec<PathBuf>,
     /// `GIT_CEILING_DIRECTORIES`: directories not to look in, nor above,
@@ -95,6 +97,7 @@ impl Environment {
             common_dir: file("GIT_COMMON_DIR"),
             index_file: file("GIT_INDEX_FILE"),
             object_directory: file("GIT_OBJECT_DIRECTORY"),
+            no_replace_objects: var("GIT_NO_REPLACE_OBJECTS").is_some(),
             alternate_object_directories: crate::odb::alternate_paths(
                 var("GIT_ALTERNATE_OBJECT_DIRECTORIES")
                     .unwrap_or_default()
@@ -125,6 +128,7 @@ pub struct Location {
     gitfile: Option<PathBuf>,
     index_file: Option<PathBuf>,
     object_directory: Option<PathBuf>,
+    pub(crate) no_replace_objects: bool,
     pub(crate) alternates: Vec<String>,
 }
 
@@ -339,6 +343,7 @@ impl Location {
             gitfile,
             index_file: None,
             object_directory: None,
+            no_replace_objects: false,
             alternates: Vec::new(),
         };
         if env.git_dir.is_some() {
@@ -365,6 +370,7 @@ impl Location {
             normalize(&anchor.join(file))
         });
         self.object_directory = env.object_directory.as_deref().map(normalize);
+        self.no_replace_objects = env.no_replace_objects;
         self.alternates = env
             .alternate_object_directories
             .iter()
@@ -385,6 +391,7 @@ impl Location {
             gitfile: None,
             index_file: None,
             object_directory: None,
+            no_replace_objects: false,
             alternates: Vec::new(),
         }
     }

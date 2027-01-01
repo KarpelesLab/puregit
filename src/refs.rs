@@ -578,6 +578,27 @@ impl<V: Vfs> RefStore<V> {
         parse_packed_refs(self.algo, &contents)
     }
 
+    /// Read just the replacement namespace without traversing branches and tags.
+    #[cfg(feature = "std")]
+    pub(crate) fn replace_refs(&self) -> Result<BTreeMap<String, ObjectId>> {
+        let mut refs = BTreeMap::new();
+        let common = self.common();
+        if common.exists("packed-refs") {
+            let data = common.read("packed-refs")?;
+            for line in data.split(|&c| c == b'\n') {
+                if let Some(name) = line.get(self.algo.hex_len() + 1..)
+                    && name.starts_with(b"refs/replace/")
+                {
+                    for entry in parse_packed_refs(self.algo, line)? {
+                        refs.insert(entry.name, entry.id);
+                    }
+                }
+            }
+        }
+        self.collect_loose("refs/replace", &mut refs)?;
+        Ok(refs)
+    }
+
     /// Lists all refs (loose and packed) under `refs/`, resolved to ids,
     /// as a name→id map. Loose refs win over packed on conflict. Of the refs
     /// that are not shared, these are the ones of this worktree.

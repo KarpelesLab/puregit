@@ -246,7 +246,7 @@ impl Repository {
         mode: CheckoutMode,
         initial: bool,
     ) -> Result<SwitchPlan> {
-        let target = crate::walk::flatten_tree(self.objects(), to)?;
+        let target = crate::walk::flatten_tree(self.history(), to)?;
         // These names become paths on disk and in the index; a tree from a
         // hostile remote is turned away before anything is touched.
         if let Some(bad) = target.keys().find(|p| !is_safe_index_path(p)) {
@@ -256,7 +256,7 @@ impl Repository {
             )));
         }
         let old = match from {
-            Some(id) => crate::walk::flatten_tree(self.objects(), id)?,
+            Some(id) => crate::walk::flatten_tree(self.history(), id)?,
             None => FlatTree::new(),
         };
         let index = self.index()?;
@@ -273,7 +273,7 @@ impl Repository {
     /// differs between the index and `to`, the tree merged into, goes back to
     /// the latter, and everything else stays as it is.
     pub(crate) fn plan_reset_merge(&self, to: &ObjectId) -> Result<SwitchPlan> {
-        let target = crate::walk::flatten_tree(self.objects(), to)?;
+        let target = crate::walk::flatten_tree(self.history(), to)?;
         let index = self.index()?;
         let mut planner = Planner::new(self, FlatTree::new(), target, &index)?;
         planner.undo_merge(&index)?;
@@ -285,7 +285,7 @@ impl Repository {
     /// over. An intent-to-add entry counts as added.
     pub fn local_changes(&self) -> Result<Vec<(Vec<u8>, LocalChange)>> {
         let head = match self.head_id() {
-            Ok(id) => crate::walk::flatten_tree(self.objects(), &self.commit_tree(&id)?)?,
+            Ok(id) => crate::walk::flatten_tree(self.history(), &self.commit_tree(&id)?)?,
             Err(Error::NotFound(_)) => FlatTree::new(),
             Err(e) => return Err(e),
         };
@@ -465,7 +465,7 @@ pub(crate) fn refuse_unmerged(index: &Index) -> Result<()> {
 /// records the index as the merge result, so anything staged beforehand would
 /// be swallowed by the merge commit.
 pub(crate) fn refuse_staged(repo: &Repository, index: &Index, tree: &ObjectId) -> Result<()> {
-    let mut head = crate::walk::flatten_tree(repo.objects(), tree)?;
+    let mut head = crate::walk::flatten_tree(repo.history(), tree)?;
     let mut staged = BTreeSet::new();
     for e in &index.entries {
         if head.remove(&e.path) != entry_value(e)? {
@@ -693,7 +693,7 @@ impl<'a> Planner<'a> {
                     String::from_utf8_lossy(path)
                 )));
             }
-            if *mode == FileMode::Gitlink || self.repo.objects().contains(id) {
+            if *mode == FileMode::Gitlink || self.repo.history().contains(id) {
                 continue;
             }
             // When forcing, that includes files that may be fine as they are.

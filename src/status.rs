@@ -301,10 +301,10 @@ pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusR
     }
     let wd = &c.work;
     let staged = with_renames(c.staged, options.renames.as_ref(), |_, f| {
-        repo.objects().read_typed(&f.id, ObjectType::Blob)
+        repo.history().read_typed(&f.id, ObjectType::Blob)
     })?;
     let unstaged = with_renames(c.unstaged, options.renames.as_ref(), |side, f| match side {
-        Side::Deleted => repo.objects().read_typed(&f.id, ObjectType::Blob),
+        Side::Deleted => repo.history().read_typed(&f.id, ObjectType::Blob),
         // Gone since it was compared: nothing to be similar to.
         Side::Added => match wd.read(f.path)? {
             Some(entry) => c.cleaner.cleaned(f.path, entry, None),
@@ -485,7 +485,7 @@ fn compare(
                 Object::Commit(c) => c,
                 _ => return Err(Error::Parse("HEAD is not a commit".into())),
             };
-            crate::walk::flatten_tree(repo.objects(), &commit.tree)?
+            crate::walk::flatten_tree(repo.history(), &commit.tree)?
         }
         Err(_) => BTreeMap::new(),
     };
