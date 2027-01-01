@@ -414,17 +414,30 @@ impl Repository {
 
     /// Loads the staging index (`.git/index`), or an empty index if absent.
     pub fn index(&self) -> Result<Index> {
-        let file = self.git_path("index");
-        if !file.exists() {
-            return Ok(Index::new(self.algo));
-        }
-        // Its time first: should it be replaced in between, the older time only
-        // means that more entries are checked than need be.
-        let time = modified_seconds(&std::fs::metadata(&file)?);
-        let bytes = std::fs::read(file)?;
+        Ok(self.timed_index()?.0)
+    }
+
+    /// Capture timestamps and bytes from the same index even if another
+    /// writer replaces it during the read.
+    pub(crate) fn timed_index(&self) -> Result<(Index, Option<std::time::Duration>)> {
+        use std::io::Read;
+        let mut file = match std::fs::File::open(self.git_path("index")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Index::new(self.algo), None));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let meta = file.metadata()?;
+        let time = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        let mut bytes = Vec::with_capacity(meta.len().min(64 << 20) as usize);
+        file.read_to_end(&mut bytes)?;
         let mut index = Index::parse(self.algo, &bytes)?;
-        index.read_from = time;
-        Ok(index)
+        index.read_from = time.map(|t| t.as_secs() as u32);
+        Ok((index, time))
     }
 
     /// Writes the staging index back to `.git/index`.

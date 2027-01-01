@@ -388,3 +388,22 @@ fn detached_and_raw_paths() {
     same(&ctx, &d, &["status", "--porcelain=v2", "-bz"]);
     same(&ctx, &d, &["status", "--long", "-z"]);
 }
+
+#[test]
+fn status_detects_same_size_edits_even_with_restored_mtime() {
+    let ctx = ctx!("status-stat");
+    let d = repo(&ctx, "r");
+    let file = d.join("a.txt");
+    let before = std::fs::metadata(&file).unwrap();
+    let new = vec![b'x'; before.len() as usize];
+    std::fs::write(&file, new).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    let output = ctx.pure_ok(&d, &["status", "--porcelain"]);
+    assert_eq!(output, " M a.txt\n");
+    assert!(!ctx.pure_ok(&d, &["status", "--porcelain=v2"]).is_empty());
+}

@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Skip unchanged regular-file contents during Unix status reporting when
+  index and file timestamps, ownership, inode, size and mode agree. Read
+  index metadata and bytes through the same handle and avoid duplicating
+  index path buffers.
+
 - `status -b`, `-z` and `--porcelain=v2` with upstream comparisons, conflict
   stages, rename scores and submodule state. Status reports retain the modes
   and ids already available during comparison.

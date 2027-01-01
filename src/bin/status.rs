@@ -996,6 +996,9 @@ pub(super) fn cmd_status(args: &[Vec<u8>]) -> CmdResult {
     let spec = Cwd::in_work_tree(&repo)?.pathspec(&paths)?;
     let config = StatusConfig::load(&repo);
     let mut options = config.options()?;
+    options.trust_stat = true;
+    // Unchanged files may never need a converter. Still diagnose bad settings.
+    puregit::convert::ConvertSettings::from_config(&config.0, puregit::convert::Eol::NATIVE)?;
     if let Some(mode) = untracked {
         options.untracked = mode;
     }

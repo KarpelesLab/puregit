@@ -53,6 +53,17 @@ pub struct WorkEntry {
     pub metadata: std::fs::Metadata,
 }
 
+/// Result of a conditional worktree read.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "temporary return value, avoid a heap allocation per file"
+)]
+pub(crate) enum WorkRead {
+    Unchanged,
+    Entry(WorkEntry),
+    Missing,
+}
+
 impl core::fmt::Debug for WorkDir {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WorkDir").finish_non_exhaustive()
@@ -94,43 +105,58 @@ impl WorkDir {
     /// `None` if nothing is there or it is something else (a directory, a
     /// FIFO, ...), or if a parent directory is a link.
     pub fn read(&self, rel: &[u8]) -> Result<Option<WorkEntry>> {
+        Ok(match self.read_unless(rel, |_| false)? {
+            WorkRead::Entry(entry) => Some(entry),
+            _ => None,
+        })
+    }
+
+    /// Check the open handle before reading a regular file. If the metadata
+    /// is insufficient, read from that same handle without another lookup.
+    pub(crate) fn read_unless(
+        &self,
+        rel: &[u8],
+        unchanged: impl FnOnce(&std::fs::Metadata) -> bool,
+    ) -> Result<WorkRead> {
         let rel = check_rel(rel)?;
         let meta = match self.root.symlink_metadata(rel) {
             Ok(m) => m,
-            Err(e) if absent(&e) => return Ok(None),
+            Err(e) if absent(&e) => return Ok(WorkRead::Missing),
             Err(e) => return Err(fs_err(e)),
         };
         match meta.file_type() {
             FileType::Symlink => {
                 let target = match self.root.read_link(rel) {
                     Ok(t) => t,
-                    Err(e) if absent(&e) => return Ok(None),
+                    Err(e) if absent(&e) => return Ok(WorkRead::Missing),
                     Err(e) => return Err(fs_err(e)),
                 };
                 // A link's metadata cannot come from an open handle on every
                 // system; describe it by path, not following it. It only
                 // feeds the stat cache, so a race here costs a re-hash.
                 let metadata = std::fs::symlink_metadata(self.path_for_stat(rel)?)?;
-                Ok(Some(WorkEntry {
+                Ok(WorkRead::Entry(WorkEntry {
                     mode: FileMode::Symlink,
                     content: link_target_from_raw(target),
                     metadata,
                 }))
             }
             FileType::File => {
-                let Some(mut file) = self.open_regular(rel)? else {
-                    return Ok(None);
+                let Some((mut file, metadata)) = self.open_regular(rel)? else {
+                    return Ok(WorkRead::Missing);
                 };
-                let metadata = file.metadata()?;
+                if unchanged(&metadata) {
+                    return Ok(WorkRead::Unchanged);
+                }
                 let mut content = Vec::with_capacity(metadata.len() as usize);
                 std::io::Read::read_to_end(&mut file, &mut content)?;
-                Ok(Some(WorkEntry {
+                Ok(WorkRead::Entry(WorkEntry {
                     mode: crate::worktree::file_mode_of(&metadata),
                     content,
                     metadata,
                 }))
             }
-            _ => Ok(None),
+            _ => Ok(WorkRead::Missing),
         }
     }
 
@@ -139,7 +165,7 @@ impl WorkDir {
     /// not followed.
     pub fn read_file(&self, rel: &[u8]) -> Result<Option<Vec<u8>>> {
         let rel = check_rel(rel)?;
-        let Some(mut file) = self.open_regular(rel)? else {
+        let Some((mut file, _)) = self.open_regular(rel)? else {
             return Ok(None);
         };
         let mut content = Vec::new();
@@ -152,7 +178,7 @@ impl WorkDir {
     /// directories at the destination must already exist.
     pub fn copy_new(&self, rel: &[u8], dest: &WorkDir) -> Result<u64> {
         let rel = check_rel(rel)?;
-        let mut source = self
+        let (mut source, _) = self
             .open_regular(rel)?
             .ok_or_else(|| Error::Io("not a regular file".into()))?;
         let opts = OpenOptions::new().write(true).create_new(true).mode(0o666);
@@ -162,7 +188,7 @@ impl WorkDir {
 
     /// Opens the regular file `rel` for reading, refusing a link at any
     /// component and anything that is not a regular file once opened.
-    fn open_regular(&self, rel: &[u8]) -> Result<Option<std::fs::File>> {
+    fn open_regular(&self, rel: &[u8]) -> Result<Option<(std::fs::File, std::fs::Metadata)>> {
         let handle = match self.root.open_file(rel) {
             Ok(h) => h,
             Err(e) if absent(&e) => return Ok(None),
@@ -170,10 +196,11 @@ impl WorkDir {
         };
         let file = to_std_file(handle);
         // Check what was opened, not what the path named a moment ago.
-        if !file.metadata()?.is_file() {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Ok(None);
         }
-        Ok(Some(file))
+        Ok(Some((file, metadata)))
     }
 
     /// Creates the directory `rel` and any missing parents. An existing

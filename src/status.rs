@@ -76,7 +76,7 @@ impl Status {
 /// untracked file is named individually. See [`status_with`] for all that.
 pub fn status(repo: &Repository) -> Result<Status> {
     // Submodules are left out below, so there is no need to look into them.
-    let c = compare(repo, true, Some(IgnoreSubmodules::None), None)?;
+    let c = compare(repo, true, Some(IgnoreSubmodules::None), None, false)?;
     // The plain lists predate type changes and submodule checks; keep to what
     // they have always held. A staged deletion with an intent-to-add entry
     // put back in its place is not in them either.
@@ -202,6 +202,10 @@ pub enum UntrackedFiles {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StatusOptions {
+    /// Trust exact, non-racy index stat data for regular files. The status
+    /// CLI enables this for reporting only. Off by default so callers that
+    /// plan to change files continue comparing their full contents.
+    pub trust_stat: bool,
     /// How to detect renames; `None` turns detection off, so a moved file is a
     /// deletion plus an addition.
     pub renames: Option<RenameOptions>,
@@ -223,6 +227,7 @@ pub struct StatusOptions {
 impl Default for StatusOptions {
     fn default() -> Self {
         StatusOptions {
+            trust_stat: false,
             renames: Some(RenameOptions::default()),
             untracked: UntrackedFiles::default(),
             ignore_submodules: None,
@@ -295,6 +300,7 @@ pub fn status_with(repo: &Repository, options: &StatusOptions) -> Result<StatusR
         options.untracked != UntrackedFiles::No,
         options.ignore_submodules,
         Some(options.submodule_default),
+        options.trust_stat,
     )?;
     if options.ignore_submodules == Some(IgnoreSubmodules::All) {
         // Not even what is staged. A file in the place of a submodule is not
@@ -489,6 +495,7 @@ fn compare(
     walk: bool,
     ignore_submodules: Option<IgnoreSubmodules>,
     submodule_default: Option<IgnoreSubmodules>,
+    trust_stat: bool,
 ) -> Result<Comparison<'_>> {
     let work = repo
         .work_tree()
@@ -508,12 +515,12 @@ fn compare(
     };
 
     // Index (stage 0), path → entry. Every stage counts as tracked.
-    let index = repo.index()?;
-    let index_map: BTreeMap<Vec<u8>, &crate::index::IndexEntry> = index
+    let (index, written) = repo.timed_index()?;
+    let index_map: BTreeMap<&[u8], &crate::index::IndexEntry> = index
         .entries
         .iter()
         .filter(|e| e.stage == 0)
-        .map(|e| (e.path.clone(), e))
+        .map(|e| (e.path.as_slice(), e))
         .collect();
     let tracked: BTreeSet<Vec<u8>> = index.entries.iter().map(|e| e.path.clone()).collect();
 
@@ -547,7 +554,7 @@ fn compare(
     // a placeholder, not staged content: git reports it as added in the work
     // tree instead, and a `HEAD` file of that name as deleted from the index.
     let mut staged = Vec::new();
-    for (path, e) in &index_map {
+    for (&path, &e) in &index_map {
         if is_intent_to_add(e) {
             continue;
         }
@@ -557,7 +564,7 @@ fn compare(
             continue;
         }
         staged.push(RawChange {
-            path: path.clone(),
+            path: path.to_vec(),
             kind: match old {
                 None => ChangeKind::Added,
                 Some((mode, _)) if !same_type(mode, new.0) => ChangeKind::TypeChanged,
@@ -569,9 +576,13 @@ fn compare(
         });
     }
     for (path, old) in &head_map {
-        if !tracked.contains(path) || index_map.get(path).is_some_and(|e| is_intent_to_add(e)) {
+        if !tracked.contains(path)
+            || index_map
+                .get(path.as_slice())
+                .is_some_and(|e| is_intent_to_add(e))
+        {
             staged.push(RawChange {
-                path: path.clone(),
+                path: path.to_vec(),
                 kind: ChangeKind::Deleted,
                 old: Some(*old),
                 new: None,
@@ -600,7 +611,7 @@ fn compare(
     let mut unstaged = Vec::new();
     // Read when the first submodule comes along.
     let mut rules: Option<SubmoduleRules> = None;
-    for (path, e) in &index_map {
+    for (&path, &e) in &index_map {
         // Defense in depth (D4): `Index::parse` rejects unsafe paths, but
         // re-validate so a stray unvalidated path is skipped rather than
         // looked up (the lookup itself refuses `..` and links regardless).
@@ -611,7 +622,7 @@ fn compare(
         let old = (index_mode, e.id);
         let mut change = |kind, old, new| {
             unstaged.push(RawChange {
-                path: path.clone(),
+                path: path.to_vec(),
                 kind,
                 old,
                 new,
@@ -642,7 +653,7 @@ fn compare(
                     let submodule = repo.submodule_change(path, &e.id, ignore)?;
                     if submodule.is_some() {
                         unstaged.push(RawChange {
-                            path: path.clone(),
+                            path: path.to_vec(),
                             kind: ChangeKind::Modified,
                             old: Some(old),
                             new: Some((FileMode::Gitlink, ObjectId::zero(repo.algo()))),
@@ -659,9 +670,15 @@ fn compare(
             }
             continue;
         }
-        let Some(entry) = worktree_blob(&wd, path) else {
-            change(ChangeKind::Deleted, Some(old), None);
-            continue;
+        use crate::worktree_fs::WorkRead;
+        let entry = match wd.read_unless(path, |meta| trust_stat && trusted_stat(e, written, meta))
+        {
+            Ok(WorkRead::Unchanged) => continue,
+            Ok(WorkRead::Entry(entry)) => entry,
+            _ => {
+                change(ChangeKind::Deleted, Some(old), None);
+                continue;
+            }
         };
         if is_intent_to_add(e) {
             // By the content staging it would store, or a moved Git LFS file
@@ -701,6 +718,53 @@ fn compare(
         tracked,
         found,
     })
+}
+
+/// Require both timestamps, including their sub-second parts. A matching
+/// mtime by itself cannot detect same-size edits with a restored mtime.
+/// On backends without inode change time always compare contents.
+#[cfg(unix)]
+fn trusted_stat(
+    e: &crate::index::IndexEntry,
+    written: Option<std::time::Duration>,
+    meta: &std::fs::Metadata,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(written) = written else {
+        return false;
+    };
+    if e.extended_flags != 0
+        || e.mtime.0 == 0
+        || e.ctime.0 == 0
+        || e.size == 0
+        || meta.len() != u64::from(e.size)
+    {
+        return false;
+    }
+    let timestamp = (written.as_secs(), written.subsec_nanos());
+    let earlier = |time: (u32, u32)| {
+        (u64::from(time.0), time.1) < timestamp && (u64::from(time.0) < timestamp.0 || time.1 != 0)
+    };
+    earlier(e.mtime)
+        && earlier(e.ctime)
+        && (i64::from(e.mtime.0), i64::from(e.mtime.1)) == (meta.mtime(), meta.mtime_nsec())
+        && (i64::from(e.ctime.0), i64::from(e.ctime.1)) == (meta.ctime(), meta.ctime_nsec())
+        && (e.ino, e.uid, e.gid) == (meta.ino() as u32, meta.uid(), meta.gid())
+        && e.mode
+            == if meta.mode() & 0o111 != 0 {
+                0o100755
+            } else {
+                0o100644
+            }
+}
+
+#[cfg(not(unix))]
+fn trusted_stat(
+    _: &crate::index::IndexEntry,
+    _: Option<std::time::Duration>,
+    _: &std::fs::Metadata,
+) -> bool {
+    false
 }
 
 /// Whether two modes are the same type of entry; the executable bit is not a
