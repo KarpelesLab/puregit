@@ -780,3 +780,22 @@ fn usage_and_fatal_exit_codes() {
     let (a, b) = ctx.both(&g, &p, &["switch", "nope"]);
     assert_eq!(a.code, b.code, "{}", b.err());
 }
+
+#[test]
+fn shell_completions_cover_commands() {
+    let ctx = ctx!("completion");
+    for shell in ["bash", "zsh", "fish"] {
+        let script = ctx.pure_ok(ctx.root(), &["completion", shell]);
+        for command in [
+            "replace",
+            "index-pack",
+            "pack-refs",
+            "worktree",
+            "status",
+            "diff",
+        ] {
+            assert!(script.contains(command), "{shell} lacks {command}");
+        }
+    }
+    assert!(!ctx.pure(ctx.root(), &["completion", "invalid"]).ok());
+}

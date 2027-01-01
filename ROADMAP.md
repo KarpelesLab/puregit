@@ -100,7 +100,6 @@ Each item is marked with what there is to build on:
       `count-objects`, `interpret-trailers` **[new]**.
 - [ ] `archive`, `bundle`, `fast-export` and `fast-import` **[new]**.
 - [ ] `config` **[partial]**: `--global`, `--system`, `--file`, `--show-origin`, editing.
-- [ ] Completion for zsh and fish **[new]**; bash is there.
 
 ## 3. Hooks and external programs
 
@@ -181,7 +180,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
       trees, patterns, configuration and signatures.
 - [ ] Interop tests against several versions of git in CI, as messages and defaults
       change between them.
-- [ ] Split `src/bin/git.rs`, now about 9,500 lines, into a file per command.
 
 ## Not planned
 

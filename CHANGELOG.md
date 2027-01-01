@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Shell completion for zsh and fish. Split CLI commands into modules under
+  `src/bin`, keeping shared formatting and revision handling in `git.rs`.
+
 - Full repacks, `pack-refs`, reflog expiry, automatic GC and a grace period
   for unreachable objects. Detect packed dangling tips, support `prune -n`
   and verify pack/index offsets and checksums before retiring old packs.
