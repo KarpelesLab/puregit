@@ -228,7 +228,7 @@ impl Repository {
             && let Some(hash) = chain.hashes.first()
             && fs.exists(SINGLE)
         {
-            fs.write(&layer_name(hash), &fs.read(SINGLE)?)?;
+            fs.write_object_metadata(&layer_name(hash), &fs.read(SINGLE)?)?;
         }
         if !inputs.is_empty() {
             let packs = inputs
@@ -238,10 +238,10 @@ impl Repository {
             let bytes = write_layer(algo, &packs, &chain.layers)?;
             if split {
                 let hash = ObjectId::from_bytes(algo, &bytes[bytes.len() - algo.raw_len()..])?;
-                fs.write(&layer_name(&hash), &bytes)?;
+                fs.write_object_metadata(&layer_name(&hash), &bytes)?;
                 chain.hashes.push(hash);
             } else {
-                fs.write(SINGLE, &bytes)?;
+                fs.write_object_metadata(SINGLE, &bytes)?;
             }
         }
         if split {
@@ -250,7 +250,7 @@ impl Repository {
                 manifest.push_str(&hash.to_hex());
                 manifest.push('\n');
             }
-            fs.write(CHAIN, manifest.as_bytes())?;
+            fs.write_object_metadata(CHAIN, manifest.as_bytes())?;
             if fs.exists(SINGLE) {
                 fs.remove_file(SINGLE)?;
             }

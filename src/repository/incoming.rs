@@ -62,11 +62,43 @@ impl Temporary {
     }
 
     fn publish(mut self, dest: &str) -> Result<()> {
-        self.dir
-            .rename(self.name.as_ref().unwrap(), &self.dir, dest)
-            .map_err(fs_err)?;
+        let name = self.name.as_ref().unwrap();
+        if let Err(e) = self.dir.rename(name, &self.dir, dest) {
+            // Git for Windows marks packs and indexes read-only. A repack
+            // can produce the same pack again, already open in our ODB.
+            // Only reuse it after comparing the complete files.
+            #[cfg(windows)]
+            if e.kind() == oscall::ErrorKind::PermissionDenied
+                && identical_files(&self.dir, name, dest)?
+            {
+                return Ok(());
+            }
+            return Err(fs_err(e));
+        }
         self.name = None;
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn identical_files(dir: &Dir, from: &str, to: &str) -> Result<bool> {
+    let mut src = to_std_file(dir.open_file(from).map_err(fs_err)?);
+    let mut dst = to_std_file(dir.open_file(to).map_err(fs_err)?);
+    let meta = dst.metadata()?;
+    if !meta.is_file() || meta.len() != src.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut a = [0; 16384];
+    let mut b = [0; 16384];
+    loop {
+        let n = src.read(&mut a)?;
+        if n == 0 {
+            return Ok(dst.read(&mut b)? == 0);
+        }
+        dst.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
     }
 }
 
@@ -307,4 +339,36 @@ impl PendingPack {
         idx_temp.publish(&format!("pack-{hash}.idx"))?;
         Ok(())
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn publishing_over_readonly_pack_requires_identical_bytes() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("puregit-readonly-pack-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    let dir = Arc::new(Dir::open(&root).unwrap());
+    let publish = |data: &[u8]| {
+        let (tmp, mut file) = Temporary::create(&dir).unwrap();
+        file.write_all(data).unwrap();
+        drop(file);
+        tmp.publish("test.pack")
+    };
+    let mut data = vec![1; 32 * 1024 + 1];
+    let path = root.join("test.pack");
+    fs::write(&path, &data).unwrap();
+    let original = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+    publish(&data).unwrap();
+    assert!(publish(&data[..32 * 1024]).is_err());
+    *data.last_mut().unwrap() = 2;
+    assert!(publish(&data).is_err());
+    assert_eq!(fs::read(&path).unwrap().last(), Some(&1));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::set_permissions(&path, original).unwrap();
+    drop(dir);
+    fs::remove_dir_all(root).unwrap();
 }

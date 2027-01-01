@@ -226,7 +226,7 @@ impl Repository {
             if is_cruft {
                 let times =
                     crate::pack::mtimes::encode(hash, ids.iter().map(|id| inventory.times[id]));
-                fs.write(&sidecar, &times)?;
+                fs.write_object_metadata(&sidecar, &times)?;
                 if fs.read(&sidecar)? != times {
                     return Err(Error::Pack("failed to verify new cruft times".into()));
                 }

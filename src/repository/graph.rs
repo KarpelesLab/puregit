@@ -206,7 +206,7 @@ impl Repository {
         if fs.exists(FILE)
             && let Some(&hash) = hashes.first()
         {
-            fs.write(&layer(hash), &fs.read(FILE)?)?;
+            fs.write_object_metadata(&layer(hash), &fs.read(FILE)?)?;
         }
         if !records.is_empty() {
             let version =
@@ -225,18 +225,18 @@ impl Repository {
                 changed_paths.then_some(version),
             )?;
             if options.layout == GraphLayout::Single {
-                fs.write(FILE, &bytes)?;
+                fs.write_object_metadata(FILE, &bytes)?;
                 if fs.exists(CHAIN) {
                     fs.remove_file(CHAIN)?;
                 }
                 return Ok(total);
             }
             let id = ObjectId::from_bytes(algo, &bytes[bytes.len() - algo.raw_len()..])?;
-            fs.write(&layer(id), &bytes)?;
+            fs.write_object_metadata(&layer(id), &bytes)?;
             hashes.push(id);
         }
         let manifest: String = hashes.iter().map(|id| format!("{id}\n")).collect();
-        fs.write(CHAIN, manifest.as_bytes())?;
+        fs.write_object_metadata(CHAIN, manifest.as_bytes())?;
         if fs.exists(FILE) {
             fs.remove_file(FILE)?;
         }

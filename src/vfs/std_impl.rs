@@ -1,6 +1,6 @@
 //! The standard-library [`crate::vfs::Vfs`] backend.
 
-use alloc::string::{String, ToString};
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -33,6 +33,12 @@ impl StdFs {
     /// The filesystem root of this backend.
     pub fn root(&self) -> &std::path::Path {
         &self.root
+    }
+
+    /// Replace derived object-store metadata, which Git may have published
+    /// read-only. Keep ordinary config, ref and worktree writes unchanged.
+    pub(crate) fn write_object_metadata(&self, path: &str, data: &[u8]) -> Result<()> {
+        write_file_inner(&self.resolve(path)?, data, true)
     }
 
     /// Joins `path` onto the root after confirming it stays within the root.
@@ -188,41 +194,96 @@ impl Vfs for StdFs {
 /// Writes the file `full` as [`Vfs::write`] does, for a path that is trusted
 /// configuration (as [`Vfs::open_relative`] takes) rather than one in a root.
 pub(crate) fn write_file(full: &Path, data: &[u8]) -> Result<()> {
-    // Write to a temp sibling then rename, so a reader never sees a
-    // half-written object or ref. The temp name embeds the target leaf to
-    // avoid collisions between concurrent writers of different files.
+    write_file_inner(full, data, false)
+}
+
+fn write_file_inner(full: &Path, data: &[u8], _object_metadata: bool) -> Result<()> {
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     if let Some(parent) = full.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = tmp_sibling(full);
-    fs::write(&tmp, data)?;
-    match fs::rename(&tmp, full) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e.into())
+    // Create exclusively so concurrent writers never truncate one another's
+    // temporary files, even when they are publishing the same object.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    for _ in 0..128 {
+        let tmp = full.with_file_name(alloc::format!(
+            ".puregit-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        if tmp == full {
+            continue;
         }
+        let mut file = match fs::File::create_new(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let result = file.write_all(data);
+        drop(file);
+        let result = result.and_then(|()| {
+            let rename = fs::rename(&tmp, full);
+            #[cfg(windows)]
+            if _object_metadata
+                && matches!(&rename, Err(e) if e.kind() == ErrorKind::PermissionDenied)
+            {
+                return replace_readonly_metadata(&tmp, full);
+            }
+            rename
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return Ok(result?);
     }
+    Err(Error::Io("could not allocate temporary file".into()))
 }
 
-/// Builds a temporary sibling path (`<name>.<n>.tmp`) for atomic writes.
-fn tmp_sibling(full: &Path) -> PathBuf {
-    let leaf = full
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "tmp".to_string());
-    // A monotonic-ish suffix without pulling in randomness: the address of the
-    // path buffer is unique among concurrent calls within a process; combined
-    // with the leaf name it avoids collisions in practice. (A future revision
-    // can use an O_EXCL create loop for stronger guarantees.)
-    let suffix = leaf.as_ptr() as usize;
-    let mut s = String::with_capacity(leaf.len() + 24);
-    s.push('.');
-    s.push_str(&leaf);
-    s.push('.');
-    s.push_str(&suffix.to_string());
-    s.push_str(".tmp");
-    full.with_file_name(s)
+#[cfg(windows)]
+fn replace_readonly_metadata(tmp: &Path, full: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x20_0000;
+
+    // Windows refuses to rename over a read-only destination. Clear the
+    // attribute on the very handle we inspected, leaving shared copies alone.
+    let open = || {
+        let mut opts = fs::OpenOptions::new();
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        match opts
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .open(full)
+        {
+            // Some filesystems refuse the write access at open but allow the
+            // owner to change attributes via a read handle.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                opts.access_mode(FILE_READ_ATTRIBUTES).open(full)
+            }
+            other => other,
+        }
+    };
+    let handle = open()?;
+    let meta = oscall::fs::handle_metadata(&handle)?;
+    if !meta.is_file() || !meta.permissions().readonly() || meta.links() != 1 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mut writable = meta.permissions();
+    writable.set_readonly(false);
+    oscall::fs::set_handle_permissions(&handle, writable)?;
+    drop(handle);
+    if let Err(e) = fs::rename(tmp, full) {
+        if let Ok(handle) = open() {
+            let now = oscall::fs::handle_metadata(&handle)?;
+            if (now.device(), now.inode()) == (meta.device(), meta.inode()) {
+                oscall::fs::set_handle_permissions(&handle, meta.permissions())?;
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -235,6 +296,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn replaces_only_private_readonly_object_metadata() {
+        let root = temp_root("readonly");
+        let store = StdFs::new(&root);
+        let path = root.join("chain");
+        store.write("chain", b"old").unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut perms = original.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms.clone()).unwrap();
+        assert!(store.write("chain", b"new").is_err());
+        let link = root.join("shared");
+        fs::hard_link(&path, &link).unwrap();
+        assert!(store.write_object_metadata("chain", b"new").is_err());
+        assert!(fs::metadata(&link).unwrap().permissions().readonly());
+        assert_eq!(store.read("chain").unwrap(), b"old");
+        fs::set_permissions(&path, original).unwrap();
+        fs::remove_file(link).unwrap();
+        fs::set_permissions(&path, perms).unwrap();
+        assert!(replace_readonly_metadata(&root.join("absent"), &path).is_err());
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+        store.write_object_metadata("chain", b"new").unwrap();
+        assert_eq!(store.read("chain").unwrap(), b"new");
+        assert_eq!(store.read_dir("").unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
