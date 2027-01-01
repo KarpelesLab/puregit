@@ -382,7 +382,7 @@ impl PathPattern {
 /// With `fold`, the case of ASCII letters is disregarded in git's own way: the
 /// text is lowercased, and so are the letters of the pattern — but not an
 /// escaped one (`\A` matches neither `A` nor `a`), nor those in a class (see
-/// [`match_class`]).
+/// `match_class`).
 pub fn glob_seg(pat: &[u8], text: &[u8], fold: bool) -> bool {
     let lower = |c: u8| if fold { c.to_ascii_lowercase() } else { c };
     let (mut p, mut t) = (0usize, 0usize);
