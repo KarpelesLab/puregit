@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Split mbox and mboxrd streams with `mailsplit` and decode mail headers,
+  messages and patches with `mailinfo`. Accept RFC 2822 author dates.
+
 - Export patch series with `format-patch`, including UTF-8 mail headers,
   revision ranges, numbered files, sign-offs, diffstats and binary patches.
   Add exclusive file creation to `WorkDir`.

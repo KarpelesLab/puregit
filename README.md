@@ -116,7 +116,9 @@ matches git's HEAD, history, and checkout exactly).
 - **Patch series** can be exported with `format-patch` to an mbox stream or
   individual files. Select a range, a count or paths, configure subjects,
   numbering, addresses, signatures and sign-offs, and include binary data.
-  Existing output files are protected against replacement.
+  Existing output files are protected against replacement. Split mboxes
+  with `mailsplit` and extract metadata, messages and patches with
+  `mailinfo`, including folded headers, multipart and encoded messages.
 - **Patch application** supports `apply` with `--check`, `--cached`,
   `--index`, `-R`, path stripping and selection, whitespace fixes,
   recounting and change summaries. Parse Git and unified diffs including

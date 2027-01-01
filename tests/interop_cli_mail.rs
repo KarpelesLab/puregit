@@ -137,3 +137,57 @@ fn series_files() {
         std::fs::remove_dir_all(d.join("out")).unwrap();
     }
 }
+
+#[test]
+fn split_and_extract() {
+    let Some(ctx) = Ctx::new("mail-info") else {
+        return;
+    };
+    let d = history(&ctx);
+    let g = ctx.dir("git");
+    let p = ctx.dir("pure");
+    let series = ctx
+        .git(
+            &d,
+            &[
+                "format-patch",
+                "--stdout",
+                "--root",
+                "--from=Us <us@example.com>",
+                "--add-header=Message-ID: <1234@example.com>",
+            ],
+        )
+        .stdout;
+    let args = ["mailsplit", "-d5", "-f2", "-o."];
+    let (a, b) = ctx.both_stdin(&g, &p, &args, &series);
+    assert_same(&args, &a, &b);
+    let check = |input: &[u8], opt: &str| {
+        let args = ["mailinfo", opt, "msg", "patch"];
+        let (a, b) = ctx.both_stdin(&g, &p, &args, input);
+        assert_same(&args, &a, &b);
+        for name in ["msg", "patch"] {
+            assert_eq!(
+                std::fs::read_to_string(g.join(name)).unwrap(),
+                std::fs::read_to_string(p.join(name)).unwrap(),
+                "{name} {opt}"
+            );
+        }
+    };
+    for i in 3..=6 {
+        let name = format!("{i:05}");
+        let bytes = std::fs::read(g.join(&name)).unwrap();
+        assert_eq!(bytes, std::fs::read(p.join(&name)).unwrap());
+        for opt in ["-u", "-k", "-b", "-m"] {
+            check(&bytes, opt);
+        }
+    }
+    for option in ["--attach", "--inline", "--no-stat"] {
+        check(
+            &ctx.git(&d, &["format-patch", "--stdout", "-1", "HEAD~2", option])
+                .stdout,
+            "-u",
+        );
+    }
+    check(b"From: Example <a@b>\nSubject: Re: [list] [PATCH] =?UTF-8?B?Y2Fmw6k=?=\nContent-Transfer-Encoding: quoted-printable\n\nmy =C3=A9\n---\nhello\n","-b");
+    check(b"From: Example <a@b>\nSubject: test\nContent-Transfer-Encoding: base64\n\naGVsbG8KLS0tCmJ5ZQo=\n","-u");
+}

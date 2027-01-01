@@ -368,16 +368,17 @@ fn cleaned(text: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Parse a raw Git timestamp or ISO 8601 date, defaulting to the local offset.
+/// Parse a raw Git timestamp, RFC 2822 or ISO 8601 date, defaulting to the local offset.
 pub fn parse_git_date(text: &str) -> Option<(i64, Vec<u8>)> {
     parse_date(text, &Zone::local())
 }
 
 /// Reads the value of a `GIT_*_DATE` variable, giving the time and the offset
-/// from UTC to record. Two formats are understood:
+/// from UTC to record. Three formats are understood:
 ///
 /// - git's own, `[@]<seconds> [<offset>]`. Without the `@` it takes a time from
 ///   March 1973 to 2099, so that it is not mistaken for something else;
+/// - RFC 2822 dates with a numeric offset or UT/GMT;
 /// - ISO 8601, `YYYY-MM-DD[T ]HH:MM[:SS] [<offset>]`, from 1970 to 2099.
 ///
 /// The offset is `+hhmm`, `+hh:mm`, `+hh`, or `Z`. Without one, that of the
@@ -387,6 +388,37 @@ fn parse_date(text: &str, zone: &Zone) -> Option<(i64, Vec<u8>)> {
     const END: i64 = 4_102_444_800;
     let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
     let text = text.trim();
+
+    // Mail headers can omit the weekday and append a timezone comment.
+    let mail = text.split_once(',').map_or(text, |(_, rest)| rest);
+    let mut fields = mail.split_ascii_whitespace();
+    if let (Some(day), Some(month), Some(year), Some(time), Some(offset)) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) && let Some(m) = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|s| month.eq_ignore_ascii_case(s))
+        && time.contains(':')
+        && year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && day.len() <= 2
+        && day.bytes().all(|b| b.is_ascii_digit())
+    {
+        let offset = match offset {
+            "UT" | "UTC" | "GMT" => "+0000",
+            s => s,
+        };
+        parse_offset(offset)??;
+        return parse_date(
+            &alloc::format!("{year}-{}-{day} {time} {offset}", m + 1),
+            zone,
+        );
+    }
 
     let marked = text.strip_prefix('@');
     let number = marked.unwrap_or(text);

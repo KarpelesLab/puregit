@@ -43,6 +43,7 @@ mod lfs;
 mod log;
 mod ls_files;
 mod ls_tree;
+mod mail;
 mod mailmap;
 mod maintenance;
 mod merge;
@@ -315,6 +316,8 @@ fn main() -> ExitCode {
         "bisect" => bisect::run(rest),
         "blame" => blame::run(rest, false),
         "annotate" => blame::run(rest, true),
+        "mailinfo" => mail::info(rest),
+        "mailsplit" => mail::split(rest),
         "format-patch" => format_patch::run(rest),
         "apply" => apply::run(rest),
         "archive" => archive::run(rest),
@@ -440,6 +443,8 @@ commands:
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
     interpret-trailers [--parse] [--trailer <key>=<value>]... [<file>...]
+    mailinfo [-k | -b] [-m] <msg> <patch>
+    mailsplit [-b] [-o<directory>] [<mbox>...]
     format-patch [--stdout | -o <dir>] [--root] [-<n>] [<range>]
     apply [--check] [--index | --cached] [-R] [-p<n>] [<patch>...]
     archive [--format=<fmt>] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]
@@ -568,6 +573,8 @@ const SUBCOMMANDS: &[&str] = &[
     "bisect",
     "blame",
     "annotate",
+    "mailinfo",
+    "mailsplit",
     "format-patch",
     "apply",
     "archive",
