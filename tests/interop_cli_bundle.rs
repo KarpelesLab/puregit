@@ -195,6 +195,7 @@ fn clone_seeds_bundles_before_origin() {
 "#,
     );
     let (g, p) = (c.dir("git"), c.dir("pure"));
+    let mut legacy = false;
     for file in ["base.bundle", "list"] {
         let uri = src.join(file);
         let args = [
@@ -213,7 +214,46 @@ fn clone_seeds_bundles_before_origin() {
         assert!(git.ok(), "{}", git.err());
         c.pure_ok(&p, &args);
         let (gd, pd) = (g.join(file), p.join(file));
-        assert_eq!(c.git_ok(&gd, &["show-ref"]), c.git_ok(&pd, &["show-ref"]));
+        let expected = c.git_ok(&gd, &["show-ref"]);
+        let actual = c.git_ok(&pd, &["show-ref"]);
+        // Git 2.39 imports only branches under refs/bundles/<name>
+        // and can skip a relative-URI list entirely. Detect that layout
+        // on the standalone bundle. Check every seeded ref against the
+        // source and compare all ordinary refs with Git in either case.
+        if file == "base.bundle" {
+            legacy = expected
+                .lines()
+                .any(|line| line.ends_with(" refs/bundles/previous"));
+        }
+        if legacy {
+            let base = c.git_ok(&src, &["rev-parse", "base"]);
+            let mut seeded = String::new();
+            if file == "list" {
+                let tip = c.git_ok(&src, &["rev-parse", "main"]);
+                seeded.push_str(&format!("{} refs/bundles/heads/main\n", tip.trim()));
+            }
+            seeded.push_str(&format!(
+                "{0} refs/bundles/heads/previous\n{0} refs/bundles/tags/base\n",
+                base.trim()
+            ));
+            for line in expected
+                .lines()
+                .filter(|line| line.contains(" refs/bundles/"))
+            {
+                let branch = line.replace(" refs/bundles/", " refs/bundles/heads/");
+                assert!(seeded.lines().any(|entry| entry == branch));
+            }
+            for line in expected
+                .lines()
+                .filter(|line| !line.contains(" refs/bundles/"))
+            {
+                seeded.push_str(line);
+                seeded.push('\n');
+            }
+            assert_eq!(seeded, actual);
+        } else {
+            assert_eq!(expected, actual);
+        }
         assert_eq!(std::fs::read(pd.join("a")).unwrap(), b"second\n");
         c.git_ok(&pd, &["fsck", "--strict"]);
     }
