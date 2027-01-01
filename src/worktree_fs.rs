@@ -187,6 +187,14 @@ impl WorkDir {
         Ok(Some(content))
     }
 
+    /// Open a regular file for sequential reading. Refuse links and
+    /// anything other than a regular file.
+    pub fn open_file(&self, rel: &[u8]) -> Result<std::fs::File> {
+        self.open_regular(check_rel(rel)?)?
+            .map(|(file, _)| file)
+            .ok_or_else(|| Error::Io("not a regular file".into()))
+    }
+
     /// Stat a regular file through an open handle without following links.
     pub fn file_metadata(&self, rel: &[u8]) -> Result<Option<std::fs::Metadata>> {
         Ok(self.open_regular(check_rel(rel)?)?.map(|(_, meta)| meta))
@@ -266,6 +274,19 @@ impl WorkDir {
     /// An existing lock is left alone. The old file remains intact if the
     /// write fails. Parent directories must already exist.
     pub fn write_atomic(&self, rel: &[u8], content: &[u8], mode: u32) -> Result<()> {
+        self.write_atomic_with(rel, mode, |file| {
+            Ok(std::io::Write::write_all(file, content)?)
+        })
+    }
+
+    /// Stream into a new sibling lockfile. Install it only when the callback
+    /// and final rename both succeed.
+    pub fn write_atomic_with(
+        &self,
+        rel: &[u8],
+        mode: u32,
+        write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+    ) -> Result<()> {
         let rel = check_rel(rel)?;
         let lock = [rel, b".lock"].concat();
         let options = OpenOptions::new()
@@ -273,11 +294,10 @@ impl WorkDir {
             .create_new(true)
             .mode(mode & 0o777);
         let mut file = to_std_file(self.root.open_with(&lock[..], &options).map_err(fs_err)?);
-        let result = std::io::Write::write_all(&mut file, content);
+        let result = write(&mut file);
         drop(file);
-        let result = result
-            .map_err(Error::from)
-            .and_then(|_| self.root.rename(&lock[..], &self.root, rel).map_err(fs_err));
+        let result =
+            result.and_then(|_| self.root.rename(&lock[..], &self.root, rel).map_err(fs_err));
         if result.is_err() {
             let _ = self.root.remove_file(&lock[..]);
         }

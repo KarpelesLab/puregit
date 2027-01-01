@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Create, inspect, verify and import v2 and v3 Git bundles. Stream local
+  bundle clones and fetches, checking prerequisite commits before receiving
+  data and object connectivity before updating references.
+
 - Parse, unfold, insert and replace commit trailers with `interpret-trailers`
   and `commit --trailer`. Support configured keys, positions, separators,
   duplicate handling and atomic in-place edits.

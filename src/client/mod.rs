@@ -113,6 +113,7 @@ pub fn fetch_advertised_with_tags(
     filter: Option<String>,
     include_tags: bool,
 ) -> Result<FetchOutcome> {
+    transport.check_fetch(repo)?;
     if advert.object_format != repo.algo() {
         return Err(Error::Protocol("mismatched object format".into()));
     }
@@ -411,6 +412,7 @@ fn receive_pack(
         repo.write_shallow(&boundary.into_iter().collect::<Vec<_>>())?;
     }
 
+    transport.check_received(repo)?;
     Ok(ids.len())
 }
 

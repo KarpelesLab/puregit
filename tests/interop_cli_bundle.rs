@@ -1,0 +1,171 @@
+//! Bundle round trips and incremental offline transfers with Git.
+#![cfg(all(feature = "std", feature = "client"))]
+#[path = "interop_cli_support/mod.rs"]
+mod support;
+use std::path::PathBuf;
+use support::*;
+
+fn source(ctx: &Ctx, extra: &[&str]) -> PathBuf {
+    let src = ctx.dir("source");
+    ctx.git_init(&src, extra);
+    write(&src, "a", "first\n");
+    ctx.git_ok(&src, &["add", "a"]);
+    ctx.git_ok(&src, &["commit", "-qm", "first"]);
+    ctx.git_ok(&src, &["tag", "base"]);
+    write(&src, "a", "second\n");
+    ctx.git_ok(&src, &["commit", "-qam", "second"]);
+    src
+}
+
+#[test]
+fn round_trip_versions_and_clone() {
+    let Some(ctx) = Ctx::new("bundle-full") else {
+        return;
+    };
+    let src = source(&ctx, &[]);
+    for version in ["--version=2", "--version=3"] {
+        let git = ctx.git(&src, &["bundle", "create", version, "git.bundle", "--all"]);
+        if git.code != 0 && version == "--version=3" {
+            continue;
+        }
+        assert_eq!(git.code, 0, "{}", git.err());
+        ctx.pure_ok(&src, &["bundle", "create", version, "pure.bundle", "--all"]);
+        for file in ["git.bundle", "pure.bundle"] {
+            ctx.same(&src, &src, &["bundle", "list-heads", file]);
+            ctx.same(
+                &src,
+                &src,
+                &["bundle", "list-heads", file, "refs/heads/main"],
+            );
+            ctx.same(&src, &src, &["bundle", "verify", file]);
+            ctx.same(&src, &src, &["bundle", "verify", "-q", file]);
+        }
+        assert_eq!(
+            ctx.git_ok(&src, &["bundle", "list-heads", "git.bundle"]),
+            ctx.git_ok(&src, &["bundle", "list-heads", "pure.bundle"])
+        );
+    }
+    let head = ctx.git_ok(&src, &["rev-parse", "HEAD"]);
+    ctx.git_ok(&src, &["clone", "-q", "pure.bundle", "from-pure"]);
+    ctx.pure_ok(&src, &["clone", "-q", "git.bundle", "from-git"]);
+    for copy in ["from-pure", "from-git"] {
+        let dir = src.join(copy);
+        assert_eq!(ctx.git_ok(&dir, &["rev-parse", "HEAD"]), head);
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"second\n");
+        ctx.git_ok(&dir, &["fsck", "--full"]);
+    }
+}
+
+#[test]
+fn incremental_and_missing_prerequisites() {
+    let Some(ctx) = Ctx::new("bundle-incremental") else {
+        return;
+    };
+    let src = source(&ctx, &[]);
+    ctx.git_ok(&src, &["bundle", "create", "base.bundle", "base"]);
+    ctx.git_ok(&src, &["bundle", "create", "git.bundle", "base..main"]);
+    ctx.pure_ok(&src, &["bundle", "create", "pure.bundle", "base..main"]);
+    let dir = ctx.dir("recipient");
+    ctx.git_init(&dir, &[]);
+    for path in ["../source/git.bundle", "../source/pure.bundle"] {
+        ctx.same(&dir, &dir, &["bundle", "verify", path]);
+        ctx.same(&dir, &dir, &["bundle", "unbundle", path]);
+        assert_ne!(ctx.pure(&dir, &["fetch", path, "main:main"]).code, 0);
+        assert_ne!(ctx.git(&dir, &["rev-parse", "--verify", "main"]).code, 0);
+    }
+    ctx.pure_ok(
+        &dir,
+        &[
+            "fetch",
+            "../source/base.bundle",
+            "refs/tags/base:refs/tags/base",
+        ],
+    );
+    for path in ["../source/git.bundle", "../source/pure.bundle"] {
+        ctx.same(&dir, &dir, &["bundle", "verify", path]);
+    }
+    ctx.pure_ok(&dir, &["fetch", "../source/git.bundle", "main:topic"]);
+    assert_eq!(
+        ctx.git_ok(&dir, &["rev-parse", "topic"]),
+        ctx.git_ok(&src, &["rev-parse", "HEAD"])
+    );
+    ctx.git_ok(&dir, &["bundle", "unbundle", "../source/pure.bundle"]);
+    ctx.git_ok(&dir, &["fsck", "--full"]);
+}
+
+#[test]
+fn bundle_stdio_and_failed_create_do_not_replace_files() {
+    let Some(ctx) = Ctx::new("bundle-stdio") else {
+        return;
+    };
+    let src = source(&ctx, &[]);
+    let out = ctx.pure(&src, &["bundle", "create", "-", "HEAD"]);
+    assert!(out.ok(), "{}", out.err());
+    let dest = ctx.dir("dest");
+    ctx.git_init(&dest, &[]);
+    let result = ctx.run_full(
+        Tool::Pure,
+        &dest,
+        &["bundle", "unbundle", "-"],
+        Some(&out.stdout),
+        &[],
+    );
+    assert!(result.ok(), "{}", result.err());
+    let head = ctx.git_ok(&src, &["rev-parse", "HEAD"]);
+    ctx.git_ok(&dest, &["cat-file", "-e", head.trim()]);
+    write(&src, "old.bundle", "keep");
+    assert_ne!(
+        ctx.pure(&src, &["bundle", "create", "old.bundle", "HEAD..main"])
+            .code,
+        0
+    );
+    assert_eq!(std::fs::read(src.join("old.bundle")).unwrap(), b"keep");
+    assert!(!src.join("old.bundle.lock").exists());
+}
+
+#[test]
+fn sha256_and_invalid_tips() {
+    let Some(ctx) = Ctx::new("bundle-sha256") else {
+        return;
+    };
+    let probe = ctx.dir("probe");
+    if !ctx.git(&probe, &["init", "--object-format=sha256"]).ok() {
+        return;
+    }
+    let src = source(&ctx, &["--object-format=sha256"]);
+    ctx.pure_ok(&src, &["bundle", "create", "bundle", "--all"]);
+    ctx.git_ok(&src, &["bundle", "verify", "bundle"]);
+    ctx.git_ok(&src, &["clone", "-q", "bundle", "copy"]);
+    ctx.git_ok(&src.join("copy"), &["fsck", "--full"]);
+    let bytes = ctx.git(&src, &["bundle", "create", "-", "main"]).stdout;
+    let mut invalid = bytes.clone();
+    let hash = ctx.git_ok(&src, &["rev-parse", "HEAD"]);
+    let offset = invalid
+        .windows(64)
+        .position(|w| w == hash.trim().as_bytes())
+        .unwrap();
+    invalid[offset..offset + 64].fill(b'1');
+    std::fs::write(src.join("broken"), invalid).unwrap();
+    let dest = ctx.dir("dest");
+    ctx.git_init(&dest, &["--object-format=sha256"]);
+    assert_ne!(
+        ctx.pure(&dest, &["fetch", "../source/broken", "main:topic"])
+            .code,
+        0
+    );
+    assert_ne!(ctx.git(&dest, &["rev-parse", "--verify", "topic"]).code, 0);
+    for header in [
+        "# v2 git bundle\n1111111111111111111111111111111111111111 refs/heads/../../bad\n\n",
+        "# v3 git bundle\n@unknown\n1111111111111111111111111111111111111111 HEAD\n\n",
+        "# v3 git bundle\n@object-format=sha256\n1234 HEAD\n\n",
+    ] {
+        let out = ctx.run_full(
+            Tool::Pure,
+            &src,
+            &["bundle", "list-heads", "-"],
+            Some(header.as_bytes()),
+            &[],
+        );
+        assert_ne!(out.code, 0);
+    }
+}

@@ -151,6 +151,9 @@ pub mod transport;
 #[cfg(all(feature = "client", feature = "std"))]
 pub mod client;
 
+#[cfg(all(feature = "client", feature = "std"))]
+pub mod bundle;
+
 #[cfg(feature = "server")]
 pub mod server;
 // A local client uses the same negotiation and receive policies as a server.

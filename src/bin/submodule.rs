@@ -64,7 +64,8 @@ fn transport_allowed(url: &str, cfg: &Config) -> CmdResult {
     } else {
         "file"
     };
-    if protocol != "file" && clone::local_clone_source(url).is_some() {
+    if protocol != "file" && (clone::local_clone_source(url).is_some() || Path::new(url).is_file())
+    {
         return Err("ambiguous submodule transport".into());
     }
     let allowed = if let Ok(list) = std::env::var("GIT_ALLOW_PROTOCOL") {

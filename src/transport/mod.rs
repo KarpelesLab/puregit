@@ -54,6 +54,18 @@ pub trait Transport {
     /// Fetches the ref advertisement for `service` from the remote.
     fn discover(&mut self, service: Service) -> Result<RefAdvertisement>;
 
+    /// Check local prerequisites of an offline transport before fetching.
+    #[cfg(feature = "std")]
+    fn check_fetch(&self, _repo: &crate::Repository) -> Result<()> {
+        Ok(())
+    }
+
+    /// Verify a completed transfer before the caller updates references.
+    #[cfg(feature = "std")]
+    fn check_received(&self, _repo: &crate::Repository) -> Result<()> {
+        Ok(())
+    }
+
     /// Sends `request` (pkt-line bytes from the protocol layer) for `service`
     /// and returns the raw response bytes (the sideband-demuxed pack for a
     /// fetch, or the report-status for a push).

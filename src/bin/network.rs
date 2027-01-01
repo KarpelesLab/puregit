@@ -20,6 +20,10 @@ pub(super) fn connect<T>(
             Some(&source),
         );
     }
+    if !url.contains("://") && Path::new(url).is_file() {
+        let file = bundle::input(Path::new(url))?;
+        return run(&mut puregit::bundle::BundleTransport::new(file)?, None);
+    }
     let _ = (algo, cfg, remote);
     if url.starts_with("git://") {
         return run(

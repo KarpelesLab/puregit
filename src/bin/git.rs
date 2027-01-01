@@ -8,6 +8,7 @@
 
 mod add;
 mod branch;
+mod bundle;
 mod cat_file;
 mod check_attr;
 mod check_ignore;
@@ -292,6 +293,7 @@ fn main() -> ExitCode {
         "init" => cmd_init(rest),
         "var" => info::var(rest),
         "count-objects" => info::count(rest),
+        "bundle" => bundle::run(rest),
         "interpret-trailers" => trailers::run(rest),
         "submodule" => submodule::run(rest),
         "hash-object" => cmd_hash_object(rest),
@@ -413,6 +415,7 @@ commands:
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
     interpret-trailers [--parse] [--trailer <key>=<value>]... [<file>...]
+    bundle (create|verify|list-heads|unbundle) [<options>] <file> [<rev>...]
     var (-l | <variable>)      show a Git logical variable
     count-objects [-v] [-H]    report object storage usage
     hash-object [-w] [-t <type>] [--path=<file>|--no-filters] [--stdin] <file>...
@@ -527,6 +530,7 @@ const SUBCOMMANDS: &[&str] = &[
     "init",
     "var",
     "count-objects",
+    "bundle",
     "interpret-trailers",
     "hash-object",
     "cat-file",

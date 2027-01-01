@@ -112,6 +112,10 @@ matches git's HEAD, history, and checkout exactly).
 - **Message trailers** can be read or edited with `interpret-trailers`
   and added with `commit --trailer`. Supports configured keys, separators,
   placement and duplicate policies, and preserves patch text after a divider.
+- **Offline transfers** use `bundle create`, `list-heads`, `verify` and
+  `unbundle` for full or incremental v2 and v3 bundles. Clone and fetch
+  directly from a local bundle. Pack bytes stream through the on-disk
+  indexer. Filtered bundles require a promisor remote and cannot be cloned.
 - **Repository information** includes `var` for logical variables and
   `count-objects -vH` for loose and packed storage, garbage, redundant
   loose objects and alternates.
