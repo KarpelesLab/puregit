@@ -62,7 +62,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 - [ ] `http.*` **[partial]**: cookie files, low-speed limits, client
       certificates and remaining TLS and proxy options.
-- [ ] `~/.ssh/config` **[partial]**: `Include`, `Match`, token expansion, `ProxyJump`.
+- [ ] SSH configuration **[partial]**. Add canonical and final matching
+      passes, more expansion tokens and multiple identity files.
 - [ ] Signed pushes **[new]**.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
 - [ ] `bundle-uri` **[partial]**. Add protocol v2 discovery, nested and

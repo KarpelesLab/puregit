@@ -44,6 +44,9 @@ pub struct SshTransport {
     path: String,
     algo: HashAlgo,
     password: Option<String>,
+    // Each hop has its own user, identity, and host-key policy. Explicit
+    // credentials supplied to the destination never go to these hosts.
+    jumps: Vec<SshTransport>,
     /// An explicit private-key file (OpenSSH PEM) and optional passphrase.
     key: Option<(std::path::PathBuf, Option<String>)>,
     /// The live connection, opened lazily on the first `discover`.
@@ -70,6 +73,7 @@ impl SshTransport {
             path: path.into(),
             algo,
             password: None,
+            jumps: Vec::new(),
             key: None,
             shared: None,
             stream: None,
@@ -85,7 +89,7 @@ impl SshTransport {
         let mut transport = SshTransport::new(user, host, port, path, algo);
         // Resolve the host alias through `~/.ssh/config`, as ssh/git do.
         if let Some(text) = read_ssh_config() {
-            transport.apply_config(&text, url);
+            transport.apply_config(&text, url)?;
         }
         Ok(transport)
     }
@@ -94,25 +98,44 @@ impl SshTransport {
     /// the raw `url` (used to tell which fields the URL set explicitly — those
     /// take precedence over the config).
     ///
-    /// `HostName` rewrites the host (unless it fails validation); `User`/`Port`
+    /// `HostName` rewrites the host after validation. `User` and `Port`
     /// fill in only what the URL left at its default; `IdentityFile` supplies a
     /// key when none was set explicitly.
-    fn apply_config(&mut self, config_text: &str, url: &str) {
-        let cfg = super::ssh_config::resolve(config_text, &self.host);
-        if let Some(hostname) = cfg.hostname
-            && validate_host(&hostname).is_ok()
-        {
+    fn apply_config(&mut self, config_text: &str, url: &str) -> Result<()> {
+        let jump = self.resolve_host(
+            config_text,
+            url_has_explicit_user(url),
+            url_has_explicit_port(url),
+        )?;
+        if let Some(route) = jump {
+            self.add_jumps(config_text, &route, 0)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_host(
+        &mut self,
+        text: &str,
+        explicit_user: bool,
+        explicit_port: bool,
+    ) -> Result<Option<String>> {
+        let home = ssh_home();
+        let (cfg, jump) = super::ssh_config::Resolver::new(
+            &self.host,
+            home.as_deref(),
+            explicit_user.then_some(self.user.as_str()),
+            explicit_port.then_some(self.port),
+        )
+        .resolve_route(text);
+        if let Some(hostname) = cfg.hostname {
+            validate_host(&hostname)?;
             self.host = hostname;
         }
-        if !url_has_explicit_user(url)
-            && let Some(user) = cfg.user
-            && validate_user(&user).is_ok()
-        {
+        if let Some(user) = cfg.user {
+            validate_user(&user)?;
             self.user = user;
         }
-        if !url_has_explicit_port(url)
-            && let Some(port) = cfg.port
-        {
+        if let Some(port) = cfg.port {
             self.port = port;
         }
         if self.key.is_none()
@@ -120,6 +143,53 @@ impl SshTransport {
         {
             self.key = Some((expand_tilde(&identity), None));
         }
+        Ok(jump)
+    }
+
+    fn add_jumps(&mut self, text: &str, route: &str, depth: usize) -> Result<()> {
+        for (n, spec) in route.split(',').enumerate() {
+            if depth + self.jumps.len() >= 16 {
+                return Err(Error::Protocol("ssh: excessive ProxyJump chain".into()));
+            }
+            let authority = spec.strip_prefix("ssh://").unwrap_or(spec);
+            let (user, hostport) = authority
+                .split_once('@')
+                .map_or((None, authority), |(u, h)| (Some(u), h));
+            let (host, port) = split_host_port(hostport)?;
+            validate_host(host)?;
+            let local = std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .unwrap_or_else(|_| "git".into());
+            let mut hop = Self::new(
+                user.unwrap_or(&local),
+                host,
+                port.unwrap_or(22),
+                "",
+                self.algo,
+            );
+            validate_user(&hop.user)?;
+            let via = hop.resolve_host(text, user.is_some(), port.is_some())?;
+            // In a comma-separated chain the preceding hops explicitly
+            // choose the route to each subsequent host.
+            if n == 0
+                && let Some(via) = via
+            {
+                self.add_jumps(text, &via, depth + 1)?;
+            }
+            if self.jumps.len() >= 16 {
+                return Err(Error::Protocol("ssh: excessive ProxyJump chain".into()));
+            }
+            if (hop.host == self.host && hop.port == self.port)
+                || self
+                    .jumps
+                    .iter()
+                    .any(|j| j.host == hop.host && j.port == hop.port)
+            {
+                return Err(Error::Protocol("ssh: recursive ProxyJump".into()));
+            }
+            self.jumps.push(hop);
+        }
+        Ok(())
     }
 
     /// Sets a password for password authentication.
@@ -158,9 +228,8 @@ impl SshTransport {
     /// the user's `~/.ssh/known_hosts` (an absent file yields an empty store, so
     /// an unknown host is rejected rather than blindly trusted).
     fn ssh_config(&self) -> Config {
-        let known = std::env::var("HOME")
-            .ok()
-            .map(|home| std::path::PathBuf::from(home).join(".ssh/known_hosts"))
+        let known = ssh_home()
+            .map(|home| home.join(".ssh/known_hosts"))
             .and_then(|path| KnownHosts::load(path).ok())
             .unwrap_or_default();
         Config::with_known_hosts(Arc::new(Mutex::new(known)))
@@ -171,8 +240,24 @@ impl SshTransport {
         if self.shared.is_some() {
             return Ok(());
         }
-        let mut client = Client::connect_to_host(&self.host, self.port, self.ssh_config())
-            .map_err(map_ssh_err)?;
+        let mut previous = None;
+        for hop in &self.jumps {
+            previous = Some(hop.connect(previous.as_ref())?);
+        }
+        self.shared = Some(self.connect(previous.as_ref())?);
+        Ok(())
+    }
+
+    fn connect(&self, previous: Option<&SharedClient>) -> Result<SharedClient> {
+        let mut client = if let Some(jump) = previous {
+            let channel = jump
+                .open_direct_tcpip(&self.host, self.port, "127.0.0.1", 0)
+                .map_err(map_ssh_err)?;
+            Client::connect_via(Box::new(channel), &self.host, self.port, self.ssh_config())
+        } else {
+            Client::connect_to_host(&self.host, self.port, self.ssh_config())
+        }
+        .map_err(map_ssh_err)?;
 
         // Auth order: an explicit password, else the ssh-agent's identities
         // (git's default preference), then an explicit or default key file.
@@ -198,8 +283,7 @@ impl SshTransport {
                 .map_err(map_ssh_err)?;
         }
 
-        self.shared = Some(SharedClient::from(client));
-        Ok(())
+        Ok(SharedClient::from(client))
     }
 
     /// Loads a private key for public-key auth: the explicitly configured key
@@ -217,9 +301,9 @@ impl SshTransport {
         }
 
         // Fall back to the conventional default unencrypted keys.
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = ssh_home() {
             for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-                let path = std::path::PathBuf::from(&home).join(".ssh").join(name);
+                let path = home.join(".ssh").join(name);
                 let Ok(pem) = std::fs::read_to_string(&path) else {
                     continue;
                 };
@@ -326,10 +410,10 @@ fn validate_host(host: &str) -> Result<()> {
     }
     if host
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '*' | '?'))
     {
         return Err(Error::Protocol(
-            "ssh url: host contains whitespace or control characters".into(),
+            "ssh url: host contains invalid characters".into(),
         ));
     }
     Ok(())
@@ -346,10 +430,13 @@ fn validate_user(user: &str) -> Result<()> {
     if user.starts_with('-') {
         return Err(Error::Protocol("ssh url: user starts with '-'".into()));
     }
-    if user
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '\0' || c == '@' || c == ':')
-    {
+    if user.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '/' | '\\' | '*' | '?')
+            || c == '@'
+            || c == ':'
+    }) {
         return Err(Error::Protocol(
             "ssh url: user contains invalid characters".into(),
         ));
@@ -415,18 +502,23 @@ fn agent_credentials() -> Vec<puressh::auth::ClientCredential> {
     Vec::new()
 }
 
-/// Reads `~/.ssh/config`, or `None` if `$HOME` is unset or the file is absent.
+fn ssh_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(Into::into)
+}
+
+/// Reads `~/.ssh/config` if available.
 fn read_ssh_config() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    std::fs::read_to_string(std::path::PathBuf::from(home).join(".ssh/config")).ok()
+    super::ssh_config::read(&ssh_home()?.join(".ssh/config"))
 }
 
 /// Expands a leading `~/` in a path to `$HOME`.
 fn expand_tilde(path: &str) -> std::path::PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+        && let Some(home) = ssh_home()
     {
-        return std::path::PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     std::path::PathBuf::from(path)
 }
@@ -454,7 +546,30 @@ fn url_has_explicit_port(url: &str) -> bool {
     }
     let authority = url_authority(url);
     let hostpart = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    hostpart.contains(':')
+    split_host_port(hostpart).is_ok_and(|(_, p)| p.is_some())
+}
+
+fn split_host_port(authority: &str) -> Result<(&str, Option<u16>)> {
+    let invalid = || Error::Protocol("ssh url: bad host or port".into());
+    let (host, suffix) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, suffix) = rest.split_once(']').ok_or_else(invalid)?;
+        host.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+        (host, suffix)
+    } else {
+        authority.split_at(authority.find(':').unwrap_or(authority.len()))
+    };
+    let port = if suffix.is_empty() {
+        None
+    } else {
+        Some(
+            suffix
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .filter(|&p| p != 0)
+                .ok_or_else(invalid)?,
+        )
+    };
+    Ok((host, port))
 }
 
 fn parse_ssh_url(url: &str) -> Result<(String, String, u16, String)> {
@@ -468,15 +583,8 @@ fn parse_ssh_url(url: &str) -> Result<(String, String, u16, String)> {
             Some((u, h)) => (u.to_string(), h),
             None => ("git".to_string(), authority),
         };
-        let (host, port) = match hostport.split_once(':') {
-            Some((h, p)) => (
-                h.to_string(),
-                p.parse()
-                    .map_err(|_| Error::Protocol("ssh url: bad port".into()))?,
-            ),
-            None => (hostport.to_string(), 22),
-        };
-        (user, host, port, path)
+        let (host, port) = split_host_port(hostport)?;
+        (user, host.to_owned(), port.unwrap_or(22), path)
     } else if let Some((authority, path)) = url.split_once(':') {
         // scp-style [user@]host:path
         let (user, host) = match authority.split_once('@') {
@@ -509,7 +617,7 @@ mod tests {
 
         // A bare alias picks up HostName, User, Port, and IdentityFile.
         let mut t = SshTransport::new("git", "gh", 22, "/r.git", HashAlgo::Sha1);
-        t.apply_config(cfg, "gh:/r.git");
+        t.apply_config(cfg, "gh:/r.git").unwrap();
         assert_eq!(t.host, "github.com");
         assert_eq!(t.user, "git");
         assert_eq!(t.port, 2222);
@@ -520,10 +628,47 @@ mod tests {
 
         // An explicit user and port in the URL are kept; only HostName applies.
         let mut t2 = SshTransport::new("alice", "gh", 2000, "/r.git", HashAlgo::Sha1);
-        t2.apply_config(cfg, "ssh://alice@gh:2000/r.git");
+        t2.apply_config(cfg, "ssh://alice@gh:2000/r.git").unwrap();
         assert_eq!(t2.host, "github.com");
         assert_eq!(t2.user, "alice");
         assert_eq!(t2.port, 2000);
+    }
+
+    #[test]
+    fn jump_chain_resolves_each_host_separately() {
+        let cfg = "Host dest\nProxyJump gate,worker@[::1]:2000\nUser destination\nHost gate\nHostName gate.example.net\nUser first\nPort 2201\nIdentityFile /keys/first\n";
+        let mut t = SshTransport::new("git", "dest", 22, "/r", HashAlgo::Sha1);
+        t.apply_config(cfg, "dest:/r").unwrap();
+        assert_eq!(t.user, "destination");
+        assert!(t.key.is_none());
+        assert_eq!(t.jumps.len(), 2);
+        let first = &t.jumps[0];
+        assert_eq!(
+            (&*first.host, &*first.user, first.port),
+            ("gate.example.net", "first", 2201)
+        );
+        assert_eq!(
+            first.key.as_ref().unwrap().0,
+            std::path::Path::new("/keys/first")
+        );
+        let second = &t.jumps[1];
+        assert_eq!(
+            (&*second.host, &*second.user, second.port),
+            ("::1", "worker", 2000)
+        );
+        assert!(second.key.is_none());
+        for route in ["dest", "a,,b", "a:0", "[::1]bad", "a,b,a"] {
+            let mut t = SshTransport::new("git", "dest", 22, "/r", HashAlgo::Sha1);
+            assert!(
+                t.apply_config(&format!("Host dest\nProxyJump {route}"), "dest:/r")
+                    .is_err()
+            );
+        }
+        let mut t = SshTransport::new("git", "dest", 22, "/r", HashAlgo::Sha1);
+        assert!(t.apply_config("ProxyJump loop", "dest:/r").is_err());
+        t.apply_config("ProxyJump none\nProxyJump other", "dest:/r")
+            .unwrap();
+        assert!(t.jumps.is_empty());
     }
 
     #[test]
@@ -533,6 +678,10 @@ mod tests {
         assert_eq!(h, "example.com");
         assert_eq!(p, 2222);
         assert_eq!(path, "/group/repo.git");
+        let url = "ssh://user@[2001:db8::1]/repo";
+        assert_eq!(parse_ssh_url(url).unwrap().1, "2001:db8::1");
+        assert!(!url_has_explicit_port(url));
+        assert!(url_has_explicit_port("ssh://[::1]:42/repo"));
     }
 
     #[test]

@@ -318,7 +318,11 @@ matches git's HEAD, history, and checkout exactly).
 - **Networking** — native `git://` over TCP, smart HTTP(S) over `rsurl` and SSH over
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP
-  handler and a `git://` daemon. Smart HTTP fetches stream packs to disk,
+  handler and a `git://` daemon. SSH resolves aliases, ordered `Include`
+  files, `Match` conditions on hosts and users, identity path substitutions
+  and `ProxyJump` chains from `~/.ssh/config`. Each jump checks its own
+  host key. No shell commands are run from SSH configuration.
+  Smart HTTP fetches stream packs to disk,
   including shallow and filtered protocol v2 responses and HTTPS
   `packfile-uris`. Check all offloaded packs before publication. The client
   accepts up to 256 offloaded packs totaling at most 2 GiB per fetch.
