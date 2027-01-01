@@ -321,12 +321,25 @@ fn merge_at_depth<D: ObjectDatabase>(
     options: &TreeMergeOptions<'_>,
     depth: usize,
 ) -> Result<TreeMerge> {
-    let flat = |id: Option<&ObjectId>| match id {
-        Some(id) => walk::flatten_tree(odb, id),
-        None => Ok(FlatTree::new()),
+    let sides = [
+        walk::flatten_tree(odb, ours)?,
+        walk::flatten_tree(odb, theirs)?,
+    ];
+    merge_flat(odb, base, sides, options, depth)
+}
+
+/// The repository already flattened both sides while collecting attributes.
+pub(super) fn merge_flat<D: ObjectDatabase>(
+    odb: &D,
+    base: Option<&ObjectId>,
+    sides: [FlatTree; 2],
+    options: &TreeMergeOptions<'_>,
+    depth: usize,
+) -> Result<TreeMerge> {
+    let base = match base {
+        Some(id) => walk::flatten_tree(odb, id)?,
+        None => FlatTree::new(),
     };
-    let sides = [flat(Some(ours))?, flat(Some(theirs))?];
-    let base = flat(base)?;
     let mut merger = Merger {
         odb,
         options: *options,
@@ -353,6 +366,83 @@ fn merge_at_depth<D: ObjectDatabase>(
     }
     merger.renames(&base, &sides)?;
     merger.finish(&sides[0])
+}
+
+/// A change that only adds files or modifies a file on one side cannot
+/// require rename detection or content merging. Check only directories
+/// that changed. Fall back for deletions (possible renames), overlapping
+/// edits and file/directory changes, including at a deeper level.
+pub(super) fn independent<D: ObjectDatabase>(
+    odb: &D,
+    base: &ObjectId,
+    ours: &ObjectId,
+    theirs: &ObjectId,
+) -> Result<Option<TreeMerge>> {
+    fn visit<D: ObjectDatabase>(
+        odb: &D,
+        ids: [ObjectId; 3],
+        depth: usize,
+    ) -> Result<Option<ObjectId>> {
+        use crate::object::tree::{Tree, TreeEntry};
+        if depth > MAX_DEPTH {
+            return Ok(None);
+        }
+        let mut paths: BTreeMap<Vec<u8>, [Option<Version>; 3]> = BTreeMap::new();
+        for (n, id) in ids.iter().enumerate() {
+            let bytes = odb.read_typed(id, ObjectType::Tree)?;
+            for e in Tree::parse(odb.algo(), &bytes)?.entries {
+                if paths.entry(e.name).or_default()[n]
+                    .replace((e.mode, e.id))
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut entries = Vec::with_capacity(paths.len());
+        for (name, [old, left, right]) in paths {
+            if old.is_some() && (left.is_none() || right.is_none()) {
+                return Ok(None);
+            }
+            let (mode, id) = if old == left && left == right {
+                old.expect("path on at least one side")
+            } else if let [
+                Some((FileMode::Tree, b)),
+                Some((FileMode::Tree, l)),
+                Some((FileMode::Tree, r)),
+            ] = [old, left, right]
+            {
+                let Some(tree) = visit(odb, [b, l, r], depth + 1)? else {
+                    return Ok(None);
+                };
+                (FileMode::Tree, tree)
+            } else if [old, left, right]
+                .into_iter()
+                .flatten()
+                .any(|v| v.0 == FileMode::Tree)
+            {
+                return Ok(None);
+            } else if old == left {
+                right.expect("non-deletion")
+            } else if old == right {
+                left.expect("non-deletion")
+            } else {
+                return Ok(None);
+            };
+            entries.push(TreeEntry { name, mode, id });
+        }
+        Ok(Some(
+            odb.write(ObjectType::Tree, &Tree { entries }.serialize())?,
+        ))
+    }
+    Ok(
+        visit(odb, [*base, *ours, *theirs], 0)?.map(|tree| TreeMerge {
+            tree,
+            conflicts: Vec::new(),
+            messages: Vec::new(),
+            rename_limit_needed: None,
+        }),
+    )
 }
 
 /// Merges the trees of all common ancestors of two commits into one, to serve

@@ -533,6 +533,12 @@ impl PackIndex {
         if id.algo() != self.algo {
             return None;
         }
+        let pos = self.lower_bound(id);
+        (self.id_at(pos).as_ref() == Some(id)).then_some(pos)
+    }
+
+    /// First row at or above the given id in the sorted table.
+    pub(crate) fn lower_bound(&self, id: &ObjectId) -> usize {
         let id_len = self.algo.raw_len();
         let needle = id.as_bytes();
         let bucket = needle[0] as usize;
@@ -548,10 +554,10 @@ impl PackIndex {
             match row.cmp(needle) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
-                core::cmp::Ordering::Equal => return Some(mid),
+                core::cmp::Ordering::Equal => return mid,
             }
         }
-        None
+        lo
     }
 }
 

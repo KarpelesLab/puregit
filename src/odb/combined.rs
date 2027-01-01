@@ -206,6 +206,61 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         ids
     }
 
+    /// Find at most two distinct matches for an abbreviated id. Two suffice
+    /// to distinguish an ambiguous name. Inspect only the relevant loose
+    /// directory and the start of the matching range in each pack.
+    pub fn prefix_matches(&self, prefix: &str) -> Result<Vec<ObjectId>> {
+        if prefix.len() < 2
+            || prefix.len() > self.algo.hex_len()
+            || !prefix.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::InvalidOid(prefix.into()));
+        }
+        let prefix = prefix.to_ascii_lowercase();
+        let mut lower = prefix.clone();
+        while lower.len() < self.algo.hex_len() {
+            lower.push('0')
+        }
+        let lower = ObjectId::from_hex(self.algo, &lower)?;
+        let mut ids = Vec::new();
+        for db in core::iter::once(self).chain(&self.alternates) {
+            for pack in db.packs().iter() {
+                let idx = &pack.index;
+                let mut row = idx.lower_bound(&lower);
+                while let Some(id) = idx.id_at(row) {
+                    if !id.to_hex().starts_with(&prefix) {
+                        break;
+                    }
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                    if ids.len() == 2 {
+                        return Ok(ids);
+                    }
+                    row += 1;
+                }
+            }
+            let fs = db.loose.vfs();
+            let dir = &prefix[..2];
+            if !fs.exists(dir) {
+                continue;
+            }
+            for file in fs.read_dir(dir)? {
+                if file.name.len() + 2 == self.algo.hex_len()
+                    && file.name.starts_with(&prefix[2..])
+                    && let Ok(id) = ObjectId::from_hex(self.algo, &format!("{dir}{}", file.name))
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                    if ids.len() == 2 {
+                        return Ok(ids);
+                    }
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     /// All ids visible to revision lookup, including borrowed objects.
     /// Uses the already loaded indexes and deduplicates redundant copies.
     pub fn object_ids(&self) -> Result<Vec<ObjectId>> {

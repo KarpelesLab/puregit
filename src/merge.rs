@@ -491,6 +491,13 @@ impl Repository {
             None => DirectoryRenames::Conflict,
         };
 
+        if let [base] = bases
+            && config.get("merge", None, "renormalize").is_none()
+            && let Some(clean) =
+                tree::independent(self.history(), &self.commit_tree(base)?, ours, theirs)?
+        {
+            return Ok(clean);
+        }
         // The attributes of the files that differ; as git does, those of the
         // work tree, before the merge changes any.
         let ours_flat = walk::flatten_tree(self.history(), ours)?;
@@ -533,7 +540,13 @@ impl Repository {
             .with_renormalize(renormalizer)
             .with_submodules(&submodules);
         let base = tree::ancestor_tree(self.history(), bases, &options)?;
-        merge_trees_with(self.history(), base.as_ref(), ours, theirs, &options)
+        tree::merge_flat(
+            self.history(),
+            base.as_ref(),
+            [ours_flat, theirs_flat],
+            &options,
+            0,
+        )
     }
 
     /// Whether, of two commits of the submodule at `path`, one contains the

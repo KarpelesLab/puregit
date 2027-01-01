@@ -703,38 +703,20 @@ fn mode_kind(mode: FileMode) -> &'static str {
 // Object enumeration and abbreviation
 // ---------------------------------------------------------------------------
 
-fn all_object_ids(repo: &Repository) -> Vec<ObjectId> {
-    repo.objects().object_ids().unwrap_or_default()
-}
-
-thread_local! {
-    static ALL_HEX: std::cell::OnceCell<Vec<String>> = const { std::cell::OnceCell::new() };
-}
-
-/// The shortest unique abbreviation of `id`, at least `min` hex digits (git's
-/// default is 7).
+/// Shortest unique abbreviation. A work-tree id may not itself be stored.
 fn abbrev_len(repo: &Repository, id: &ObjectId, min: usize) -> String {
     let hex = id.to_hex();
-    let min = min.clamp(4, hex.len());
-    ALL_HEX.with(|cell| {
-        let all = cell.get_or_init(|| all_object_ids(repo).iter().map(|i| i.to_hex()).collect());
-        // Only the two neighbours of the insertion point can share the
-        // longest prefix. Avoid a linear scan per line of log --oneline.
-        let pos = all.partition_point(|h| h < &hex);
-        let neighbours = &all[pos.saturating_sub(1)..all.len().min(pos + 2)];
-        let mut len = min;
-        while len < hex.len() {
-            let prefix = &hex[..len];
-            if !neighbours
-                .iter()
-                .any(|h| h != &hex && h.starts_with(prefix))
-            {
-                break;
-            }
-            len += 1;
+    let mut len = min.clamp(4, hex.len());
+    while len < hex.len() {
+        let Ok(found) = repo.objects().prefix_matches(&hex[..len]) else {
+            return hex;
+        };
+        if found.iter().all(|candidate| candidate == id) {
+            break;
         }
-        hex[..len].to_string()
-    })
+        len += 1;
+    }
+    hex[..len].into()
 }
 
 fn abbrev(repo: &Repository, id: &ObjectId) -> String {
@@ -879,11 +861,10 @@ fn resolve_base(repo: &Repository, base: &str) -> Result<ObjectId, RevErr> {
         return Ok(id);
     }
     if is_hex && base.len() >= 4 && base.len() < algo.hex_len() {
-        let prefix = base.to_ascii_lowercase();
-        let matches: Vec<ObjectId> = all_object_ids(repo)
-            .into_iter()
-            .filter(|id| id.to_hex().starts_with(&prefix))
-            .collect();
+        let matches = repo
+            .objects()
+            .prefix_matches(base)
+            .map_err(|_| RevErr::Unknown)?;
         return match matches.len() {
             1 => Ok(matches[0]),
             0 => Err(RevErr::Unknown),
