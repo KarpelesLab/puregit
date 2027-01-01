@@ -25,7 +25,9 @@ struct Options {
     root: bool,
     blank: bool,
     suppress: bool,
-    abbrev: usize,
+    abbrev: Option<usize>,
+    default_abbrev: usize,
+    long: bool,
     date: String,
     ranges: Vec<String>,
     contents: Option<String>,
@@ -704,6 +706,16 @@ fn porcelain(
     Ok(())
 }
 
+fn marks(b: &Block, opts: &Options) -> impl Iterator<Item = char> {
+    [
+        (b.origin.boundary && !opts.blank && opts.mode != Mode::Annotate).then_some('^'),
+        (b.first.unblamable && opts.mark_unblamable).then_some('*'),
+        (b.first.ignored && opts.mark_ignored).then_some('?'),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 fn display(
     repo: &Repository,
     path: &[u8],
@@ -715,8 +727,10 @@ fn display(
     let mut labels = BTreeMap::new();
     let mut show_path = opts.filename;
     let (mut author_width, mut file_width, mut original_width, mut final_width) = (0, 0, 0, 0);
-    let mut abbrev = opts.abbrev;
+    let mut abbrev = opts.abbrev.unwrap_or(opts.default_abbrev);
+    let mut max_marks = 0;
     for b in blocks {
+        max_marks = max_marks.max(marks(b, opts).count());
         let s = &b.origin.source;
         show_path |= s.path != path;
         file_width = file_width.max(lossy(&s.path).chars().count());
@@ -732,35 +746,34 @@ fn display(
             };
             author_width = author_width.max(person.chars().count());
             let stamp = date(author, &opts.date)?;
-            abbrev = abbrev.max(abbrev_len(repo, &s.id, opts.abbrev).len());
+            if opts.abbrev.is_none() && !opts.long {
+                abbrev = abbrev_len(repo, &s.id, abbrev).len();
+            }
             slot.insert((person, stamp));
         }
     }
-    let width = abbrev.saturating_add(1).min(repo.algo().hex_len());
+    // Git 2.56 reserves only as many columns as the widest visible prefix.
+    let full = repo.algo().hex_len();
+    let width = if opts.long || abbrev == 0 {
+        full
+    } else {
+        abbrev.clamp(4, full).saturating_add(max_marks).min(full)
+    };
     let mut out = Vec::new();
     for b in blocks {
         let s = &b.origin.source;
         let (person, stamp) = &labels[&s.id];
-        let hash = s.id.to_hex_short(width);
-        let mut mark = String::new();
-        if b.origin.boundary && !opts.blank {
-            mark.push('^');
-        }
-        if b.first.unblamable && opts.mark_unblamable {
-            mark.push('*');
-        } else if b.first.ignored && opts.mark_ignored {
-            mark.push('?');
-        }
-        let remaining = width.saturating_sub(mark.len());
+        let mut mark: String = marks(b, opts).collect();
+        let remaining = width - mark.len();
         if b.origin.boundary && opts.blank {
             mark.push_str(&" ".repeat(remaining));
         } else {
-            mark.push_str(&hash[..remaining]);
+            mark.push_str(&s.id.to_hex_short(remaining));
         }
         for i in 0..b.count {
             let n = b.first.final_line + i + 1;
             if opts.mode == Mode::Annotate {
-                write!(out, "{hash}\t({person:>10}\t{stamp}\t{n})")?;
+                write!(out, "{mark}\t({person:>10}\t{stamp}\t{n})")?;
             } else {
                 write!(out, "{mark} ")?;
                 if show_path {
@@ -804,10 +817,6 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
         mark_ignored: setting("markignoredlines"),
         mark_unblamable: setting("markunblamablelines"),
         email: setting("showemail"),
-        abbrev: config
-            .get("core", None, "abbrev")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(7),
         date: config.get("blame", None, "date").unwrap_or("iso").into(),
         ..Options::default()
     };
@@ -856,17 +865,28 @@ pub(super) fn run(args: &[String], annotate: bool) -> CmdResult {
             "--no-show-email" => opts.email = false,
             "-n" | "--show-number" => opts.number = true,
             "-f" | "--show-name" => opts.filename = true,
-            "-l" | "--no-abbrev" => opts.abbrev = repo.algo().hex_len(),
+            "-l" => opts.long = true,
+            "--no-abbrev" => opts.abbrev = Some(0),
             "-s" => opts.suppress = true,
             "-t" => opts.date = "raw".into(),
             "--date" => opts.date = value()?.into(),
-            "--abbrev" => opts.abbrev = attached.unwrap_or("7").parse().map_err(|_| bad())?,
+            "--abbrev" => opts.abbrev = attached.map(str::parse).transpose().map_err(|_| bad())?,
             "-L" => opts.ranges.push(value()?.into()),
             _ if arg.starts_with("-L") => opts.ranges.push(arg[2..].into()),
             _ if arg.starts_with('-') => return Err(unknown_option("blame", arg, SYN)),
             _ => files.push(arg),
         }
     }
+    opts.default_abbrev = config
+        .get("core", None, "abbrev")
+        .and_then(|value| {
+            if status_bool(value) == Some(false) {
+                Some(repo.algo().hex_len())
+            } else {
+                value.parse().ok()
+            }
+        })
+        .unwrap_or(7);
     if files.len() == 2 && rev.is_none() {
         rev = Some(files.remove(0));
     }

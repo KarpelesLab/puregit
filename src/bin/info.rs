@@ -166,10 +166,9 @@ pub(super) fn count(args: &[String]) -> CmdResult {
         garbage_bytes += len;
         eprintln!(
             "warning: garbage found: {}",
-            root.strip_prefix(&cwd)
-                .unwrap_or(root)
-                .join(os_path(path))
-                .display()
+            lossy(&path_bytes(
+                &root.strip_prefix(&cwd).unwrap_or(root).join(os_path(path))
+            ))
         );
     };
     // Git also reports stray files in alternate pack directories, but
@@ -280,7 +279,7 @@ pub(super) fn count(args: &[String]) -> CmdResult {
         for alternate in db.alternate_stores() {
             println!(
                 "alternate: {}",
-                discovery::real_path(alternate.root())?.display()
+                lossy(&path_bytes(&discovery::real_path(alternate.root())?))
             );
         }
     } else {

@@ -6,8 +6,12 @@ use std::io::IsTerminal;
 pub(super) const RESET: &str = "\x1b[m";
 
 pub(super) fn terminal() -> bool {
-    (std::io::stdout().is_terminal()
-        || std::env::var("GIT_PAGER_IN_USE").is_ok_and(|s| status_bool(&s) == Some(true)))
+    terminal_for(std::io::stdout().is_terminal())
+}
+
+// --get-colorbool can override isatty(1), but TERM and the pager still apply.
+pub(super) fn terminal_for(tty: bool) -> bool {
+    (tty || std::env::var("GIT_PAGER_IN_USE").is_ok_and(|s| status_bool(&s) == Some(true)))
         && std::env::var("TERM").is_ok_and(|v| v != "dumb")
 }
 

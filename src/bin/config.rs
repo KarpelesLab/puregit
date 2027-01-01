@@ -236,12 +236,19 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
             return Ok(());
         }
         if action == "colorbool" {
-            let tty = positional
-                .get(1)
-                .and_then(|s| status_bool(s))
-                .unwrap_or_else(color::terminal);
+            let tty =
+                match positional.get(1) {
+                    Some(s) => color::terminal_for(status_bool(s).ok_or_else(|| {
+                        format!("bad boolean config value '{s}' for 'command line'")
+                    })?),
+                    None => color::terminal(),
+                };
             let value = cfg
                 .get(section, sub, name)
+                .or_else(|| match positional[0] {
+                    "color.diff" => cfg.get("diff", None, "color"),
+                    _ => None,
+                })
                 .or_else(|| cfg.get("color", None, "ui"))
                 .unwrap_or("auto");
             let enabled = color::enabled(value, tty)?;

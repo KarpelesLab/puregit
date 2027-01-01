@@ -30,10 +30,23 @@ fn variables_in_and_out_of_repositories() {
             if git.code == 129 && key != "NOT_DEFINED" {
                 continue;
             }
+            if key == "GIT_ATTR_SYSTEM" {
+                // Git's compiled-in prefix may differ (e.g. Homebrew).
+                #[cfg(unix)]
+                {
+                    assert!(git.ok() && git.out().ends_with("/etc/gitattributes\n"));
+                    assert_eq!(ctx.pure_ok(dir, args), "/etc/gitattributes\n");
+                }
+                let [git, pure] = [Tool::Git, Tool::Pure]
+                    .map(|tool| ctx.run_full(tool, dir, args, None, &[("GIT_ATTR_NOSYSTEM", "1")]));
+                assert_eq!(git.code, 1);
+                assert_same(args, &git, &pure);
+                continue;
+            }
             #[cfg(windows)]
             if matches!(
                 key,
-                "GIT_SHELL_PATH" | "GIT_ATTR_SYSTEM" | "GIT_CONFIG_GLOBAL" | "GIT_ATTR_GLOBAL"
+                "GIT_SHELL_PATH" | "GIT_CONFIG_GLOBAL" | "GIT_ATTR_GLOBAL"
             ) {
                 continue;
             }

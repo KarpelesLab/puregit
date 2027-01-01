@@ -11,7 +11,20 @@ fn textconv_search_history_and_stats() {
     let d = c.copy("r");
     write(&d, ".gitattributes", "*.bin diff=bin\n");
     write(&d, "example.bin", "abc\0def\n");
-    c.git_ok(&d, &["config", "diff.bin.textconv", "od -An -tx1"]);
+    // Match across a converted NUL without depending on BSD vs GNU od spacing.
+    let driver = c.root().join("textconv");
+    write(
+        c.root(),
+        "textconv",
+        r#"#!/bin/sh
+tr '\000' ':' < "$1"
+"#,
+    );
+    set_exec(&driver);
+    c.git_ok(
+        &d,
+        &["config", "diff.bin.textconv", driver.to_str().unwrap()],
+    );
     c.git_ok(&d, &["config", "diff.bin.binary", "true"]);
     c.git_ok(&d, &["add", "."]);
     c.git_ok(&d, &["commit", "-qm", "binary"]);
@@ -28,9 +41,9 @@ fn textconv_search_history_and_stats() {
         &["show", "HEAD:example.bin"],
         &["show", "--textconv", "HEAD:example.bin"],
         &["cat-file", "--textconv", "HEAD:example.bin"],
-        &["grep", "--textconv", "66 67"],
-        &["grep", "--textconv", "--cached", "61 62"],
-        &["grep", "--textconv", "61 62", "HEAD"],
+        &["grep", "--textconv", "fgh:xyz"],
+        &["grep", "--textconv", "--cached", "abc:def"],
+        &["grep", "--textconv", "abc:def", "HEAD"],
     ] {
         let (g, _) = c.same(&d, &d, args);
         assert!(g.ok(), "{args:?} {}", g.err());

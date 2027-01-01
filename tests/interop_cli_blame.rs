@@ -2,8 +2,36 @@
 #![cfg(all(feature = "std", feature = "client"))]
 #[path = "interop_cli_support/mod.rs"]
 mod support;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use support::*;
+
+// Before 2.56 Git always reserved one column for marks. For these small
+// fixtures, ask older Git for the current width and still compare every byte.
+fn compare(ctx: &Ctx, dir: &Path, args: &[&str]) -> (Out, Out) {
+    let (mut git, pure) = ctx.both(dir, dir, args);
+    if git.ok()
+        && git.stdout != pure.stdout
+        && ctx
+            .git_ok(dir, &["--version"])
+            .strip_prefix("git version 2.")
+            .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|minor| minor < 56)
+    {
+        let marks = git
+            .stdout
+            .split(|b| *b == b'\n')
+            .map(|line| line.iter().take_while(|b| b"^*?".contains(b)).count())
+            .max()
+            .unwrap_or(0);
+        if marks != 1 {
+            let width = format!("core.abbrev={}", 6 + marks);
+            git = ctx.git(dir, &[&["-c", &width][..], args].concat());
+            assert!(git.ok());
+        }
+    }
+    assert_same(args, &git, &pure);
+    (git, pure)
+}
 
 fn fixture(ctx: &Ctx) -> PathBuf {
     let d = ctx.dir("repo");
@@ -47,6 +75,9 @@ fn blame_display_and_ranges() {
         &["blame", "name"][..],
         &["blame", "-e", "-f", "-n", "-l", "name"],
         &["blame", "--root", "-s", "name"],
+        &["blame", "--abbrev=0", "name"],
+        &["blame", "--abbrev=3", "name"],
+        &["blame", "-b", "-c", "name"],
         &["blame", "--no-follow", "-p", "name"],
         &["blame", "-w", "-t", "HEAD", "--", "name"],
         &["blame", "-p", "name"],
@@ -61,20 +92,23 @@ fn blame_display_and_ranges() {
         &["blame", "HEAD~2..HEAD", "--", "name"],
         &["annotate", "HEAD", "name"],
     ] {
-        let (o, _) = ctx.same(&d, &d, args);
+        let (o, _) = compare(&ctx, &d, args);
         assert!(o.ok(), "{args:?} {}", o.err());
     }
+    let root = ctx.pure_ok(&d, &["blame", "--root", "--abbrev=10", "name"]);
+    let id = ctx.git_ok(&d, &["rev-parse", "HEAD~3"]);
+    assert!(root.starts_with(&format!("{} ", &id[..10])));
     for args in [
         &["blame", "missing"][..],
         &["blame", "-L", "100,101", "name"],
         &["blame", "HEAD", "--", "missing"],
     ] {
-        ctx.same(&d, &d, args);
+        compare(&ctx, &d, args);
     }
     write(&d, "name", "one\ndirty\nthird\nfour\nfive\n");
-    ctx.same(&d, &d, &["blame", "-s", "name"]);
-    ctx.same(&d, &d, &["blame", "--date=short", "name"]);
-    ctx.same(&d, &d, &["blame", "--date=short", "HEAD", "name"]);
+    compare(&ctx, &d, &["blame", "-s", "name"]);
+    compare(&ctx, &d, &["blame", "--date=short", "name"]);
+    compare(&ctx, &d, &["blame", "--date=short", "HEAD", "name"]);
     let args = ["blame", "--contents", "-", "-s", "--", "name"];
     let (g, p) = ctx.both_stdin(&d, &d, &args, b"one\nsecond\nsomething else\n");
     assert_same(&args, &g, &p);
@@ -100,9 +134,9 @@ fn blame_through_merge_and_mailmap() {
         "Canonical <canon@example.com> <author@example.com>\n",
     );
     for arg in ["--first-parent", "-p", "-e", "--line-porcelain", "-w"] {
-        ctx.same(&d, &d, &["blame", arg, "--", "name"]);
-        ctx.same(
-            &d,
+        compare(&ctx, &d, &["blame", arg, "--", "name"]);
+        compare(
+            &ctx,
             &d,
             &["blame", "--reverse", arg, "HEAD~2..HEAD", "--", "name"],
         );
@@ -137,7 +171,7 @@ fn blame_with_bloom_filters_and_function_ranges() {
         &["blame", "--line-porcelain", "name"],
         &["blame", "-L1,3", "HEAD~3..HEAD", "name"],
     ] {
-        assert!(ctx.same(&d, &d, args).0.ok());
+        assert!(compare(&ctx, &d, args).0.ok());
     }
 }
 
@@ -179,7 +213,7 @@ fn reverse_blame_across_rename_and_deletion() {
         &["blame", "--reverse", "HEAD", "name"],
         &["blame", "--reverse", "HEAD..HEAD~1", "name"],
     ] {
-        assert!(ctx.same(&d, &d, args).0.ok());
+        assert!(compare(&ctx, &d, args).0.ok());
     }
     for args in [
         &["blame", "--reverse", "--", "name"][..],
@@ -201,8 +235,8 @@ fn reverse_blame_across_rename_and_deletion() {
         &d,
         &["commit-graph", "write", "--reachable", "--changed-paths"],
     );
-    ctx.same(
-        &d,
+    compare(
+        &ctx,
         &d,
         &["blame", "--reverse", "-p", "HEAD~4..HEAD", "--", "file"],
     );
@@ -243,12 +277,12 @@ fn ignored_revisions_and_annotations() {
             &["--ignore-rev=HEAD~2", "--no-ignore-rev"],
         ] {
             let args = [&["blame"][..], flags, &["--", "name"]].concat();
-            assert!(ctx.same(&d, &d, &args).0.ok());
+            assert!(compare(&ctx, &d, &args).0.ok());
         }
     }
     ctx.git_ok(&d, &["config", "blame.ignoreRevsFile", "ignore"]);
-    ctx.same(&d, &d, &["blame", "name"]);
-    ctx.same(&d, &d, &["blame", "--ignore-revs-file", "", "name"]);
+    compare(&ctx, &d, &["blame", "name"]);
+    compare(&ctx, &d, &["blame", "--ignore-revs-file", "", "name"]);
 }
 
 #[test]
@@ -274,7 +308,7 @@ fn ignore_line_splits_and_reformatting() {
     );
     ctx.git_ok(&d, &["commit", "-qam", "reformat"]);
     for arg in ["-p", "-n", "--root", "-L2,4"] {
-        ctx.same(&d, &d, &["blame", arg, "--ignore-rev=HEAD", "f"]);
+        compare(&ctx, &d, &["blame", arg, "--ignore-rev=HEAD", "f"]);
     }
 }
 
@@ -321,9 +355,9 @@ fn moved_lines_and_copy_search_depths() {
     ] {
         for opt in ["-p", "-n", "--line-porcelain"] {
             let command = [&["blame", opt][..], args].concat();
-            assert!(ctx.same(&d, &d, &command).0.ok());
+            assert!(compare(&ctx, &d, &command).0.ok());
         }
     }
     write(&d, "g", &format!("{s}  {b}"));
-    ctx.same(&d, &d, &["blame", "-M", "-w", "-n", "g"]);
+    compare(&ctx, &d, &["blame", "-M", "-w", "-n", "g"]);
 }
