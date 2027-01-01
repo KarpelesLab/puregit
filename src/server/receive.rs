@@ -752,7 +752,7 @@ where
     };
     let (command_bytes, mut pack_start) = split_at_flush(request)?;
     let packets = pktline::decode_all(command_bytes)?;
-    let req = PushRequest::parse(odb.algo(), &packets)?;
+    let (req, certificate) = PushRequest::parse_certified(odb.algo(), &packets)?;
     let mut offered = BTreeSet::new();
     for p in &packets {
         let Packet::Data(line) = p else {
@@ -793,6 +793,12 @@ where
     } else {
         None
     };
+    if let Some(cert) = &certificate {
+        let repo = repo
+            .filter(|r| r.receive_hooks.is_some())
+            .ok_or_else(|| Error::Protocol("push certificates not enabled".into()))?;
+        super::certificate::check(repo, cert, options.as_deref())?;
+    }
     let quarantine = match (repo, stream) {
         (Some(repo), None) if generate.is_some() => {
             // The sender writes directly to the receiver's staging file. A
@@ -882,6 +888,9 @@ where
                     } else {
                         repo.objects()
                             .during_hook(objects.received.clone(), || {
+                                if let Some(cert) = &certificate {
+                                    callbacks.verify_certificate(cert)?;
+                                }
                                 callbacks.pre_receive(
                                     &req.commands,
                                     &objects.ids,

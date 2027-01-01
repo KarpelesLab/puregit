@@ -172,18 +172,23 @@ pub(super) fn sign(
     Ok(out)
 }
 
+pub(super) struct Verified {
+    pub signer: String,
+    pub key: String,
+}
+
 fn verify_ssh(
     repo: &Repository,
     cfg: &Config,
     payload: &[u8],
     signature: &Scratch,
     time: i64,
-) -> Result<bool, Fail> {
+) -> Result<Option<Verified>, Fail> {
     let Some(allowed) = cfg.get("gpg", Some("ssh"), "allowedSignersFile") else {
         eprintln!(
             "error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification"
         );
-        return Ok(false);
+        return Ok(None);
     };
     let exe = program(cfg, "ssh")?;
     let (y, mo, d, h, m, s, _) = local_fields(time, b"+0000");
@@ -202,7 +207,7 @@ fn verify_ssh(
     let principals = std::str::from_utf8(&names).map_err(|_| "invalid SSH principal")?;
     if !found || principals.trim().is_empty() {
         eprintln!("No principal matched.");
-        return Ok(false);
+        return Ok(None);
     }
     args[1] = "verify".into();
     args.extend(["-n".into(), "git".into()]);
@@ -215,21 +220,30 @@ fn verify_ssh(
         let (ok, result) = external::run(repo, exe, &args, payload)?;
         std::io::stderr().write_all(&result)?;
         if ok {
-            return Ok(true);
+            let key = String::from_utf8_lossy(&result)
+                .split_whitespace()
+                .rev()
+                .find(|word| word.starts_with("SHA256:"))
+                .unwrap_or_default()
+                .to_owned();
+            return Ok(Some(Verified {
+                signer: name.into(),
+                key,
+            }));
         }
         args.pop();
     }
-    Ok(false)
+    Ok(None)
 }
 
-fn verify_signature(
+pub(super) fn verify_signature(
     repo: &Repository,
     cfg: &Config,
     payload: &[u8],
     armor: &[u8],
     time: i64,
     raw: bool,
-) -> Result<bool, Fail> {
+) -> Result<Option<Verified>, Fail> {
     // Several verifiers accept trailing garbage after the armor. A tag
     // signature must cover everything preceding it and end the object.
     let Some(label) = armor
@@ -237,7 +251,7 @@ fn verify_signature(
         .next()
         .and_then(|line| line.strip_prefix(b"-----BEGIN "))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut end = b"-----END ".to_vec();
     end.extend_from_slice(label.trim_ascii_end());
@@ -247,7 +261,7 @@ fn verify_signature(
             .skip(1)
             .any(|line| line.starts_with(b"-----BEGIN "))
     {
-        return Ok(false);
+        return Ok(None);
     }
     let signature = Scratch::new(repo, armor)?;
     if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
@@ -258,7 +272,7 @@ fn verify_signature(
     } else if armor.starts_with(b"-----BEGIN SIGNED MESSAGE-----") {
         "x509"
     } else {
-        return Ok(false);
+        return Ok(None);
     };
     let exe = program(cfg, format)?;
     let args = [
@@ -271,6 +285,7 @@ fn verify_signature(
     if raw {
         std::io::stderr().write_all(&out)?;
     }
+    let mut identity = None;
     let mut good = 0;
     let mut valid = false;
     let mut trust = "undefined";
@@ -279,9 +294,17 @@ fn verify_signature(
         .filter_map(|line| line.strip_prefix(b"[GNUPG:] "))
     {
         match line.split(|&b| b == b' ').next().unwrap_or_default() {
-            b"GOODSIG" => good += 1,
+            b"GOODSIG" => {
+                good += 1;
+                let details = String::from_utf8_lossy(line);
+                let mut fields = details.splitn(3, ' ').skip(1);
+                identity = Some(Verified {
+                    key: fields.next().unwrap_or_default().into(),
+                    signer: fields.next().unwrap_or_default().into(),
+                });
+            }
             b"VALIDSIG" => valid = true,
-            b"BADSIG" | b"ERRSIG" | b"REVKEYSIG" | b"EXPSIG" | b"EXPKEYSIG" => return Ok(false),
+            b"BADSIG" | b"ERRSIG" | b"REVKEYSIG" | b"EXPSIG" | b"EXPKEYSIG" => return Ok(None),
             b"TRUST_NEVER" => trust = "never",
             b"TRUST_MARGINAL" => trust = "marginal",
             b"TRUST_FULLY" => trust = "fully",
@@ -295,7 +318,7 @@ fn verify_signature(
         .iter()
         .position(|level| level.eq_ignore_ascii_case(min))
         .ok_or("invalid gpg.minTrustLevel")?;
-    Ok(ok && good == 1 && valid && levels[threshold..].contains(&trust))
+    Ok(identity.filter(|_| ok && good == 1 && valid && levels[threshold..].contains(&trust)))
 }
 
 pub(super) fn verify(command: &str, args: &[String]) -> CmdResult {
@@ -369,7 +392,7 @@ pub(super) fn verify(command: &str, args: &[String]) -> CmdResult {
         if verbose {
             emit(&payload);
         }
-        if !verify_signature(&repo, &cfg, &payload, &armor, time, raw)? {
+        if verify_signature(&repo, &cfg, &payload, &armor, time, raw)?.is_none() {
             failed = true;
         }
     }

@@ -13,6 +13,7 @@ pub(crate) fn receiving(mut repo: Repository) -> Repository {
         Ok(Box::new(Receive {
             hooks,
             incoming: OnceCell::new(),
+            certificate: OnceCell::new(),
         }))
     }));
     repo
@@ -21,6 +22,28 @@ pub(crate) fn receiving(mut repo: Repository) -> Repository {
 struct Receive<'r> {
     hooks: Hooks<'r>,
     incoming: OnceCell<Incoming>,
+    certificate: OnceCell<Certificate>,
+}
+
+struct Certificate {
+    verified: signing::Verified,
+    data: Vec<u8>,
+    nonce: String,
+}
+
+impl Certificate {
+    fn expose(&self, hooks: &mut Hooks<'_>, db: &impl ObjectDatabase) -> Result<(), String> {
+        let id = db
+            .write(ObjectType::Blob, &self.data)
+            .map_err(|e| e.to_string())?;
+        hooks.set("GIT_PUSH_CERT", id.to_hex());
+        hooks.set("GIT_PUSH_CERT_STATUS", "G");
+        hooks.set("GIT_PUSH_CERT_SIGNER", &self.verified.signer);
+        hooks.set("GIT_PUSH_CERT_KEY", &self.verified.key);
+        hooks.set("GIT_PUSH_CERT_NONCE", &self.nonce);
+        hooks.set("GIT_PUSH_CERT_NONCE_STATUS", "OK");
+        Ok(())
+    }
 }
 
 struct Incoming {
@@ -108,6 +131,41 @@ impl Receive<'_> {
 }
 
 impl ReceiveHooks for Receive<'_> {
+    fn verify_certificate(
+        &self,
+        certificate: &puregit::protocol::PushCertificate,
+    ) -> Result<(), String> {
+        let repo = self.hooks.repo;
+        let cfg = repo
+            .effective_config()
+            .map_err(|_| "cannot load signing configuration")?;
+        // Use receipt time for SSH trust policy. The pusher controls the
+        // timestamp in the certificate.
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "invalid server clock")?
+            .as_secs() as i64;
+        let verified = signing::verify_signature(
+            repo,
+            &cfg,
+            &certificate.payload,
+            &certificate.signature,
+            time,
+            false,
+        )
+        .map_err(|_| "push certificate verification failed")?
+        .ok_or("invalid push certificate signature")?;
+        let mut data = certificate.payload.clone();
+        data.extend_from_slice(&certificate.signature);
+        self.certificate
+            .set(Certificate {
+                verified,
+                data,
+                nonce: certificate.nonce.clone().ok_or("missing nonce")?,
+            })
+            .map_err(|_| "multiple push certificates".to_owned())
+    }
+
     fn pre_receive(
         &self,
         commands: &[RefUpdateCommand],
@@ -127,7 +185,7 @@ impl ReceiveHooks for Receive<'_> {
                 .hooks
                 .installed("reference-transaction")
                 .map_err(|e| declined("reference-transaction hook", e))?)
-            && commands.iter().any(|cmd| !cmd.new.is_zero())
+            && (self.certificate.get().is_some() || commands.iter().any(|cmd| !cmd.new.is_zero()))
         {
             let incoming =
                 Incoming::stage(self.hooks.repo, ids).map_err(|e| declined("quarantine", e))?;
@@ -135,6 +193,17 @@ impl ReceiveHooks for Receive<'_> {
         }
         if installed {
             let mut hooks = self.inspecting();
+            if let Some(cert) = self.certificate.get() {
+                let incoming = self
+                    .incoming
+                    .get()
+                    .ok_or("missing certificate quarantine")?;
+                let db = puregit::odb::LooseOdb::new(
+                    puregit::vfs::StdFs::new(&incoming.path),
+                    self.hooks.repo.algo(),
+                );
+                cert.expose(&mut hooks, &db)?;
+            }
             options(&mut hooks, opts);
             hooks
                 .check("pre-receive", &[], Some(&lines(commands)))
@@ -192,6 +261,11 @@ impl ReceiveHooks for Receive<'_> {
     fn post_receive(&self, commands: &[&RefUpdateCommand], opts: Option<&[Vec<u8>]>) {
         let mut hooks = self.hooks.clone();
         options(&mut hooks, opts);
+        if let Some(cert) = self.certificate.get()
+            && let Err(err) = cert.expose(&mut hooks, self.hooks.repo.objects())
+        {
+            eprintln!("warning: could not save push certificate: {err}");
+        }
         hooks.notify("post-receive", &[], Some(&lines(commands.iter().copied())));
         let names: Vec<_> = commands.iter().map(|c| OsStr::new(&c.name)).collect();
         self.hooks.notify("post-update", &names, None);

@@ -10,6 +10,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Sign pushes with the configured signing program or a library callback.
   Encode and parse Git push certificates in the alloc-only core.
+  Verify incoming certificates, bind them to the repository, nonce, ref
+  updates and push options, and expose them to receive hooks.
 
 - Seek individual reflogs through reftable indexes. Avoid walking every
   ref for log-only updates. Benchmark indexed log reads each week.

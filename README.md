@@ -290,6 +290,15 @@ matches git's HEAD, history, and checkout exactly).
   `receive.advertisePushOptions` to forward `push -o` and `push.pushOption`
   values to the pre- and post-receive hooks. Embedded receivers can register
   per-push Rust callbacks with `Repository::set_receive_hooks`.
+  Set `receive.certNonceSeed` to a private random value to advertise signed
+  pushes. The CLI verifies the signature, nonce and options before running
+  `pre-receive`. Both receive hooks get the certificate blob ID in
+  `GIT_PUSH_CERT` and the verified signer, key and status. To require a
+  signature, reject pushes without `GIT_PUSH_CERT` in `pre-receive`.
+  Embedded receivers must implement `ReceiveHooks::verify_certificate`.
+  Stateful connections consume the challenge once. For stateless RPC across
+  processes, explicitly set `receive.certNonceSlop` to the number of seconds
+  to accept a challenge. Reuse within this window is possible.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename
   detection, `log`, checkout and `reset`. Checkout and merge refuse to overwrite
   uncommitted or untracked work. Merges follow renamed files and directories,

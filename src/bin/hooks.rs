@@ -142,6 +142,7 @@ impl<'r> Hooks<'r> {
             env.retain(|key, _| {
                 let key = key.to_string_lossy().to_ascii_uppercase();
                 !key.starts_with("GIT_PUSH_OPTION_")
+                    && !key.starts_with("GIT_PUSH_CERT")
                     && !matches!(
                         key.as_str(),
                         "GIT_COMMON_DIR"

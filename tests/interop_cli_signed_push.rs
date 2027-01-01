@@ -151,3 +151,78 @@ fn required_signing_never_falls_back_to_unsigned() {
         &["push", "--no-signed", path, "HEAD:refs/heads/other"],
     );
 }
+
+#[test]
+fn signed_local_push_checks_trust_before_publishing() {
+    let Some(c) = Ctx::new("local-cert") else {
+        return;
+    };
+    let Some((src, dst)) = fixture(&c) else {
+        return;
+    };
+    let allowed = c.root().join("allowed");
+    let valid = fs::read(&allowed).unwrap();
+    fs::write(&allowed, b"").unwrap();
+    let post = dst.join("hooks/post-receive");
+    fs::write(
+        &post,
+        br#"#!/bin/sh
+set -e
+git cat-file blob "$GIT_PUSH_CERT" >post-certificate
+echo "$GIT_PUSH_CERT_SIGNER $GIT_PUSH_CERT_KEY $GIT_PUSH_CERT_STATUS" >post-info
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(post, fs::Permissions::from_mode(0o755)).unwrap();
+    let args = [
+        "push",
+        "--signed",
+        "-o",
+        "release",
+        dst.to_str().unwrap(),
+        "main",
+    ];
+    let rejected = c.pure(&src, &args);
+    assert!(!rejected.ok(), "unexpected success");
+    assert!(!c.git(&dst, &["show-ref"]).ok());
+    assert!(!dst.join("certificate").exists());
+    fs::write(&allowed, valid).unwrap();
+    c.pure_ok(&src, &args);
+    accepted(&c, &src, &dst);
+    assert_eq!(
+        fs::read(dst.join("post-certificate")).unwrap(),
+        fs::read(dst.join("certificate")).unwrap()
+    );
+    let info = fs::read_to_string(dst.join("post-info")).unwrap();
+    assert!(
+        info.starts_with("test@example.org SHA256:") && info.trim_end().ends_with(" G"),
+        "{info}"
+    );
+}
+
+#[test]
+#[cfg(feature = "server")]
+fn git_pushes_a_certificate_to_puregit() {
+    let Some(c) = Ctx::new("git-cert") else {
+        return;
+    };
+    let Some((src, dst)) = fixture(&c) else {
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_puregit").replace('\'', "'\\''");
+    let receive = format!("--receive-pack='{bin}' receive-pack");
+    c.git_ok(
+        &src,
+        &[
+            "push",
+            &receive,
+            "--signed",
+            "--atomic",
+            "-o",
+            "release",
+            dst.to_str().unwrap(),
+            "main",
+        ],
+    );
+    accepted(&c, &src, &dst);
+}

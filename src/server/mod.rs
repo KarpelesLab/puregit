@@ -70,6 +70,7 @@ pub mod http;
 #[cfg(feature = "server")]
 pub mod lfs;
 pub use hooks::{ReceiveHookFactory, ReceiveHooks, TransactionPhase};
+mod certificate;
 mod receive;
 mod upload;
 
@@ -129,10 +130,14 @@ pub fn advertise_refs(
         Service::UploadPack => advertise_fetch(&access::Access::of(repo)?, repo, capabilities),
         Service::ReceivePack => {
             let policy = receive::Policy::of(repo)?;
-            let capabilities: Vec<&str> = (capabilities.iter().copied())
+            let mut capabilities: Vec<&str> = (capabilities.iter().copied())
                 .filter(|&c| c != "atomic" || policy.advertises_atomic())
                 .filter(|&c| c != "push-options" || policy.push_options)
                 .collect();
+            let nonce = certificate::advertise(repo)?;
+            if let Some(cap) = &nonce {
+                capabilities.push(cap);
+            }
             let mut listed = repo.refs().list()?;
             listed.retain(|name, _| !policy.hides(name));
             let of = Listed {

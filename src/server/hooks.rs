@@ -25,6 +25,16 @@ pub type ReceiveHookFactory = fn(&Repository) -> Result<Box<dyn ReceiveHooks + '
 /// During the pre-receive and update callbacks reads through the repository
 /// include quarantined objects. Only accepted refs are passed to post-receive.
 pub trait ReceiveHooks {
+    /// Verify the signature and signer of a certified push. The server
+    /// has already checked the nonce, commands and push options. The
+    /// default rejects signed pushes without a verifier.
+    fn verify_certificate(
+        &self,
+        _certificate: &crate::protocol::PushCertificate,
+    ) -> core::result::Result<(), String> {
+        Err("no push certificate verifier configured".into())
+    }
+
     /// Inspect the command list and incoming objects. Options are absent if
     /// the client did not negotiate the push-options capability.
     fn pre_receive(

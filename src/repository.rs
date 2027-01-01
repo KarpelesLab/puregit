@@ -75,6 +75,8 @@ pub struct Repository {
     pub(crate) merge_driver: Option<crate::merge::MergeDriverHandler>,
     #[cfg(any(feature = "client", feature = "server"))]
     pub(crate) receive_hooks: Option<crate::server::ReceiveHookFactory>,
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) push_challenge: std::sync::Mutex<Option<String>>,
 }
 
 impl Repository {
@@ -260,6 +262,8 @@ impl Repository {
             merge_driver: None,
             #[cfg(any(feature = "client", feature = "server"))]
             receive_hooks: None,
+            #[cfg(any(feature = "client", feature = "server"))]
+            push_challenge: std::sync::Mutex::new(None),
         }
     }
 
