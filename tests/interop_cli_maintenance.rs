@@ -129,6 +129,8 @@ fn gc_keeps_linked_work_and_stops_on_a_damaged_pack() {
     let pack = packs(&p).pop().unwrap();
     let mut data = fs::read(&pack).unwrap();
     data[16] ^= 1;
+    // Packs are immutable. Replace the fixture with a damaged copy.
+    fs::remove_file(&pack).unwrap();
     fs::write(&pack, &data).unwrap();
     assert!(!c.pure(&p, &["gc", "--prune=now"]).ok());
     assert_eq!(fs::read(&pack).unwrap(), data);
@@ -244,4 +246,112 @@ fn expire_selected_reflogs_and_dry_run() {
             assert_eq!(c.git_ok(&g, &args), c.git_ok(&p, &args));
         }
     }
+}
+
+#[test]
+fn cruft_timestamps_survive_git_and_puregit_repacking() {
+    use puregit::pack::{PackIndex, mtimes};
+    use std::time::{Duration, UNIX_EPOCH};
+    let Some(c) = Ctx::new("cruft") else { return };
+    for algo in ["sha1", "sha256"] {
+        let p = c.dir(algo);
+        c.git_init(&p, &[&format!("--object-format={algo}")]);
+        write(&p, "a", "reachable");
+        c.git_ok(&p, &["add", "a"]);
+        c.git_ok(&p, &["commit", "-qm", "reachable"]);
+        let mut expected = std::collections::BTreeMap::new();
+        for (data, seconds) in [("older", 946_684_800u32), ("newer", 1_609_459_200)] {
+            let o = c.run_full(
+                Tool::Git,
+                &p,
+                &["hash-object", "-w", "--stdin"],
+                Some(data.as_bytes()),
+                &[],
+            );
+            let id = o.out().trim().to_owned();
+            let path = p.join(".git/objects").join(&id[..2]).join(&id[2..]);
+            // Git may have created the loose object read-only.
+            let bytes = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, bytes).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(seconds.into()))
+                .unwrap();
+            expected.insert(id, seconds);
+        }
+        let check = || {
+            let pack = packs(&p)
+                .into_iter()
+                .find(|path| path.with_extension("mtimes").exists())
+                .unwrap();
+            let algo = puregit::Repository::open(&p).unwrap().algo();
+            let hash = puregit::ObjectId::from_hex(
+                algo,
+                &pack.file_stem().unwrap().to_str().unwrap()[5..],
+            )
+            .unwrap();
+            let idx =
+                PackIndex::parse(algo, &fs::read(pack.with_extension("idx")).unwrap()).unwrap();
+            let times = mtimes::parse(
+                &fs::read(pack.with_extension("mtimes")).unwrap(),
+                hash,
+                idx.len(),
+            )
+            .unwrap();
+            let actual = times
+                .into_iter()
+                .enumerate()
+                .map(|(row, t)| (idx.id_at(row).unwrap().to_hex(), t))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(actual, expected);
+            c.git_ok(&p, &["verify-pack", pack.to_str().unwrap()]);
+        };
+        c.pure_ok(&p, &["repack", "--cruft", "-d"]);
+        check();
+        c.git_ok(&p, &["repack", "--cruft", "-d"]);
+        check();
+        c.pure_ok(&p, &["gc", "--cruft", "--no-prune"]);
+        check();
+        c.pure_ok(
+            &p,
+            &["repack", "--cruft", "-d", "--cruft-expiration=@1262304000"],
+        );
+        for (id, t) in &expected {
+            assert_eq!(c.git(&p, &["cat-file", "-e", id]).ok(), *t > 1_262_304_000);
+        }
+        c.git_ok(&p, &["gc", "--prune=now"]);
+        c.fsck_clean(&p);
+    }
+}
+
+#[test]
+fn corrupted_cruft_metadata_stops_expiration() {
+    let Some(c) = Ctx::new("bad-mtimes") else {
+        return;
+    };
+    let p = c.copy("p");
+    let id = c
+        .run_full(
+            Tool::Git,
+            &p,
+            &["hash-object", "-w", "--stdin"],
+            Some(b"saved"),
+            &[],
+        )
+        .out();
+    c.pure_ok(&p, &["gc", "--cruft", "--no-prune"]);
+    let path = packs(&p)
+        .into_iter()
+        .map(|p| p.with_extension("mtimes"))
+        .find(|p| p.exists())
+        .unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[12] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert!(!c.pure(&p, &["gc", "--prune=now"]).ok());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    c.git_ok(&p, &["cat-file", "-e", id.trim()]);
 }

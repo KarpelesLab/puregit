@@ -23,11 +23,14 @@ pub mod bitmap;
 pub mod delta;
 pub mod ewah;
 mod ingest;
+pub mod mtimes;
 mod source;
 #[cfg(feature = "std")]
 pub(crate) use source::disk::FilePack;
 use source::{Base, Source};
 mod writer;
+#[cfg(feature = "std")]
+pub(crate) use ingest::checksum_file;
 #[cfg(feature = "std")]
 pub use ingest::index_pack_file;
 pub use ingest::index_pack_prefix;

@@ -2,10 +2,13 @@ use super::*;
 
 pub(super) fn gc(args: &[String]) -> CmdResult {
     let mut auto = false;
+    let mut cruft = None;
     let mut expire = None;
     for a in args {
         match a.as_str() {
             "--auto" => auto = true,
+            "--cruft" => cruft = Some(true),
+            "--no-cruft" => cruft = Some(false),
             "--quiet" | "-q" | "--no-detach" => {}
             "--prune" => expire = None,
             "--no-prune" => expire = Some("never"),
@@ -13,15 +16,20 @@ pub(super) fn gc(args: &[String]) -> CmdResult {
             s => return Err(unknown_option("gc", s, "[--auto] [--prune[=<date>]] [-q]")),
         }
     }
-    open_here()?.gc(auto, expire)?;
+    open_here()?.gc_with_cruft(auto, expire, cruft)?;
     Ok(())
 }
 
 pub(super) fn repack(args: &[String]) -> CmdResult {
-    let (mut all, mut delete) = (false, false);
+    let (mut all, mut delete, mut cruft, mut expire) = (false, false, false, None);
     for arg in args {
         match arg.as_str() {
             "--quiet" => {}
+            "--cruft" => cruft = true,
+            "--no-cruft" => cruft = false,
+            s if s.starts_with("--cruft-expiration=") => {
+                expire = s.strip_prefix("--cruft-expiration=")
+            }
             val if val.starts_with('-') && val.len() > 1 => {
                 for c in val[1..].chars() {
                     match c {
@@ -36,7 +44,12 @@ pub(super) fn repack(args: &[String]) -> CmdResult {
         }
     }
     let mut repo = open_here()?;
-    if all {
+    if cruft && all {
+        return Err("options '--cruft' and '-a' cannot be used together".into());
+    }
+    if cruft {
+        repo.repack_cruft(delete, expire)?;
+    } else if all {
         repo.repack_all(delete)?;
     } else {
         repo.repack_loose(delete)?;

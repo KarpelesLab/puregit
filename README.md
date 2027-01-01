@@ -69,8 +69,10 @@ matches git's HEAD, history, and checkout exactly).
 - **Maintenance** — `repack -ad` consolidates packs, excluding kept, promisor
   and cruft packs. `gc` and `gc --auto` pack refs, expire reflogs, and check
   the indexes, HEADs and reflogs of linked worktrees. Per-ref retention patterns
-  apply to GC and `reflog expire --all`. The default grace period
-  is two weeks. As with git, avoid concurrent writers with `--prune=now`.
+  apply to GC and `reflog expire --all`. Unreachable objects retain their
+  individual timestamps in cruft packs. Use `gc --[no-]cruft`,
+  `gc.cruftPacks` or `repack --cruft -d [--cruft-expiration=<date>]`.
+  The default grace period is two weeks. As with git, avoid concurrent writers with `--prune=now`.
 - **Reachability** — object-graph closure, the fetch/push object set, and a
   commit `RevWalk`. Use `Repository::history()` for revision walks with replacement
   refs and grafts, and `Repository::objects()` to read the physical objects.

@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Generate and expire Git cruft packs with per-object timestamps, including
+  reading existing SHA-1 and SHA-256 `.mtimes` files. Support `gc --cruft`,
+  `--no-cruft`, `gc.cruftPacks` and `repack --cruft --cruft-expiration`.
+  Check input pack checksums without loading whole packs into memory.
+
 - Stream outgoing packs for TCP and SSH pushes, server fetch responses
   including protocol v2, and `pack-objects --stdout`. Repack incrementally
   during maintenance and when accepting only part of a push.

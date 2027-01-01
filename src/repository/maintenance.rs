@@ -5,154 +5,268 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use alloc::collections::BTreeMap;
+
+#[derive(Default)]
 struct Inventory {
     loose: Vec<ObjectId>,
-    // Local packs that may be superseded, and the objects that belong to them.
     packs: Vec<String>,
     ids: BTreeSet<ObjectId>,
     // Exempt packs can have references to otherwise unreachable objects.
     protected: BTreeSet<ObjectId>,
     recent: BTreeSet<ObjectId>,
+    times: BTreeMap<ObjectId, u32>,
+    cruft: BTreeSet<ObjectId>,
+    old_cruft: BTreeSet<String>,
 }
 
-fn newer(path: &Path, cutoff: SystemTime) -> Result<bool> {
-    Ok(std::fs::metadata(path)?.modified()? > cutoff)
+fn timestamp(time: SystemTime) -> u32 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(u32::MAX as u64) as u32
+}
+
+impl Inventory {
+    fn record(&mut self, id: ObjectId, time: SystemTime, cutoff: Option<SystemTime>, cruft: bool) {
+        if cutoff.is_some_and(|limit| time > limit) {
+            self.recent.insert(id);
+        }
+        if cruft {
+            // A fresh loose copy can have renewed the life of a packed id.
+            let t = timestamp(time);
+            let slot = self.times.entry(id).or_default();
+            *slot = (*slot).max(t);
+        }
+        self.ids.insert(id);
+    }
+
+    fn protected_pack(&self, fs: &StdFs, stem: &str) -> bool {
+        ["keep", "promisor"]
+            .iter()
+            .any(|ext| fs.exists(&format!("{stem}.{ext}")))
+            || (!self.old_cruft.contains(stem) && fs.exists(&format!("{stem}.mtimes")))
+    }
 }
 
 impl Repository {
-    fn inventory(&self, cutoff: Option<SystemTime>) -> Result<Inventory> {
+    fn inventory(&self, cutoff: Option<SystemTime>, cruft: bool) -> Result<Inventory> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut inventory = Inventory::default();
         let loose = self.loose_object_ids()?;
-        let mut ids: BTreeSet<_> = loose.iter().copied().collect();
-        let mut recent = BTreeSet::new();
-        if let Some(time) = cutoff {
-            for &id in &loose {
-                if newer(&self.loose_path(&id), time)? {
-                    recent.insert(id);
-                }
-            }
+        for &id in &loose {
+            let time = if cutoff.is_some() || cruft {
+                std::fs::metadata(self.loose_path(&id))?.modified()?
+            } else {
+                UNIX_EPOCH
+            };
+            inventory.record(id, time, cutoff, cruft);
         }
-        let mut protected = BTreeSet::new();
-        let mut packs = Vec::new();
-        let dir = self.git_path("objects/pack");
-        let fs = StdFs::new(&dir);
+        inventory.loose = loose;
+        let fs = StdFs::new(self.git_path("objects/pack"));
         if fs.exists("") {
             for entry in fs.read_dir("")? {
                 let Some(stem) = entry.name.strip_suffix(".idx") else {
                     continue;
                 };
-                let pack = alloc::format!("{stem}.pack");
+                let pack = format!("{stem}.pack");
                 if !fs.exists(&pack) {
                     continue;
                 }
                 let index = fs.read(&entry.name)?;
                 let idx = crate::pack::PackIndex::parse(self.algo(), &index)?;
                 // Never retire a pack based on an incomplete or mismatched
-                // inventory, including when a protected pack shadows a loose id.
+                // inventory, even when it shadows a loose id.
                 let n = self.algo.raw_len();
-                let bytes = fs.read(&pack)?;
-                if bytes.len() < 12 + n
-                    || &bytes[..4] != b"PACK"
-                    || u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize != idx.len()
+                let mut file = fs
+                    .open_pack_file(&pack)?
+                    .ok_or_else(|| Error::Pack("missing pack".into()))?;
+                let meta = file.metadata()?;
+                let mut header = [0u8; 12];
+                file.read_exact(&mut header)?;
+                let len = usize::try_from(meta.len())
+                    .map_err(|_| Error::Pack("pack too large".into()))?;
+                let damaged = || Error::Pack(format!("cannot repack damaged pack or index {stem}"));
+                if len < 12 + n
+                    || &header[..4] != b"PACK"
+                    || u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize != idx.len()
                     || crate::hash::hash_bytes(self.algo, &index[..index.len() - n])
                         != index[index.len() - n..]
-                    || index[index.len() - 2 * n..index.len() - n] != bytes[bytes.len() - n..]
-                    || crate::hash::hash_bytes(self.algo, &bytes[..bytes.len() - n])
-                        != bytes[bytes.len() - n..]
                 {
-                    return Err(Error::Pack(alloc::format!(
-                        "cannot repack damaged pack or index {stem}"
-                    )));
+                    return Err(damaged());
                 }
-                let members = (0..idx.len()).filter_map(|i| idx.id_at(i));
-                if exempt(&fs, stem)
+                file.seek(SeekFrom::End(-(n as i64)))?;
+                let mut hash = [0; 32];
+                file.read_exact(&mut hash[..n])?;
+                let hash = ObjectId::from_bytes(self.algo, &hash[..n])?;
+                file.rewind()?;
+                if &index[index.len() - 2 * n..index.len() - n] != hash.as_bytes()
+                    || crate::pack::checksum_file(&mut file, self.algo, len - n)? != hash
+                {
+                    return Err(damaged());
+                }
+                let times = format!("{stem}.mtimes");
+                if cruft && fs.exists(&times) {
+                    inventory.old_cruft.insert(stem.into());
+                }
+                if inventory.protected_pack(&fs, stem)
                     || !stem
                         .strip_prefix("pack-")
                         .is_some_and(|s| ObjectId::from_hex(self.algo(), s).is_ok())
                 {
-                    protected.extend(members);
+                    inventory
+                        .protected
+                        .extend((0..idx.len()).filter_map(|i| idx.id_at(i)));
                     continue;
                 }
-                if let Some(time) = cutoff
-                    && newer(&dir.join(&pack), time)?
-                {
-                    recent.extend(members.clone());
+                let times = if inventory.old_cruft.contains(stem) {
+                    Some(crate::pack::mtimes::parse(
+                        &fs.read(&times)?,
+                        hash,
+                        idx.len(),
+                    )?)
+                } else {
+                    None
+                };
+                let modified = meta.modified()?;
+                for row in 0..idx.len() {
+                    let id = idx.id_at(row).ok_or_else(damaged)?;
+                    let time = times.as_ref().map_or(modified, |t| {
+                        UNIX_EPOCH + Duration::from_secs(t[row] as u64)
+                    });
+                    inventory.record(id, time, cutoff, cruft);
                 }
-                ids.extend(members);
-                packs.push(stem.into());
+                inventory.packs.push(stem.into());
             }
         }
-        ids.retain(|id| !protected.contains(id));
-        Ok(Inventory {
-            loose,
-            packs,
-            ids,
-            protected,
-            recent,
-        })
+        inventory.ids.retain(|id| !inventory.protected.contains(id));
+        Ok(inventory)
     }
 
     /// Combine loose and previously packed objects, including unreachable
     /// objects. A `.keep`, `.promisor` or cruft pack is never retired.
     pub fn repack_all(&mut self, delete: bool) -> Result<usize> {
-        let inventory = self.inventory(None)?;
+        let inventory = self.inventory(None, false)?;
         self.consolidate(inventory, delete)
     }
 
+    /// Pack unreachable objects separately. Without an expiration date,
+    /// keep all of them, including old objects referenced by newer ones.
+    pub fn repack_cruft(&mut self, delete: bool, expire: Option<&str>) -> Result<usize> {
+        let cutoff = cutoff_time(SystemTime::now(), expire.unwrap_or("never"))?;
+        let mut inventory = self.inventory(cutoff, true)?;
+        self.classify(&mut inventory, cutoff, true)?;
+        self.consolidate(inventory, delete)
+    }
+
+    fn unreachable_from(&self, extra: &BTreeSet<ObjectId>) -> Result<Vec<ObjectId>> {
+        let mut roots = self.roots()?;
+        roots.extend(self.recent_roots()?);
+        roots.extend(extra.iter().copied());
+        let report = crate::fsck::check_from(self, &roots)?;
+        if let Some(problem) = report.problems.first() {
+            return Err(Error::Pack(format!(
+                "gc: {} {}",
+                problem.message, problem.id
+            )));
+        }
+        Ok(report.dangling)
+    }
+
+    fn classify(&self, inv: &mut Inventory, cutoff: Option<SystemTime>, cruft: bool) -> Result<()> {
+        let dangling = self.unreachable_from(&inv.protected)?;
+        if cutoff.is_some() {
+            let mut roots = inv.protected.clone();
+            roots.extend(dangling.iter().filter(|id| inv.recent.contains(id)));
+            if roots.len() == inv.protected.len() {
+                for id in &dangling {
+                    inv.ids.remove(id);
+                }
+            } else {
+                // Keep older dependencies of every recent unreachable object.
+                for id in self.unreachable_from(&roots)? {
+                    inv.ids.remove(&id);
+                }
+            }
+        }
+        if cruft {
+            for id in dangling {
+                if inv.ids.remove(&id) {
+                    inv.cruft.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn consolidate(&mut self, inventory: Inventory, delete: bool) -> Result<usize> {
-        let new = if inventory.ids.is_empty() {
-            None
-        } else {
+        let fs = StdFs::new(self.git_path("objects/pack"));
+        let mut keep = BTreeSet::new();
+        let total = inventory.ids.len() + inventory.cruft.len();
+        for (ids, is_cruft) in [(&inventory.ids, false), (&inventory.cruft, true)] {
+            if ids.is_empty() {
+                continue;
+            }
             let prepared = self.prepare_pack(
                 |out| {
-                    crate::pack::stream_pack(self.objects(), &inventory.ids, [], |chunk| {
+                    crate::pack::stream_pack(self.objects(), ids, [], |chunk| {
                         Ok(out.write_all(chunk)?)
                     })?;
                     Ok(())
                 },
                 false,
             )?;
-            let stem = alloc::format!("pack-{}", prepared.pack.hash);
-            let dir = StdFs::new(self.git_path("objects/pack"));
-            if exempt(&dir, &stem) {
+            let hash = prepared.pack.hash;
+            let stem = format!("pack-{hash}");
+            if inventory.protected_pack(&fs, &stem) {
                 return Err(Error::Pack("new pack is protected".into()));
             }
             prepared.pending.publish(false)?;
-            Some(stem)
-        };
+            let sidecar = format!("{stem}.mtimes");
+            if is_cruft {
+                let times =
+                    crate::pack::mtimes::encode(hash, ids.iter().map(|id| inventory.times[id]));
+                fs.write(&sidecar, &times)?;
+                if fs.read(&sidecar)? != times {
+                    return Err(Error::Pack("failed to verify new cruft times".into()));
+                }
+            } else if inventory.old_cruft.contains(&stem) {
+                // Every object in the former cruft pack has become reachable.
+                fs.remove_file(&sidecar)?;
+            }
+            if delete {
+                let mut file = fs
+                    .open_pack_file(&format!("{stem}.pack"))?
+                    .ok_or_else(|| Error::Pack("new pack is missing".into()))?;
+                let idx = fs.read(&format!("{stem}.idx"))?;
+                let (verified, actual, _) =
+                    crate::pack::index_pack_file(&mut file, self.algo, false, &|_| {
+                        Err(Error::Pack("unexpected thin pack".into()))
+                    })?;
+                if verified != idx || !actual.iter().eq(ids) {
+                    return Err(Error::Pack("failed to verify new pack".into()));
+                }
+            }
+            keep.insert(stem);
+        }
         self.reload_odb()?;
         if !delete {
-            return Ok(inventory.ids.len());
-        }
-        let fs = StdFs::new(self.git_path("objects/pack"));
-        if let Some(stem) = &new {
-            // Verify what made it to disk before discarding the only other
-            // copies. Do not allow external bases in the resulting pack.
-            let mut file = fs
-                .open_pack_file(&alloc::format!("{stem}.pack"))?
-                .ok_or_else(|| Error::Pack("new pack is missing".into()))?;
-            let idx = fs.read(&alloc::format!("{stem}.idx"))?;
-            let (verified, ids, _) =
-                crate::pack::index_pack_file(&mut file, self.algo, false, &|_| {
-                    Err(Error::Pack("unexpected thin pack".into()))
-                })?;
-            if verified != idx || !ids.iter().eq(&inventory.ids) {
-                return Err(Error::Pack("failed to verify new pack".into()));
-            }
+            return Ok(total);
         }
         if !inventory.packs.is_empty() {
             // A multi-pack-index may still point into the superseded packs.
             // A split MIDX is left alone along with its input packs.
             if fs.exists("multi-pack-index.d") {
-                return Ok(inventory.ids.len());
+                return Ok(total);
             }
             if fs.exists("multi-pack-index") {
                 fs.remove_file("multi-pack-index")?;
             }
-            for stem in inventory.packs {
-                if Some(&stem) == new.as_ref() || exempt(&fs, &stem) {
+            for stem in &inventory.packs {
+                if keep.contains(stem) || inventory.protected_pack(&fs, stem) {
                     continue;
                 }
-                for ext in ["idx", "pack", "bitmap", "rev"] {
+                for ext in ["idx", "pack", "bitmap", "rev", "mtimes"] {
                     let name = alloc::format!("{stem}.{ext}");
                     if fs.exists(&name) {
                         fs.remove_file(&name)?;
@@ -167,13 +281,23 @@ impl Repository {
             }
         }
         self.reload_odb()?;
-        Ok(inventory.ids.len())
+        Ok(total)
     }
 
     /// Git-style housekeeping with a two-week default grace period. `expire`
     /// overrides gc.pruneExpire, accepting "now", "never" or a relative age.
     /// With `auto`, skip repositories below the configured thresholds.
     pub fn gc(&mut self, auto: bool, expire: Option<&str>) -> Result<usize> {
+        self.gc_with_cruft(auto, expire, None)
+    }
+
+    /// Override `gc.cruftPacks` for this run. The default is enabled.
+    pub fn gc_with_cruft(
+        &mut self,
+        auto: bool,
+        expire: Option<&str>,
+        cruft: Option<bool>,
+    ) -> Result<usize> {
         let cfg = self.effective_config()?;
         let value = |name| cfg.get("gc", None, name);
         if auto {
@@ -208,31 +332,15 @@ impl Repository {
             alloc::format!("{} puregit", std::process::id()).as_bytes(),
         )?;
         let result = (|| {
-            let mut inventory = self.inventory(cutoff)?;
-            let check = |repo: &Repository, extra: &BTreeSet<ObjectId>| -> Result<Vec<ObjectId>> {
-                let mut roots = repo.roots()?;
-                roots.extend(repo.recent_roots()?);
-                roots.extend(extra.iter().copied());
-                let report = crate::fsck::check_from(repo, &roots)?;
-                if let Some(problem) = report.problems.first() {
-                    return Err(Error::Pack(alloc::format!(
-                        "gc: {} {}",
-                        problem.message,
-                        problem.id
-                    )));
-                }
-                Ok(report.dangling)
-            };
-            let mut extra = inventory.protected.clone();
-            extra.append(&mut inventory.recent);
-            let mut unreachable = check(self, &extra)?;
+            let cruft = cruft
+                .or_else(|| cfg.get_bool("gc", None, "cruftPacks"))
+                .unwrap_or(true);
+            let mut inventory = self.inventory(cutoff, cruft)?;
+            self.classify(&mut inventory, cutoff, cruft)?;
             if logs.default != (None, None) && self.expire_logs(&logs, &[], false)? {
-                unreachable = check(self, &extra)?;
-            }
-            if cutoff.is_some() {
-                for id in unreachable {
-                    inventory.ids.remove(&id);
-                }
+                // Expiring log entries can only remove roots. Previously
+                // unreachable objects keep their original retention status.
+                self.classify(&mut inventory, cutoff, cruft)?;
             }
             if cfg.get_bool("gc", None, "packRefs") != Some(false)
                 && !(value("packRefs") == Some("notbare") && self.is_bare())
@@ -436,12 +544,6 @@ impl<'a> LogExpiry<'a> {
             self.default
         }
     }
-}
-
-fn exempt(fs: &StdFs, stem: &str) -> bool {
-    ["keep", "promisor", "mtimes"]
-        .iter()
-        .any(|ext| fs.exists(&alloc::format!("{stem}.{ext}")))
 }
 
 fn cutoff_time(now: SystemTime, s: &str) -> Result<Option<SystemTime>> {

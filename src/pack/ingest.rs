@@ -439,7 +439,7 @@ pub fn index_pack_file(
         file.seek(SeekFrom::Start(body as u64))?;
         file.write_all(&decoded.extra)?;
         file.rewind()?;
-        hash = file_checksum(file, algo, body + decoded.extra.len(), &[], &mut Vec::new())?;
+        hash = checksum_file(file, algo, body + decoded.extra.len())?;
         file.write_all(hash.as_bytes())?;
     }
     let idx = writer::build_index(algo, &mut meta, hash.as_bytes());
@@ -447,6 +447,15 @@ pub fn index_pack_file(
         return Err(Error::Pack("pack: duplicate object".into()));
     }
     Ok((idx, ids, hash))
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn checksum_file(
+    reader: &mut impl std::io::Read,
+    algo: HashAlgo,
+    body_len: usize,
+) -> Result<ObjectId> {
+    file_checksum(reader, algo, body_len, &[], &mut Vec::new())
 }
 
 // Hash the pack and all of its compressed entries in one sequential pass.
