@@ -45,7 +45,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 - [ ] `http.*` **[partial]**: upload speed limits, encrypted
       client key prompts and remaining TLS and proxy options.
-- [ ] Signed pushes **[new]**.
+- [ ] Signed pushes **[partial]**. Receive and verify push certificates.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
 - [ ] LFS **[partial]**: lockable file permissions on Windows, shared
       lock state with Git LFS, `prune`, `migrate` and transfers other than `basic`.

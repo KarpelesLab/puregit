@@ -5,9 +5,28 @@ use puregit::protocol::RefUpdateCommand;
 use puregit::remote::{Refspec, Remote};
 use puregit::transport::Service;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Signing {
+    Off,
+    Required,
+    IfAsked,
+}
+
+fn signing_mode(value: &str) -> Result<Signing, Fail> {
+    if value.eq_ignore_ascii_case("if-asked") {
+        return Ok(Signing::IfAsked);
+    }
+    match status_bool(value) {
+        Some(true) => Ok(Signing::Required),
+        Some(false) => Ok(Signing::Off),
+        None => Err(format!("invalid push signing mode: {value}").into()),
+    }
+}
+
 #[derive(Default)]
 struct Options {
     quiet: bool,
+    signing: Option<Signing>,
     verbose: bool,
     porcelain: bool,
     progress: bool,
@@ -31,6 +50,9 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
     while let Some(s) = args.next() {
         match s.as_str() {
             "--quiet" => opts.quiet = true,
+            "--signed" => opts.signing = Some(Signing::Required),
+            "--no-signed" => opts.signing = Some(Signing::Off),
+            opt if opt.starts_with("--signed=") => opts.signing = Some(signing_mode(&opt[9..])?),
             "--force" => opts.force = true,
             "--force-with-lease" => opts.leases.push(String::new()),
             "--no-force-with-lease" => opts.leases.clear(),
@@ -384,6 +406,10 @@ pub(super) fn run(args: &[String]) -> CmdResult {
     let opts = parse(args)?;
     let repo = open_here()?;
     let cfg = repo.effective_config()?;
+    let mode = match opts.signing {
+        Some(mode) => mode,
+        None => signing_mode(cfg.get("push", None, "gpgSign").unwrap_or("false"))?,
+    };
     let mut options = Vec::new();
     if let Some(values) = &opts.options {
         options.clone_from(values);
@@ -428,6 +454,10 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             let ad = transport.discover(Service::ReceivePack)?;
             if !options.is_empty() && !ad.capabilities.has("push-options") {
                 return Err("the receiving end does not support push options".into());
+            }
+            let certified = mode != Signing::Off && ad.capabilities.has("push-cert");
+            if !certified && mode == Signing::Required {
+                return Err("the receiving end does not support --signed push".into());
             }
             let refs = ad.refs.iter().map(|r| (r.name.clone(), r.id)).collect();
             let mut updates = Vec::new();
@@ -496,13 +526,34 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             let report = if !changed || opts.dry_run {
                 None
             } else {
-                Some(puregit::client::push_with_options(
+                let who;
+                let key;
+                let pusher;
+                let sign;
+                let signing = if certified {
+                    who = ident(&repo, "COMMITTER")?;
+                    (key, pusher) = signing::push_identity(&repo, &cfg, &who)?;
+                    sign = |payload: &[u8]| {
+                        signing::sign(&repo, &cfg, &key, &who, payload).map_err(|_| {
+                            puregit::Error::Protocol("failed to sign push certificate".into())
+                        })
+                    };
+                    Some(puregit::protocol::PushSigning {
+                        pusher: &pusher,
+                        pushee: shown.split(['?', '#']).next().unwrap_or_default(),
+                        sign: &sign,
+                    })
+                } else {
+                    None
+                };
+                Some(puregit::client::push_with_signing(
                     &repo,
                     transport,
                     &ad,
                     commands,
                     opts.atomic,
                     &options,
+                    signing.as_ref(),
                 )?)
             };
             if let Some(report) = &report

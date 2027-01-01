@@ -19,6 +19,8 @@
 
 pub mod capabilities;
 pub mod pktline;
+mod push_cert;
+pub use push_cert::{PushCertificate, PushSigning};
 pub mod v2;
 
 pub use capabilities::Capabilities;
@@ -439,8 +441,13 @@ impl PushRequest {
             };
             out.extend_from_slice(&pktline::encode_data(line.as_bytes())?);
         }
+        self.finish(&mut out, options)?;
+        Ok(out)
+    }
+
+    fn finish(&self, out: &mut Vec<u8>, options: &[String]) -> Result<()> {
         out.extend_from_slice(&pktline::encode_control(&Packet::Flush));
-        if enabled {
+        if self.capabilities.has("push-options") {
             for option in options {
                 if option.contains(['\0', '\n']) {
                     return Err(Error::Protocol("invalid push option".into()));
@@ -449,7 +456,7 @@ impl PushRequest {
             }
             out.extend_from_slice(&pktline::encode_control(&Packet::Flush));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Parses the command section from decoded packets (stops at the flush).

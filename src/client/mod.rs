@@ -834,6 +834,21 @@ pub fn push_with_options(
     atomic: bool,
     options: &[String],
 ) -> Result<crate::protocol::ReportStatus> {
+    push_with_signing(repo, transport, advert, commands, atomic, options, None)
+}
+
+/// As [`push_with_options`], optionally signing a push certificate. With a
+/// signer the remote must advertise push-cert and signing must succeed.
+/// No unsigned fallback is performed by this function.
+pub fn push_with_signing(
+    repo: &Repository,
+    transport: &mut dyn Transport,
+    advert: &crate::protocol::RefAdvertisement,
+    commands: Vec<crate::protocol::RefUpdateCommand>,
+    atomic: bool,
+    options: &[String],
+    signing: Option<&crate::protocol::PushSigning<'_>>,
+) -> Result<crate::protocol::ReportStatus> {
     if !options.is_empty() && !advert.capabilities.has("push-options") {
         return Err(Error::Protocol(
             "the receiving end does not support push options".into(),
@@ -901,7 +916,17 @@ pub fn push_with_options(
             alloc::format!("shallow {id}\n").as_bytes(),
         )?);
     }
-    bytes.extend(request.encode_with_options(options)?);
+    if let Some(signer) = signing {
+        if !advert.capabilities.has("push-cert") {
+            return Err(Error::Protocol(
+                "the receiving end does not support --signed push".into(),
+            ));
+        }
+        let nonce = advert.capabilities.get("push-cert").unwrap_or("");
+        bytes.extend(request.encode_signed(options, nonce, signer)?);
+    } else {
+        bytes.extend(request.encode_with_options(options)?);
+    }
     let response = if !wants.is_empty() {
         // Traverse the remote history once for both exclusion and thin bases.
         let haves: Vec<_> = remote.into_values().filter(|id| !id.is_zero()).collect();

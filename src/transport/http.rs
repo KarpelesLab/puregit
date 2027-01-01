@@ -655,7 +655,7 @@ impl HttpTransport {
                 break;
             }
         }
-        let push = PushRequest::parse(self.algo, &commands)?;
+        let (push, _) = PushRequest::parse_certified(self.algo, &commands)?;
         let advert = self.discover(Service::ReceivePack)?;
         let current = |name: &str| advert.refs.iter().find(|r| r.name == name).map(|r| r.id);
         let state = |id: &crate::oid::ObjectId| (!id.is_zero()).then_some(*id);

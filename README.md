@@ -145,6 +145,11 @@ matches git's HEAD, history, and checkout exactly).
   an explicit policy. `push` can update multiple refs with `--atomic`,
   `--force-with-lease`, branch tracking and deletion. Local transfers use the
   same receive rules as the server, including its default fast-forward policy.
+  Use `push --signed`, `--signed=if-asked`, `--no-signed` or `push.gpgSign`
+  to control push certificates. Signing covers ref updates, the advertised
+  nonce and push options, using the configured commit signing program.
+  Required signing fails if the receiver does not support certificates.
+  Library clients can pass a signing callback to `client::push_with_signing`.
   Shallow clones can push to a complete repository. To let pushes add a
   shallow boundary, enable `receive.shallowUpdate` on the receiver.
 - **Configuration** includes system, global, local, worktree and command

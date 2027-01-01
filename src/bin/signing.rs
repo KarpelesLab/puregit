@@ -59,6 +59,63 @@ fn program<'a>(cfg: &'a Config, format: &str) -> Result<&'a str, Fail> {
     Ok(cfg.get("gpg", Some(format), "program").unwrap_or(default))
 }
 
+fn ssh_key(repo: &Repository, cfg: &Config, key: &str) -> Result<String, Fail> {
+    if !key.is_empty() {
+        return Ok(key.to_owned());
+    }
+    let command = cfg
+        .get("gpg", Some("ssh"), "defaultKeyCommand")
+        .ok_or("either user.signingkey or gpg.ssh.defaultKeyCommand needs to be configured")?;
+    let words = editor::words(command)?;
+    let (name, args) = words
+        .split_first()
+        .ok_or("empty default signing key command")?;
+    let args: Vec<_> = args.iter().map(OsString::from).collect();
+    let (ok, out) = external::run(repo, name, &args, &[])?;
+    let out = String::from_utf8(out).map_err(|_| "invalid default signing key")?;
+    out.lines()
+        .next()
+        .filter(|k| ok && (k.starts_with("key::") || k.starts_with("ssh-")))
+        .map(str::to_owned)
+        .ok_or_else(|| "invalid default signing key".into())
+}
+
+/// Git puts a key fingerprint in SSH push certificates. Resolve a default
+/// key only once so the pusher field names the key that signs the request.
+pub(super) fn push_identity(
+    repo: &Repository,
+    cfg: &Config,
+    who: &Signature,
+) -> Result<(String, String), Fail> {
+    let mut key = cfg.get("user", None, "signingKey").unwrap_or("").to_owned();
+    let id = if cfg.get("gpg", None, "format") == Some("ssh") {
+        key = ssh_key(repo, cfg, &key)?;
+        let temp;
+        let path = if let Some(public) = key
+            .strip_prefix("key::")
+            .or_else(|| key.starts_with("ssh-").then_some(key.as_str()))
+        {
+            temp = Scratch::new(repo, public.as_bytes())?;
+            temp.path.clone().into()
+        } else {
+            file(&key)?
+        };
+        let args = ["-l".into(), "-E".into(), "sha256".into(), "-f".into(), path];
+        let (ok, out) = external::run(repo, program(cfg, "ssh")?, &args, &[])?;
+        let out = String::from_utf8(out).map_err(|_| "invalid SSH key fingerprint")?;
+        out.split_whitespace()
+            .nth(1)
+            .filter(|s| ok && s.starts_with("SHA256:"))
+            .ok_or("cannot read SSH key fingerprint")?
+            .to_owned()
+    } else if key.is_empty() {
+        format!("{} <{}>", lossy(&who.name), lossy(&who.email))
+    } else {
+        key.clone()
+    };
+    Ok((key, format!("{id} {} {}", who.time, lossy(&who.tz))))
+}
+
 pub(super) fn sign(
     repo: &Repository,
     cfg: &Config,
@@ -70,36 +127,17 @@ pub(super) fn sign(
     let exe = program(cfg, format)?;
     let temp;
     let args: Vec<OsString> = if format == "ssh" {
-        let default_key;
-        let key = if key.is_empty() {
-            let command = cfg.get("gpg", Some("ssh"), "defaultKeyCommand").ok_or(
-                "either user.signingkey or gpg.ssh.defaultKeyCommand needs to be configured",
-            )?;
-            let words = editor::words(command)?;
-            let (name, args) = words
-                .split_first()
-                .ok_or("empty default signing key command")?;
-            let args: Vec<_> = args.iter().map(OsString::from).collect();
-            let (ok, out) = external::run(repo, name, &args, &[])?;
-            default_key = String::from_utf8(out).map_err(|_| "invalid default signing key")?;
-            default_key
-                .lines()
-                .next()
-                .filter(|k| ok && (k.starts_with("key::") || k.starts_with("ssh-")))
-                .ok_or("invalid default signing key")?
-        } else {
-            key
-        };
+        let key = ssh_key(repo, cfg, key)?;
         let mut args: Vec<OsString> = ["-Y", "sign", "-n", "git"].map(Into::into).into();
         let path = if let Some(public) = key
             .strip_prefix("key::")
-            .or_else(|| key.starts_with("ssh-").then_some(key))
+            .or_else(|| key.starts_with("ssh-").then_some(key.as_str()))
         {
             temp = Scratch::new(repo, public.as_bytes())?;
             args.push("-U".into());
             temp.path.clone().into()
         } else {
-            file(key)?
+            file(&key)?
         };
         args.extend(["-f".into(), path]);
         args
