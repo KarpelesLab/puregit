@@ -75,6 +75,7 @@ mod search;
 mod serve;
 mod shortlog;
 mod show;
+mod sparse;
 mod stash;
 mod status;
 mod submodule;
@@ -284,6 +285,7 @@ fn main() -> ExitCode {
     }
     // The commands that take the names of files as they are.
     let by_name: Option<PathCommand> = match command.as_str() {
+        "sparse-checkout" => Some(sparse::run),
         "restore" => Some(restore::restore),
         "checkout-index" => Some(restore::checkout_index),
         "checkout" if raw[1..].iter().any(|a| a == b"--") => Some(restore::checkout),
@@ -501,6 +503,7 @@ commands:
                                 show a commit (with patch), tag, tree, or blob
     status [--porcelain] [--] [<pathspec>...]
                                 show working-tree status
+    sparse-checkout (init|set|add|list|reapply|disable|check-rules)
     stash [push|list|show|apply|pop|drop|clear]
                                 save or restore local changes
     clean [-ndfxX] [<path>...]  remove untracked files
@@ -617,6 +620,7 @@ const SUBCOMMANDS: &[&str] = &[
     "reflog",
     "show",
     "status",
+    "sparse-checkout",
     "stash",
     "clean",
     "check-attr",

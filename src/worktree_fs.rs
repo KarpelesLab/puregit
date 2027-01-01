@@ -349,7 +349,16 @@ impl WorkDir {
         }
         let rel = check_rel(rel)?;
         self.prepare_leaf(rel)?;
-        self.root.symlink(target, rel).map_err(fs_err)
+        self.create_symlink(rel, target)
+    }
+
+    /// Create a symlink without replacing an existing entry. Like
+    /// [`write_symlink`](Self::write_symlink), write plain files off Unix.
+    pub fn create_symlink(&self, rel: &[u8], target: &[u8]) -> Result<()> {
+        if !cfg!(unix) {
+            return self.create_new(rel, target, false).map(drop);
+        }
+        self.root.symlink(target, check_rel(rel)?).map_err(fs_err)
     }
 
     /// Install a symlink via an exclusive sibling lock so failure to create

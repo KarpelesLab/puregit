@@ -20,7 +20,7 @@ fn origin(path: Option<&Path>, repo: Option<&Repository>) -> String {
     format!("file:{}", path.display())
 }
 
-fn read(path: &Path) -> Result<String, Fail> {
+pub(super) fn read(path: &Path) -> Result<String, Fail> {
     if !path.try_exists()? {
         return Ok(String::new());
     }
@@ -32,7 +32,7 @@ fn read(path: &Path) -> Result<String, Fail> {
     Ok(String::from_utf8(StdFs::new(parent).read(file)?).map_err(|_| "invalid config encoding")?)
 }
 
-fn write(path: &Path, before: &str, after: &str) -> CmdResult {
+pub(super) fn write(path: &Path, before: &str, after: &str) -> CmdResult {
     let resolved = if path.is_symlink() {
         path.canonicalize()?
     } else {

@@ -52,8 +52,6 @@ Each item is marked with what there is to build on:
 
 - [ ] `submodule` **[partial]**: support merge, rebase and remote-tracking
       updates, reusing deinitialized checkouts, and parallel clones.
-- [ ] `sparse-checkout` **[new]**: skip-worktree entries are respected, but patterns are
-      neither read nor applied.
 
 ### Plumbing for scripts
 

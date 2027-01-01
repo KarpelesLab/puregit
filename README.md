@@ -164,6 +164,11 @@ matches git's HEAD, history, and checkout exactly).
 - **Repository information** includes `var` for logical variables and
   `count-objects -vH` for loose and packed storage, garbage, redundant
   loose objects and alternates.
+- **Sparse checkout** selects directories in cone mode or uses ordered
+  patterns with `--no-cone`. Use `sparse-checkout set`, `add`, `list`,
+  `check-rules`, `reapply` and `disable` to manage a worktree. Local edits
+  stay visible when narrowing the checkout. Branch switches and hard
+  resets honor the selection.
 - **Index plumbing** includes `update-index` with batch stdin and index-info
   records, cache entries, refresh, chmod, assume-unchanged, skip-worktree,
   add and remove. Inspect stages and flags with `ls-files -sv`.

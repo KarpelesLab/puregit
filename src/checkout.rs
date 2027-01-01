@@ -39,8 +39,10 @@
 //! symbolic links refused.
 
 mod restore;
+mod sparse;
 mod stash;
 pub use restore::{RestoreOptions, RestoreSource};
+pub use sparse::SparsePlan;
 pub use stash::{StashEntry, StashOptions};
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -538,6 +540,7 @@ struct Planner<'a> {
     /// `F`, which is not an untracked file in the way.
     aliases: Option<BTreeSet<Vec<u8>>>,
     compare: WorkCompare<'a>,
+    sparse: Option<crate::sparse::Sparse>,
     /// When the index was written ([`Index::read_from`]).
     written: Option<u32>,
     /// The ignore rules, loaded only once something untracked turns up.
@@ -571,6 +574,7 @@ impl<'a> Planner<'a> {
             tracked,
             aliases,
             compare: WorkCompare::new(repo)?,
+            sparse: repo.sparse_checkout()?,
             written: index.read_from,
             ignore: None,
             local: BTreeSet::new(),
@@ -595,6 +599,20 @@ impl<'a> Planner<'a> {
         for path in &paths {
             let old = self.old.get(path).copied();
             let new = self.target.get(path).copied();
+            if self.outside(path) && self.wd.kind(path)?.is_none() {
+                let entry = entries.get(&path[..]).copied();
+                let staged = entry.map(entry_value).transpose()?.flatten();
+                if old == new && !initial {
+                    if let Some(e) = entry {
+                        self.entries.push(e.clone());
+                    }
+                } else if staged != old && staged != new && !initial {
+                    self.local.insert(path.clone());
+                } else if let Some((mode, id)) = new {
+                    self.skip(path, mode, id);
+                }
+                continue;
+            }
             let Some(&entry) = entries.get(&path[..]) else {
                 match (old, new) {
                     // Deleted from the index: the same in both trees, so the
@@ -659,6 +677,10 @@ impl<'a> Planner<'a> {
             }
         }
         for (path, (mode, id)) in self.target.clone() {
+            if self.outside(&path) && self.wd.kind(&path)?.is_none() {
+                self.skip(&path, mode, id);
+                continue;
+            }
             let same = match entries.get(&path[..]) {
                 Some(e) if e.stage == 0 && entry_value(e)? == Some((mode, id)) => Some(*e),
                 _ => None,
@@ -754,6 +776,16 @@ impl<'a> Planner<'a> {
             index,
             tree: *tree,
         })
+    }
+
+    fn outside(&self, path: &[u8]) -> bool {
+        self.sparse.as_ref().is_some_and(|s| !s.includes(path))
+    }
+
+    fn skip(&mut self, path: &[u8], mode: FileMode, id: ObjectId) {
+        let mut e = fresh_entry(path, mode, id);
+        e.extended_flags |= EXT_SKIP_WORKTREE;
+        self.entries.push(e);
     }
 
     fn write(&mut self, path: &[u8], mode: FileMode, id: ObjectId) {
@@ -1050,6 +1082,10 @@ impl<'r> WorkCompare<'r> {
             config,
             converter: core::cell::OnceCell::new(),
         })
+    }
+
+    pub(crate) fn sparse_checkout_enabled(&self) -> bool {
+        config_bool(&self.config, "sparsecheckout", false)
     }
 
     /// Whether `file`, found at the *tracked* path `path`, is unmodified with

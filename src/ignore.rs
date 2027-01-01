@@ -187,6 +187,23 @@ impl Ignore {
         self.decide(&comps, is_dir)
     }
 
+    /// Sparse-checkout rules search from the leaf up, stopping at the
+    /// first level for which any pattern (positive or negative) applies.
+    pub(crate) fn sparse_match(&self, path: &[u8]) -> bool {
+        let parts: Vec<_> = components(path).collect();
+        for end in (1..=parts.len()).rev() {
+            if let Some(p) = self
+                .patterns
+                .iter()
+                .rev()
+                .find(|p| p.path.matches(&parts[..end], end != parts.len(), self.case))
+            {
+                return !p.negated;
+            }
+        }
+        false
+    }
+
     /// The last-match-wins verdict for exactly `comps` (ancestors not consulted).
     fn decide(&self, comps: &[&[u8]], is_dir: bool) -> bool {
         self.patterns

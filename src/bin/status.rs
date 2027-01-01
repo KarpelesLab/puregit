@@ -461,6 +461,24 @@ impl StatusView {
         for line in self.in_progress(repo, !report.unmerged.is_empty()) {
             say(&line);
         }
+        let cfg = repo.effective_config()?;
+        if cfg.get_bool("core", None, "sparseCheckout") == Some(true) {
+            let index = repo.index()?;
+            let total = index.entries.len();
+            if cfg.get_bool("index", None, "sparse") == Some(true) {
+                say("You are in a sparse checkout.\n");
+            } else if total > 0 {
+                let visible = index
+                    .entries
+                    .iter()
+                    .filter(|e| e.extended_flags & puregit::index::EXT_SKIP_WORKTREE == 0)
+                    .count();
+                let percent = (visible * 100).div_ceil(total);
+                say(&format!(
+                    "You are in a sparse checkout with {percent}% of tracked files present.\n"
+                ));
+            }
+        }
         if head.is_none() {
             say(if self.commit {
                 "\nInitial commit\n"

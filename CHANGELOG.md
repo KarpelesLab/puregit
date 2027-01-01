@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Select files and directories with `sparse-checkout`. Manage worktree-local
+  rules, protect modified files during updates and keep omitted files
+  tracked across switches, status checks and staging.
+
 - Stage files and review diffs with the `add -i` menu. Revert selected
   index entries by reusing their original object IDs.
 

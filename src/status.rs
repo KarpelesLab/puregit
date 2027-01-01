@@ -618,6 +618,14 @@ fn compare(
         if !crate::index::is_safe_index_path(path) {
             continue;
         }
+        // Sparse paths are deliberately absent. If a user brings a file
+        // back, report its contents instead of hiding their local edits.
+        if e.assume_valid
+            || e.extended_flags & crate::index::EXT_SKIP_WORKTREE != 0
+                && (!compare.sparse_checkout_enabled() || wd.kind(path)?.is_none())
+        {
+            continue;
+        }
         let index_mode = FileMode::from_mode_bits(e.mode)?;
         let old = (index_mode, e.id);
         let mut change = |kind, old, new| {
