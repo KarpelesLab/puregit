@@ -11,6 +11,9 @@
 //! (stages 1–3) cannot be turned into a tree, which mirrors git refusing
 //! `write-tree` on a conflicted index.
 
+mod editor;
+pub use editor::TreeEditor;
+
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
