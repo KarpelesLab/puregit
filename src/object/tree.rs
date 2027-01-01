@@ -238,7 +238,7 @@ fn is_safe_component_on(name: &[u8], unix: bool) -> bool {
 /// A name with a single leading backslash (`\.git`) passes, as it does in git:
 /// it is only a name where a backslash is an ordinary character, and refused
 /// along with every other backslash where it is not.
-fn is_ntfs_dot_git(name: &[u8]) -> bool {
+pub(crate) fn is_ntfs_dot_git(name: &[u8]) -> bool {
     let mut parts = name.split(|&b| b == b'\\').enumerate();
     parts.any(|(i, part)| {
         if i == 1 && name[0] == b'\\' {
@@ -259,7 +259,7 @@ fn is_ntfs_dot_git(name: &[u8]) -> bool {
 /// points when comparing names (joiners, direction marks and overrides, the
 /// byte order mark). Like git, this reads a name up to the first byte that is
 /// not valid UTF-8, where such a filesystem cannot store the rest.
-fn is_hfs_dot_git(name: &[u8]) -> bool {
+pub(crate) fn is_hfs_dot_git(name: &[u8]) -> bool {
     let text = match core::str::from_utf8(name) {
         Ok(text) => text,
         Err(e) => core::str::from_utf8(&name[..e.valid_up_to()]).unwrap_or_default(),

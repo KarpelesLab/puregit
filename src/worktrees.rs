@@ -616,14 +616,23 @@ impl Repository {
     /// Fails if one of these cannot be read, as it is then not known what is in
     /// use.
     pub(crate) fn roots(&self) -> Result<Vec<ObjectId>> {
+        self.roots_for_check(true, true, None)
+    }
+
+    pub(crate) fn roots_for_check(
+        &self,
+        reflogs: bool,
+        cache: bool,
+        mut blobs: Option<&mut Vec<ObjectId>>,
+    ) -> Result<Vec<ObjectId>> {
         let mut roots: Vec<ObjectId> = self.refs().list()?.into_values().collect();
         let mut remembered = Vec::new();
         // The regular index is visited in the worktree loop. Only an
         // alternate index can contribute extra roots here. Its shared
         // base still lives in the worktree's private git directory.
         let index = self.git_path("index");
-        if index != self.git_dir().join("index") {
-            self.add_index(&index, self.git_dir(), &mut roots)?;
+        if cache && index != self.git_dir().join("index") {
+            self.add_index(&index, self.git_dir(), &mut roots, blobs.as_deref_mut())?;
         }
         for dir in self.git_dirs()? {
             let refs = self.refs_of(&dir);
@@ -638,8 +647,12 @@ impl Repository {
                     .filter(|(name, _)| is_per_worktree_ref(name))
                     .map(|(_, id)| id),
             );
-            self.add_index(&dir.join("index"), &dir, &mut roots)?;
-            self.add_reflogs(&dir.join("logs"), &mut remembered)?;
+            if cache {
+                self.add_index(&dir.join("index"), &dir, &mut roots, blobs.as_deref_mut())?;
+            }
+            if reflogs {
+                self.add_reflogs(&dir.join("logs"), &mut remembered)?;
+            }
         }
         roots.extend(
             remembered
@@ -684,7 +697,13 @@ impl Repository {
     }
 
     /// Adds the objects staged in the index `file`, which may be missing.
-    fn add_index(&self, file: &Path, admin: &Path, out: &mut Vec<ObjectId>) -> Result<()> {
+    fn add_index(
+        &self,
+        file: &Path,
+        admin: &Path,
+        out: &mut Vec<ObjectId>,
+        mut blobs: Option<&mut Vec<ObjectId>>,
+    ) -> Result<()> {
         let bytes = match std::fs::read(file) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -693,13 +712,22 @@ impl Repository {
         let index = Index::parse_with_shared(self.algo(), &bytes, |id| {
             crate::repository::split_index::read_shared(&WorkDir::open(admin)?, id)
         })?;
-        out.extend((index.entries.iter()).filter_map(|e| {
+        for e in &index.entries {
             // The commit of a submodule is in another repository, and the
             // empty blob of `add -N` need not exist.
             let elsewhere = e.mode & 0o170000 == 0o160000;
             let intent = e.extended_flags & crate::index::EXT_INTENT_TO_ADD != 0;
-            (!elsewhere && !intent).then_some(e.id)
-        }));
+            if elsewhere || intent {
+                continue;
+            }
+            if !e.is_sparse_directory()
+                && let Some(ids) = blobs.as_deref_mut()
+            {
+                ids.push(e.id);
+            } else {
+                out.push(e.id);
+            }
+        }
         Ok(())
     }
 

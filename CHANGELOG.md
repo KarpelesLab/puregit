@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Configure individual object and reference diagnostics with `fsck.<id>`
+  and ignore known format issues with `fsck.skipList`. Add strict and
+  connectivity checks, root and tag reports, unreachable listings and
+  recovery of dangling objects. Keep maintenance checks independent.
+
 - Build trees in one pass over sorted index entries. Avoid recursive
   directory copies and temporary names during tree sorting. Handle
   `write-tree --prefix`, `--missing-ok` and missing-object diagnostics.

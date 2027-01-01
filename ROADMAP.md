@@ -125,7 +125,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] SSH signatures with keys other than Ed25519, and the allowed signers file **[new]**.
 - [ ] C interface **[partial]**: reads repositories, references, commits and blobs. Add
       trees, the index, diff, status, writing and remotes.
-- [ ] `fsck` **[partial]**: git's per-check settings.
 
 ## 8. Quality
 

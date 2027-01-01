@@ -12,10 +12,16 @@
 //! Dangling objects are the tips of unreachable history in the local loose
 //! store and pack indexes. Objects borrowed from alternates are never candidates.
 
+mod checks;
+mod references;
+pub use references::RefDiagnostic;
+pub(crate) mod special;
 use alloc::collections::BTreeSet;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use checks::Checks;
+pub use checks::Diagnostic;
 
 use crate::error::{Error, Result};
 use crate::object::tree::FileMode;
@@ -46,6 +52,29 @@ impl Problem {
     }
 }
 
+/// Options for [`fsck_with`]. Defaults match a normal repository check.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Upgrade ordinary warnings to errors and check historical file modes.
+    pub strict: bool,
+    /// Skip object formatting diagnostics and extra content hashes.
+    pub connectivity_only: bool,
+    /// Collect the entire unreachable set as well as its tips.
+    pub unreachable: bool,
+    /// Ignore reflog entries when computing reachability.
+    pub no_reflogs: bool,
+    /// Skip reference storage diagnostics.
+    pub no_references: bool,
+    /// Exclude the indexes from the default set of roots.
+    pub no_cache: bool,
+    /// Start from these object IDs instead of the default roots.
+    pub heads: Vec<ObjectId>,
+    /// Report parentless commits.
+    pub root: bool,
+    /// Report annotated tags.
+    pub tags: bool,
+}
+
 /// The result of an [`fsck`] run.
 #[derive(Debug, Clone, Default)]
 pub struct Report {
@@ -55,6 +84,16 @@ pub struct Report {
     pub problems: Vec<Problem>,
     /// Unreachable local objects not referenced by another object.
     pub dangling: Vec<ObjectId>,
+    /// Configurable Git object diagnostics, including warnings.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Loose and packed reference diagnostics.
+    pub references: Vec<RefDiagnostic>,
+    /// All unreachable IDs, if requested.
+    pub unreachable: Vec<ObjectId>,
+    /// Parentless commits, if requested.
+    pub roots: Vec<ObjectId>,
+    /// Tag ID, target kind, target ID and tag name, if requested.
+    pub tags: Vec<(ObjectId, ObjectType, ObjectId, Vec<u8>)>,
 }
 
 impl Report {
@@ -62,44 +101,91 @@ impl Report {
     /// Dangling objects are not failures — they are merely reported.
     pub fn is_ok(&self) -> bool {
         self.problems.is_empty()
+            && !self.diagnostics.iter().any(|d| d.error)
+            && !self.references.iter().any(|d| d.error)
     }
 }
 
 /// Checks the integrity of `repo`'s object graph. See the module docs.
 pub fn fsck(repo: &Repository) -> Result<Report> {
-    // Of every worktree: HEAD (if born), the refs, what the reflogs remember,
-    // and every staged index blob (so a staged-but-uncommitted object is not
-    // flagged dangling, matching git).
-    let mut report = check_from(repo, &repo.roots()?)?;
-    // check_from also serves maintenance, which needs every unreachable id.
-    // Only report the tips, including tags and trees with no incoming edges.
+    fsck_with(repo, &Options::default())
+}
+
+/// Check object formatting and connectivity using Git's per-message
+/// severity settings. Maintenance always uses an independent, unfiltered
+/// reachability walk and never consults the skip list.
+pub fn fsck_with(repo: &Repository, options: &Options) -> Result<Report> {
+    let checks = Checks::new(repo, options)?;
+    let mut blobs = Vec::new();
+    let roots = if options.heads.is_empty() {
+        repo.roots_for_check(
+            !options.no_reflogs,
+            !options.no_cache,
+            options.connectivity_only.then_some(&mut blobs),
+        )?
+    } else {
+        options.heads.clone()
+    };
+    let mut report = walk(repo, &roots, Some(&checks), &blobs)?;
+    // Only tips are dangling, but inspect all local objects, including
+    // unreachable ones. Keep parsed links even if a diagnostic is ignored.
     let mut referenced = BTreeSet::new();
-    for &id in &report.dangling {
-        match repo.objects().read_object(&id) {
-            Ok(crate::object::Object::Commit(c)) => {
-                referenced.insert(c.tree);
-                referenced.extend(c.parents);
+    let unreachable = core::mem::take(&mut report.dangling);
+    for &id in &unreachable {
+        match repo.objects().read(&id) {
+            Ok((ty, data)) => {
+                if !options.connectivity_only
+                    && crate::hash::hash_object(repo.algo(), ty, &data) != id
+                {
+                    report.problems.push(Problem {
+                        id,
+                        referenced_by: None,
+                        message: "object hash mismatch".into(),
+                    });
+                }
+                checks.inspect(id, ty, &data, &mut report, |target, _| {
+                    referenced.insert(target);
+                });
             }
-            Ok(crate::object::Object::Tree(t)) => referenced.extend(
-                t.entries
-                    .into_iter()
-                    .filter(|e| e.mode != FileMode::Gitlink)
-                    .map(|e| e.id),
-            ),
-            Ok(crate::object::Object::Tag(t)) => {
-                referenced.insert(t.object);
-            }
-            Ok(_) => {}
             Err(e) => report.problems.push(malformed(id, None, "object", e)),
         }
     }
-    report.dangling.retain(|id| !referenced.contains(id));
+    report.dangling = unreachable
+        .iter()
+        .copied()
+        .filter(|id| !referenced.contains(id))
+        .collect();
+    if options.unreachable {
+        report.unreachable = unreachable;
+    }
+    checks.check_files(repo, &mut report);
+    if !options.no_references {
+        references::verify(repo, &checks, &mut report)?;
+    }
+    report.diagnostics.sort_by_key(|d| d.id);
     Ok(report)
 }
 
-/// [`fsck`] with everything reachable from `roots` taken to be in use.
+/// Strict reachability check for maintenance. All unused IDs are returned.
 pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report> {
+    walk(repo, roots, None, &[])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Object,
+    Parent,
+    Blob,
+}
+
+fn walk(
+    repo: &Repository,
+    roots: &[ObjectId],
+    checks: Option<&Checks<'_>>,
+    blobs: &[ObjectId],
+) -> Result<Report> {
     let odb = repo.objects();
+    let mut report = Report::default();
     // Where a shallow clone ends, parents are missing on purpose.
     let shallow = repo.shallow()?;
 
@@ -107,10 +193,25 @@ pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report
     let mut problems = Vec::new();
     let mut checked = 0usize;
 
-    let mut queue: VecDeque<(ObjectId, Option<ObjectId>)> =
-        roots.iter().map(|id| (*id, None)).collect();
-    while let Some((id, parent)) = queue.pop_front() {
+    let connectivity = checks.is_some_and(|c| c.options.connectivity_only);
+    let mut queue: VecDeque<_> = roots.iter().map(|id| (*id, None, Edge::Object)).collect();
+    queue.extend(blobs.iter().map(|&id| (id, None, Edge::Blob)));
+    while let Some((id, parent, edge)) = queue.pop_front() {
         if !seen.insert(id) {
+            continue;
+        }
+        // Blob entries have no outgoing edges. A connectivity walk can
+        // establish presence directly in a pack index or the loose store.
+        if connectivity && edge == Edge::Blob {
+            if odb.contains_packed(&id) || odb.contains(&id) {
+                checked += 1;
+            } else {
+                problems.push(Problem {
+                    id,
+                    referenced_by: parent,
+                    message: MISSING.into(),
+                });
+            }
             continue;
         }
         let (ty, payload) = match odb.read(&id) {
@@ -132,7 +233,7 @@ pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report
                 continue;
             }
         };
-        if crate::hash::hash_object(odb.algo(), ty, &payload) != id {
+        if !connectivity && crate::hash::hash_object(odb.algo(), ty, &payload) != id {
             problems.push(Problem {
                 id,
                 referenced_by: parent,
@@ -141,15 +242,24 @@ pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report
         }
         checked += 1;
 
+        if let Some(checks) = checks {
+            checks.inspect(id, ty, &payload, &mut report, |target, edge| {
+                if edge != Edge::Parent || !shallow.contains(&id) {
+                    queue.push_back((target, Some(id), edge));
+                }
+            });
+            continue;
+        }
+
         // Parse the object and enqueue what it references. A parse failure is a
         // recorded problem, not a hard error.
         match ty {
             ObjectType::Commit => match Commit::parse(odb.algo(), &payload) {
                 Ok(c) => {
-                    queue.push_back((c.tree, Some(id)));
+                    queue.push_back((c.tree, Some(id), Edge::Object));
                     if !shallow.contains(&id) {
                         for p in c.parents {
-                            queue.push_back((p, Some(id)));
+                            queue.push_back((p, Some(id), Edge::Object));
                         }
                     }
                 }
@@ -161,14 +271,14 @@ pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report
                         // Gitlink entries name commits in another repository and
                         // are expected to be absent locally.
                         if entry.mode != FileMode::Gitlink {
-                            queue.push_back((entry.id, Some(id)));
+                            queue.push_back((entry.id, Some(id), Edge::Object));
                         }
                     }
                 }
                 Err(e) => problems.push(malformed(id, parent, "tree", e)),
             },
             ObjectType::Tag => match Tag::parse(odb.algo(), &payload) {
-                Ok(t) => queue.push_back((t.object, Some(id))),
+                Ok(t) => queue.push_back((t.object, Some(id), Edge::Object)),
                 Err(e) => problems.push(malformed(id, parent, "tag", e)),
             },
             ObjectType::Blob => {}
@@ -179,11 +289,10 @@ pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report
     local.extend(repo.loose_object_ids()?);
     let dangling = local.difference(&seen).copied().collect();
 
-    Ok(Report {
-        checked,
-        problems,
-        dangling,
-    })
+    report.checked = checked;
+    report.problems.extend(problems);
+    report.dangling = dangling;
+    Ok(report)
 }
 
 fn malformed(id: ObjectId, referenced_by: Option<ObjectId>, kind: &str, e: Error) -> Problem {

@@ -503,7 +503,8 @@ fn check_tree(
     const MALFORMED: &str = "cannot be parsed as a tree";
     let mut rest = payload;
     let mut names: BTreeSet<&[u8]> = BTreeSet::new();
-    let mut previous: Option<Vec<u8>> = None;
+    use crate::object::tree::{FileMode, cmp_names};
+    let mut previous = None;
     while !rest.is_empty() {
         let space = (rest.iter().position(|&b| b == b' ')).ok_or(MALFORMED)?;
         let mode = &rest[..space];
@@ -531,7 +532,7 @@ fn check_tree(
         if !crate::object::tree::is_safe_path_component(name) {
             return Err("contains a name that is empty, '.', '..' or like '.git'");
         }
-        if is_dot_gitmodules(name) {
+        if crate::fsck::special::is_dot_gitmodules(name) {
             match mode & 0o170000 {
                 0o120000 => return Err(".gitmodules is a symbolic link"),
                 0o100000 => {
@@ -544,67 +545,24 @@ fn check_tree(
             return Err("contains duplicate file entries");
         }
         // A directory is sorted as if its name ended in a slash.
-        let mut key = name.to_vec();
-        if mode & 0o170000 == 0o040000 {
-            key.push(b'/');
-        }
-        if previous.is_some_and(|previous| previous >= key) {
+        let kind = if mode & 0o170000 == 0o040000 {
+            FileMode::Tree
+        } else {
+            FileMode::Regular
+        };
+        if previous.is_some_and(|(prev, mode)| cmp_names(prev, mode, name, kind).is_ge()) {
             return Err("not properly sorted");
         }
-        previous = Some(key);
+        previous = Some((name, kind));
     }
     Ok(())
 }
 
-/// Whether some file system could take `name` for `.gitmodules`: in any case,
-/// with trailing dots or spaces, by its short name, or with code points in it
-/// that HFS+ ignores.
-fn is_dot_gitmodules(name: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(name);
-    let text: String = (text.chars())
-        .filter(|c| {
-            !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{206a}'..='\u{206f}' | '\u{feff}')
-        })
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let text = text.split(':').next().unwrap_or_default();
-    let text = text.trim_end_matches(['.', ' ']);
-    text == ".gitmodules" || matches!(text.strip_prefix("gitmod~"), Some("1" | "2" | "3" | "4"))
-}
-
-/// Checks a `.gitmodules` file for what has been used to attack those who clone
-/// a repository with its submodules.
 fn check_gitmodules(payload: &[u8]) -> core::result::Result<(), &'static str> {
-    // Git only warns about one it cannot parse.
-    let Some(config) = core::str::from_utf8(payload)
-        .ok()
-        .and_then(|text| Config::parse(text).ok())
-    else {
-        return Ok(());
-    };
-    for name in config.subsections("submodule") {
-        if name.split(['/', '\\']).any(|part| part == "..") {
-            return Err("disallowed submodule name");
-        }
-        let has = |key: &str, bad: fn(&str) -> bool| {
-            (config.get_all("submodule", Some(name), key))
-                .into_iter()
-                .any(bad)
-        };
-        if has("url", |url| {
-            url.starts_with('-') || url.contains('\n') || url.to_ascii_lowercase().contains("%0a")
-        }) {
-            return Err("disallowed submodule url");
-        }
-        if has("path", |path| path.starts_with('-')) {
-            return Err("disallowed submodule path");
-        }
-        if has("update", |update| update.starts_with('!')) {
-            return Err("disallowed submodule update setting");
-        }
+    match crate::fsck::special::gitmodules_issue(payload) {
+        None | Some(("gitmodulesParse", _)) => Ok(()),
+        Some((_, reason)) => Err(reason),
     }
-    Ok(())
 }
 
 // ---- vetting ---------------------------------------------------------------

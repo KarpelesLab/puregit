@@ -164,6 +164,11 @@ matches git's HEAD, history, and checkout exactly).
 - **Repository information** includes `var` for logical variables and
   `count-objects -vH` for loose and packed storage, garbage, redundant
   loose objects and alternates.
+- **Repository checks** use `fsck --strict`, per-message `fsck.<id>`
+  severities and `fsck.skipList` for known historical objects. Inspect
+  loose and packed refs, roots, tags and unreachable objects, or recover
+  dangling content with `--lost-found`. A connectivity-only walk checks
+  the presence of referenced blobs without loading their contents.
 - **Sparse checkout** selects directories in cone mode or uses ordered
   patterns with `--no-cone`. Use `sparse-checkout set`, `add`, `list`,
   `check-rules`, `reapply` and `disable` to manage a worktree. Local edits
