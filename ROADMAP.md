@@ -53,7 +53,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 3. Formats and storage
 
-- [ ] Reftable **[partial]**. Add indexed lookup and automatic compaction. Support
+- [ ] Reftable **[partial]**. Add automatic compaction. Support
       updates across linked-worktree stacks and migration between formats.
 - [ ] Untracked cache and file system monitor **[new]**.
 

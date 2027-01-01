@@ -703,10 +703,7 @@ impl<V: Vfs> RefStore<V> {
             if !vfs.exists("reftable/tables.list") {
                 return Err(missing());
             }
-            return reftable::Stack::load(vfs, self.algo, false)?
-                .refs
-                .remove(path)
-                .ok_or_else(missing);
+            return reftable::lookup(vfs, self.algo, path)?.ok_or_else(missing);
         }
         // A directory is what refs `<name>/…` are in, or have left behind.
         if vfs.exists(path) && !matches!(vfs.metadata(path), Ok(crate::vfs::FileType::Dir)) {

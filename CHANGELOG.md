@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Seek individual references through Git and puregit reftable indexes.
+  Read only the candidate blocks in larger files and binary search their
+  restart keys. Stop at the most recent update or deletion.
+
 - Split large reftable transactions across unaligned blocks and write
   multi-level indexes for refs and compressed reflogs.
 

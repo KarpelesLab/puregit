@@ -78,6 +78,12 @@ fn read_compacted_git_tables_and_log_blocks() {
         c.git_ok(&d, &["fsck", "--strict"]);
         let repo = puregit::Repository::open(&d).unwrap();
         assert!(repo.refs().is_reftable());
+        for line in before.lines() {
+            let (id, name) = line.split_once(' ').unwrap();
+            if !name.ends_with("^{}") {
+                assert_eq!(repo.refs().resolve(name).unwrap().to_hex(), id);
+            }
+        }
         assert!(repo.refs().resolve("refs/heads/branch55").is_err());
         assert_eq!(
             repo.refs().table_logs().unwrap()["HEAD"]
@@ -145,6 +151,10 @@ fn git_reads_our_commits_and_checked_transactions() {
             .delete_if("refs/heads/r55", &Expected::from(head))
             .unwrap();
         assert!(!c.git(&d, &["show-ref", "--verify", "refs/heads/r55"]).ok());
+        assert!(matches!(
+            repo.refs().lookup("refs/heads/r55"),
+            Err(puregit::Error::NotFound(_))
+        ));
         assert_eq!(c.git_ok(&d, &["show-ref"]).lines().count(), 256);
         c.same(&d, &d, &["show-ref"]);
         c.git_ok(&d, &["fsck", "--strict"]);

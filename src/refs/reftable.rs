@@ -72,70 +72,117 @@ fn id(algo: HashAlgo, input: &mut &[u8]) -> Result<ObjectId> {
     ObjectId::from_bytes(algo, take(input, algo.raw_len())?)
 }
 
+fn with_list<T>(fs: &impl Vfs, mut read: impl FnMut(&[u8]) -> Result<T>) -> Result<T> {
+    // A concurrent compaction may retire a file between reading the list
+    // and opening it. Retry only when the list actually changed.
+    let mut list = fs.read(LIST)?;
+    for _ in 0..4 {
+        let error = match read(&list) {
+            Ok(result) => return Ok(result),
+            Err(e) => e,
+        };
+        let next = fs.read(LIST)?;
+        if list == next {
+            return Err(error);
+        }
+        list = next;
+    }
+    Err(Error::Reference("reftable stack changed repeatedly".into()))
+}
+
+fn table_path(file: &str) -> Result<String> {
+    if !(file.ends_with(".ref") || file.ends_with(".log"))
+        || file.starts_with('.')
+        || !file
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    {
+        return Err(invalid());
+    }
+    Ok(format!("reftable/{file}"))
+}
+
+fn header_len(data: &[u8], algo: HashAlgo) -> Result<usize> {
+    match data.get(..5) {
+        Some(b"REFT\x01") if algo == HashAlgo::Sha1 => Ok(24),
+        Some(b"REFT\x02")
+            if data.get(24..28)
+                == Some(match algo {
+                    HashAlgo::Sha1 => b"sha1",
+                    HashAlgo::Sha256 => b"s256",
+                }) =>
+        {
+            Ok(28)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn validate_footer(header: &[u8], footer: &[u8]) -> Result<()> {
+    let n = header.len();
+    if footer.len() != n + 44
+        || header != &footer[..n]
+        || u64::from(crc32(&footer[..n + 40])) != int(&footer[n + 40..])
+        || int(&header[8..16]) > int(&header[16..24])
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn decode_key(input: &mut &[u8], key: &mut Vec<u8>) -> Result<(usize, u64)> {
+    let common = usize::try_from(var(input)?).map_err(|_| invalid())?;
+    let packed = var(input)?;
+    let len = usize::try_from(packed >> 3).map_err(|_| invalid())?;
+    if common > key.len() || common.checked_add(len).is_none_or(|n| n > 1 << 20) {
+        return Err(invalid());
+    }
+    key.truncate(common);
+    key.extend_from_slice(take(input, len)?);
+    Ok((common, packed & 7))
+}
+
+fn ref_value(algo: HashAlgo, kind: u64, input: &mut &[u8]) -> Result<Option<Reference>> {
+    match kind {
+        0 => Ok(None),
+        1 | 2 => {
+            let value = id(algo, input)?;
+            if kind == 2 {
+                id(algo, input)?;
+            }
+            Ok(Some(Reference::Direct(value)))
+        }
+        3 => Ok(Some(Reference::Symbolic(name(bytes(input)?)?))),
+        _ => Err(invalid()),
+    }
+}
+
 impl Stack {
     pub fn load(fs: &impl Vfs, algo: HashAlgo, logs: bool) -> Result<Self> {
-        // A concurrent compaction may retire a file between reading the
-        // list and opening it. Retry only when the list actually changed.
-        let mut list = fs.read(LIST)?;
-        for _ in 0..4 {
+        with_list(fs, |list| {
             let mut stack = Self::default();
-            let result = stack.apply(fs, algo, logs, &list);
-            if result.is_ok() {
-                return Ok(stack);
-            }
-            let next = fs.read(LIST)?;
-            if list == next {
-                return result.map(|_| stack);
-            }
-            list = next;
-        }
-        Err(Error::Reference("reftable stack changed repeatedly".into()))
+            stack.apply(fs, algo, logs, list)?;
+            Ok(stack)
+        })
     }
 
     fn apply(&mut self, fs: &impl Vfs, algo: HashAlgo, logs: bool, list: &[u8]) -> Result<()> {
         for file in core::str::from_utf8(list).map_err(|_| invalid())?.lines() {
-            if !(file.ends_with(".ref") || file.ends_with(".log"))
-                || file.starts_with('.')
-                || !file
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-            {
-                return Err(invalid());
-            }
-            self.read(algo, logs, &fs.read(&format!("reftable/{file}"))?)?;
+            self.read(algo, logs, &fs.read(&table_path(file)?)?)?;
         }
         Ok(())
     }
 
     fn read(&mut self, algo: HashAlgo, logs: bool, data: &[u8]) -> Result<()> {
-        let header = match data.get(..5) {
-            Some(b"REFT\x01") if algo == HashAlgo::Sha1 => 24,
-            Some(b"REFT\x02")
-                if data.get(24..28)
-                    == Some(match algo {
-                        HashAlgo::Sha1 => b"sha1",
-                        HashAlgo::Sha256 => b"s256",
-                    }) =>
-            {
-                28
-            }
-            _ => return Err(invalid()),
-        };
+        let header = header_len(data, algo)?;
         if data.len() < header * 2 + 44 {
             return Err(invalid());
         }
         let (body, footer) = data.split_at(data.len() - header - 44);
-        if body[..header] != footer[..header]
-            || u64::from(crc32(&footer[..header + 40])) != int(&footer[header + 40..])
-        {
-            return Err(invalid());
-        }
+        validate_footer(&body[..header], footer)?;
         let block = int(&body[5..8]) as usize;
         let min = int(&body[8..16]);
         let max = int(&body[16..24]);
-        if min > max {
-            return Err(invalid());
-        }
         self.max = self.max.max(max);
         if let Some(raw) = &mut self.raw {
             raw.min = Some(raw.min.map_or(min, |v| v.min(min)));
@@ -225,21 +272,13 @@ impl Stack {
         let mut key = Vec::new();
         while !input.is_empty() {
             let at = prefix + end - input.len();
-            let common = usize::try_from(var(&mut input)?).map_err(|_| invalid())?;
-            let packed = var(&mut input)?;
-            let len = usize::try_from(packed >> 3).map_err(|_| invalid())?;
-            if common > key.len() || common.checked_add(len).is_none_or(|n| n > 1 << 20) {
-                return Err(invalid());
-            }
+            let (common, kind) = decode_key(&mut input, &mut key)?;
             if restarts.peek() == Some(&at) {
                 if common != 0 {
                     return Err(invalid());
                 }
                 restarts.next();
             }
-            key.truncate(common);
-            key.extend_from_slice(take(&mut input, len)?);
-            let kind = packed & 7;
             if let Some((min, max)) = range {
                 let key = name(&key)?;
                 let delta = var(&mut input)?;
@@ -247,23 +286,12 @@ impl Stack {
                     return Err(invalid());
                 }
                 let start = input;
-                let value = match kind {
-                    0 => {
-                        self.refs.remove(&key);
-                        if let Some(raw) = &mut self.raw {
-                            raw.refs.remove(&key);
-                        }
-                        continue;
+                let Some(value) = ref_value(algo, kind, &mut input)? else {
+                    self.refs.remove(&key);
+                    if let Some(raw) = &mut self.raw {
+                        raw.refs.remove(&key);
                     }
-                    1 | 2 => {
-                        let value = id(algo, &mut input)?;
-                        if kind == 2 {
-                            id(algo, &mut input)?;
-                        }
-                        Reference::Direct(value)
-                    }
-                    3 => Reference::Symbolic(name(bytes(&mut input)?)?),
-                    _ => return Err(invalid()),
+                    continue;
                 };
                 if let Some(raw) = &mut self.raw {
                     raw.refs.insert(
@@ -357,5 +385,7 @@ impl Stack {
     }
 }
 
+mod lookup;
+pub(super) use lookup::lookup;
 mod write;
 pub(super) use write::Update;

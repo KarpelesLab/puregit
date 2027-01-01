@@ -57,6 +57,13 @@ pub trait Vfs {
         Ok(None)
     }
 
+    /// Open an immutable reftable for indexed access. Backends without
+    /// seekable files return `None` and the caller uses [`Vfs::read`].
+    #[cfg(feature = "std")]
+    fn open_reftable_file(&self, _path: &str) -> Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
     /// Writes `data` to `path`, creating or truncating it. Implementations
     /// should make this as atomic as the backend allows (the std backend writes
     /// to a temporary sibling and renames — see `StdFs::write`).
