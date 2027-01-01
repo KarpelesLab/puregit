@@ -5,7 +5,7 @@ use crate::{Error, Result};
 use std::io::{BufReader, Read};
 
 const MAX_ADVERTISEMENT_BYTES: usize = 128 * 1024 * 1024;
-const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Decode each pkt-line exactly once. After the flush the peer waits for
 /// our request, so there is no response data for this buffer to retain.

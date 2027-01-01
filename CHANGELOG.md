@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream fetches and clones over TCP and SSH to disk as packets arrive,
+  with support for raw and multiplexed packs, shallow boundaries and
+  partial clone backfills.
+
 - Index seekable files and stream `index-pack --stdin` into the repository
   with checksum verification, thin-pack completion and temporary file
   cleanup. Library users can call `Repository::ingest_fetch_stream` for

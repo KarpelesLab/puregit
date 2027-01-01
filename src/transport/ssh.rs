@@ -253,6 +253,16 @@ impl Transport for SshTransport {
     }
 
     fn exchange(&mut self, service: Service, request: &[u8]) -> Result<Vec<u8>> {
+        stream::response(self.send(service, request)?)
+    }
+
+    fn upload_pack_stream(&mut self, request: &[u8]) -> Result<Option<Box<dyn std::io::Read>>> {
+        Ok(Some(Box::new(self.send(Service::UploadPack, request)?)))
+    }
+}
+
+impl SshTransport {
+    fn send(&mut self, service: Service, request: &[u8]) -> Result<OwnedChannelStream> {
         // The channel opened in discover() is reused for the negotiation.
         if self.service != Some(service) || self.stream.is_none() {
             self.open_service(service)?;
@@ -266,10 +276,7 @@ impl Transport for SshTransport {
             .map_err(|e| Error::Io(e.to_string()))?;
         stream.flush().map_err(|e| Error::Io(e.to_string()))?;
 
-        // Read the whole response (the server closes the channel after the pack
-        // / report-status), enforcing a running cap so a server that keeps
-        // streaming without ever closing the channel cannot exhaust memory.
-        stream::response(stream)
+        Ok(stream)
     }
 }
 

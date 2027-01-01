@@ -159,12 +159,22 @@ impl Transport for GitTransport {
         Ok(advert)
     }
     fn exchange(&mut self, service: Service, request: &[u8]) -> Result<Vec<u8>> {
+        stream::response(self.send(service, request)?)
+    }
+
+    fn upload_pack_stream(&mut self, request: &[u8]) -> Result<Option<Box<dyn std::io::Read>>> {
+        Ok(Some(Box::new(self.send(Service::UploadPack, request)?)))
+    }
+}
+
+impl GitTransport {
+    fn send(&mut self, service: Service, request: &[u8]) -> Result<Socket> {
         if self.session.as_ref().map(|(s, _)| *s) != Some(service) {
             self.discover(service)?;
         }
         let (_, mut socket) = self.session.take().unwrap();
         socket.write_all(request)?;
-        stream::response(socket)
+        Ok(socket)
     }
 }
 

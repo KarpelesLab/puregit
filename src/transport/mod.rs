@@ -54,6 +54,14 @@ pub trait Transport {
     /// and returns the raw response bytes (the sideband-demuxed pack for a
     /// fetch, or the report-status for a push).
     fn exchange(&mut self, service: Service, request: &[u8]) -> Result<Vec<u8>>;
+
+    /// Optionally send a final upload-pack request and return the live
+    /// response, including negotiation packets and sideband framing.
+    /// Return `None` without sending to use [`Transport::exchange`] instead.
+    #[cfg(feature = "std")]
+    fn upload_pack_stream(&mut self, _request: &[u8]) -> Result<Option<Box<dyn std::io::Read>>> {
+        Ok(None)
+    }
 }
 
 #[cfg(feature = "http")]
@@ -68,4 +76,4 @@ pub mod ssh_config;
 #[cfg(all(feature = "client", feature = "std"))]
 pub mod git;
 #[cfg(all(feature = "std", any(feature = "client", feature = "ssh")))]
-mod stream;
+pub(crate) mod stream;

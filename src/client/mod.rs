@@ -181,34 +181,10 @@ pub fn fetch_advertised_with_tags(
 
     let sideband = req.capabilities.has("side-band-64k");
     let request = req.encode()?;
-    let response = transport.exchange(Service::UploadPack, &request)?;
-
-    // When we negotiated `side-band-64k`, the pack arrives multiplexed on
-    // channel 1 and must be demuxed; otherwise it follows the `NAK` line raw.
-    let pack = if sideband {
-        demux_sideband_pack(&response)?
-    } else {
-        strip_to_pack(&response)?.to_vec()
-    };
-
-    let ids = repo.ingest_fetch(&pack)?;
-
-    // A shallow fetch's response carries `shallow`/`unshallow` updates before the
-    // pack (raw pkt-lines, independent of sideband); apply them to the boundary.
-    if depth.is_some() {
-        let (add, remove) = parse_shallow_updates(repo.algo(), &response)?;
-        let mut boundary: alloc::collections::BTreeSet<ObjectId> =
-            repo.shallow()?.into_iter().collect();
-        boundary.extend(add);
-        for oid in &remove {
-            boundary.remove(oid);
-        }
-        repo.write_shallow(&boundary.into_iter().collect::<Vec<_>>())?;
-    }
-
+    let received_objects = receive_pack(repo, transport, &request, sideband, depth.is_some())?;
     Ok(FetchOutcome {
         refs: advert.refs,
-        received_objects: ids.len(),
+        received_objects,
     })
 }
 
@@ -249,14 +225,7 @@ pub fn fetch_objects(
         .add_value("object-format", repo.algo().name());
 
     let sideband = req.capabilities.has("side-band-64k");
-    let response = transport.exchange(Service::UploadPack, &req.encode()?)?;
-    let pack = if sideband {
-        demux_sideband_pack(&response)?
-    } else {
-        strip_to_pack(&response)?.to_vec()
-    };
-    let ids = repo.ingest_fetch(&pack)?;
-    Ok(ids.len())
+    receive_pack(repo, transport, &req.encode()?, sideband, false)
 }
 
 /// An upper bound on backfill rounds, so a server that keeps failing to deliver
@@ -398,17 +367,123 @@ pub fn fetch_negotiated(
         done: true,
         ..Default::default()
     };
-    let resp = transport.exchange(Service::UploadPack, &req.encode()?)?;
-    let pack = if sideband {
-        demux_sideband_pack(&resp)?
-    } else {
-        strip_to_pack(&resp)?.to_vec()
-    };
-    let ids = repo.ingest_fetch(&pack)?;
+    let received_objects = receive_pack(repo, transport, &req.encode()?, sideband, false)?;
     Ok(FetchOutcome {
         refs: advert.refs,
-        received_objects: ids.len(),
+        received_objects,
     })
+}
+
+fn receive_pack(
+    repo: &mut Repository,
+    transport: &mut dyn Transport,
+    request: &[u8],
+    sideband: bool,
+    shallow: bool,
+) -> Result<usize> {
+    let mut updates = (Vec::new(), Vec::new());
+    let ids = if let Some(stream) = transport.upload_pack_stream(request)? {
+        repo.receive_fetch(|out| {
+            updates = stream_pack(stream, out, repo.algo(), sideband)?;
+            Ok(())
+        })?
+    } else {
+        // Stateless transports may concatenate several independent packs,
+        // e.g. an inline v2 pack followed by its packfile-uris.
+        let response = transport.exchange(Service::UploadPack, request)?;
+        if shallow {
+            updates = parse_shallow_updates(repo.algo(), &response)?;
+        }
+        if sideband {
+            repo.ingest_fetch(&demux_sideband_pack(&response)?)?
+        } else {
+            repo.ingest_fetch(strip_to_pack(&response)?)?
+        }
+    };
+    if shallow {
+        let (add, remove) = updates;
+        let mut boundary: alloc::collections::BTreeSet<ObjectId> =
+            repo.shallow()?.into_iter().collect();
+        boundary.extend(add);
+        for oid in &remove {
+            boundary.remove(oid);
+        }
+        repo.write_shallow(&boundary.into_iter().collect::<Vec<_>>())?;
+    }
+
+    Ok(ids.len())
+}
+
+/// Drain a single v0/v1 stream. Retain only the current packet and shallow
+/// boundaries. On an error after band 1 the receiver discards the staged file.
+fn stream_pack(
+    input: impl std::io::Read,
+    out: &mut dyn std::io::Write,
+    algo: crate::oid::HashAlgo,
+    sideband: bool,
+) -> Result<(Vec<ObjectId>, Vec<ObjectId>)> {
+    use crate::transport::stream::MAX_RESPONSE_BYTES;
+    use std::io::{BufReader, Read};
+    let mut input = BufReader::new(input).take(MAX_RESPONSE_BYTES + 1);
+    let mut payload = Vec::new();
+    let mut started = false;
+    let mut updates = (Vec::new(), Vec::new());
+    let mut prefix = [0u8; 4];
+    let mut n = 0;
+    loop {
+        input.read_exact(&mut prefix)?;
+        if &prefix == b"PACK" && !sideband {
+            out.write_all(&prefix)?;
+            std::io::copy(&mut input, out)?;
+            if input.limit() == 0 {
+                return Err(Error::Protocol("response exceeded size limit".into()));
+            }
+            return Ok(updates);
+        }
+        if !started && n >= MAX_PREPACK_PKTLINES {
+            return Err(Error::Protocol("too many pre-pack pkt-lines".into()));
+        }
+        n += 1;
+        if input.limit() == 0 {
+            return Err(Error::Protocol("response exceeded size limit".into()));
+        }
+        let len = pktline::parse_len_prefix(&prefix)? as usize;
+        match len {
+            0 if started => return Ok(updates),
+            0..=2 => continue,
+            4..=pktline::MAX_PKTLINE_LEN => {}
+            _ => return Err(Error::Protocol("invalid upload-pack packet length".into())),
+        }
+        payload.resize(len - 4, 0);
+        input.read_exact(&mut payload)?;
+        if let Some(error) = payload.strip_prefix(b"ERR ") {
+            return Err(Error::Protocol(format!(
+                "remote error: {}",
+                String::from_utf8_lossy(error).trim_end()
+            )));
+        }
+        match payload.first() {
+            Some(1) if sideband => {
+                started = true;
+                out.write_all(&payload[1..])?;
+            }
+            Some(2) if sideband => {}
+            Some(3) if sideband => {
+                return Err(Error::Protocol(format!(
+                    "upload-pack sideband error: {}",
+                    String::from_utf8_lossy(&payload[1..])
+                )));
+            }
+            _ if started => return Err(Error::Protocol("unexpected upload-pack sideband".into())),
+            _ => {
+                if let Some(rest) = payload.strip_prefix(b"shallow ") {
+                    updates.0.push(parse_oid_line(algo, rest)?);
+                } else if let Some(rest) = payload.strip_prefix(b"unshallow ") {
+                    updates.1.push(parse_oid_line(algo, rest)?);
+                }
+            }
+        }
+    }
 }
 
 /// Enumerates the local commit history from `tips`, most-recent first, capped at
@@ -888,6 +963,38 @@ fn demux_sideband_pack(response: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_response_framing() {
+        use crate::oid::HashAlgo;
+        let algo = HashAlgo::Sha1;
+        let id = ObjectId::zero(algo);
+        let mut wire = pktline::encode_data(format!("shallow {id}\n").as_bytes()).unwrap();
+        wire.extend_from_slice(b"00000008NAK\n");
+        let mut raw = wire.clone();
+        raw.extend_from_slice(b"PACKraw");
+        let mut out = Vec::new();
+        let (add, _) = stream_pack(&raw[..], &mut out, algo, false).unwrap();
+        assert_eq!(out, b"PACKraw");
+        assert_eq!(add, [id]);
+        for part in [&b"\x01PA"[..], b"\x02progress", b"\x01CKdata"] {
+            wire.extend(pktline::encode_data(part).unwrap());
+        }
+        let mut failure = wire.clone();
+        failure.extend(pktline::encode_data(b"\x03transfer aborted").unwrap());
+        assert!(
+            stream_pack(&failure[..], &mut Vec::new(), algo, true)
+                .unwrap_err()
+                .to_string()
+                .contains("transfer aborted")
+        );
+        assert!(stream_pack(&wire[..], &mut Vec::new(), algo, true).is_err());
+        wire.extend_from_slice(b"0000");
+        out.clear();
+        let (add, _) = stream_pack(&wire[..], &mut out, algo, true).unwrap();
+        assert_eq!(out, b"PACKdata");
+        assert_eq!(add, [id]);
+    }
 
     #[test]
     fn every_push_gets_an_outcome() {
