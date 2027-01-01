@@ -263,3 +263,45 @@ fn alternate_split_index() {
     assert!(!p.join(".git/index").exists());
     assert_eq!(ctx.git_ok_env(&p, &["ls-files"], &env), "first\nsecond\n");
 }
+
+#[test]
+fn write_tree_prefix_and_missing_objects() {
+    let Some(ctx) = Ctx::new("tree-prefix") else {
+        return;
+    };
+    setup(&ctx);
+    let (g, p) = (ctx.root().join("g"), ctx.root().join("p"));
+    for d in [&g, &p] {
+        for path in ["d.rs", "d-a", "d0", "d/child/file", "d/child.txt"] {
+            write(d, path, path);
+        }
+        ctx.git_ok(d, &["add", "."]);
+    }
+    for prefix in [
+        "",
+        "d",
+        "d/",
+        "d/child",
+        "d//child/",
+        "d/b",
+        "./d",
+        "/d/",
+        "missing",
+    ] {
+        ctx.same_err(&g, &p, &["write-tree", &format!("--prefix={prefix}")]);
+    }
+    ctx.same(&g, &p, &["write-tree", "--prefix", "d/"]);
+    for d in [&g, &p] {
+        ctx.git_ok(
+            d,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644,abcd000000000000000000000000000000000000,absent",
+            ],
+        );
+    }
+    ctx.same_err(&g, &p, &["write-tree"]);
+    ctx.same(&g, &p, &["write-tree", "--missing-ok"]);
+}

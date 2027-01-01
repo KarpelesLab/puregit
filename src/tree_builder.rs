@@ -16,35 +16,41 @@ use alloc::vec::Vec;
 use crate::error::{Error, Result};
 use crate::index::Index;
 use crate::object::ObjectType;
-use crate::object::tree::{FileMode, Tree, TreeEntry};
+use crate::object::tree::{FileMode, append_entry, cmp_names};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
 
 /// Writes the tree objects described by `index` into `odb`, returning the root
 /// tree id. Errors if the index has conflict-stage entries.
 pub fn write_tree_from_index<D: ObjectDatabase>(odb: &D, index: &Index) -> Result<ObjectId> {
-    // Collect stage-0 entries as (path, mode, id), sorted by path so entries of
-    // the same directory are contiguous.
-    let mut flat: Vec<(Vec<u8>, FileMode, ObjectId)> = Vec::new();
-    for e in &index.entries {
-        if e.stage != 0 {
-            return Err(Error::Reference(
-                "cannot write-tree: index has unmerged (conflict) entries".into(),
-            ));
-        }
-        // An intent-to-add entry (`git add -N`) is a placeholder, not content:
-        // git leaves it out of the tree it writes.
-        if e.extended_flags & crate::index::EXT_INTENT_TO_ADD != 0 {
-            continue;
-        }
-        let path = if e.is_sparse_directory() {
-            &e.path[..e.path.len() - 1]
-        } else {
-            &e.path
-        };
-        flat.push((path.to_vec(), FileMode::from_mode_bits(e.mode)?, e.id));
+    if index.entries.iter().any(|e| e.stage != 0) {
+        return Err(Error::Reference(
+            "cannot write-tree: index has unmerged (conflict) entries".into(),
+        ));
     }
-    write_tree_from_entries(odb, flat)
+    let file =
+        |e: &'_ crate::index::IndexEntry| e.extended_flags & crate::index::EXT_INTENT_TO_ADD == 0;
+    // Parsed indexes are already in tree order, with a real trailing
+    // slash on sparse directories. Only sort pointers for unsorted input.
+    if index.entries.is_sorted_by(|a, b| a.path <= b.path) {
+        build(
+            odb,
+            index.entries.iter().filter(|e| file(e)).map(index_entry),
+        )
+    } else {
+        let mut sorted: Vec<_> = index.entries.iter().filter(|e| file(e)).collect();
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+        build(odb, sorted.into_iter().map(index_entry))
+    }
+}
+
+fn index_entry(e: &crate::index::IndexEntry) -> Result<(&[u8], FileMode, ObjectId)> {
+    let path = if e.is_sparse_directory() {
+        &e.path[..e.path.len() - 1]
+    } else {
+        &e.path
+    };
+    Ok((path, FileMode::from_mode_bits(e.mode)?, e.id))
 }
 
 /// Builds nested tree objects from a flat `(path, mode, id)` entry list (paths
@@ -55,58 +61,71 @@ pub fn write_tree_from_entries<D: ObjectDatabase>(
     odb: &D,
     mut entries: Vec<(Vec<u8>, FileMode, ObjectId)>,
 ) -> Result<ObjectId> {
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    build(odb, &entries)
+    entries.sort_by(|a, b| cmp_names(&a.0, a.1, &b.0, b.1));
+    build(
+        odb,
+        entries
+            .iter()
+            .map(|(path, mode, id)| Ok((path.as_slice(), *mode, *id))),
+    )
 }
 
-/// Recursively builds one tree from `entries` (paths relative to this tree),
-/// writing it and any subtrees, and returns this tree's id.
-fn build<D: ObjectDatabase>(
-    odb: &D,
-    entries: &[(Vec<u8>, FileMode, ObjectId)],
-) -> Result<ObjectId> {
-    let mut tree_entries: Vec<TreeEntry> = Vec::new();
-    let mut i = 0;
-    while i < entries.len() {
-        let (path, mode, id) = &entries[i];
-        match path.iter().position(|&b| b == b'/') {
-            None => {
-                // A leaf file at this level.
-                tree_entries.push(TreeEntry {
-                    mode: *mode,
-                    name: path.clone(),
-                    id: *id,
-                });
-                i += 1;
-            }
-            Some(slash) => {
-                // A subdirectory: gather every consecutive entry under it,
-                // stripping the `dir/` prefix, then build that subtree.
-                let dir = &path[..slash];
-                let mut sub: Vec<(Vec<u8>, FileMode, ObjectId)> = Vec::new();
-                while i < entries.len() {
-                    let p = &entries[i].0;
-                    if p.len() > slash && &p[..slash] == dir && p[slash] == b'/' {
-                        sub.push((p[slash + 1..].to_vec(), entries[i].1, entries[i].2));
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let subtree = build(odb, &sub)?;
-                tree_entries.push(TreeEntry {
-                    mode: FileMode::Tree,
-                    name: dir.to_vec(),
-                    id: subtree,
-                });
-            }
-        }
-    }
+/// One open directory. Its prefix always includes the trailing slash,
+/// except for the root whose prefix is empty.
+struct Directory<'a> {
+    prefix: &'a [u8],
+    bytes: Vec<u8>,
+}
 
-    let tree = Tree {
-        entries: tree_entries,
-    };
-    odb.write(ObjectType::Tree, &tree.serialize())
+fn finish<D: ObjectDatabase>(odb: &D, stack: &mut Vec<Directory<'_>>) -> Result<()> {
+    let dir = stack.pop().unwrap();
+    let parent = stack.last_mut().unwrap();
+    let id = odb.write(ObjectType::Tree, &dir.bytes)?;
+    let name = &dir.prefix[parent.prefix.len()..dir.prefix.len() - 1];
+    append_entry(&mut parent.bytes, FileMode::Tree, name, &id);
+    Ok(())
+}
+
+/// Consume sorted paths once. As soon as a path leaves a directory its
+/// payload is complete and can be written directly into the object store.
+fn build<'a, D: ObjectDatabase>(
+    odb: &D,
+    entries: impl IntoIterator<Item = Result<(&'a [u8], FileMode, ObjectId)>>,
+) -> Result<ObjectId> {
+    let mut stack = alloc::vec![Directory {
+        prefix: b"",
+        bytes: Vec::new()
+    }];
+    for entry in entries {
+        let (path, mode, id) = entry?;
+        while !path.starts_with(stack.last().unwrap().prefix) {
+            finish(odb, &mut stack)?;
+        }
+        let mut start = stack.last().unwrap().prefix.len();
+        while let Some(slash) = path[start..].iter().position(|&b| b == b'/') {
+            if slash == 0 || path[start..start + slash].contains(&0) {
+                return Err(Error::Parse("tree: invalid directory name".into()));
+            }
+            start += slash + 1;
+            stack.push(Directory {
+                prefix: &path[..start],
+                bytes: Vec::new(),
+            });
+        }
+        if start == path.len() || path[start..].contains(&0) {
+            return Err(Error::Parse("tree: invalid file name".into()));
+        }
+        append_entry(
+            &mut stack.last_mut().unwrap().bytes,
+            mode,
+            &path[start..],
+            &id,
+        );
+    }
+    while stack.len() > 1 {
+        finish(odb, &mut stack)?;
+    }
+    odb.write(ObjectType::Tree, &stack[0].bytes)
 }
 
 #[cfg(test)]
@@ -132,6 +151,35 @@ mod tests {
             extended_flags: 0,
             path: path.to_vec(),
         }
+    }
+
+    #[test]
+    fn deep_path_and_shared_directory_prefixes() {
+        let odb = MemoryOdb::new(HashAlgo::Sha1);
+        let blob = odb.write(ObjectType::Blob, b"x").unwrap();
+        let mut path = b"a/".repeat(4096);
+        path.push(b'f');
+        let mut index = Index::new(HashAlgo::Sha1);
+        index.entries.push(entry(&path, blob));
+        index.entries.push(entry(b"a.txt", blob));
+        index.entries.push(entry(b"a0", blob));
+        index.entries.push(entry(b"a-b", blob));
+        let id = write_tree_from_index(&odb, &index).unwrap();
+        let crate::object::Object::Tree(root) = odb.read_object(&id).unwrap() else {
+            panic!()
+        };
+        let names: Vec<_> = root.entries.iter().map(|e| e.name.as_slice()).collect();
+        assert_eq!(names, [b"a-b".as_slice(), b"a.txt", b"a", b"a0"]);
+        let files = crate::walk::flatten_tree(&odb, &id).unwrap();
+        assert_eq!(files.len(), 4);
+        assert_eq!(files.get(&path), Some(&(FileMode::Regular, blob)));
+        let mut flat = files
+            .into_iter()
+            .filter(|(p, _)| *p != path)
+            .map(|(p, (mode, id))| (p, mode, id))
+            .collect::<Vec<_>>();
+        flat.push((b"a".to_vec(), FileMode::Tree, root.get(b"a").unwrap().id));
+        assert_eq!(write_tree_from_entries(&odb, flat).unwrap(), id);
     }
 
     #[test]

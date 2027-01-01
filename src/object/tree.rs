@@ -158,16 +158,21 @@ impl Tree {
     /// Serializes the tree to its canonical bytes, sorting entries the way git
     /// does (by name, treating subtree names as if suffixed with `/`).
     pub fn serialize(&self) -> Vec<u8> {
-        let mut sorted: Vec<&TreeEntry> = self.entries.iter().collect();
-        sorted.sort_by(|a, b| cmp_entry_names(a, b));
-
         let mut out = Vec::new();
-        for e in sorted {
-            out.extend_from_slice(e.mode.as_octal().as_bytes());
-            out.push(b' ');
-            out.extend_from_slice(&e.name);
-            out.push(0);
-            out.extend_from_slice(e.id.as_bytes());
+        let mut emit = |e: &TreeEntry| append_entry(&mut out, e.mode, &e.name, &e.id);
+        if self
+            .entries
+            .is_sorted_by(|a, b| cmp_entry_names(a, b).is_le())
+        {
+            for e in &self.entries {
+                emit(e);
+            }
+        } else {
+            let mut sorted: Vec<&TreeEntry> = self.entries.iter().collect();
+            sorted.sort_by(|a, b| cmp_entry_names(a, b));
+            for e in sorted {
+                emit(e);
+            }
         }
         out
     }
@@ -277,17 +282,25 @@ fn is_hfs_dot_git(name: &[u8]) -> bool {
 /// though its name had a trailing `/`, so `foo` (file) sorts before `foo/`
 /// (subtree) when another entry named `foo.txt` exists between them.
 fn cmp_entry_names(a: &TreeEntry, b: &TreeEntry) -> core::cmp::Ordering {
-    let a_name = effective_name(a);
-    let b_name = effective_name(b);
-    a_name.cmp(&b_name)
+    cmp_names(&a.name, a.mode, &b.name, b.mode)
 }
 
-fn effective_name(e: &TreeEntry) -> Vec<u8> {
-    let mut n = e.name.clone();
-    if e.mode.is_tree() {
-        n.push(b'/');
-    }
-    n
+/// Compare the common bytes first and inspect the virtual trailing slash
+/// only when one name is a prefix of the other.
+pub(crate) fn cmp_names(a: &[u8], ma: FileMode, b: &[u8], mb: FileMode) -> core::cmp::Ordering {
+    let n = a.len().min(b.len());
+    a[..n].cmp(&b[..n]).then_with(|| {
+        let next = |s: &[u8], m: FileMode| s.get(n).copied().or(m.is_tree().then_some(b'/'));
+        next(a, ma).cmp(&next(b, mb)).then(a.len().cmp(&b.len()))
+    })
+}
+
+pub(crate) fn append_entry(out: &mut Vec<u8>, mode: FileMode, name: &[u8], id: &ObjectId) {
+    out.extend_from_slice(mode.as_octal().as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(name);
+    out.push(0);
+    out.extend_from_slice(id.as_bytes());
 }
 
 #[cfg(test)]

@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Build trees in one pass over sorted index entries. Avoid recursive
+  directory copies and temporary names during tree sorting. Handle
+  `write-tree --prefix`, `--missing-ok` and missing-object diagnostics.
+
 - Read and update Git split indexes with additions, replacements and
   deletions. Check base identities and bitmap bounds, preserve conflict
   stages and include alternate indexes in maintenance without rereading

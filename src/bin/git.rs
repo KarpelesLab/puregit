@@ -301,6 +301,7 @@ fn main() -> ExitCode {
         "check-ignore" => Some(cmd_check_ignore),
         "ls-files" => Some(cmd_ls_files),
         "update-index" => Some(update_index::run),
+        "write-tree" => Some(cmd_write_tree),
         _ => None,
     };
     if let Some(run) = by_name {
@@ -340,7 +341,6 @@ fn main() -> ExitCode {
         "cat-file" => cmd_cat_file(rest),
         "replace" => replace::run(rest),
         "rev-parse" => cmd_rev_parse(rest),
-        "write-tree" => cmd_write_tree(rest),
         "read-tree" => cmd_read_tree(rest),
         "mktree" => cmd_mktree(rest),
         "commit-tree" => cmd_commit_tree(rest),

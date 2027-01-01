@@ -179,7 +179,9 @@ matches git's HEAD, history, and checkout exactly).
   Older shared files are retained for other readers.
 - **Index plumbing** includes `update-index` with batch stdin and index-info
   records, cache entries, refresh, chmod, assume-unchanged, skip-worktree,
-  add and remove. Inspect stages and flags with `ls-files -sv`.
+  add and remove. Inspect stages and flags with `ls-files -sv`. Use
+  `write-tree --prefix=src/` to get a subtree ID or `--missing-ok` to
+  allow object IDs absent from the local store.
 - **Batch staging** uses `Repository::stage_paths` to apply many edits in memory.
   Acquire `Repository::lock_index` before reading, then prepare and publish once.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename
