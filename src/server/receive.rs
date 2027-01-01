@@ -26,7 +26,7 @@ use core::cell::RefCell;
 use std::path::Path;
 
 use super::access::HiddenRefs;
-use super::{PostReceiveHook, UpdateHook, split_at_flush};
+use super::{PostReceiveHook, ReceiveHooks, TransactionPhase, UpdateHook, split_at_flush};
 use crate::checkout::CheckoutMode;
 use crate::config::Config;
 use crate::discovery::same_path;
@@ -84,6 +84,7 @@ pub(super) struct Policy {
     max_input: Option<u64>,
     unpack_limit: usize,
     advertise_atomic: bool,
+    pub(super) push_options: bool,
     hidden: HiddenRefs,
 }
 
@@ -98,6 +99,7 @@ impl Default for Policy {
             max_input: None,
             unpack_limit: 100,
             advertise_atomic: true,
+            push_options: false,
             hidden: HiddenRefs::default(),
         }
     }
@@ -159,6 +161,7 @@ impl Policy {
                 })
                 .transpose()?
                 .unwrap_or(default.unpack_limit),
+            push_options: flag("advertisePushOptions", false)?,
             advertise_atomic: flag("advertiseAtomic", default.advertise_atomic)?,
             hidden: HiddenRefs::from_config(config, "receive"),
         })
@@ -645,6 +648,7 @@ struct Push<'a, D, V: Vfs> {
     policy: &'a Policy,
     around: Option<Surroundings<'a>>,
     hook: &'a UpdateHook<'a>,
+    callbacks: Option<&'a dyn ReceiveHooks>,
     commands: &'a [RefUpdateCommand],
     /// Where the history of the repository ends.
     shallow: BTreeSet<ObjectId>,
@@ -659,6 +663,29 @@ pub(super) enum Request<'a> {
     Buffered(&'a [u8]),
     Stream(&'a [u8], &'a mut dyn std::io::Read),
     Body(&'a [u8], &'a mut dyn std::io::Read, Option<u64>, u64),
+}
+
+/// Read exactly through the option flush. Keep the remainder available for
+/// the pack decoder and bound both the byte count and environment entries.
+fn read_options(mut input: impl std::io::Read) -> Result<(Vec<Vec<u8>>, usize)> {
+    let mut options = Vec::new();
+    let mut size = 0;
+    loop {
+        let (packet, raw) = super::daemon::read_pktline(&mut input)?;
+        size += raw.len();
+        if size > 1024 * 1024 {
+            return Err(Error::Protocol("push options too large".into()));
+        }
+        match packet {
+            Packet::Flush => return Ok((options, size)),
+            Packet::Data(option)
+                if options.len() < 1024 && !option.contains(&0) && !option.contains(&b'\n') =>
+            {
+                options.push(option)
+            }
+            _ => return Err(Error::Protocol("invalid push options".into())),
+        }
+    }
 }
 
 /// Handles a push: see the [module docs](self). `repo` is the repository that
@@ -678,16 +705,44 @@ where
 {
     // The commands are pkt-lines up to the first flush; then comes the pack,
     // unless there is nothing but deletions.
-    let (request, stream, body) = match request {
+    let (request, mut stream, mut body) = match request {
         Request::Buffered(bytes) => (bytes, None, None),
         Request::Stream(commands, input) => (commands, Some(input), None),
         Request::Body(commands, input, expected, maximum) => {
             (commands, Some(input), Some((expected, maximum)))
         }
     };
-    let (command_bytes, pack_start) = split_at_flush(request)?;
+    let (command_bytes, mut pack_start) = split_at_flush(request)?;
     let packets = pktline::decode_all(command_bytes)?;
     let req = PushRequest::parse(odb.algo(), &packets)?;
+    let options = if req.capabilities.has("push-options") {
+        if !policy.push_options {
+            return Err(Error::Protocol("push options are disabled".into()));
+        }
+        let options = if let Some(input) = stream.as_mut() {
+            let (options, size) = read_options(input)?;
+            if let Some((expected, max)) = &mut body {
+                let subtract = |value: &mut u64| -> Result<()> {
+                    *value = value
+                        .checked_sub(size as u64)
+                        .ok_or_else(|| Error::Protocol("push options exceed body length".into()))?;
+                    Ok(())
+                };
+                subtract(max)?;
+                if let Some(expected) = expected {
+                    subtract(expected)?;
+                }
+            }
+            options
+        } else {
+            let (options, size) = read_options(&request[pack_start..])?;
+            pack_start += size;
+            options
+        };
+        Some(options)
+    } else {
+        None
+    };
     let quarantine = match (repo, stream) {
         (Some(repo), Some(input)) if req.commands.iter().any(|c| !c.new.is_zero()) => {
             Quarantine::stream(odb, repo, input, policy, body)
@@ -705,6 +760,9 @@ where
 
     let mut outcomes = Outcomes(alloc::vec![None; req.commands.len()]);
     let mut warnings = Vec::new();
+    let callbacks = repo
+        .and_then(|repo| repo.receive_hooks.map(|make| make(repo)))
+        .transpose()?;
     let unpack = match quarantine {
         Err(reason) => {
             for i in 0..req.commands.len() {
@@ -719,6 +777,7 @@ where
                 policy,
                 around: repo.map(|repo| Surroundings { repo, policy }),
                 hook,
+                callbacks: callbacks.as_deref(),
                 commands: &req.commands,
                 shallow: match repo {
                     Some(repo) => repo.shallow()?.into_iter().collect(),
@@ -730,7 +789,31 @@ where
                 atomic: req.capabilities.has("atomic"),
                 warnings: RefCell::new(Vec::new()),
             };
-            push.run(&mut outcomes)?;
+            let veto = match (repo, &callbacks) {
+                (Some(repo), Some(callbacks)) if !req.commands.is_empty() => {
+                    if req.commands.iter().any(|cmd| !is_valid_ref_name(&cmd.name)) {
+                        Some("invalid ref name".into())
+                    } else {
+                        repo.objects()
+                            .during_hook(objects.received.clone(), || {
+                                callbacks.pre_receive(
+                                    &req.commands,
+                                    &objects.ids,
+                                    options.as_deref(),
+                                )
+                            })
+                            .err()
+                    }
+                }
+                _ => None,
+            };
+            if let Some(reason) = veto {
+                for i in 0..req.commands.len() {
+                    outcomes.refuse(i, &one_line(&reason));
+                }
+            } else {
+                push.run(&mut outcomes)?;
+            }
             warnings = push.warnings.take();
             Ok(())
         }
@@ -743,6 +826,17 @@ where
         })
         .collect();
     if unpack.is_ok() {
+        if let Some(hooks) = callbacks {
+            let successful: Vec<_> = req
+                .commands
+                .iter()
+                .zip(&results)
+                .filter_map(|(c, (_, result))| result.is_ok().then_some(c))
+                .collect();
+            if !successful.is_empty() {
+                hooks.post_receive(&successful, options.as_deref());
+            }
+        }
         post(&results);
     }
     let report = ReportStatus {
@@ -913,10 +1007,14 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
         let repo = self.around.as_ref().map(|a| a.repo);
         good.retain(|update| {
             let hook = || {
-                update
-                    .commands
-                    .iter()
-                    .try_for_each(|&i| (self.hook)(&self.commands[i]))
+                update.commands.iter().try_for_each(|&i| {
+                    let cmd = &self.commands[i];
+                    (self.hook)(cmd)?;
+                    if let Some(callbacks) = self.callbacks {
+                        callbacks.update(cmd).map_err(|s| one_line(&s))?;
+                    }
+                    Ok::<_, String>(())
+                })
             };
             let verdict = match repo {
                 Some(repo) => repo
@@ -940,16 +1038,14 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
                 .collect();
             wanted = self.reach(&news, &tips).map_err(Error::Pack)?;
         }
-        if self.objects.keep(&wanted, repo).is_err() {
-            for update in &good {
-                outcomes.set(update, &Err("failed to store the objects".to_string()));
-            }
-            return Ok(());
-        }
-
+        // Leave the objects in quarantine until the first transaction
+        // passes the hook and expected-old checks. A veto of every update
+        // must leave the receiver's permanent object store untouched.
+        let stored = std::cell::OnceCell::new();
+        let store = || *stored.get_or_init(|| self.objects.keep(&wanted, repo).is_ok());
         let groups = if self.atomic { good.len().max(1) } else { 1 };
         for group in good.chunks(groups) {
-            for (update, outcome) in group.iter().zip(self.write(group)) {
+            for (update, outcome) in group.iter().zip(self.write(group, &store)) {
                 outcomes.set(update, &outcome);
             }
         }
@@ -1027,8 +1123,36 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
 
     /// Carries out all of `group`, or nothing if one of the refs has changed or
     /// cannot be locked, or a work tree is in the way.
-    fn write(&self, group: &[&Update]) -> Vec<Outcome> {
+    fn write(&self, group: &[&Update], store: &impl Fn() -> bool) -> Vec<Outcome> {
         let fail = |at, reason| all_failed(group.len(), at, reason);
+        let transaction = |phase| -> Outcome {
+            if let Some(hooks) = self.callbacks {
+                let commands: Vec<_> = group
+                    .iter()
+                    .flat_map(|u| u.commands.iter().map(|&i| &self.commands[i]))
+                    .collect();
+                let check = || {
+                    hooks
+                        .transaction(phase, &commands)
+                        .map_err(|s| one_line(&s))
+                };
+                if let Some(around) = &self.around
+                    && phase != TransactionPhase::Committed
+                {
+                    around
+                        .repo
+                        .objects()
+                        .during_hook(self.objects.received.clone(), check)?;
+                } else {
+                    check()?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(reason) = transaction(TransactionPhase::Preparing) {
+            let _ = transaction(TransactionPhase::Aborted);
+            return fail(0, reason);
+        }
         // Until the locks are released, nobody who keeps to the protocol
         // changes these refs.
         let mut locks = Vec::new();
@@ -1036,12 +1160,27 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
             let value = Reference::Direct(update.new);
             let value = (!update.new.is_zero()).then_some(&value);
             let Ok(lock) = self.refs.lock(&update.target, value) else {
+                drop(locks);
+                let _ = transaction(TransactionPhase::Aborted);
                 return fail(i, "failed to lock ref".to_string());
             };
             if let Err(reason) = update.check_old(&Current::of(self.refs, &update.target)) {
+                drop(lock);
+                drop(locks);
+                let _ = transaction(TransactionPhase::Aborted);
                 return fail(i, reason);
             }
             locks.push(Some(lock));
+        }
+        if let Err(reason) = transaction(TransactionPhase::Prepared) {
+            drop(locks);
+            let _ = transaction(TransactionPhase::Aborted);
+            return fail(0, reason);
+        }
+        if !store() {
+            drop(locks);
+            let _ = transaction(TransactionPhase::Aborted);
+            return fail(0, "failed to store the objects".to_string());
         }
         let mut moved: Vec<(Vec<Moved>, Option<&str>)> = Vec::new();
         for (i, update) in group.iter().enumerate() {
@@ -1059,6 +1198,8 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
             moved.push((here, outcome.as_ref().ok().copied().flatten()));
             if let Err(reason) = outcome {
                 moved.iter().flat_map(|m| &m.0).for_each(Moved::undo);
+                drop(locks);
+                let _ = transaction(TransactionPhase::Aborted);
                 return fail(i, reason);
             }
         }
@@ -1086,6 +1227,11 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
             }
             written[i] = result.map_err(|_| "failed to update ref".to_string());
         }
+        let _ = transaction(if written.iter().all(|result| result.is_ok()) {
+            TransactionPhase::Committed
+        } else {
+            TransactionPhase::Aborted
+        });
         written
     }
 }

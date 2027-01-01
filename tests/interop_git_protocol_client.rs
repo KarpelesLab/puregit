@@ -450,8 +450,29 @@ fn scenario_push(kind: Kind) {
         );
         env.fsck(&fx.bare, &format!("{ctx} after ff push"));
 
-        // Create a new branch.
-        let report = push("refs/heads/main", "refs/heads/pg-branch");
+        // Create a new branch with a separate list of push-option packets.
+        env.git(
+            &fx.bare,
+            &["config", "receive.advertisePushOptions", "true"],
+        );
+        let report = {
+            let repo = Repository::open(&dest).unwrap();
+            let mut t = server.transport(&env, &name, v);
+            let ad = t.discover(Service::ReceivePack).unwrap();
+            client::push_with_options(
+                &repo,
+                &mut *t,
+                &ad,
+                vec![puregit::protocol::RefUpdateCommand {
+                    name: "refs/heads/pg-branch".into(),
+                    old: ObjectId::zero(repo.algo()),
+                    new: repo.head_id().unwrap(),
+                }],
+                false,
+                &["ci.skip".into(), "message=a b".into()],
+            )
+            .unwrap()
+        };
         assert!(report.is_ok(), "{ctx}: create push rejected: {report:?}");
         assert_eq!(
             env.rev_parse(&fx.bare, "refs/heads/pg-branch"),

@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Run receive hooks for CLI pushes and pack services. Pass incoming
+  objects to checks in quarantine and keep rejected transactions private.
+  Support push options in the CLI, protocol and opt-in Rust callbacks.
+
 - Report per-ref fetch, pull and push results, including dry runs,
   `--porcelain`, forced updates, pruning and rejection reasons. Support
   `fetch --atomic`, batch packed-ref deletions and let non-atomic pushes

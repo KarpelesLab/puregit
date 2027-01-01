@@ -7,17 +7,29 @@ use oscall::{
 };
 use std::ffi::{OsStr, OsString};
 
+mod receive;
+pub(super) use receive::receiving;
+
 #[derive(Clone)]
 pub(super) struct Hooks<'r> {
     repo: &'r Repository,
     root: &'r Path,
+    receiving: bool,
     dir: PathBuf,
     env: BTreeMap<OsString, OsString>,
 }
 
 impl<'r> Hooks<'r> {
     pub(super) fn new(repo: &'r Repository) -> Result<Self, Fail> {
-        let root = repo.work_tree().unwrap_or(repo.git_dir());
+        Self::at(repo, false)
+    }
+
+    fn at(repo: &'r Repository, receiving: bool) -> Result<Self, Fail> {
+        let root = if receiving {
+            repo.git_dir()
+        } else {
+            repo.work_tree().unwrap_or(repo.git_dir())
+        };
         let config = repo.effective_config()?;
         let dir = match config.get("core", None, "hooksPath") {
             Some(value) if value.starts_with("~/") => PathBuf::from(
@@ -32,6 +44,7 @@ impl<'r> Hooks<'r> {
         Ok(Self {
             repo,
             root,
+            receiving,
             dir,
             env: BTreeMap::new(),
         })
@@ -125,17 +138,37 @@ impl<'r> Hooks<'r> {
             return Ok(false);
         };
         let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
-        env.insert(
-            "GIT_PREFIX".into(),
-            os_path(&Cwd::of(self.repo)?.prefix).into_os_string(),
-        );
-        for (key, path) in [
-            ("GIT_DIR", self.repo.git_dir()),
-            ("GIT_COMMON_DIR", self.repo.common_dir()),
-            ("GIT_WORK_TREE", self.root),
-        ] {
-            if std::env::var_os(key).is_some() {
-                env.insert(key.into(), path.into());
+        if self.receiving {
+            env.retain(|key, _| {
+                let key = key.to_string_lossy().to_ascii_uppercase();
+                !key.starts_with("GIT_PUSH_OPTION_")
+                    && !matches!(
+                        key.as_str(),
+                        "GIT_COMMON_DIR"
+                            | "GIT_WORK_TREE"
+                            | "GIT_PREFIX"
+                            | "GIT_INDEX_FILE"
+                            | "GIT_OBJECT_DIRECTORY"
+                            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+                            | "GIT_QUARANTINE_PATH"
+                            | "GIT_NAMESPACE"
+                            | "GIT_SHALLOW_FILE"
+                    )
+            });
+            env.insert("GIT_DIR".into(), ".".into());
+        } else {
+            env.insert(
+                "GIT_PREFIX".into(),
+                os_path(&Cwd::of(self.repo)?.prefix).into_os_string(),
+            );
+            for (key, path) in [
+                ("GIT_DIR", self.repo.git_dir()),
+                ("GIT_COMMON_DIR", self.repo.common_dir()),
+                ("GIT_WORK_TREE", self.root),
+            ] {
+                if std::env::var_os(key).is_some() {
+                    env.insert(key.into(), path.into());
+                }
             }
         }
         env.extend(self.env.clone());

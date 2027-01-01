@@ -14,7 +14,7 @@ pub(super) fn connect<T>(
     if let Some(path) = clone::local_clone_source(url) {
         let location = Location::at(&path)?.ok_or("not a repository")?;
         check_owner(&location, location.git_dir())?;
-        let source = Repository::open_at(location)?;
+        let source = hooks::receiving(Repository::open_at(location)?);
         return run(
             &mut puregit::client::LocalTransport::new(&source),
             Some(&source),

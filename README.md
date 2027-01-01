@@ -208,6 +208,13 @@ matches git's HEAD, history, and checkout exactly).
   `--no-verify`, and supports `hook run`. Hook programs must live outside
   the checked-out files. Hooks in the repository's Git directory are
   supported. Library operations never start hook programs implicitly.
+- **Server hooks** — local pushes and CLI receive-pack services run
+  `pre-receive`, `update`, `reference-transaction`, `post-receive` and
+  `post-update` from the destination Git directory. Incoming objects are
+  available to checks through a private quarantine. Enable
+  `receive.advertisePushOptions` to forward `push -o` and `push.pushOption`
+  values to the pre- and post-receive hooks. Embedded receivers can register
+  per-push Rust callbacks with `Repository::set_receive_hooks`.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename
   detection, `log`, checkout and `reset`. Checkout and merge refuse to overwrite
   uncommitted or untracked work. Merges follow renamed files and directories,
@@ -378,7 +385,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
-- **Hooks and external programs** — server hooks, clean/smudge filters other than
+- **External programs** — clean/smudge filters other than
   LFS, textconv and external merge or diff drivers are not run. A filter that the
   configuration says is required (`filter.<driver>.required`) is an error.
 

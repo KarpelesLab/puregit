@@ -974,7 +974,24 @@ fn cli_smart_http() {
         assert_eq!(env.rev_parse(&d, "HEAD"), env.rev_parse(&fx.bare, "main"));
         env.write_and_add(&d, "new", "pushed over CGI\n");
         env.commit_at(&d, "pushed", 30);
-        env.git(&d, &["-c", &protocol, "push", "-q", "origin", "main"]);
+        env.git(
+            &fx.bare,
+            &["config", "receive.advertisePushOptions", "true"],
+        );
+        env.git(
+            &d,
+            &[
+                "-c",
+                &protocol,
+                "push",
+                "-q",
+                "-o",
+                "one two",
+                "--push-option=test",
+                "origin",
+                "main",
+            ],
+        );
         assert_eq!(env.rev_parse(&d, "HEAD"), env.rev_parse(&fx.bare, "main"));
         env.fsck(&fx.bare, "puregit CGI");
     }

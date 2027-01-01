@@ -46,6 +46,7 @@
 //! | `receive.fsckObjects`, `transfer.fsckObjects` | Objects are not checked for their form. |
 //! | `receive.maxInputSize` | A pack may be of any size the transport lets through. |
 //! | `receive.hideRefs`, `transfer.hideRefs` | No ref is hidden. |
+//! | `receive.advertisePushOptions` | Push options are disabled. |
 //! | `receive.advertiseAtomic` | Atomic pushes are offered. |
 //! | `core.logAllRefUpdates` | Updates are logged, unless the repository is bare. |
 //!
@@ -55,17 +56,20 @@
 //! Refs that each worktree has for itself, such as `refs/bisect/*`, are refused
 //! too, which git does not do. A push that is refused leaves nothing behind.
 //!
-//! Hook programs in the repository are not run; [`UpdateHook`] and
-//! [`PostReceiveHook`] take their place. Neither are the `receive.fsck.*`
+//! The CLI installs [`ReceiveHooks`] to run Git hooks. Library callers opt
+//! in with [`Repository::set_receive_hooks`] or pass [`UpdateHook`] and
+//! [`PostReceiveHook`] callbacks. Neither are the `receive.fsck.*`
 //! settings known, which relax single checks, nor `receive.shallowUpdate`: a
 //! push that would need it is refused.
 
 mod access;
 pub mod daemon;
+mod hooks;
 #[cfg(feature = "server")]
 pub mod http;
 #[cfg(feature = "server")]
 pub mod lfs;
+pub use hooks::{ReceiveHookFactory, ReceiveHooks, TransactionPhase};
 mod receive;
 mod upload;
 
@@ -90,6 +94,7 @@ pub const RECEIVE_PACK_CAPABILITIES: &[&str] = &[
     "delete-refs",
     "side-band-64k",
     "atomic",
+    "push-options",
     "ofs-delta",
 ];
 
@@ -126,6 +131,7 @@ pub fn advertise_refs(
             let policy = receive::Policy::of(repo)?;
             let capabilities: Vec<&str> = (capabilities.iter().copied())
                 .filter(|&c| c != "atomic" || policy.advertises_atomic())
+                .filter(|&c| c != "push-options" || policy.push_options)
                 .collect();
             let mut listed = repo.refs().list()?;
             listed.retain(|name, _| !policy.hides(name));
@@ -768,8 +774,8 @@ pub fn receive_pack_from(
 /// is not applied and is reported to the client as `ng <ref> <reason>`.
 ///
 /// It is asked last, about updates that nothing else speaks against, and once
-/// the objects are stored, so that it can read the commits in question. If it
-/// refuses, these stay behind without any ref to them, until the next `prune`.
+/// the objects are quarantined, so that it can read the commits in question.
+/// Refusing a push leaves its new objects outside permanent storage.
 pub type UpdateHook<'a> =
     dyn Fn(&crate::protocol::RefUpdateCommand) -> core::result::Result<(), String> + 'a;
 
@@ -907,7 +913,11 @@ impl<'a> LocalTransport<'a> {
 
 impl crate::transport::Transport for LocalTransport<'_> {
     fn discover(&mut self, service: Service) -> Result<crate::protocol::RefAdvertisement> {
-        let bytes = advertise_refs(self.remote, service, &self.capabilities)?;
+        let caps = match service {
+            Service::ReceivePack => RECEIVE_PACK_CAPABILITIES,
+            Service::UploadPack => &self.capabilities,
+        };
+        let bytes = advertise_refs(self.remote, service, caps)?;
         let packets = pktline::decode_all(&bytes)?;
         crate::protocol::RefAdvertisement::parse(self.remote.algo(), &packets)
     }

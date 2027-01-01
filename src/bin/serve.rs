@@ -50,7 +50,7 @@ fn open(path: &Path, strict: bool) -> Result<Repository, Fail> {
         )
     })?;
     check_owner(&location, &path)?;
-    Ok(Repository::open_at(location)?)
+    Ok(hooks::receiving(Repository::open_at(location)?))
 }
 
 fn protocol(value: &str) -> u8 {
@@ -205,7 +205,7 @@ impl Exports {
             return None;
         }
         check_owner(&location, &path).ok()?;
-        Repository::open_at(location).ok()
+        Repository::open_at(location).ok().map(hooks::receiving)
     }
 }
 

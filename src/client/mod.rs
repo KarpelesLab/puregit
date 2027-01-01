@@ -21,7 +21,7 @@ use crate::oid::ObjectId;
 use crate::protocol::{AdvertisedRef, FetchRequest, pktline};
 use crate::refs::Reference;
 use crate::repository::Repository;
-pub use crate::server::LocalTransport;
+pub use crate::server::{LocalTransport, ReceiveHookFactory, ReceiveHooks, TransactionPhase};
 use crate::transport::{Service, Transport};
 
 /// Upper bound on the number of receiver-held objects offered as thin-pack
@@ -822,6 +822,24 @@ pub fn push_updates(
     commands: Vec<crate::protocol::RefUpdateCommand>,
     atomic: bool,
 ) -> Result<crate::protocol::ReportStatus> {
+    push_with_options(repo, transport, advert, commands, atomic, &[])
+}
+
+/// As [`push_updates`], forwarding opaque push options to receive-pack in order.
+/// These are only sent when supported by the advertised capabilities.
+pub fn push_with_options(
+    repo: &Repository,
+    transport: &mut dyn Transport,
+    advert: &crate::protocol::RefAdvertisement,
+    commands: Vec<crate::protocol::RefUpdateCommand>,
+    atomic: bool,
+    options: &[String],
+) -> Result<crate::protocol::ReportStatus> {
+    if !options.is_empty() && !advert.capabilities.has("push-options") {
+        return Err(Error::Protocol(
+            "the receiving end does not support push options".into(),
+        ));
+    }
     use crate::protocol::{PushRequest, RefStatus};
     if commands.is_empty() || advert.object_format != repo.algo() {
         return Err(Error::Protocol(
@@ -874,7 +892,10 @@ pub fn push_updates(
     if atomic {
         request.capabilities.add_flag("atomic");
     }
-    let bytes = request.encode()?;
+    if !options.is_empty() {
+        request.capabilities.add_flag("push-options");
+    }
+    let bytes = request.encode_with_options(options)?;
     let response = if !wants.is_empty() {
         // Traverse the remote history once for both exclusion and thin bases.
         let haves: Vec<_> = remote.into_values().filter(|id| !id.is_zero()).collect();

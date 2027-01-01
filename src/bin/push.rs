@@ -20,6 +20,7 @@ struct Options {
     dry_run: bool,
     no_verify: bool,
     leases: Vec<String>,
+    options: Option<Vec<String>>,
     args: Vec<String>,
 }
 
@@ -39,6 +40,17 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
             "--dry-run" => opts.dry_run = true,
             "--atomic" => opts.atomic = true,
             "--all" | "--branches" => opts.all = true,
+            "--no-push-option" => opts.options = Some(Vec::new()),
+            "--push-option" | "-o" => opts
+                .options
+                .get_or_insert_default()
+                .push(args.next().ok_or_else(|| usage("push", syn))?.clone()),
+            opt if opt.starts_with("--push-option=") => {
+                opts.options.get_or_insert_default().push(opt[14..].into())
+            }
+            opt if opt.starts_with("-o") => {
+                opts.options.get_or_insert_default().push(opt[2..].into())
+            }
             "--tags" => opts.tags = true,
             "--set-upstream" => opts.upstream = true,
             "--progress" => opts.progress = true,
@@ -372,6 +384,21 @@ pub(super) fn run(args: &[String]) -> CmdResult {
     let opts = parse(args)?;
     let repo = open_here()?;
     let cfg = repo.effective_config()?;
+    let mut options = Vec::new();
+    if let Some(values) = &opts.options {
+        options.clone_from(values);
+    } else {
+        for value in cfg.get_all("push", None, "pushOption") {
+            if value.is_empty() {
+                options.clear()
+            } else {
+                options.push(value.to_owned())
+            }
+        }
+    }
+    if options.iter().any(|option| option.contains(['\n', '\0'])) {
+        return Err("push options must not have new line characters".into());
+    }
     let branch = head_branch(&repo);
     let remote = opts
         .args
@@ -399,6 +426,9 @@ pub(super) fn run(args: &[String]) -> CmdResult {
         }
         network::connect(&url, repo.algo(), &cfg, &remote, |transport, _| {
             let ad = transport.discover(Service::ReceivePack)?;
+            if !options.is_empty() && !ad.capabilities.has("push-options") {
+                return Err("the receiving end does not support push options".into());
+            }
             let refs = ad.refs.iter().map(|r| (r.name.clone(), r.id)).collect();
             let mut updates = Vec::new();
             for spec in refspecs(&repo, &cfg, &remote, &opts, &refs)? {
@@ -465,12 +495,13 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             let report = if !changed || opts.dry_run {
                 None
             } else {
-                Some(puregit::client::push_updates(
+                Some(puregit::client::push_with_options(
                     &repo,
                     transport,
                     &ad,
                     commands,
                     opts.atomic,
+                    &options,
                 )?)
             };
             if let Some(report) = &report

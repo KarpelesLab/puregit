@@ -250,3 +250,160 @@ fn push_input_and_veto() {
     );
     compare_trace(&g, &p);
 }
+
+fn receive_hook(repo: &Path, name: &str, script: &str) {
+    let path = repo.join("hooks").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn receive_hooks_see_quarantined_objects_and_selected_options() {
+    let Some(c) = Ctx::new("receive-hooks") else {
+        return;
+    };
+    let (g, p) = c.pair("hooks");
+    let modern = c
+        .git_ok(&g, &["--version"])
+        .starts_with("git version 2.55.");
+    for d in [&g, &p] {
+        let dest = d.join("remote.git");
+        c.git_ok(d, &["init", "--bare", "-b", "main", "remote.git"]);
+        c.git_ok(&dest, &["config", "receive.advertisePushOptions", "true"]);
+        c.git_ok(d, &["config", "push.pushOption", "configured"]);
+        for name in ["pre-receive", "post-receive"] {
+            receive_hook(
+                &dest,
+                name,
+                r#"echo "${0##*/} $GIT_PUSH_OPTION_COUNT $GIT_PUSH_OPTION_0 $GIT_PUSH_OPTION_1" >>trace
+while read old new name; do
+    echo "$old $new $name" >>trace
+    git cat-file -t "$new" >>trace
+done"#,
+            );
+        }
+        receive_hook(
+            &dest,
+            "update",
+            r#"echo "update $* $GIT_PUSH_OPTION_COUNT" >>trace
+git cat-file -t "$3" >>trace
+test "$1" != refs/heads/deny"#,
+        );
+        receive_hook(
+            &dest,
+            "post-update",
+            r#"echo "post-update $*" >>trace; exit 21"#,
+        );
+        if modern {
+            receive_hook(
+                &dest,
+                "reference-transaction",
+                r#"echo "transaction $*" >>trace; cat >>trace"#,
+            );
+        }
+    }
+    for args in [
+        &[
+            "push",
+            "-o",
+            "test value",
+            "--push-option=second=one",
+            "./remote.git",
+            "main",
+        ][..],
+        &["push", "./remote.git", "feature", "main:deny"],
+    ] {
+        let (git, pure) = c.same(&g, &p, args);
+        assert_eq!(
+            git.code,
+            i32::from(args.contains(&"main:deny")),
+            "{args:?}: {}",
+            pure.err()
+        );
+        assert_eq!(
+            fs::read_to_string(g.join("remote.git/trace")).unwrap(),
+            fs::read_to_string(p.join("remote.git/trace")).unwrap(),
+            "{args:?}"
+        );
+        assert_eq!(
+            c.git_ok(&g.join("remote.git"), &["show-ref"]),
+            c.git_ok(&p.join("remote.git"), &["show-ref"])
+        );
+    }
+}
+
+#[test]
+fn pre_receive_and_transaction_rejections_keep_refs_unchanged() {
+    let Some(c) = Ctx::new("receive-decline") else {
+        return;
+    };
+    let local = c.copy("work");
+    let dest = local.join("dest.git");
+    c.git_ok(&local, &["init", "--bare", "dest.git"]);
+    let tip = c.git_ok(&local, &["rev-parse", "main"]);
+    let args = &["push", "./dest.git", "main"];
+    let unsupported = c.pure(&local, &["push", "-ox", "./dest.git", "main"]);
+    assert!(unsupported.err().contains("does not support push options"));
+    receive_hook(
+        &dest,
+        "pre-receive",
+        r#"test -n "$GIT_QUARANTINE_PATH"
+read old new ref
+git cat-file -t "$new" >seen
+exit 1"#,
+    );
+    let decline = c.pure(&local, args);
+    assert_eq!(decline.code, 1, "{}", decline.err());
+    assert!(decline.err().contains("pre-receive hook declined"));
+    assert_eq!(fs::read_to_string(dest.join("seen")).unwrap(), "commit\n");
+    assert!(!c.git(&dest, &["cat-file", "-e", tip.trim()]).ok());
+    assert!(fs::read_dir(dest.join("objects")).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("incoming-")
+    }));
+    fs::remove_file(dest.join("hooks/pre-receive")).unwrap();
+    receive_hook(
+        &dest,
+        "reference-transaction",
+        r#"echo "$1" >>events; test "$1" != prepared"#,
+    );
+    assert_eq!(c.pure(&local, args).code, 1);
+    assert_eq!(c.git_ok(&dest, &["for-each-ref"]), "");
+    assert_eq!(
+        fs::read_to_string(dest.join("events")).unwrap(),
+        "preparing\nprepared\naborted\n"
+    );
+    assert!(!dest.join("refs/heads/main.lock").exists());
+    assert!(!c.git(&dest, &["cat-file", "-e", tip.trim()]).ok());
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn git_sends_options_through_puregit_receive_pack() {
+    let Some(c) = Ctx::new("receive-options") else {
+        return;
+    };
+    let d = c.copy("work");
+    c.git_ok(&d, &["init", "--bare", "remote.git"]);
+    let dest = d.join("remote.git");
+    c.git_ok(&dest, &["config", "receive.advertisePushOptions", "true"]);
+    receive_hook(
+        &dest,
+        "pre-receive",
+        r#"echo "$GIT_PUSH_OPTION_COUNT $GIT_PUSH_OPTION_0" >>trace; cat >/dev/null"#,
+    );
+    let service = format!(
+        "--receive-pack='{}' receive-pack",
+        env!("CARGO_BIN_EXE_puregit").replace('\'', "'\"'\"'")
+    );
+    for (source, opt) in [("feature", "new branch"), (":feature", "remove")] {
+        c.git_ok(&d, &["push", &service, "-o", opt, "./remote.git", source]);
+    }
+    assert_eq!(
+        fs::read_to_string(dest.join("trace")).unwrap(),
+        "1 new branch\n1 remove\n"
+    );
+}

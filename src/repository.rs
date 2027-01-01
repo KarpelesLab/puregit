@@ -65,6 +65,8 @@ pub struct Repository {
     refs: RefStore<StdFs>,
     /// Told about the conversion of files; see `set_notice_handler`.
     pub(crate) notices: Option<NoticeHandler>,
+    #[cfg(any(feature = "client", feature = "server"))]
+    pub(crate) receive_hooks: Option<crate::server::ReceiveHookFactory>,
 }
 
 impl Repository {
@@ -207,6 +209,8 @@ impl Repository {
             odb: history::History::new(odb),
             refs,
             notices: None,
+            #[cfg(any(feature = "client", feature = "server"))]
+            receive_hooks: None,
         };
         repo.reload_history()?;
         Ok(repo)

@@ -20,13 +20,10 @@ Each item is marked with what there is to build on:
 
 ## 1. Hooks and external programs
 
-The CLI can run client hooks and an editor. Running programs named by a repository is a security decision:
+The CLI can run client and server hooks and an editor. Running programs named by a repository is a security decision:
 only what git itself would run, after the `safe.directory` check, never from a tree
 being checked out, and always something a library user has to ask for.
 
-- [ ] Server hooks: `pre-receive`, `update`, `post-receive`, `post-update`,
-      `reference-transaction`. Callbacks in Rust exist for the update and post-receive
-      steps.
 - [ ] Clean and smudge filters other than LFS, including the long-running process
       protocol. A filter marked `required` is an error until then.
 - [ ] `textconv`, external diff and merge drivers, `difftool` and `mergetool`.
@@ -64,7 +61,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] `http.*` **[partial]**: cookie files, low-speed limits, client
       certificates and remaining TLS and proxy options.
 - [ ] `~/.ssh/config` **[partial]**: `Include`, `Match`, token expansion, `ProxyJump`.
-- [ ] Push options, signed pushes and `receive.shallowUpdate` **[new]**.
+- [ ] Signed pushes and `receive.shallowUpdate` **[new]**.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
 - [ ] `bundle-uri`, and partial clones that fetch missing objects on demand in every
       command rather than only at checkout **[partial]**.

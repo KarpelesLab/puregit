@@ -405,6 +405,16 @@ impl PushRequest {
     /// Encodes the command section to pkt-lines, terminated by a flush. The
     /// caller appends the packfile bytes after this.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_options(&[])
+    }
+
+    /// Encode a second, flush-terminated pkt-line list when push-options
+    /// was negotiated. An option is a raw string without NUL or LF.
+    pub fn encode_with_options(&self, options: &[String]) -> Result<Vec<u8>> {
+        let enabled = self.capabilities.has("push-options");
+        if !enabled && !options.is_empty() {
+            return Err(Error::Protocol("push options were not negotiated".into()));
+        }
         if self.commands.is_empty() {
             return Err(Error::Protocol("push: no commands".into()));
         }
@@ -430,6 +440,15 @@ impl PushRequest {
             out.extend_from_slice(&pktline::encode_data(line.as_bytes())?);
         }
         out.extend_from_slice(&pktline::encode_control(&Packet::Flush));
+        if enabled {
+            for option in options {
+                if option.contains(['\0', '\n']) {
+                    return Err(Error::Protocol("invalid push option".into()));
+                }
+                out.extend_from_slice(&pktline::encode_data(option.as_bytes())?);
+            }
+            out.extend_from_slice(&pktline::encode_control(&Packet::Flush));
+        }
         Ok(out)
     }
 
