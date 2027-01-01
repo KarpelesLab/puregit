@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Report per-ref fetch, pull and push results, including dry runs,
+  `--porcelain`, forced updates, pruning and rejection reasons. Support
+  `fetch --atomic`, batch packed-ref deletions and let non-atomic pushes
+  proceed on branches unaffected by a rejection.
+
 - Stream protocol v2 fetches with `packfile-uris`. Check each downloaded
   pack against its advertised hash, allow inline deltas to use downloaded
   bases and discard the staged files if validation fails.

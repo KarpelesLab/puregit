@@ -10,6 +10,10 @@ use puregit::vfs::{StdFs, Vfs};
 struct Options {
     quiet: bool,
     progress: bool,
+    verbose: bool,
+    porcelain: bool,
+    atomic: bool,
+    show_forced: Option<bool>,
     tags: Option<bool>,
     prune: Option<bool>,
     force: bool,
@@ -41,7 +45,16 @@ fn parse(args: &[String], pull: bool) -> Result<Options, Fail> {
         };
         match key {
             "-q" | "--quiet" => opts.quiet = true,
-            "-v" | "--verbose" | "--progress" => opts.progress = true,
+            "-v" | "--verbose" => {
+                opts.verbose = true;
+                opts.quiet = false;
+            }
+            "--progress" => opts.progress = true,
+            "--porcelain" if !pull => opts.porcelain = true,
+            "--atomic" => opts.atomic = true,
+            "--no-atomic" => opts.atomic = false,
+            "--show-forced-updates" => opts.show_forced = Some(true),
+            "--no-show-forced-updates" => opts.show_forced = Some(false),
             "--no-progress" => opts.progress = false,
             "-t" | "--tags" => opts.tags = Some(true),
             "-n" | "--no-tags" => opts.tags = Some(false),
@@ -131,14 +144,7 @@ fn description(name: &str, url: &str) -> String {
         .trim_end_matches('/')
         .strip_suffix(".git")
         .unwrap_or(url.trim_end_matches('/'));
-    // FETCH_HEAD is recorded in the repository. Omit URL userinfo.
-    let mut url = url.replace('\n', "\\n");
-    if let Some((scheme, rest)) = url.split_once("://") {
-        let authority = rest.split('/').next().unwrap_or(rest);
-        if let Some(at) = authority.rfind('@') {
-            url = format!("{scheme}://{}", &rest[at + 1..]);
-        }
-    }
+    let url = network::display_url(url);
     if name == "HEAD" {
         return url;
     }
@@ -151,6 +157,9 @@ fn description(name: &str, url: &str) -> String {
     };
     format!("{kind} of {url}")
 }
+
+mod report;
+use report::Update;
 
 fn fetch_one(
     repo: &mut Repository,
@@ -195,14 +204,16 @@ fn fetch_one(
         .unwrap_or(false);
     let users = repo.worktree_list()?;
     let existing = repo.refs().list()?;
-    let mut updates = BTreeMap::<String, (ObjectId, bool)>::new();
+    let mut updates = BTreeMap::<String, Update>::new();
+    let mut heads = Vec::new();
+    let mut order = BTreeMap::new();
     let mut selected = Vec::new();
     let mut stale = Vec::new();
     let mut follow = network::TagCandidates::new();
     if !opts.dry && !opts.no_write && !append {
         StdFs::new(repo.git_dir()).write("FETCH_HEAD", b"")?;
     }
-    network::connect(&url, repo.algo(), cfg, name, |transport, local| {
+    let previewed = network::connect(&url, repo.algo(), cfg, name, |transport, local| {
         let mut ad = transport.discover(Service::UploadPack)?;
         let names: BTreeSet<_> = ad.refs.iter().map(|r| r.name.as_str()).collect();
         let mut negative = Vec::new();
@@ -268,29 +279,39 @@ fn fetch_one(
             let tag = r.name.starts_with("refs/tags/");
             let mut matched = false;
             let mut merge = false;
-            let mut add = |dst: &str, force: bool| -> CmdResult {
+            let mut add = |dst: &str, force: bool, rank: usize| -> CmdResult {
                 let dst = destination(dst)?;
-                if users.iter().any(|w| w.uses(&dst)) {
+                if let Some(w) = users.iter().find(|w| w.uses(&dst)) {
                     return Err(format!(
-                        "refusing to fetch into branch '{dst}' checked out in a worktree"
+                        "refusing to fetch into branch '{dst}' checked out at '{}'",
+                        w.path.display()
                     )
                     .into());
                 }
-                if let Some((old, _)) = updates.insert(dst.clone(), (r.id, force || opts.force))
-                    && old != r.id
-                {
+                let update = updates
+                    .entry(dst.clone())
+                    .or_insert_with(|| Update::new(r, dst.clone(), rank));
+                if update.new != r.id {
                     return Err(format!("cannot fetch two refs to '{dst}'").into());
                 }
+                update.force |= force || opts.force;
                 Ok(())
             };
-            for rule in &specs {
+            for (rank, rule) in specs.iter().enumerate() {
                 if let Some(dst) = rule.dst_for(&r.name) {
                     matched = true;
+                    order.entry(r.name.clone()).or_insert(rank);
                     merge |= explicit
                         || upstream.as_ref() == Some(&r.name)
                         || (tracking.is_empty() && r.name == "HEAD");
                     if !rule.dst.is_empty() {
-                        add(&dst, rule.force)?;
+                        add(
+                            &dst,
+                            rule.force,
+                            if merge { rank } else { specs.len() + rank },
+                        )?;
+                    } else if !opts.no_write || opts.dry {
+                        heads.push(Update::new(r, "FETCH_HEAD".into(), rank));
                     }
                 }
             }
@@ -299,13 +320,13 @@ fn fetch_one(
                     if !rule.dst.is_empty()
                         && let Some(dst) = rule.dst_for(&r.name)
                     {
-                        add(&dst, rule.force)?;
+                        add(&dst, rule.force, specs.len() + 1 + order[&r.name])?;
                     }
                 }
             }
             if tag && tags == Some(true) {
                 matched = true;
-                add(&r.name, false)?;
+                add(&r.name, false, specs.len() * 2)?;
             }
             if matched {
                 selected.push(Selected {
@@ -366,7 +387,7 @@ fn fetch_one(
             }
             for (r, target) in candidates {
                 if repo.objects().contains(&target) || wanted.contains(&target) {
-                    updates.insert(r.name.clone(), (r.id, false));
+                    updates.insert(r.name.clone(), Update::new(&r, r.name.clone(), usize::MAX));
                     selected.push(Selected {
                         source: r,
                         merge: false,
@@ -375,90 +396,60 @@ fn fetch_one(
                 }
             }
         }
-        if opts.dry {
-            return Ok(());
+        // Dry runs need the actual ancestry for force checks. For local
+        // transfers the source is already available for inspection.
+        if opts.dry
+            && let Some(src) = local
+        {
+            return report::finish(
+                repo, src, cfg, opts, &url, name, &existing, &updates, &heads, &stale,
+            )
+            .map(|_| true);
         }
         ad.refs = selected.iter().map(|s| s.source.clone()).collect();
         let outcome = puregit::client::fetch_advertised_with_tags(
             repo,
             transport,
             ad,
-            opts.depth,
+            opts.depth.filter(|_| !opts.dry),
             opts.filter.clone(),
             !follow.is_empty(),
         )?;
-        if opts.progress && !opts.quiet {
+        if opts.progress && !opts.quiet && outcome.received_objects > 0 {
             eprintln!("Received {} objects", outcome.received_objects);
         }
-        Ok(())
+        Ok(false)
     })?;
-    if opts.dry {
+    if previewed {
         return Ok(Vec::new());
     }
     for source in network::follow_tags(repo, &url, follow, cfg, name)? {
         if updates.contains_key(&source.name) {
             continue;
         }
-        updates.insert(source.name.clone(), (source.id, false));
+        updates.insert(
+            source.name.clone(),
+            Update::new(&source, source.name.clone(), usize::MAX),
+        );
         selected.push(Selected {
             source,
             merge: false,
             automatic: true,
         });
     }
-    for (dst, (new, force)) in &updates {
-        if !repo.objects().contains(new) {
-            return Err(format!("remote did not send {new}").into());
-        }
-        if dst.starts_with("refs/heads/") && !matches!(repo.read_object(new)?, Object::Commit(_)) {
-            return Err(format!("refusing non-commit for '{dst}'").into());
-        }
-        if let Some(old) = existing.get(dst)
-            && old != new
-            && !force
-            && (dst.starts_with("refs/tags/")
-                || dst.starts_with("refs/heads/")
-                    && !puregit::walk::is_ancestor(repo.objects(), old, new)?)
-        {
-            return Err(Fail::Code(
-                1,
-                format!(" ! [rejected] {dst} (non-fast-forward)"),
-            ));
-        }
+    let result = report::finish(
+        repo, repo, cfg, opts, &url, name, &existing, &updates, &heads, &stale,
+    );
+    if opts.dry || opts.atomic && result.is_err() {
+        return result.map(|_| Vec::new());
     }
-    let zero = ObjectId::zero(repo.algo());
-    for (dst, (id, _)) in &updates {
-        let old = existing.get(dst);
-        if old == Some(id) {
-            continue;
-        }
-        let expected = old.copied().map_or(Expected::Missing, Expected::from);
-        repo.refs()
-            .update_if(dst, &Reference::Direct(*id), &expected)?;
-        repo.write_reflog(
-            dst,
-            old.unwrap_or(&zero),
-            id,
-            &format!(
-                "fetch {name}: {}",
-                if old.is_some() {
-                    "fast-forward"
-                } else {
-                    "storing ref"
-                }
-            ),
-        );
-        if !opts.quiet {
-            eprintln!("   {} -> {dst}", id.to_hex_short(7));
-        }
-    }
-    for (dst, id) in &stale {
-        repo.refs().delete_if(dst, &Expected::from(*id))?;
-        if !opts.quiet {
-            eprintln!(" - [deleted] -> {dst}");
-        }
-    }
-    selected.sort_by_key(|s| (!s.merge, s.automatic));
+    selected.sort_by_key(|s| {
+        (
+            !s.merge,
+            s.automatic,
+            order.get(&s.source.name).copied().unwrap_or(usize::MAX),
+        )
+    });
     if !opts.no_write {
         let fs = StdFs::new(repo.git_dir());
         let mut data = if append && fs.exists("FETCH_HEAD") {
@@ -473,6 +464,7 @@ fn fetch_one(
         }
         fs.write("FETCH_HEAD", &data)?;
     }
+    result?;
     Ok(selected
         .into_iter()
         .filter(|s| s.merge)

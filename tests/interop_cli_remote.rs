@@ -460,3 +460,133 @@ fn http_settings_reach_proxy() {
     support::assert_same(args, &a, &b);
     worker.join().unwrap();
 }
+
+#[test]
+fn fetch_reports_rejections_and_transactional_pruning() {
+    let Some(c) = Ctx::new("fetch-report") else {
+        return;
+    };
+    let src = c.copy("upstream.git");
+    let [g, p] = ["git", "pure"].map(|name| {
+        let d = c.dir(name);
+        c.git_ok(&d, &["clone", "-q", src.to_str().unwrap(), "."]);
+        d
+    });
+    c.git_ok(&src, &["branch", "-D", "feature"]);
+    c.git_ok(&src, &["branch", "added"]);
+    c.git_ok(&src, &["commit", "--allow-empty", "-qm", "addition"]);
+    c.git_ok(&src, &["tag", "-f", "v1"]);
+    let modern = c
+        .git_ok(&g, &["--version"])
+        .starts_with("git version 2.55.");
+    for args in [
+        &["ls-remote"][..],
+        &["ls-remote", "-q"],
+        &["fetch", "--prune", "--dry-run", "--no-tags"],
+        &["fetch", "--atomic", "--prune", "--tags"],
+        &["fetch", "--prune", "--tags"],
+        &["fetch", "--force", "--tags"],
+        &["fetch", "-v", "origin", "main"],
+        &["fetch", "origin", "added:saved"],
+        &["-c", "fetch.output=compact", "fetch", "-v"],
+        &["fetch", "--porcelain", "-v", "origin", "main"],
+    ] {
+        if args.contains(&"--porcelain")
+            && c.git(&g, &["fetch", "--porcelain", "--dry-run"]).code == 129
+        {
+            continue;
+        }
+        let (a, b) = c.same(&g, &p, args);
+        if modern && cfg!(unix) {
+            assert_eq!(a.err(), b.err(), "{args:?}");
+        }
+        assert_eq!(
+            c.git_ok(&g, &["show-ref"]),
+            c.git_ok(&p, &["show-ref"]),
+            "{args:?}"
+        );
+    }
+    c.fsck_clean(&p);
+}
+
+#[test]
+fn push_reports_and_partial_success() {
+    let Some(c) = Ctx::new("push-reports") else {
+        return;
+    };
+    let (g, p) = c.pair("reports");
+    let bare = c.dir("remote.git");
+    c.git_ok(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    for d in [&g, &p] {
+        c.git_ok(d, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    }
+    c.git_ok(&g, &["push", "-q", "origin", "main", "v1"]);
+    for args in [
+        &["push", "--dry-run", "origin", "main"][..],
+        &[
+            "push",
+            "-n",
+            "--porcelain",
+            "origin",
+            "main",
+            "feature",
+            "v2",
+        ],
+        &["push", "-n", "-u", "origin", "feature"],
+        &["push", "-n", "--porcelain", "origin", ":v1"],
+        &[
+            "push",
+            "-n",
+            "--force-with-lease=main:",
+            "origin",
+            "feature:main",
+        ],
+        &[
+            "push",
+            "-n",
+            "--atomic",
+            "origin",
+            "HEAD~1:refs/heads/main",
+            "feature",
+        ],
+        &[
+            "push",
+            "-n",
+            "--porcelain",
+            "origin",
+            "HEAD~1:refs/heads/main",
+            "feature",
+        ],
+        &["push", "-n", "-f", "origin", "HEAD~1:refs/heads/main"],
+        &["push", "-n", "origin", "main:refs/tags/v1"],
+        &["push", "-n", "origin", "absent"],
+    ] {
+        let (a, b) = c.same(&g, &p, args);
+        if cfg!(unix)
+            && c.git_ok(&g, &["--version"])
+                .starts_with("git version 2.55.")
+        {
+            assert_eq!(a.err(), b.err(), "{args:?}");
+        }
+    }
+    let before = c.git_ok(&bare, &["show-ref"]);
+    let args = [
+        "push",
+        "--atomic",
+        "origin",
+        "HEAD~1:refs/heads/main",
+        "feature",
+    ];
+    assert_eq!(c.pure(&p, &args).code, 1);
+    assert_eq!(before, c.git_ok(&bare, &["show-ref"]));
+    let result = c.pure(&p, &["push", "origin", "HEAD~1:refs/heads/main", "feature"]);
+    assert_eq!(result.code, 1, "{}", result.err());
+    assert_eq!(
+        c.git_ok(&bare, &["rev-parse", "feature"]),
+        c.git_ok(&p, &["rev-parse", "origin/feature"])
+    );
+    assert_eq!(
+        c.git_ok(&bare, &["rev-parse", "main"]),
+        c.git_ok(&p, &["rev-parse", "main"])
+    );
+}

@@ -8,6 +8,9 @@ use puregit::transport::Service;
 #[derive(Default)]
 struct Options {
     quiet: bool,
+    verbose: bool,
+    porcelain: bool,
+    progress: bool,
     force: bool,
     atomic: bool,
     upstream: bool,
@@ -38,7 +41,13 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
             "--all" | "--branches" => opts.all = true,
             "--tags" => opts.tags = true,
             "--set-upstream" => opts.upstream = true,
-            "--progress" | "--verbose" => opts.quiet = false,
+            "--progress" => opts.progress = true,
+            "--no-progress" => opts.progress = false,
+            "--verbose" => {
+                opts.verbose = true;
+                opts.quiet = false;
+            }
+            "--porcelain" => opts.porcelain = true,
             "--" => {
                 opts.args.extend(args.cloned());
                 break;
@@ -48,7 +57,10 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
                 for option in v.chars().skip(1) {
                     match option {
                         'q' => opts.quiet = true,
-                        'v' => opts.quiet = false,
+                        'v' => {
+                            opts.verbose = true;
+                            opts.quiet = false;
+                        }
                         'u' => opts.upstream = true,
                         'd' => opts.delete = true,
                         'n' => opts.dry_run = true,
@@ -71,6 +83,8 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
 
 struct Update {
     command: RefUpdateCommand,
+    reject: Option<&'static str>,
+    forced: bool,
     source: String,
     tracking: Option<(String, Option<ObjectId>)>,
 }
@@ -229,11 +243,14 @@ fn plan(
             let previous = repo.refs().resolve(&local).ok();
             (local, previous)
         });
-    let reject =
-        |reason: &str| Fail::Code(1, format!(" ! [rejected] {source} -> {name} ({reason})"));
     if old.is_zero() && new.is_zero() {
-        return Err(reject("remote ref does not exist"));
+        return Err(Fail::Code(
+            1,
+            format!("error: unable to delete '{dst}': remote ref does not exist"),
+        ));
     }
+    let mut reject = None;
+    let mut forced = false;
     if old != new {
         let mut force = spec.force || opts.force;
         for rule in &opts.leases {
@@ -252,24 +269,35 @@ fn plan(
                 None => tracking.as_ref().and_then(|(_, id)| *id).unwrap_or(zero),
             };
             if expect != old {
-                return Err(reject("stale info"));
+                reject = Some("stale info");
             }
             force = true;
         }
-        if !new.is_zero()
+        if reject.is_none()
+            && !new.is_zero()
             && name.starts_with("refs/heads/")
             && !matches!(repo.objects().read_object(&new)?, Object::Commit(_))
         {
-            return Err(reject("not a commit"));
+            reject = Some("not a commit");
         }
-        if !force && !old.is_zero() && !new.is_zero() {
-            if name.starts_with("refs/tags/") {
-                return Err(reject("already exists"));
-            }
-            if !repo.objects().contains(&old)
-                || !puregit::walk::is_ancestor(repo.objects(), &old, &new)?
+        if reject.is_none() && !old.is_zero() && !new.is_zero() {
+            let reason = if name.starts_with("refs/tags/") {
+                Some("already exists")
+            } else if !repo.objects().contains(&old) {
+                Some("fetch first")
+            } else if !matches!(repo.read_object(&old)?, Object::Commit(_))
+                || !matches!(repo.read_object(&new)?, Object::Commit(_))
             {
-                return Err(reject("non-fast-forward"));
+                Some("needs force")
+            } else if !puregit::walk::is_ancestor(repo.objects(), &old, &new)? {
+                Some("non-fast-forward")
+            } else {
+                None
+            };
+            if force {
+                forced = reason.is_some();
+            } else {
+                reject = reason;
             }
         }
     }
@@ -278,9 +306,66 @@ fn plan(
     }
     Ok(Update {
         command: RefUpdateCommand { name, old, new },
+        reject,
+        forced,
         source,
         tracking,
     })
+}
+
+impl Update {
+    fn send(&self) -> bool {
+        self.reject.is_none() && self.command.new != self.command.old
+    }
+
+    fn line(
+        &self,
+        repo: &Repository,
+        abbrev: usize,
+        porcelain: bool,
+        remote_error: Option<&str>,
+    ) -> String {
+        let RefUpdateCommand { name, old, new } = &self.command;
+        let (flag, summary, reason) = if let Some(reason) = self.reject {
+            ('!', "[rejected]".to_owned(), Some(reason))
+        } else if let Some(reason) = remote_error {
+            ('!', "[remote rejected]".to_owned(), Some(reason))
+        } else if old == new {
+            ('=', "[up to date]".to_owned(), None)
+        } else if new.is_zero() {
+            ('-', "[deleted]".to_owned(), None)
+        } else if old.is_zero() {
+            let kind = if name.starts_with("refs/heads/") {
+                "branch"
+            } else if name.starts_with("refs/tags/") {
+                "tag"
+            } else {
+                "reference"
+            };
+            ('*', format!("[new {kind}]"), None)
+        } else {
+            let a = abbrev_len(repo, old, abbrev);
+            let b = abbrev_len(repo, new, abbrev);
+            if self.forced {
+                ('+', format!("{a}...{b}"), Some("forced update"))
+            } else {
+                (' ', format!("{a}..{b}"), None)
+            }
+        };
+        let suffix = reason.map_or_else(String::new, |s| format!(" ({s})"));
+        if porcelain {
+            format!("{flag}\t{}:{name}\t{summary}{suffix}", self.source)
+        } else {
+            let src = if self.source.is_empty() {
+                String::new()
+            } else {
+                format!("{} -> ", shorten_ref(&self.source))
+            };
+            let dest = shorten_ref(name);
+            let width = 2 * abbrev + 3;
+            format!(" {flag} {summary:<width$} {src}{dest}{suffix}")
+        }
+    }
 }
 
 pub(super) fn run(args: &[String]) -> CmdResult {
@@ -307,12 +392,43 @@ pub(super) fn run(args: &[String]) -> CmdResult {
         urls.push(network::url(&cfg, &remote, true));
     }
     for url in urls {
+        let shown = network::display_url(&url);
+        let failed = format!("error: failed to push some refs to '{shown}'");
+        if opts.verbose && !opts.quiet {
+            eprintln!("Pushing to {shown}");
+        }
         network::connect(&url, repo.algo(), &cfg, &remote, |transport, _| {
             let ad = transport.discover(Service::ReceivePack)?;
             let refs = ad.refs.iter().map(|r| (r.name.clone(), r.id)).collect();
             let mut updates = Vec::new();
             for spec in refspecs(&repo, &cfg, &remote, &opts, &refs)? {
-                updates.push(plan(&repo, configured.as_ref(), &refs, spec, &opts)?);
+                updates.push(
+                    plan(&repo, configured.as_ref(), &refs, spec, &opts).map_err(|e| match e {
+                        Fail::Code(1, msg) => Fail::Code(1, format!("{msg}\n{failed}")),
+                        e => e,
+                    })?,
+                );
+            }
+            if opts.atomic
+                && let Some(refused) = updates.iter().find(|u| u.reject.is_some())
+            {
+                let status = match refused.reject {
+                    Some("non-fast-forward") => 2,
+                    Some("already exists") => 3,
+                    Some("fetch first") => 4,
+                    Some("needs force") => 5,
+                    Some("stale info") => 7,
+                    _ => 1,
+                };
+                eprintln!(
+                    "error: atomic push failed for ref {}. status: {status}",
+                    refused.command.name
+                );
+                for update in &mut updates {
+                    if update.send() {
+                        update.reject = Some("atomic push failed");
+                    }
+                }
             }
             if !opts.no_verify {
                 let hooks = hooks::Hooks::new(&repo)?;
@@ -320,7 +436,7 @@ pub(super) fn run(args: &[String]) -> CmdResult {
                     let mut input = Vec::new();
                     for update in &updates {
                         let RefUpdateCommand { name, old, new } = &update.command;
-                        if new != old {
+                        if update.send() {
                             let src = if new.is_zero() {
                                 "(delete)"
                             } else {
@@ -332,22 +448,21 @@ pub(super) fn run(args: &[String]) -> CmdResult {
                     hooks
                         .check("pre-push", &[remote.as_ref(), url.as_ref()], Some(&input))
                         .map_err(|e| match e {
-                            Fail::Code(..) => {
-                                Fail::Code(1, format!("error: failed to push some refs to '{url}'"))
-                            }
+                            Fail::Code(..) => Fail::Code(1, failed.clone()),
                             other => other,
                         })?;
                 }
             }
-            if opts.dry_run {
-                return Ok(());
-            }
             let commands: Vec<_> = updates
                 .iter()
-                .filter(|u| u.command.new != u.command.old)
+                .filter(|u| u.send())
                 .map(|u| u.command.clone())
                 .collect();
-            let report = if commands.is_empty() {
+            let changed = !commands.is_empty();
+            if changed && opts.progress && !opts.quiet && !opts.dry_run {
+                eprintln!("Sending {} ref updates to {shown}", commands.len());
+            }
+            let report = if !changed || opts.dry_run {
                 None
             } else {
                 Some(puregit::client::push_updates(
@@ -363,23 +478,98 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             {
                 return Err(Fail::Code(1, format!("remote unpack failed: {e}")));
             }
-            let mut rejected = false;
-            for update in updates {
-                let RefUpdateCommand { name, old, new } = update.command;
-                if old != new {
-                    if let Some(report) = &report
-                        && let Some(result) = report.refs.iter().find(|r| r.name == name)
-                        && let Err(why) = &result.result
-                    {
-                        eprintln!(" ! [remote rejected] {name} ({why})");
-                        rejected = true;
-                        continue;
-                    }
-                    if !opts.quiet {
-                        eprintln!("   {} -> {name}", update.source);
+            let errors: BTreeMap<_, _> = report
+                .iter()
+                .flat_map(|r| &r.refs)
+                .filter_map(|r| Some((r.name.as_str(), r.result.as_ref().err()?.as_str())))
+                .collect();
+            let rejected = !errors.is_empty() || updates.iter().any(|u| u.reject.is_some());
+            let abbrev = network::abbreviation(&cfg, repo.algo());
+            let mut heading = false;
+            let print = |msg: &str| {
+                if opts.porcelain {
+                    println!("{msg}")
+                } else {
+                    eprintln!("{msg}")
+                }
+            };
+            updates.sort_by_key(|u| {
+                if u.reject.is_some() || errors.contains_key(u.command.name.as_str()) {
+                    2
+                } else if u.command.old != u.command.new {
+                    1
+                } else {
+                    0
+                }
+            });
+            for update in &updates {
+                let remote_error = errors.get(update.command.name.as_str()).copied();
+                if update.reject.is_none()
+                    && remote_error.is_none()
+                    && (opts.quiet && !rejected
+                        || !update.send() && !opts.porcelain && !opts.verbose)
+                {
+                    continue;
+                }
+                if !heading {
+                    print(&format!("To {shown}"));
+                    heading = true;
+                }
+                print(&update.line(&repo, abbrev, opts.porcelain, remote_error));
+            }
+            let mut failure = failed.clone();
+            if rejected && advice(&repo, "pushUpdateRejected")? {
+                for update in &updates {
+                    let current = branch.as_deref() == Some(update.command.name.as_str());
+                    let (key, message) = match update.reject {
+                        Some("non-fast-forward") if current => (
+                            "pushNonFFCurrent",
+                            "Updates were rejected because the tip of your current branch is behind
+its remote counterpart. If you want to integrate the remote changes,
+use 'git pull' before pushing again.",
+                        ),
+                        Some("non-fast-forward") => (
+                            "pushNonFFMatching",
+                            "Updates were rejected because a pushed branch tip is behind its remote
+counterpart. If you want to integrate the remote changes, use 'git pull'
+before pushing again.",
+                        ),
+                        Some("fetch first") => (
+                            "pushFetchFirst",
+                            "Updates were rejected because the remote contains work that you do not
+have locally. This is usually caused by another repository pushing to
+the same ref. If you want to integrate the remote changes, use
+'git pull' before pushing again.",
+                        ),
+                        Some("already exists") => (
+                            "pushAlreadyExists",
+                            "Updates were rejected because the tag already exists in the remote.",
+                        ),
+                        _ => continue,
+                    };
+                    if advice(&repo, key)? {
+                        for line in message.lines() {
+                            failure.push_str("\nhint: ");
+                            failure.push_str(line);
+                        }
+                        if key != "pushAlreadyExists" {
+                            failure.push_str("\nhint: See the 'Note about fast-forwards' in 'git push --help' for details.");
+                        }
+                        break;
                     }
                 }
-                if let Some((dst, previous)) = update.tracking {
+            }
+            for update in updates {
+                let RefUpdateCommand { name, new, .. } = update.command;
+                if update.reject.is_some() || errors.contains_key(name.as_str()) {
+                    continue;
+                }
+                if !opts.dry_run
+                    && let Some((dst, previous)) = update.tracking
+                {
+                    if opts.verbose && !opts.quiet {
+                        eprintln!("updating local tracking ref '{dst}'");
+                    }
                     let expected = previous.map_or(Expected::Missing, Expected::from);
                     if new.is_zero() {
                         repo.refs().delete_if(&dst, &expected)?;
@@ -405,14 +595,26 @@ pub(super) fn run(args: &[String]) -> CmdResult {
                     .and_then(|src| src.strip_prefix("refs/heads/"))
                     && name.starts_with("refs/heads/")
                 {
-                    remote::set_tracking(&repo, branch, &remote, &name, opts.quiet)?;
+                    if opts.dry_run {
+                        if !opts.quiet {
+                            println!(
+                                "Would set upstream of '{branch}' to '{}' of '{remote}'",
+                                shorten_ref(&name)
+                            );
+                        }
+                    } else {
+                        remote::set_tracking(&repo, branch, &remote, &name, opts.quiet)?;
+                    }
                 }
             }
+            if opts.porcelain {
+                println!("Done");
+            }
             if rejected {
-                return Err(Fail::Code(
-                    1,
-                    format!("error: failed to push some refs to '{remote}'"),
-                ));
+                return Err(Fail::Code(1, failure));
+            }
+            if !opts.porcelain && !opts.quiet && !changed {
+                eprintln!("Everything up-to-date");
             }
             Ok(())
         })?;

@@ -18,14 +18,7 @@ Each item is marked with what there is to build on:
 - Behaviour, output and exit codes are compared with real git in `tests/interop_*`.
 - Nothing may lose work that git would keep. Work tree paths go through `WorkDir`.
 
-## 1. Next
-
-### Everyday commands
-
-- [ ] `fetch`, `pull`, `push` and `ls-remote` **[partial]**: improve progress
-      and rejection messages.
-
-## 2. Hooks and external programs
+## 1. Hooks and external programs
 
 The CLI can run client hooks and an editor. Running programs named by a repository is a security decision:
 only what git itself would run, after the `safe.directory` check, never from a tree
@@ -41,7 +34,7 @@ being checked out, and always something a library user has to ask for.
       users can supply a callback.
 - [ ] Aliases, a pager (`core.pager`) and colour outside diff output.
 
-## 3. Windows
+## 2. Windows
 
 CI builds and tests on Windows, and everyday commands work. Missing:
 
@@ -61,12 +54,12 @@ CI builds and tests on Windows, and everyday commands work. Missing:
 On macOS, the host name is not available for guessing an e-mail address, and file
 names are not converted between Unicode forms (`core.precomposeUnicode`).
 
-## 4. Formats and storage
+## 3. Formats and storage
 
 - [ ] Reftable **[new]**.
 - [ ] Untracked cache and file system monitor **[new]**.
 
-## 5. Network and server
+## 4. Network and server
 
 - [ ] `http.*` **[partial]**: cookie files, low-speed limits, client
       certificates and remaining TLS and proxy options.
@@ -78,7 +71,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] LFS **[partial]**: locking, `prune`, `migrate`, pointer extensions, and transfers
       other than `basic`.
 
-## 6. Signing, library and C interface
+## 5. Signing, library and C interface
 
 - [ ] `commit -S`, `tag -s`, `verify-commit`, `verify-tag` and the `gpg.*` and
       `user.signingKey` settings **[cli]**.
@@ -86,7 +79,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] C interface **[partial]**: reads repositories, references, commits and blobs. Add
       trees, the index, diff, status, writing and remotes.
 
-## 7. Quality
+## 6. Quality
 
 - [ ] Fuzzing of everything that parses untrusted bytes: packs, pkt-lines, the index,
       trees, patterns, configuration and signatures.

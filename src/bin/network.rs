@@ -104,10 +104,31 @@ pub(super) fn url(cfg: &Config, name: &str, push: bool) -> String {
         .unwrap_or_else(|| puregit::remote::rewrite_url(cfg, name, push))
 }
 
+/// Strip URL user information from progress, failures and FETCH_HEAD.
+pub(super) fn display_url(url: &str) -> String {
+    let url = url.replace('\n', "\\n").replace('\r', "\\r");
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        if let Some(at) = authority.rfind('@') {
+            return format!("{scheme}://{}", &rest[at + 1..]);
+        }
+    }
+    url
+}
+
+pub(super) fn abbreviation(cfg: &Config, algo: HashAlgo) -> usize {
+    match cfg.get("core", None, "abbrev") {
+        Some("no") | Some("false") => algo.raw_len() * 2,
+        Some(v) => v.parse::<usize>().unwrap_or(7).clamp(4, algo.raw_len() * 2),
+        _ => 7,
+    }
+}
+
 pub(super) fn ls_remote(args: &[String]) -> CmdResult {
     const SYN: &str = "[--heads] [--tags] [--refs] [--symref] [<repository> [<patterns>...]]";
     let (mut heads, mut tags, mut refs_only, mut symref, mut exit_code, mut get_url) =
         (false, false, false, false, false, false);
+    let mut quiet = false;
     let mut positional = Vec::new();
     let mut after = false;
     for arg in args {
@@ -120,7 +141,7 @@ pub(super) fn ls_remote(args: &[String]) -> CmdResult {
             "--symref" => symref = true,
             "--exit-code" => exit_code = true,
             "--get-url" => get_url = true,
-            "--quiet" | "-q" => (),
+            "--quiet" | "-q" => quiet = true,
             s if s.starts_with('-') => return Err(unknown_option("ls-remote", s, SYN)),
             _ => positional.push(arg),
         }
@@ -163,6 +184,9 @@ pub(super) fn ls_remote(args: &[String]) -> CmdResult {
         &name,
         |transport, local| {
             let advert = transport.discover(Service::UploadPack)?;
+            if positional.is_empty() && !quiet {
+                eprintln!("From {}", display_url(&url));
+            }
             let mut found = false;
             for r in advert.refs {
                 if r.id.is_zero() || refs_only && !r.name.starts_with("refs/") {
