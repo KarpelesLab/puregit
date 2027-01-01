@@ -185,6 +185,8 @@ impl Storage {
 pub struct CombinedOdb<V: Vfs + Clone> {
     loose: LooseOdb<V>,
     packs: PackList,
+    #[cfg(feature = "std")]
+    midx: Option<crate::repository::midx::Lookup>,
     /// Flattened in depth-first order. Writes and maintenance stay local.
     alternates: Vec<CombinedOdb<V>>,
     algo: HashAlgo,
@@ -215,6 +217,8 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
 
     fn open_inner(vfs: V, algo: HashAlgo) -> Result<Self> {
         let mut packs = Vec::new();
+        #[cfg(feature = "std")]
+        let mut names = Vec::new();
         if vfs.exists("pack") {
             for entry in vfs.read_dir("pack")? {
                 if !entry.name.ends_with(".idx") {
@@ -228,11 +232,15 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
                 }
                 let index = PackIndex::parse(algo, &vfs.read(&idx_path)?)?;
                 let pack = Storage::open(&vfs, &pack_path, algo)?;
+                #[cfg(feature = "std")]
+                names.push(entry.name);
                 packs.push(LoadedPack { index, pack });
             }
         }
 
         Ok(CombinedOdb {
+            #[cfg(feature = "std")]
+            midx: crate::repository::midx::Lookup::open(&vfs, algo, names),
             loose: LooseOdb::new(vfs, algo),
             #[cfg(feature = "std")]
             packs: RwLock::new(packs.into_iter().map(Arc::new).collect()),
@@ -453,6 +461,23 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         self.packs().len()
     }
 
+    /// Try the pack named by the MIDX, checking its own index for the
+    /// authoritative offset. A stale hint or a newer pack falls back to
+    /// searching the other indexes, including any attached since open.
+    fn packed_location(&self, id: &ObjectId) -> Option<(usize, usize)> {
+        let packs = self.packs();
+        #[cfg(feature = "std")]
+        if let Some(slot) = self.midx.as_ref().and_then(|m| m.slot(id))
+            && let Some(offset) = packs.get(slot).and_then(|p| p.index.offset_of(id))
+        {
+            return Some((slot, offset));
+        }
+        packs
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| Some((i, p.index.offset_of(id)?)))
+    }
+
     /// Reads an object, tracking delta-resolution depth so cyclic or
     /// pathologically deep `REF_DELTA` chains are rejected.
     fn read_depth(
@@ -468,13 +493,12 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         }
         // Release the read lock before following an external base. It can
         // lead back here while a simultaneous push waits for the write lock.
-        let hit = self.packs().iter().find_map(|lp| {
-            let offset = lp.index.offset_of(id)?;
+        if let Some((slot, offset)) = self.packed_location(id) {
+            // The list is append-only for the life of this store.
             #[cfg(feature = "std")]
-            let lp = Arc::clone(lp);
-            Some((lp, offset))
-        });
-        if let Some((lp, offset)) = hit {
+            let lp = Arc::clone(&self.packs()[slot]);
+            #[cfg(not(feature = "std"))]
+            let lp = &self.packs()[slot];
             let resolver = |base: &ObjectId| self.read_depth(base, depth + 1);
             return lp.read(offset, &resolver);
         }
@@ -531,7 +555,7 @@ impl<V: Vfs + Clone> ObjectDatabase for CombinedOdb<V> {
             return true;
         }
         self.loose.contains(id)
-            || self.packs().iter().any(|lp| lp.index.contains(id))
+            || self.packed_location(id).is_some()
             || self.alternates.iter().any(|alt| alt.contains(id))
     }
 

@@ -253,24 +253,21 @@ impl Repository {
         if !delete {
             return Ok(total);
         }
-        if !inventory.packs.is_empty() {
-            // A multi-pack-index may still point into the superseded packs.
-            // A split MIDX is left alone along with its input packs.
-            if fs.exists("multi-pack-index.d") {
-                return Ok(total);
+        let retired: BTreeSet<_> = inventory
+            .packs
+            .iter()
+            .filter(|stem| !keep.contains(*stem) && !inventory.protected_pack(&fs, stem))
+            .cloned()
+            .collect();
+        self.refresh_midx(&retired)?;
+        for stem in retired {
+            if inventory.protected_pack(&fs, &stem) {
+                continue;
             }
-            if fs.exists("multi-pack-index") {
-                fs.remove_file("multi-pack-index")?;
-            }
-            for stem in &inventory.packs {
-                if keep.contains(stem) || inventory.protected_pack(&fs, stem) {
-                    continue;
-                }
-                for ext in ["idx", "pack", "bitmap", "rev", "mtimes"] {
-                    let name = alloc::format!("{stem}.{ext}");
-                    if fs.exists(&name) {
-                        fs.remove_file(&name)?;
-                    }
+            for ext in ["idx", "pack", "bitmap", "rev", "mtimes"] {
+                let name = alloc::format!("{stem}.{ext}");
+                if fs.exists(&name) {
+                    fs.remove_file(&name)?;
                 }
             }
         }

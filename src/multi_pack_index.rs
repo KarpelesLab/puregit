@@ -30,31 +30,71 @@ const CHUNK_LOFF: u32 = 0x4c4f_4646; // "LOFF"
 /// pair (the name is the on-disk `pack-<hash>.idx`). Objects present in more than
 /// one pack are recorded once (from the first pack, in sorted-name order).
 pub fn write_multi_pack_index(algo: HashAlgo, packs: &[(String, &PackIndex)]) -> Result<Vec<u8>> {
+    write_layer(algo, packs, &[])
+}
+
+/// Write an incremental layer, omitting objects covered by its ancestors.
+pub fn write_layer(
+    algo: HashAlgo,
+    packs: &[(String, &PackIndex)],
+    bases: &[MultiPackIndex],
+) -> Result<Vec<u8>> {
+    use alloc::collections::BinaryHeap;
+    use core::cmp::Reverse;
+
+    if packs.iter().any(|(name, idx)| {
+        name.is_empty() || name.contains(['/', '\\', '\0']) || idx.algo() != algo
+    }) || bases.iter().any(|b| b.algo != algo)
+    {
+        return Err(Error::Pack(
+            "midx: invalid input pack or hash format".into(),
+        ));
+    }
     let hlen = algo.raw_len();
 
     // Pack names are stored sorted; a pack's index in that order is its pack id.
     let mut order: Vec<usize> = (0..packs.len()).collect();
     order.sort_by(|&a, &b| packs[a].0.cmp(&packs[b].0));
 
-    // Collect (id, pack_id, offset), keeping the first occurrence of each id.
-    let mut entries: Vec<(ObjectId, u32, u64)> = Vec::new();
-    let mut seen: alloc::collections::BTreeSet<ObjectId> = alloc::collections::BTreeSet::new();
+    // Merge the sorted indexes. Only one id per input pack is queued.
+    // A tie goes to the first pack in name order.
+    let mut queue = BinaryHeap::new();
     for (pack_id, &pi) in order.iter().enumerate() {
-        let index = packs[pi].1;
-        for row in 0..index.len() {
-            let id = index
-                .id_at(row)
-                .ok_or_else(|| Error::Pack("midx: bad idx id".into()))?;
-            let off = index
-                .offset_at(row)
-                .ok_or_else(|| Error::Pack("midx: bad idx offset".into()))?;
-            if seen.insert(id) {
-                entries.push((id, pack_id as u32, off));
-            }
+        if let Some(id) = packs[pi].1.id_at(0) {
+            queue.push(Reverse((id, pack_id, 0usize)));
         }
     }
-    entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    let n = entries.len();
+    let mut last = None;
+    let mut counts = [0u32; 256];
+    let mut oidl = Vec::new();
+    let mut ooff = Vec::new();
+    let mut loff_bytes = Vec::new();
+    while let Some(Reverse((id, pack_id, row))) = queue.pop() {
+        let index = packs[order[pack_id]].1;
+        if let Some(next) = index.id_at(row + 1) {
+            if next <= id {
+                return Err(Error::Pack("midx: unsorted pack index".into()));
+            }
+            queue.push(Reverse((next, pack_id, row + 1)));
+        }
+        if last.replace(id) == Some(id) || bases.iter().any(|b| b.find(&id).is_some()) {
+            continue;
+        }
+        let offset = index
+            .offset_at(row)
+            .ok_or_else(|| Error::Pack("midx: bad idx offset".into()))?;
+        counts[id.as_bytes()[0] as usize] += 1;
+        oidl.extend_from_slice(id.as_bytes());
+        ooff.extend_from_slice(&(pack_id as u32).to_be_bytes());
+        let offset = if offset < 0x8000_0000 {
+            offset as u32
+        } else {
+            let large = (loff_bytes.len() / 8) as u32;
+            loff_bytes.extend_from_slice(&offset.to_be_bytes());
+            0x8000_0000 | large
+        };
+        ooff.extend_from_slice(&offset.to_be_bytes());
+    }
 
     // --- chunks ---
     // PNAM: sorted, NUL-terminated names, padded to a 4-byte boundary.
@@ -70,33 +110,11 @@ pub fn write_multi_pack_index(algo: HashAlgo, packs: &[(String, &PackIndex)]) ->
     // OIDF fanout.
     let mut oidf = Vec::with_capacity(256 * 4);
     let mut acc = 0u32;
-    for b in 0..=255u8 {
-        acc += entries.iter().filter(|e| e.0.as_bytes()[0] == b).count() as u32;
+    for count in counts {
+        acc = acc
+            .checked_add(count)
+            .ok_or_else(|| Error::Pack("midx: too many objects".into()))?;
         oidf.extend_from_slice(&acc.to_be_bytes());
-    }
-
-    // OIDL sorted ids.
-    let mut oidl = Vec::with_capacity(n * hlen);
-    for e in &entries {
-        oidl.extend_from_slice(&e.0.as_bytes()[..hlen]);
-    }
-
-    // OOFF: pack id + offset; offsets that do not fit 31 bits go to LOFF.
-    let mut ooff = Vec::with_capacity(n * 8);
-    let mut loff: Vec<u64> = Vec::new();
-    for e in &entries {
-        ooff.extend_from_slice(&e.1.to_be_bytes());
-        if e.2 < 0x8000_0000 {
-            ooff.extend_from_slice(&(e.2 as u32).to_be_bytes());
-        } else {
-            let large_idx = loff.len() as u32;
-            ooff.extend_from_slice(&(0x8000_0000 | large_idx).to_be_bytes());
-            loff.push(e.2);
-        }
-    }
-    let mut loff_bytes = Vec::with_capacity(loff.len() * 8);
-    for v in &loff {
-        loff_bytes.extend_from_slice(&v.to_be_bytes());
     }
 
     // --- assemble ---
@@ -145,6 +163,7 @@ pub fn write_multi_pack_index(algo: HashAlgo, packs: &[(String, &PackIndex)]) ->
 pub struct MultiPackIndex {
     algo: HashAlgo,
     pack_names: Vec<String>,
+    fanout: [u32; 256],
     oids: Vec<u8>,
     ooff: Vec<u8>,
     loff: Vec<u8>,
@@ -158,8 +177,11 @@ impl MultiPackIndex {
         if data.len() < 12 + hlen || &data[..4] != SIGNATURE {
             return Err(Error::Pack("midx: bad header".into()));
         }
-        if data[4] != 1 {
+        if !matches!(data[4], 1 | 2) {
             return Err(Error::Unsupported("midx: unsupported version".into()));
+        }
+        if data[5] != if algo == HashAlgo::Sha1 { 1 } else { 2 } {
+            return Err(Error::Pack("midx: hash algorithm mismatch".into()));
         }
         let body = &data[..data.len() - hlen];
         if crate::hash::hash_bytes(algo, body).as_slice() != &data[data.len() - hlen..] {
@@ -181,6 +203,12 @@ impl MultiPackIndex {
             let off = u64::from_be_bytes(data[base + 4..base + 12].try_into().expect("8 bytes"));
             entries.push((id, off));
         }
+        if entries.last() != Some(&(0, body.len() as u64))
+            || entries[0].1 < (table + (num_chunks + 1) * 12) as u64
+            || entries.windows(2).any(|w| w[0].1 > w[1].1 || w[0].0 == 0)
+        {
+            return Err(Error::Pack("midx: invalid chunk table".into()));
+        }
         let chunk = |want: u32| -> Option<(usize, usize)> {
             for w in entries.windows(2) {
                 if w[0].0 == want {
@@ -199,14 +227,32 @@ impl MultiPackIndex {
         let (lfs, lfe) = chunk(CHUNK_LOFF).unwrap_or((0, 0));
 
         // Pack names: NUL-separated.
-        let mut pack_names = Vec::with_capacity(num_packs);
+        let mut pack_names = Vec::new();
         for name in data[ps..pe].split(|&b| b == 0) {
             if name.is_empty() {
                 continue;
             }
-            pack_names.push(String::from_utf8_lossy(name).into_owned());
+            if name.contains(&b'/') || name.contains(&b'\\') || !name.ends_with(b".idx") {
+                return Err(Error::Pack("midx: invalid pack name".into()));
+            }
+            pack_names.push(
+                String::from_utf8(name.to_vec())
+                    .map_err(|_| Error::Pack("midx: invalid pack name".into()))?,
+            );
         }
 
+        if pack_names.len() != num_packs
+            || (data[4] == 1 && pack_names.windows(2).any(|w| w[0] >= w[1]))
+        {
+            return Err(Error::Pack("midx: invalid pack list".into()));
+        }
+        let (fs, fe) = chunk(CHUNK_OIDF).ok_or_else(|| Error::Pack("midx: no OIDF".into()))?;
+        if fe - fs != 1024 || !(le - ls).is_multiple_of(hlen) || !(lfe - lfs).is_multiple_of(8) {
+            return Err(Error::Pack("midx: invalid chunk size".into()));
+        }
+        let fanout: [u32; 256] = core::array::from_fn(|i| {
+            u32::from_be_bytes(data[fs + 4 * i..fs + 4 * i + 4].try_into().unwrap())
+        });
         let oids = data[ls..le].to_vec();
         let ooff = data[os..oe].to_vec();
         let loff = data[lfs..lfe].to_vec();
@@ -214,14 +260,33 @@ impl MultiPackIndex {
         if count * 8 != ooff.len() {
             return Err(Error::Pack("midx: OIDL/OOFF size mismatch".into()));
         }
-        Ok(MultiPackIndex {
+        if fanout[255] as usize != count || fanout.windows(2).any(|w| w[0] > w[1]) {
+            return Err(Error::Pack("midx: invalid fanout".into()));
+        }
+        let mut prev = None;
+        for (row, name) in oids.chunks_exact(hlen).enumerate() {
+            let b = name[0] as usize;
+            if prev.is_some_and(|s| s >= name)
+                || row >= fanout[b] as usize
+                || (b > 0 && row < fanout[b - 1] as usize)
+            {
+                return Err(Error::Pack("midx: invalid object order".into()));
+            }
+            prev = Some(name);
+        }
+        let parsed = MultiPackIndex {
             algo,
+            fanout,
             pack_names,
             oids,
             ooff,
             loff,
             count,
-        })
+        };
+        if (0..count).any(|row| parsed.location(row).is_none()) {
+            return Err(Error::Pack("midx: invalid pack offset".into()));
+        }
+        Ok(parsed)
     }
 
     /// The number of objects indexed.
@@ -246,7 +311,13 @@ impl MultiPackIndex {
         }
         let hlen = self.algo.raw_len();
         let needle = &id.as_bytes()[..hlen];
-        let (mut lo, mut hi) = (0usize, self.count);
+        let b = needle[0] as usize;
+        let mut lo = if b == 0 {
+            0
+        } else {
+            self.fanout[b - 1] as usize
+        };
+        let mut hi = self.fanout[b] as usize;
         let mut row = None;
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -259,15 +330,29 @@ impl MultiPackIndex {
                 }
             }
         }
-        let row = row?;
+        self.location(row?)
+    }
+
+    /// The object and corresponding pack name and offset at a sorted row.
+    pub fn entry(&self, row: usize) -> Option<(ObjectId, &str, u64)> {
+        if row >= self.count {
+            return None;
+        }
+        let n = self.algo.raw_len();
+        let id = ObjectId::from_bytes(self.algo, &self.oids[row * n..row * n + n]).ok()?;
+        let (name, offset) = self.location(row)?;
+        Some((id, name, offset))
+    }
+
+    fn location(&self, row: usize) -> Option<(&str, u64)> {
         let rec = &self.ooff[row * 8..row * 8 + 8];
         let pack_id = u32::from_be_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
         let raw = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
-        let offset = if raw & 0x8000_0000 == 0 {
+        let offset = if self.loff.is_empty() || raw & 0x8000_0000 == 0 {
             raw as u64
         } else {
-            let o = (raw & 0x7fff_ffff) as usize * 8;
-            u64::from_be_bytes(self.loff.get(o..o + 8)?.try_into().ok()?)
+            let o = ((raw & 0x7fff_ffff) as usize).checked_mul(8)?;
+            u64::from_be_bytes(self.loff.get(o..o.checked_add(8)?)?.try_into().ok()?)
         };
         Some((self.pack_names.get(pack_id)?.as_str(), offset))
     }

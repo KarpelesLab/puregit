@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Write incremental multi-pack-index chains, verify pack offsets and
+  refresh indexes before GC retires packs. Merge sorted indexes in one
+  pass and use the multi-pack index to guide object lookups.
+
 - Generate and expire Git cruft packs with per-object timestamps, including
   reading existing SHA-1 and SHA-256 `.mtimes` files. Support `gc --cruft`,
   `--no-cruft`, `gc.cruftPacks` and `repack --cruft --cruft-expiration`.

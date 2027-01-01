@@ -26,7 +26,6 @@ Each item is marked with what there is to build on:
       `fetch.unpackLimit` and receive uses `receive.unpackLimit`. Indexing and
       verification use a bounded cache of delta bases. TCP and SSH fetch
       and receive stream to disk. Do the same for smart HTTP.
-- [ ] `gc` **[partial]**: incremental multi-pack-index maintenance.
 
 ### Everyday commands
 

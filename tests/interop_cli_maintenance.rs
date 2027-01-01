@@ -355,3 +355,77 @@ fn corrupted_cruft_metadata_stops_expiration() {
     assert_eq!(fs::read(&path).unwrap(), bytes);
     c.git_ok(&p, &["cat-file", "-e", id.trim()]);
 }
+
+#[test]
+fn incremental_multi_pack_index_and_gc() {
+    let Some(c) = Ctx::new("incremental-midx") else {
+        return;
+    };
+    let p = c.copy("p");
+    let dest = ".git/objects/pack/pack";
+    let chain = p.join(".git/objects/pack/multi-pack-index.d/multi-pack-index-chain");
+    let pack = || {
+        c.git_ok(&p, &["pack-objects", "--all", dest]);
+    };
+    pack();
+    c.pure_ok(&p, &["multi-pack-index", "write"]);
+    c.git_ok(&p, &["multi-pack-index", "verify"]);
+    // Older Git versions have no incremental reader.
+    let help = c.git(&p, &["multi-pack-index", "write", "-h"]);
+    let supports_split =
+        help.out().contains("--incremental") || help.err().contains("--incremental");
+    let mut previous = String::new();
+    for i in 1..=3 {
+        if i > 1 {
+            write(&p, "a.txt", &format!("{i}"));
+            c.git_ok(&p, &["commit", "-qam", "next"]);
+            pack();
+        }
+        if i == 3 && supports_split {
+            c.git_ok(&p, &["multi-pack-index", "write", "--incremental"]);
+        } else {
+            c.pure_ok(&p, &["multi-pack-index", "write", "--incremental"]);
+        }
+        c.pure_ok(&p, &["multi-pack-index", "verify"]);
+        let manifest = fs::read_to_string(&chain).unwrap();
+        assert!(manifest.starts_with(&previous));
+        assert_eq!(manifest.lines().count(), i);
+        previous = manifest;
+        if supports_split {
+            c.git_ok(&p, &["multi-pack-index", "verify", "--no-progress"]);
+        }
+    }
+    let layers = puregit::Repository::open(&p)
+        .unwrap()
+        .multi_pack_indexes()
+        .unwrap();
+    let ids = c.git_ok(&p, &["rev-list", "--objects", "--no-object-names", "--all"]);
+    assert_eq!(
+        ids.lines().count(),
+        layers.iter().map(|m| m.len()).sum::<usize>()
+    );
+    let lock = p.join(".git/objects/pack/multi-pack-index.lock");
+    fs::write(&lock, b"other writer").unwrap();
+    let before = packs(&p);
+    assert!(!c.pure(&p, &["gc"]).ok());
+    assert!(before.iter().all(|p| p.exists()));
+    assert_eq!(fs::read_to_string(&chain).unwrap(), previous);
+    assert_eq!(fs::read(&lock).unwrap(), b"other writer");
+    fs::remove_file(&lock).unwrap();
+    c.pure_ok(&p, &["gc"]);
+    assert_eq!(fs::read_to_string(&chain).unwrap().lines().count(), 1);
+    c.pure_ok(&p, &["multi-pack-index", "verify"]);
+    if supports_split {
+        c.git_ok(&p, &["multi-pack-index", "verify"]);
+    }
+    fs::write(&chain, b"bogus\n").unwrap();
+    assert!(!c.pure(&p, &["multi-pack-index", "verify"]).ok());
+    assert!(
+        !c.pure(&p, &["multi-pack-index", "write", "--incremental"])
+            .ok()
+    );
+    c.pure_ok(&p, &["multi-pack-index", "write"]);
+    assert!(!chain.exists());
+    c.git_ok(&p, &["multi-pack-index", "verify"]);
+    c.fsck_clean(&p);
+}
