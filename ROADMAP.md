@@ -53,7 +53,9 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 3. Formats and storage
 
-- [ ] Reftable **[new]**.
+- [ ] Reftable **[partial]**. Add indexed lookup, compaction, large
+      multi-block transactions, reflog expiry and stash editing. Support
+      updates across linked-worktree stacks and migration between formats.
 - [ ] Untracked cache and file system monitor **[new]**.
 
 ## 4. Network and server

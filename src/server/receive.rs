@@ -1271,29 +1271,61 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
         // Until the locks are released, nobody who keeps to the protocol
         // changes these refs.
         let mut locks = Vec::new();
-        for (i, update) in group.iter().enumerate() {
-            let value = Reference::Direct(update.new);
-            let value = (!update.new.is_zero()).then_some(&value);
-            let Ok(lock) = self.refs.lock(&update.target, value) else {
-                drop(locks);
-                let _ = transaction(TransactionPhase::Aborted);
-                return fail(i, "failed to lock ref".to_string());
-            };
-            if let Err(reason) = update.check_old(&Current::of(self.refs, &update.target)) {
-                drop(lock);
-                drop(locks);
-                let _ = transaction(TransactionPhase::Aborted);
-                return fail(i, reason);
+        let mut table = None;
+        if self.refs.is_reftable() {
+            use crate::refs::{Expected, RefChange, RefEdit};
+            let edits: Vec<_> = group
+                .iter()
+                .map(|u| RefEdit {
+                    name: u.target.clone(),
+                    expected: if !u.old.is_zero() {
+                        Expected::from(u.old)
+                    } else if u.new.is_zero() {
+                        Expected::Any
+                    } else {
+                        Expected::Missing
+                    },
+                    change: if u.new.is_zero() {
+                        RefChange::Delete
+                    } else {
+                        RefChange::Set(Reference::Direct(u.new))
+                    },
+                })
+                .collect();
+            match self.refs.prepare(&edits) {
+                Ok(tx) => table = Some(tx),
+                Err(_) => {
+                    let _ = transaction(TransactionPhase::Aborted);
+                    return fail(0, "failed to lock ref".to_string());
+                }
             }
-            locks.push(Some(lock));
+        } else {
+            for (i, update) in group.iter().enumerate() {
+                let value = Reference::Direct(update.new);
+                let value = (!update.new.is_zero()).then_some(&value);
+                let Ok(lock) = self.refs.lock(&update.target, value) else {
+                    drop(locks);
+                    let _ = transaction(TransactionPhase::Aborted);
+                    return fail(i, "failed to lock ref".to_string());
+                };
+                if let Err(reason) = update.check_old(&Current::of(self.refs, &update.target)) {
+                    drop(lock);
+                    drop(locks);
+                    let _ = transaction(TransactionPhase::Aborted);
+                    return fail(i, reason);
+                }
+                locks.push(Some(lock));
+            }
         }
         if let Err(reason) = transaction(TransactionPhase::Prepared) {
             drop(locks);
+            drop(table);
             let _ = transaction(TransactionPhase::Aborted);
             return fail(0, reason);
         }
         if let Err(reason) = store(group) {
             drop(locks);
+            drop(table);
             let _ = transaction(TransactionPhase::Aborted);
             return fail(0, reason);
         }
@@ -1314,9 +1346,27 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
             if let Err(reason) = outcome {
                 moved.iter().flat_map(|m| &m.0).for_each(Moved::undo);
                 drop(locks);
+                drop(table);
                 let _ = transaction(TransactionPhase::Aborted);
                 return fail(i, reason);
             }
+        }
+        if let Some(tx) = table {
+            if tx.commit().is_err() {
+                moved.iter().flat_map(|m| &m.0).for_each(Moved::undo);
+                let _ = transaction(TransactionPhase::Aborted);
+                return fail(0, "failed to update ref".to_string());
+            }
+            for (u, (_, warning)) in group.iter().zip(&moved) {
+                if !u.new.is_zero()
+                    && let Some(around) = &self.around
+                {
+                    around.log(u, self.commands);
+                }
+                self.warnings.borrow_mut().extend(*warning);
+            }
+            let _ = transaction(TransactionPhase::Committed);
+            return alloc::vec![Ok(());group.len()];
         }
         let mut written = alloc::vec![Ok(()); group.len()];
         for (i, update) in deletions_first(group) {
@@ -1574,6 +1624,18 @@ impl Surroundings<'_> {
                 NewLogs::Usual => name == "HEAD" || usual.iter().any(|u| name.starts_with(u)),
                 NewLogs::All => true,
             };
+            if self.repo.refs().is_reftable() {
+                if create
+                    || self
+                        .repo
+                        .refs()
+                        .table_logs()
+                        .is_ok_and(|logs| logs.contains_key(name))
+                {
+                    let _ = self.repo.refs().append_table_log(name, &line);
+                }
+                continue;
+            }
             if create {
                 // Left over from the logs of `name/…`.
                 let common = StdFs::new(self.repo.common_dir());

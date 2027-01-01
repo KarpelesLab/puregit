@@ -1,8 +1,9 @@
 use super::*;
 
 pub(super) fn cmd_init(args: &[String]) -> CmdResult {
-    const SYN: &str = "init [-q | --quiet] [--bare] [--separate-git-dir <git-dir>] [--object-format=<format>] [-b <branch-name> | --initial-branch=<branch-name>] [<directory>]";
+    const SYN: &str = "init [-q | --quiet] [--bare] [--separate-git-dir <git-dir>] [--object-format=<format>] [--ref-format=<format>] [-b <branch-name> | --initial-branch=<branch-name>] [<directory>]";
     let mut quiet = false;
+    let mut storage = None;
     let mut bare = false;
     let mut algo = HashAlgo::Sha1;
     let mut branch: Option<String> = None;
@@ -27,6 +28,13 @@ pub(super) fn cmd_init(args: &[String]) -> CmdResult {
             }
             _ if a.starts_with("--initial-branch=") => {
                 branch = Some(a["--initial-branch=".len()..].to_string());
+            }
+            _ if a.starts_with("--ref-format=") => {
+                storage = Some(match &a["--ref-format=".len()..] {
+                    "reftable" => true,
+                    "files" => false,
+                    other => return Err(format!("unknown ref storage format '{other}'").into()),
+                });
             }
             _ if a.starts_with("--object-format=") => {
                 algo = match &a["--object-format=".len()..] {
@@ -120,7 +128,9 @@ pub(super) fn cmd_init(args: &[String]) -> CmdResult {
         (None, Some(_)) if !git_dir.ends_with(".git") => None,
         _ => Some(target.clone()),
     };
-    let repo = Repository::init_at(&git_dir, work, algo)?;
+    let tables = storage
+        .unwrap_or_else(|| std::env::var("GIT_DEFAULT_REF_FORMAT").as_deref() == Ok("reftable"));
+    let repo = Repository::init_with_refs(&git_dir, work, algo, tables)?;
     if env.work_tree.is_some()
         && let Some(work) = repo.work_tree()
     {
@@ -135,7 +145,10 @@ pub(super) fn cmd_init(args: &[String]) -> CmdResult {
         repo.write_config(&cfg)?;
     }
     let b = branch.unwrap_or_else(|| "main".into());
-    std::fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{b}\n"))?;
+    if b != "main" {
+        repo.refs()
+            .update("HEAD", &Reference::Symbolic(format!("refs/heads/{b}")))?;
+    }
     if separate.is_some() && named.is_none() {
         write_gitfile(&target, &git_dir)?;
     }

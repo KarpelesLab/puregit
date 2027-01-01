@@ -652,6 +652,15 @@ impl Repository {
                 self.add_index(&dir.join("index"), &dir, &mut roots, blobs.as_deref_mut())?;
             }
             if reflogs {
+                for log in refs.table_logs()?.into_values() {
+                    for line in log.split(|&c| c == b'\n') {
+                        remembered.extend(
+                            line.split(|&c| c == b' ')
+                                .take(2)
+                                .filter_map(|hex| self.parse_id(hex)),
+                        );
+                    }
+                }
                 self.add_reflogs(&dir.join("logs"), &mut remembered)?;
             }
         }

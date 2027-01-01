@@ -101,20 +101,47 @@ impl Repository {
         work_tree: Option<PathBuf>,
         algo: HashAlgo,
     ) -> Result<Self> {
+        Self::init_with_refs(git_dir, work_tree, algo, false)
+    }
+
+    /// Initialize a new repository, optionally using the reftable reference
+    /// format. Refuse to change the reference storage of an existing repository.
+    pub fn init_with_refs(
+        git_dir: impl Into<PathBuf>,
+        work_tree: Option<PathBuf>,
+        algo: HashAlgo,
+        reftable: bool,
+    ) -> Result<Self> {
         let git_dir = git_dir.into();
         let fs = StdFs::new(&git_dir);
+        if fs.exists("HEAD") && (reftable || fs.exists("reftable/tables.list")) {
+            return Err(Error::Reference(
+                "cannot reinitialize reftable storage".into(),
+            ));
+        }
 
         fs.create_dir_all("objects/pack")?;
         fs.create_dir_all("objects/info")?;
-        fs.create_dir_all("refs/heads")?;
-        fs.create_dir_all("refs/tags")?;
+        if reftable {
+            fs.create_dir_all("refs")?;
+            fs.create_new("refs/heads", b"this repository uses the reftable format\n")?;
+            fs.create_dir_all("reftable")?;
+            fs.create_new("reftable/tables.list", b"")?;
+        } else {
+            fs.create_dir_all("refs/heads")?;
+            fs.create_dir_all("refs/tags")?;
+        }
 
         let mut config = Config::new();
         config.set(
             "core",
             None,
             "repositoryformatversion",
-            if algo == HashAlgo::Sha256 { "1" } else { "0" },
+            if reftable || algo == HashAlgo::Sha256 {
+                "1"
+            } else {
+                "0"
+            },
         );
         // Like `git init`'s probe: the executable bit is only meaningful where
         // the filesystem has one (git sets `false` on Windows).
@@ -135,6 +162,9 @@ impl Repository {
             // The extensions.objectformat marker required by SHA-256 repos.
             config.set("extensions", None, "objectformat", "sha256");
         }
+        if reftable {
+            config.set("extensions", None, "refstorage", "reftable");
+        }
         fs.write("config", config.serialize().as_bytes())?;
         // Also like `git init`: does the file system find that file under
         // another spelling? Usual on macOS and Windows.
@@ -142,7 +172,13 @@ impl Repository {
             config.set("core", None, "ignorecase", "true");
             fs.write("config", config.serialize().as_bytes())?;
         }
-        fs.write("HEAD", b"ref: refs/heads/main\n")?;
+        if reftable {
+            fs.write("HEAD", b"ref: refs/heads/.invalid\n")?;
+            RefStore::new(StdFs::new(&git_dir), algo)
+                .update("HEAD", &Reference::Symbolic("refs/heads/main".into()))?;
+        } else {
+            fs.write("HEAD", b"ref: refs/heads/main\n")?;
+        }
 
         Self::assemble(Location::known(git_dir, work_tree), algo)
     }
@@ -1665,6 +1701,9 @@ impl Repository {
 
     /// Appends one raw line to `logs/<refname>`, creating parent directories.
     fn append_log_file(&self, refname: &str, line: &[u8]) -> Result<()> {
+        if self.refs.is_reftable() {
+            return self.refs.append_table_log(refname, line);
+        }
         use std::io::Write;
         let path = self.reflog_path(refname);
         if let Some(parent) = path.parent() {
@@ -1832,6 +1871,13 @@ fn detect_algo(git_dir: &Path) -> Result<HashAlgo> {
         Err(_) => return Ok(HashAlgo::Sha1),
     };
     let cfg = Config::parse(&String::from_utf8_lossy(&bytes))?;
+    if cfg
+        .get("extensions", None, "refstorage")
+        .is_some_and(|v| v.eq_ignore_ascii_case("reftable"))
+        && !fs.exists("reftable/tables.list")
+    {
+        return Err(Error::Reference("missing reftable stack".into()));
+    }
     match cfg.get("extensions", None, "objectformat") {
         Some("sha256") => Ok(HashAlgo::Sha256),
         _ => Ok(HashAlgo::Sha1),

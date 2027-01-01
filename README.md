@@ -87,6 +87,11 @@ matches git's HEAD, history, and checkout exactly).
   limited to one file or directory.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3/v4 index with `write-tree`; the `.git/config` INI format.
+  `init` and `clone` accept `--ref-format=reftable` for SHA-1 and SHA-256.
+  Read Git's compacted stacks and compressed reflogs. Write checked ref
+  batches, including atomic pushes, under `tables.list.lock`. Reftable
+  writes currently use one block per table and reject oversized batches.
+  See [remaining storage work](ROADMAP.md#3-formats-and-storage).
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
   Use `clone --bundle-uri=<uri>` to seed a clone from a local or HTTP(S)
   bundle or a v1 list of bundles. The list supports `all` and `any`

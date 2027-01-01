@@ -21,6 +21,7 @@ struct Options {
     depth: Option<u32>,
     filter: Option<String>,
     bundle: Option<String>,
+    reftable: Option<bool>,
     branch: Option<String>,
     origin: String,
     no_local: bool,
@@ -79,6 +80,13 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
                         .filter(|n| *n > 0)
                         .ok_or("depth must be a positive number")?,
                 )
+            }
+            "--ref-format" => {
+                opts.reftable = Some(match value()?.as_str() {
+                    "reftable" => true,
+                    "files" => false,
+                    other => return Err(format!("unknown ref storage format '{other}'").into()),
+                })
             }
             "--bundle-uri" => opts.bundle = Some(value()?),
             "--filter" => {
@@ -353,12 +361,15 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
                 if opts.bare { "bare repository " } else { "" }
             );
         }
+        let tables = opts.reftable.unwrap_or_else(|| {
+            std::env::var("GIT_DEFAULT_REF_FORMAT").as_deref() == Ok("reftable")
+        });
         let mut repo = if let Some(admin) = admin {
-            Repository::init_at(admin, Some(dest.clone()), algo)?
+            Repository::init_with_refs(admin, Some(dest.clone()), algo, tables)?
         } else if opts.bare {
-            Repository::init_at(&dest, None, algo)?
+            Repository::init_with_refs(&dest, None, algo, tables)?
         } else {
-            Repository::init_with(&dest, algo)?
+            Repository::init_with_refs(dest.join(".git"), Some(dest.clone()), algo, tables)?
         };
         filters::enable(&mut repo);
         print_notices(&mut repo, true);
@@ -456,6 +467,7 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
         refs.extend(network::follow_tags(
             &mut repo, &url, follow, &config, origin,
         )?);
+        let mut table_edits = Vec::new();
         for r in refs {
             if r.name == "HEAD" {
                 continue;
@@ -467,7 +479,18 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
             } else {
                 r.name
             };
-            repo.refs().update(&target, &Reference::Direct(r.id))?;
+            if tables {
+                table_edits.push(puregit::refs::RefEdit {
+                    name: target,
+                    expected: puregit::refs::Expected::Missing,
+                    change: puregit::refs::RefChange::Set(Reference::Direct(r.id)),
+                });
+            } else {
+                repo.refs().update(&target, &Reference::Direct(r.id))?;
+            }
+        }
+        if !table_edits.is_empty() {
+            repo.refs().prepare(&table_edits)?.commit()?;
         }
         if !opts.bare
             && let Some(default) = remote_head

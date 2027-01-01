@@ -34,6 +34,7 @@ use alloc::vec::Vec;
 use crate::error::{Error, ObjectKindHint, Result};
 use crate::oid::{HashAlgo, ObjectId};
 use crate::vfs::Vfs;
+mod reftable;
 
 /// The value of a reference: a direct object id or a pointer to another ref.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +228,7 @@ pub struct RefStore<V: Vfs> {
     vfs: V,
     /// The common directory, if that is not where `vfs` is rooted.
     common: Option<V>,
+    tables: bool,
     algo: HashAlgo,
 }
 
@@ -404,6 +406,7 @@ pub struct RefEdit {
 
 /// Prepared ref edits. Dropping this without calling [`Self::commit`] aborts.
 pub struct RefTransaction<'a, V: Vfs> {
+    table: Option<reftable::Update<'a, V>>,
     locks: Vec<(RefLock<'a, V>, RefChange)>,
     packed: Option<(&'a V, Option<Vec<u8>>)>,
 }
@@ -421,6 +424,9 @@ impl<V: Vfs> RefTransaction<'_, V> {
     /// renames are atomic. An I/O failure during publication can leave some
     /// edits visible and readers can observe an intermediate state.
     pub fn commit(mut self) -> Result<()> {
+        if let Some(table) = self.table.take() {
+            return table.commit();
+        }
         if let Some((fs, Some(data))) = &self.packed {
             fs.write("packed-refs", data)?;
         }
@@ -464,7 +470,23 @@ impl<V: Vfs> RefStore<V> {
         let mut tx = RefTransaction {
             locks: Vec::new(),
             packed: None,
+            table: None,
         };
+        if self.tables {
+            if let Some(first) = edits.first() {
+                let (fs, _) = self.place(&first.name);
+                if edits
+                    .iter()
+                    .any(|edit| !core::ptr::eq(self.place(&edit.name).0, fs))
+                {
+                    return Err(Error::Unsupported(
+                        "transaction across worktree reftable stacks".into(),
+                    ));
+                }
+                tx.table = Some(reftable::Update::prepare(fs, self.algo, ordered)?);
+            }
+            return Ok(tx);
+        }
         let mut deletes = alloc::collections::BTreeSet::new();
         let mut existing = None;
         for (&name, edit) in &ordered {
@@ -578,6 +600,7 @@ impl<V: Vfs> RefStore<V> {
     /// `HEAD`, `refs/…`, and `packed-refs` directly).
     pub fn new(vfs: V, algo: HashAlgo) -> Self {
         RefStore {
+            tables: vfs.exists("reftable/tables.list"),
             vfs,
             common: None,
             algo,
@@ -588,10 +611,47 @@ impl<V: Vfs> RefStore<V> {
     /// git directory, `common` at the one it shares with the other worktrees.
     pub fn with_common(vfs: V, common: V, algo: HashAlgo) -> Self {
         RefStore {
+            tables: common.exists("reftable/tables.list"),
             vfs,
             common: Some(common),
             algo,
         }
+    }
+
+    /// Whether references are stored in an immutable reftable stack.
+    pub fn is_reftable(&self) -> bool {
+        self.tables
+    }
+
+    fn stack(&self, logs: bool) -> Result<reftable::Stack> {
+        let mut stack = reftable::Stack::load(self.common(), self.algo, logs)?;
+        if self.common.is_some() {
+            stack.refs.retain(|name, _| !is_per_worktree_ref(name));
+            stack.logs.retain(|(name, _), _| !is_per_worktree_ref(name));
+            if self.vfs.exists("reftable/tables.list") {
+                let local = reftable::Stack::load(&self.vfs, self.algo, logs)?;
+                stack.refs.extend(local.refs);
+                stack.logs.extend(local.logs);
+            }
+        }
+        Ok(stack)
+    }
+
+    /// Reconstruct file-format reflog data from the table stack, oldest first.
+    pub fn table_logs(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut logs = BTreeMap::<String, Vec<u8>>::new();
+        if self.tables {
+            for ((name, _), line) in self.stack(true)?.logs {
+                logs.entry(name).or_default().extend(line);
+            }
+        }
+        Ok(logs)
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn append_table_log(&self, name: &str, line: &[u8]) -> Result<()> {
+        let (fs, path) = self.place(name);
+        reftable::Update::log(fs, self.algo, path, line)
     }
 
     /// The directory with the refs all worktrees share.
@@ -626,6 +686,16 @@ impl<V: Vfs> RefStore<V> {
     /// has it.
     pub fn lookup(&self, name: &str) -> Result<Reference> {
         let (vfs, path) = self.place(name);
+        if self.tables && !matches!(path, "MERGE_HEAD" | "FETCH_HEAD") {
+            let missing = || Error::NotFound(ObjectKindHint::Reference(name.into()));
+            if !vfs.exists("reftable/tables.list") {
+                return Err(missing());
+            }
+            return reftable::Stack::load(vfs, self.algo, false)?
+                .refs
+                .remove(path)
+                .ok_or_else(missing);
+        }
         // A directory is what refs `<name>/…` are in, or have left behind.
         if vfs.exists(path) && !matches!(vfs.metadata(path), Ok(crate::vfs::FileType::Dir)) {
             match vfs.read(path) {
@@ -676,6 +746,11 @@ impl<V: Vfs> RefStore<V> {
     /// delete it. Nothing changes until the lock is told so, and dropping it
     /// releases the ref as it was.
     pub(crate) fn lock(&self, name: &str, value: Option<&Reference>) -> Result<RefLock<'_, V>> {
+        if self.tables {
+            return Err(Error::Unsupported(
+                "loose ref lock on a reftable repository".into(),
+            ));
+        }
         if !is_valid_ref_name(name) {
             return Err(Error::Reference(format!("invalid ref name {name:?}")));
         }
@@ -710,6 +785,15 @@ impl<V: Vfs> RefStore<V> {
     /// checked with the ref locked. Otherwise it fails with
     /// [`Error::Reference`], having changed nothing.
     pub fn update_if(&self, name: &str, value: &Reference, expected: &Expected) -> Result<()> {
+        if self.tables {
+            return self
+                .prepare(&[RefEdit {
+                    name: name.into(),
+                    expected: expected.clone(),
+                    change: RefChange::Set(value.clone()),
+                }])?
+                .commit();
+        }
         let lock = self.lock(name, Some(value))?;
         lock.check(expected)?;
         lock.commit()
@@ -726,6 +810,15 @@ impl<V: Vfs> RefStore<V> {
     /// checked with the ref locked. Otherwise it fails with
     /// [`Error::Reference`], having changed nothing.
     pub fn delete_if(&self, name: &str, expected: &Expected) -> Result<()> {
+        if self.tables {
+            return self
+                .prepare(&[RefEdit {
+                    name: name.into(),
+                    expected: expected.clone(),
+                    change: RefChange::Delete,
+                }])?
+                .commit();
+        }
         let lock = self.lock(name, None)?;
         lock.check(expected)?;
         lock.delete()
@@ -740,6 +833,9 @@ impl<V: Vfs> RefStore<V> {
         all: bool,
         prune: bool,
     ) -> Result<usize> {
+        if self.tables {
+            return Ok(0);
+        }
         let fs = self.common();
         take_lock(fs, "packed-refs.lock", b"", PACKED_REFS_TIMEOUT)
             .map_err(|_| locked_by_others("packed-refs"))?;
@@ -830,6 +926,13 @@ impl<V: Vfs> RefStore<V> {
     /// Read just the replacement namespace without traversing branches and tags.
     #[cfg(feature = "std")]
     pub(crate) fn replace_refs(&self) -> Result<BTreeMap<String, ObjectId>> {
+        if self.tables {
+            return Ok(self
+                .list()?
+                .into_iter()
+                .filter(|(k, _)| k.starts_with("refs/replace/"))
+                .collect());
+        }
         let mut refs = BTreeMap::new();
         let common = self.common();
         if common.exists("packed-refs") {
@@ -852,6 +955,9 @@ impl<V: Vfs> RefStore<V> {
     /// as a name→id map. Loose refs win over packed on conflict. Of the refs
     /// that are not shared, these are the ones of this worktree.
     pub fn list(&self) -> Result<BTreeMap<String, ObjectId>> {
+        if self.tables {
+            return Ok(self.stack(false)?.resolved());
+        }
         let mut map = BTreeMap::new();
         for entry in self.packed()? {
             map.insert(entry.name, entry.id);

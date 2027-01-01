@@ -93,6 +93,14 @@ pub(super) fn cmd_rev_parse(args: &[String]) -> CmdResult {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
                 out.push_str(if r.is_bare() { "true\n" } else { "false\n" });
             }
+            "--show-ref-format" => {
+                let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
+                out.push_str(if r.refs().is_reftable() {
+                    "reftable\n"
+                } else {
+                    "files\n"
+                });
+            }
             "--show-object-format" => {
                 let r = repo.as_ref().map_err(|_| open_here().err().unwrap())?;
                 out.push_str(&format!("{}\n", r.algo().name()));

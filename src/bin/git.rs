@@ -481,7 +481,7 @@ usage: git <command> [<args>]
 
 commands:
     hook run [--ignore-missing] <name> [-- <args>...]
-    init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
+    init [--bare] [-b <branch>] [--object-format=<fmt>] [--ref-format=<fmt>] [<dir>]
                                 create an empty repository
     interpret-trailers [--parse] [--trailer <key>=<value>]... [<file>...]
     am [<mbox>...] | --continue | --skip | --abort | --quit
@@ -4404,12 +4404,20 @@ fn emit_err(bytes: &[u8]) {
 /// The reflog of `refname`, if there is one. The names in it need not be UTF-8,
 /// but nothing here is after those.
 fn read_log(repo: &Repository, refname: &str) -> Option<String> {
-    let log = std::fs::read(repo.reflog_path(refname)).ok()?;
+    let log = if repo.refs().is_reftable() {
+        repo.refs().table_logs().ok()?.remove(refname)?
+    } else {
+        std::fs::read(repo.reflog_path(refname)).ok()?
+    };
     Some(String::from_utf8_lossy(&log).into_owned())
 }
 
 /// Appends an entry to `logs/HEAD` (git's reflog for `HEAD`).
 fn append_head_log(repo: &Repository, old: &ObjectId, new: &ObjectId, msg: &str) -> CmdResult {
+    if repo.refs().is_reftable() {
+        repo.write_reflog_only("HEAD", old, new, msg);
+        return Ok(());
+    }
     let who = repo.reflog_identity()?;
     let mut line = format!("{} {} ", old.to_hex(), new.to_hex()).into_bytes();
     who.write_to(&mut line);

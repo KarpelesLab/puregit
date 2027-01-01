@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Read and write SHA-1 and SHA-256 reftable repositories. Include
+  compressed reflogs in history queries and maintenance roots, handle
+  symbolic refs and deletions and publish checked ref batches through
+  the stack lock. Support reftable init, clone and atomic pushes.
+
 - Seed clones with `--bundle-uri` from local or HTTP(S) bundles and
   v1 lists. Check connectivity before publishing a pack, accept incremental
   bundles in dependency order and fall back to the origin on failure.
