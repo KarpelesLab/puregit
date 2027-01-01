@@ -329,9 +329,12 @@ matches git's HEAD, history, and checkout exactly).
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP
   handler and a `git://` daemon. SSH resolves aliases, ordered `Include`
-  files, `Match` conditions on hosts and users, identity path substitutions
-  and `ProxyJump` chains from `~/.ssh/config`. Each jump checks its own
-  host key. No shell commands are run from SSH configuration.
+  files, `Match` conditions on hosts and users, final and canonical matching
+  passes, identity path substitutions and `ProxyJump` chains from
+  `~/.ssh/config`. Multiple `IdentityFile` entries are tried in order,
+  skipping missing or encrypted files. `IdentitiesOnly yes` disables
+  agent discovery. Each jump checks its own host key. No shell commands
+  are run from SSH configuration.
   Smart HTTP fetches stream packs to disk,
   including shallow and filtered protocol v2 responses and HTTPS
   `packfile-uris`. Check all offloaded packs before publication. The client

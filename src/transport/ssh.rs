@@ -49,6 +49,9 @@ pub struct SshTransport {
     jumps: Vec<SshTransport>,
     /// An explicit private-key file (OpenSSH PEM) and optional passphrase.
     key: Option<(std::path::PathBuf, Option<String>)>,
+    /// Configured identities in order. An empty list means IdentityFile none.
+    identities: Option<Vec<std::path::PathBuf>>,
+    identities_only: bool,
     /// The live connection, opened lazily on the first `discover`.
     shared: Option<SharedClient>,
     /// The exec channel for the in-flight conversation.
@@ -75,6 +78,8 @@ impl SshTransport {
             password: None,
             jumps: Vec::new(),
             key: None,
+            identities: None,
+            identities_only: false,
             shared: None,
             stream: None,
             service: None,
@@ -120,13 +125,14 @@ impl SshTransport {
         explicit_port: bool,
     ) -> Result<Option<String>> {
         let home = ssh_home();
-        let (cfg, jump) = super::ssh_config::Resolver::new(
+        let route = super::ssh_config::Resolver::new(
             &self.host,
             home.as_deref(),
             explicit_user.then_some(self.user.as_str()),
             explicit_port.then_some(self.port),
         )
         .resolve_route(text);
+        let cfg = route.config;
         if let Some(hostname) = cfg.hostname {
             validate_host(&hostname)?;
             self.host = hostname;
@@ -138,12 +144,11 @@ impl SshTransport {
         if let Some(port) = cfg.port {
             self.port = port;
         }
-        if self.key.is_none()
-            && let Some(identity) = cfg.identity_file
-        {
-            self.key = Some((expand_tilde(&identity), None));
-        }
-        Ok(jump)
+        self.identities = route
+            .identities
+            .map(|v| v.iter().map(|p| expand_tilde(p)).collect());
+        self.identities_only = route.identities_only;
+        Ok(route.jump)
     }
 
     fn add_jumps(&mut self, text: &str, route: &str, depth: usize) -> Result<()> {
@@ -266,10 +271,12 @@ impl SshTransport {
                 .authenticate_password(&self.user, pw)
                 .map_err(map_ssh_err)?;
         } else {
-            let mut creds = agent_credentials();
-            if let Some(host_key) = self.load_private_key()? {
-                creds.push(puressh::auth::ClientCredential::PublicKey(host_key));
-            }
+            let mut creds = if self.identities_only {
+                Vec::new()
+            } else {
+                agent_credentials()
+            };
+            self.add_file_keys(&mut creds)?;
             if creds.is_empty() {
                 return Err(Error::Unsupported(
                     "SSH transport: no usable credential — set a password (with_password), a key \
@@ -286,36 +293,36 @@ impl SshTransport {
         Ok(SharedClient::from(client))
     }
 
-    /// Loads a private key for public-key auth: the explicitly configured key
-    /// if set, otherwise the first parseable default key under `~/.ssh`.
-    fn load_private_key(
-        &self,
-    ) -> Result<Option<alloc::boxed::Box<dyn puressh::hostkey::HostKey + Send>>> {
+    /// Explicit library keys report read and parse errors. In a config
+    /// list, missing and encrypted keys must not hide a later usable key.
+    fn add_file_keys(&self, creds: &mut Vec<puressh::auth::ClientCredential>) -> Result<()> {
+        use puressh::auth::ClientCredential::PublicKey;
         if let Some((path, passphrase)) = &self.key {
-            let pem = std::fs::read_to_string(path).map_err(|e| {
-                Error::Io(alloc::format!("reading ssh key {}: {e}", path.display()))
-            })?;
+            let pem = super::ssh_config::read(path)
+                .ok_or_else(|| Error::Io(alloc::format!("reading ssh key {}", path.display())))?;
             let key = PrivateKey::parse_openssh_pem(&pem, passphrase.as_deref().map(str::as_bytes))
                 .map_err(map_ssh_err)?;
-            return Ok(Some(key.into_host_key().map_err(map_ssh_err)?));
+            creds.push(PublicKey(key.into_host_key().map_err(map_ssh_err)?));
+            return Ok(());
         }
-
-        // Fall back to the conventional default unencrypted keys.
-        if let Some(home) = ssh_home() {
+        let mut add = |path: &std::path::Path| {
+            if let Some(pem) = super::ssh_config::read(path)
+                && let Ok(key) = PrivateKey::parse_openssh_pem(&pem, None)
+                && let Ok(hk) = key.into_host_key()
+            {
+                creds.push(PublicKey(hk));
+            }
+        };
+        if let Some(paths) = &self.identities {
+            for path in paths {
+                add(path);
+            }
+        } else if let Some(home) = ssh_home() {
             for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-                let path = home.join(".ssh").join(name);
-                let Ok(pem) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                // Skip keys we can't parse unencrypted (e.g. passphrase-protected).
-                if let Ok(key) = PrivateKey::parse_openssh_pem(&pem, None)
-                    && let Ok(hk) = key.into_host_key()
-                {
-                    return Ok(Some(hk));
-                }
+                add(&home.join(".ssh").join(name));
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Read the greeting once, keeping the channel open for negotiation.
@@ -622,7 +629,7 @@ mod tests {
         assert_eq!(t.user, "git");
         assert_eq!(t.port, 2222);
         assert_eq!(
-            t.key.as_ref().map(|(p, _)| p.as_path()),
+            t.identities.as_ref().map(|paths| paths[0].as_path()),
             Some("/keys/id_gh".as_ref())
         );
 
@@ -634,13 +641,47 @@ mod tests {
         assert_eq!(t2.port, 2000);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn configured_keys_skip_missing_entries_and_use_each_usable_file_once() {
+        let tmp = std::env::temp_dir().join(format!("puregit-ssh-keys-{}", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        for name in ["one", "two"] {
+            let Ok(status) = std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(tmp.join(name))
+                .status()
+            else {
+                std::fs::remove_dir_all(tmp).unwrap();
+                return;
+            };
+            assert!(status.success());
+        }
+        let config = format!(
+            "IdentitiesOnly yes\nIdentityFile \"{0}/missing\"\nIdentityFile \"{0}/one\"\nIdentityFile \"{0}/two\"\nIdentityFile \"{0}/one\"",
+            tmp.display()
+        );
+        let mut t = SshTransport::new("git", "dest", 22, "/r", HashAlgo::Sha1);
+        t.apply_config(&config, "dest:/r").unwrap();
+        assert!(t.identities_only);
+        let mut keys = Vec::new();
+        t.add_file_keys(&mut keys).unwrap();
+        assert_eq!(keys.len(), 2);
+        keys.clear();
+        t.with_key(tmp.join("two"), None)
+            .add_file_keys(&mut keys)
+            .unwrap();
+        assert_eq!(keys.len(), 1);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[test]
     fn jump_chain_resolves_each_host_separately() {
         let cfg = "Host dest\nProxyJump gate,worker@[::1]:2000\nUser destination\nHost gate\nHostName gate.example.net\nUser first\nPort 2201\nIdentityFile /keys/first\n";
         let mut t = SshTransport::new("git", "dest", 22, "/r", HashAlgo::Sha1);
         t.apply_config(cfg, "dest:/r").unwrap();
         assert_eq!(t.user, "destination");
-        assert!(t.key.is_none());
+        assert!(t.identities.is_none());
         assert_eq!(t.jumps.len(), 2);
         let first = &t.jumps[0];
         assert_eq!(
@@ -648,7 +689,7 @@ mod tests {
             ("gate.example.net", "first", 2201)
         );
         assert_eq!(
-            first.key.as_ref().unwrap().0,
+            first.identities.as_ref().unwrap()[0],
             std::path::Path::new("/keys/first")
         );
         let second = &t.jumps[1];
@@ -656,7 +697,7 @@ mod tests {
             (&*second.host, &*second.user, second.port),
             ("::1", "worker", 2000)
         );
-        assert!(second.key.is_none());
+        assert!(second.identities.is_none());
         for route in ["dest", "a,,b", "a:0", "[::1]bad", "a,b,a"] {
             let mut t = SshTransport::new("git", "dest", 22, "/r", HashAlgo::Sha1);
             assert!(

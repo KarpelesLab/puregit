@@ -3,7 +3,7 @@
 //! Before connecting, OpenSSH resolves a host *alias* through `~/.ssh/config`:
 //! `Host` blocks whose pattern matches the alias contribute settings —
 //! `HostName`, `User`, `Port`, `IdentityFile` — and, as in real ssh, the **first**
-//! value obtained for each key wins. This lets `git clone myserver:repo.git` work
+//! value obtained for each scalar wins. Identity files accumulate in order. This lets `git clone myserver:repo.git` work
 //! when `myserver` is only an alias for a real host, user, and port.
 //!
 //! Resolve global defaults and conditional sections in order. The transport
@@ -24,7 +24,7 @@ pub struct HostConfig {
     pub user: Option<String>,
     /// The port (`Port`).
     pub port: Option<u16>,
-    /// A private-key file (`IdentityFile`).
+    /// The first private-key file (`IdentityFile`).
     pub identity_file: Option<String>,
 }
 
@@ -36,6 +36,15 @@ pub fn resolve(config: &str, alias: &str) -> HostConfig {
     Resolver::new(alias, None, None, None).resolve(config)
 }
 
+/// Connection options that also affect how the transport authenticates.
+pub(super) struct Route {
+    pub config: HostConfig,
+    pub jump: Option<String>,
+    /// None selects the conventional defaults. An empty list disables them.
+    pub identities: Option<Vec<String>>,
+    pub identities_only: bool,
+}
+
 /// Evaluate the connection settings against the explicit URL fields.
 /// File includes are enabled only when a home directory is supplied.
 pub(super) struct Resolver<'a> {
@@ -44,6 +53,11 @@ pub(super) struct Resolver<'a> {
     local: String,
     settings: HostConfig,
     jump: Option<String>,
+    identities: Vec<String>,
+    identities_only: Option<bool>,
+    canonical: Option<bool>,
+    wants_final: bool,
+    final_pass: bool,
     remaining: usize,
 }
 
@@ -67,13 +81,33 @@ impl<'a> Resolver<'a> {
             },
             remaining: 256,
             jump: None,
+            identities: Vec::new(),
+            identities_only: None,
+            canonical: None,
+            wants_final: false,
+            final_pass: false,
         }
     }
 
     fn expand(&self, text: &str, hostname: bool) -> Option<String> {
-        let mut chars = text.chars();
+        let mut chars = text.chars().peekable();
         let mut out = String::new();
         while let Some(c) = chars.next() {
+            if !hostname && c == '$' && chars.next_if_eq(&'{').is_some() {
+                let mut name = String::new();
+                loop {
+                    match chars.next()? {
+                        '}' => break,
+                        c => name.push(c),
+                    }
+                }
+                if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    return None;
+                }
+                out.push_str(&std::env::var(name).ok()?);
+                continue;
+            }
             if c != '%' {
                 out.push(c);
                 continue;
@@ -89,6 +123,36 @@ impl<'a> Resolver<'a> {
                 'p' if !hostname => out.push_str(&self.settings.port.unwrap_or(22).to_string()),
                 'r' if !hostname => out.push_str(self.settings.user.as_deref().unwrap_or("git")),
                 'u' if !hostname => out.push_str(&self.local),
+                #[cfg(unix)]
+                'i' if !hostname => {
+                    out.push_str(&toctou::oscall::process::unix::accounts::user_id().to_string())
+                }
+                'j' if !hostname => out.push_str(
+                    self.jump
+                        .as_deref()
+                        .filter(|v| !v.eq_ignore_ascii_case("none"))
+                        .unwrap_or(""),
+                ),
+                'k' if !hostname => out.push_str(self.alias),
+                token @ ('L' | 'l' | 'C') if !hostname => {
+                    let local = local_host()?;
+                    if token == 'C' {
+                        let input = self.expand("%h%p%r%j", false)?;
+                        let hash = crate::hash::hash_bytes(
+                            crate::HashAlgo::Sha1,
+                            format!("{local}{input}").as_bytes(),
+                        );
+                        out.push_str(
+                            &crate::ObjectId::from_bytes(crate::HashAlgo::Sha1, &hash)
+                                .ok()?
+                                .to_hex(),
+                        );
+                    } else if token == 'L' {
+                        out.push_str(local.split('.').next()?);
+                    } else {
+                        out.push_str(&local);
+                    }
+                }
                 'd' if !hostname => out.push_str(self.home?.to_str()?),
                 _ => return None,
             }
@@ -96,14 +160,20 @@ impl<'a> Resolver<'a> {
         Some(out)
     }
 
-    fn matches(&self, fields: &[String]) -> bool {
-        if fields.len() == 1 && fields[0].eq_ignore_ascii_case("all") {
-            return true;
-        }
+    fn matches(&mut self, fields: &[String]) -> bool {
+        let mut active = !fields.is_empty();
         let mut args = fields.iter();
         while let Some(test) = args.next() {
             let negate = test.starts_with('!');
             let key = test.trim_start_matches('!').to_ascii_lowercase();
+            if matches!(key.as_str(), "final" | "canonical") {
+                self.wants_final |= key == "final";
+                active &= self.final_pass != negate;
+                continue;
+            }
+            if key == "all" {
+                return active && !negate && args.next().is_none();
+            }
             let (value, fold) = match key.as_str() {
                 "originalhost" => (self.alias, true),
                 "host" => (
@@ -118,11 +188,9 @@ impl<'a> Resolver<'a> {
             let Some(pattern) = args.next() else {
                 return false;
             };
-            if patterns(pattern.split(','), value, fold) == negate {
-                return false;
-            }
+            active &= patterns(pattern.split(','), value, fold) != negate;
         }
-        !fields.is_empty()
+        active
     }
 
     fn include(&mut self, item: &str, depth: u8) {
@@ -162,7 +230,12 @@ impl<'a> Resolver<'a> {
             let Some(fields) = words(value) else { continue };
             let key = key.to_ascii_lowercase();
             if key == "host" {
-                active = patterns(fields.iter().flat_map(|s| s.split(',')), self.alias, true);
+                let host = if self.final_pass {
+                    self.settings.hostname.as_deref().unwrap_or(self.alias)
+                } else {
+                    self.alias
+                };
+                active = patterns(fields.iter().flat_map(|s| s.split(',')), host, true);
                 continue;
             }
             if key == "match" {
@@ -180,7 +253,7 @@ impl<'a> Resolver<'a> {
             }
             let [value] = fields.as_slice() else { continue };
             match key.as_str() {
-                "hostname" if self.settings.hostname.is_none() => {
+                "hostname" if !self.final_pass && self.settings.hostname.is_none() => {
                     self.settings.hostname = self.expand(value, true)
                 }
                 "user" if self.settings.user.is_none() => self.settings.user = Some(value.clone()),
@@ -188,8 +261,20 @@ impl<'a> Resolver<'a> {
                     self.settings.port = value.parse().ok().filter(|&n| n != 0)
                 }
                 "proxyjump" if self.jump.is_none() => self.jump = Some(value.clone()),
-                "identityfile" if self.settings.identity_file.is_none() => {
-                    self.settings.identity_file = Some(value.clone())
+                "identityfile"
+                    if self.identities.len() < 100 && !self.identities.contains(value) =>
+                {
+                    self.identities.push(value.clone())
+                }
+                "identitiesonly" if self.identities_only.is_none() => {
+                    self.identities_only = yes_no(value)
+                }
+                "canonicalizehostname" if self.canonical.is_none() => {
+                    self.canonical = if value.eq_ignore_ascii_case("always") {
+                        Some(true)
+                    } else {
+                        yes_no(value)
+                    }
                 }
                 _ => (),
             }
@@ -197,22 +282,61 @@ impl<'a> Resolver<'a> {
     }
 
     pub fn resolve(self, text: &str) -> HostConfig {
-        self.resolve_route(text).0
+        self.resolve_route(text).config
     }
 
-    pub fn resolve_route(mut self, text: &str) -> (HostConfig, Option<String>) {
+    pub fn resolve_route(mut self, text: &str) -> Route {
         self.parse(text, 0);
-        self.settings.identity_file = self
-            .settings
-            .identity_file
-            .as_deref()
-            .filter(|v| !v.eq_ignore_ascii_case("none"))
-            .and_then(|v| self.expand(v, false));
-        (
-            self.settings,
-            self.jump.filter(|s| !s.eq_ignore_ascii_case("none")),
-        )
+        // OpenSSH re-reads the config with the resolved name. Values
+        // obtained on the first pass, including URL overrides, still win.
+        if self.wants_final || self.canonical == Some(true) {
+            self.final_pass = true;
+            self.remaining = 256;
+            self.parse(text, 0);
+        }
+        let identities = (!self.identities.is_empty()).then(|| {
+            let mut paths = Vec::new();
+            for value in &self.identities {
+                if !value.eq_ignore_ascii_case("none")
+                    && let Some(path) = self.expand(value, false)
+                    && !paths.contains(&path)
+                {
+                    paths.push(path);
+                }
+            }
+            paths
+        });
+        self.settings.identity_file = identities.as_ref().and_then(|v| v.first().cloned());
+        Route {
+            config: self.settings,
+            jump: self.jump.filter(|s| !s.eq_ignore_ascii_case("none")),
+            identities,
+            identities_only: self.identities_only.unwrap_or(false),
+        }
     }
+}
+
+fn yes_no(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" => Some(true),
+        "no" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn local_host() -> Option<String> {
+    #[cfg(unix)]
+    for file in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Some(host) = read(Path::new(file))
+            && let Some(line) = host.lines().next()
+            && !line.trim().is_empty()
+        {
+            return Some(line.trim().into());
+        }
+    }
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
 }
 
 pub(super) fn read(path: &Path) -> Option<String> {
@@ -409,6 +533,55 @@ Host *
             );
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn final_pass_matches_resolved_host_and_preserves_precedence() {
+        let text = "Host build\n HostName %h.example.org\n IdentityFile /one\nHost build.example.org\n Port 33\n IdentityFile /two\nMatch final originalhost build host build.example.org\n User last\n IdentityFile /last-%r-%p\n IdentityFile /one\n";
+        let route = Resolver::new("build", None, None, None).resolve_route(text);
+        assert_eq!(route.config.port, Some(33));
+        assert_eq!(route.config.user.as_deref(), Some("last"));
+        assert_eq!(route.identities.unwrap(), ["/one", "/two", "/last-last-33"]);
+        assert_eq!(resolve("Match canonical\nPort 2222", "build").port, None);
+        assert_eq!(
+            resolve(
+                "CanonicalizeHostname yes\nMatch canonical\nPort 2222",
+                "build"
+            )
+            .port,
+            Some(2222)
+        );
+        assert_eq!(
+            resolve(
+                "Match canonical\nPort 2222\nMatch final all\nPort 3030",
+                "build"
+            )
+            .port,
+            Some(2222)
+        );
+        assert_eq!(
+            resolve("Match final all\nPort 2222\nMatch all\nPort 3333", "build").port,
+            Some(3333)
+        );
+    }
+
+    #[test]
+    fn explicit_identity_lists_disable_defaults() {
+        let route = |s| Resolver::new("alias", None, None, None).resolve_route(s);
+        assert_eq!(route("").identities, None);
+        let none = route("IdentityFile none\nIdentitiesOnly yes\nIdentitiesOnly no");
+        assert!(none.identities_only);
+        assert_eq!(none.identities, Some(Vec::new()));
+        let several = route(
+            "IdentityFile none\nIdentityFile /%k-%j\nProxyJump gateway\nIdentityFile /%k-%j\nIdentityFile /%n",
+        );
+        assert_eq!(several.identities.unwrap(), ["/alias-gateway", "/alias"]);
+        assert!(
+            route("IdentityFile ${UNFINISHED")
+                .identities
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

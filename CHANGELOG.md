@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Re-evaluate SSH host rules for final and canonical matches. Expand
+  more OpenSSH tokens and environment variables. Try multiple identity
+  files in order and honor explicit suppression of default identities.
+
 - Verify Git SSH signatures from RSA and NIST ECDSA keys natively, including
   in no_std builds. Add OpenSSH allowed signer checks for plain keys with
   principal patterns, namespaces and validity dates.
