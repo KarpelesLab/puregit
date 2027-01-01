@@ -24,8 +24,6 @@ The CLI can run client and server hooks and an editor. Running programs named by
 only what git itself would run, after the `safe.directory` check, never from a tree
 being checked out, and always something a library user has to ask for.
 
-- [ ] Optional delayed checkout for process filters **[partial]**. Clean
-      and smudge requests run synchronously over protocol v2.
 - [ ] Diff tools **[partial]**: shell snippets in configured commands.
 - [ ] Credential helpers: `credential.helper` and the `credential` protocol. Library
       users can supply a callback.

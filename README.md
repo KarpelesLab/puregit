@@ -428,7 +428,10 @@ matches git's HEAD, history, and checkout exactly).
   `.process` and select a driver with `.gitattributes`. Commands accept
   quoted arguments without shell expansion. One-shot commands accept
   `%f` for the path. Process filters negotiate version 2 and reuse the
-  same child across files. Use `cat-file --filters` to preview checkout.
+  same child across files. Clone, checkout, switch and restore negotiate
+  delayed smudging. Drivers can finish files in any order. Library users
+  can opt in with `Repository::set_checkout_filter_factory`.
+  Use `cat-file --filters` to preview checkout.
   The Rust library needs an explicit `Repository::set_filter_handler`
   for non-LFS drivers. A failed required filter stops conversion.
 - **Git LFS** — pointer format, the local `.git/lfs/objects` store, clean/smudge

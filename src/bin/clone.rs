@@ -371,7 +371,6 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
         } else {
             Repository::init_with_refs(dest.join(".git"), Some(dest.clone()), algo, tables)?
         };
-        filters::enable(&mut repo);
         print_notices(&mut repo, true);
         if !alternates.is_empty() {
             let data = format!("{}\n", alternates.join("\n"));
@@ -536,12 +535,13 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
             if filter.is_some() {
                 puregit::client::backfill_tree(&mut repo, transport, &tree)?;
             }
+            check_owner(
+                repo.location(),
+                repo.work_tree().ok_or("missing clone worktree")?,
+            )?;
+            filters::enable(&mut repo);
             puregit::worktree::checkout_and_index(&repo, &tree)?;
             if admin.is_none() {
-                check_owner(
-                    repo.location(),
-                    repo.work_tree().ok_or("missing clone worktree")?,
-                )?;
                 hooks::checkout(&repo, None, true)?;
             }
             if opts.recurse {

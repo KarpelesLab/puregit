@@ -61,7 +61,7 @@ use crate::object::tree::FileMode;
 use crate::object::{Object, ObjectType};
 use crate::odb::ObjectDatabase;
 use crate::oid::ObjectId;
-use crate::repository::conversion::{AtPath, Clean, Converter};
+use crate::repository::conversion::{AtPath, Clean, Converter, SmudgeQueue};
 use crate::repository::submodule::{IgnoreSubmodules, SubmoduleRules};
 use crate::repository::{Repository, mode_bits};
 use crate::worktree_fs::{WorkDir, WorkEntry};
@@ -206,6 +206,7 @@ impl SwitchPlan {
             .filter(|e| e.stage == 0 && e.mtime.0 != 0)
             .map(|e| (&e.path[..], e))
             .collect();
+        let mut queue = SmudgeQueue::new(&converter);
         for (path, mode, id) in &self.write {
             let entry = kept.get(&path[..]).map(|e| (self.index.read_from, *e));
             if is_checked_out(&converter, &wd, path, *mode, id, filemode, entry)? {
@@ -224,8 +225,11 @@ impl SwitchPlan {
                 }
                 _ => {}
             }
-            crate::worktree::write_path(repo, &wd, &converter, *mode, id, path)?;
+            crate::worktree::write_path(repo, &wd, &mut queue, *mode, id, path)?;
         }
+        queue.finish(|path, mode, _, bytes| {
+            wd.write_file(&path, &bytes, mode == FileMode::Executable)
+        })?;
         lock.publish()
     }
 }

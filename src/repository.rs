@@ -29,7 +29,10 @@ mod staging;
 pub use staging::{IndexLock, Stage};
 pub(crate) mod submodule;
 
-pub use conversion::{FilterHandler, FilterRequest, NoticeHandler};
+pub use conversion::{
+    CheckoutFilter, CheckoutFilterFactory, FilterHandler, FilterRequest, NoticeHandler, Smudge,
+    SmudgeCompletion,
+};
 
 use crate::config::Config;
 use crate::discovery::{Environment, Location};
@@ -67,6 +70,7 @@ pub struct Repository {
     /// Told about the conversion of files; see `set_notice_handler`.
     pub(crate) notices: Option<NoticeHandler>,
     filter_handler: Option<FilterHandler>,
+    checkout_filters: Option<CheckoutFilterFactory>,
     pub(crate) merge_driver: Option<crate::merge::MergeDriverHandler>,
     #[cfg(any(feature = "client", feature = "server"))]
     pub(crate) receive_hooks: Option<crate::server::ReceiveHookFactory>,
@@ -258,6 +262,7 @@ impl Repository {
             refs,
             notices: None,
             filter_handler: None,
+            checkout_filters: None,
             merge_driver: None,
             #[cfg(any(feature = "client", feature = "server"))]
             receive_hooks: None,

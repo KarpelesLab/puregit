@@ -193,3 +193,136 @@ fn process_filter_reuse_binary_data_and_errors() {
         .ok()
     );
 }
+
+const DELAY: &str = r#"
+assert b'capability=delay\n' in caps
+send(b'capability=clean\n', b'capability=smudge\n', b'capability=delay\n')
+waiting = {}
+mode = sys.argv[1]
+def trace(message):
+    with open('.git/requests','ab') as f: f.write(message+b'\n')
+while True:
+    meta = dict(line[:-1].split(b'=',1) for line in read_list())
+    if meta[b'command'] == b'list_available_blobs':
+        trace(b'list')
+        names = sorted(waiting, reverse=True)[:2]
+        if mode == 'missing': names = []
+        if mode == 'repeat': names = names + names
+        send(*(b'pathname='+n+b'\n' for n in names))
+        send(b'status=success\n')
+        continue
+    path = meta[b'pathname']
+    data = b''.join(read_list())
+    if meta[b'command'] == b'clean':
+        data = data.upper()
+    elif b'can-delay' in meta and path != b'fast.f':
+        assert meta[b'can-delay'] == b'1'
+        trace(b'delay '+path)
+        waiting[path] = data
+        send(b'status=delayed\n')
+        continue
+    elif path in waiting:
+        trace(b'finish '+path)
+        assert not data and b'can-delay' not in meta
+        data = waiting.pop(path).lower()
+    else:
+        data = data.lower()
+    send(b'status=success\n')
+    send(data)
+    send()
+"#;
+
+#[test]
+fn delayed_filter_checkout_resubmits_ready_paths_without_content() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let Some(c) = Ctx::new("delay") else { return };
+    let (g, p) = c.pair("delay");
+    let (greeting, _) = PROCESS.split_once("send(b'capability=clean").unwrap();
+    write(c.root(), "delay.py", &format!("{greeting}{DELAY}"));
+    let command = |mode: &str| format!("python3 '{}' {mode}", c.root().join("delay.py").display());
+    let files = ["a file.f", "dir/b.f", "dir/c.f", "fast.f"];
+    for d in [&g, &p] {
+        write(d, ".gitattributes", "*.f filter=sample\n");
+        for path in files {
+            write(d, path, &path.to_uppercase());
+        }
+        c.git_ok(d, &["add", "."]);
+        c.git_ok(d, &["commit", "-qm", "files"]);
+        c.git_ok(d, &["config", "filter.sample.process", &command("ok")]);
+        c.git_ok(d, &["config", "filter.sample.required", "true"]);
+        for path in files {
+            fs::remove_file(d.join(path)).unwrap();
+        }
+    }
+    let args = ["restore", "--", "*.f"];
+    let (a, b) = c.both(&g, &p, &args);
+    assert!(a.ok() && b.ok(), "{} {}", a.err(), b.err());
+    for d in [&g, &p] {
+        for path in files {
+            assert_eq!(fs::read(d.join(path)).unwrap(), path.as_bytes());
+        }
+        let requests = fs::read_to_string(d.join(".git/requests")).unwrap();
+        assert!(requests.contains("delay a file.f\ndelay dir/b.f\ndelay dir/c.f\nlist\nfinish dir/b.f\nfinish dir/c.f\nlist\nfinish a file.f\n"),"{requests}");
+    }
+    c.same(&g, &p, &["cat-file", "--filters", ":a file.f"]);
+    let dest = c.root().join("clone");
+    c.pure_ok(
+        c.root(),
+        &[
+            "-c",
+            &format!("filter.sample.process={}", command("ok")),
+            "-c",
+            "filter.sample.required=true",
+            "clone",
+            "-q",
+            p.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
+    );
+    let trace = dest.join(".git/requests");
+    assert!(
+        fs::read_to_string(&trace)
+            .unwrap()
+            .contains("finish dir/c.f")
+    );
+    let index = puregit::Repository::open(&dest).unwrap().index().unwrap();
+    for path in files {
+        assert_eq!(fs::read(dest.join(path)).unwrap(), path.as_bytes());
+        assert_eq!(
+            index.get(path.as_bytes()).unwrap().size as usize,
+            path.len()
+        );
+    }
+    c.git_ok(&dest, &["config", "filter.sample.process", &command("ok")]);
+    c.git_ok(&dest, &["config", "filter.sample.required", "true"]);
+    fs::remove_file(&trace).unwrap();
+    c.pure_ok(&dest, &["switch", "--detach", "HEAD~1"]);
+    c.pure_ok(&dest, &["switch", "main"]);
+    assert!(
+        fs::read_to_string(&trace)
+            .unwrap()
+            .contains("finish dir/c.f")
+    );
+    for mode in ["missing", "repeat"] {
+        c.git_ok(&p, &["config", "filter.sample.process", &command(mode)]);
+        for path in files {
+            write(&p, path, "local edit");
+        }
+        assert!(!c.pure(&p, &args).ok());
+        for path in files {
+            assert_eq!(fs::read(p.join(path)).unwrap(), b"local edit");
+        }
+    }
+    c.pure_ok(
+        &p,
+        &["-c", "filter.sample.required=false", "restore", "--", "*.f"],
+    );
+    assert_eq!(fs::read(p.join("a file.f")).unwrap(), b"A FILE.F");
+    assert_eq!(fs::read(p.join("fast.f")).unwrap(), b"fast.f");
+}

@@ -140,6 +140,7 @@ impl Repository {
             };
             let wd = wd.with_symlinks(converter.symlinks());
             let filemode = opts.no_clobber && core_bool(self, "filemode", cfg!(unix))?;
+            let mut queue = SmudgeQueue::new(&converter);
             let mut writes = Vec::new();
             let mut removes = Vec::new();
             for path in &paths {
@@ -179,11 +180,20 @@ impl Repository {
                     .read_typed(&id, crate::object::ObjectType::Blob)?;
                 let bytes = if mode == FileMode::Symlink {
                     blob
+                } else if let Some(bytes) = queue.submit(path, mode, &id, blob)? {
+                    bytes
                 } else {
-                    converter.smudge(&converter.at(path)?, path, blob, &id, true)?
+                    continue;
                 };
                 writes.push((path, mode, bytes));
             }
+            queue.finish(|path, mode, _, bytes| {
+                let path = paths
+                    .get(&path)
+                    .ok_or_else(|| Error::Protocol("unknown restore path".into()))?;
+                writes.push((path, mode, bytes));
+                Ok(())
+            })?;
             for path in removes {
                 wd.remove_file(path)?;
                 wd.remove_empty_parents(path);

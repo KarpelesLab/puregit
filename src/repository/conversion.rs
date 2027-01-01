@@ -23,6 +23,9 @@ use crate::convert::{
 };
 use crate::error::Result;
 use crate::index::{Index, IndexEntry};
+mod delayed;
+pub(crate) use delayed::SmudgeQueue;
+pub use delayed::{CheckoutFilter, CheckoutFilterFactory, Smudge, SmudgeCompletion};
 mod lfs;
 use crate::lfs::attribute_files;
 use crate::lfs::attributes::{AttributeValue, Attributes};
@@ -267,6 +270,7 @@ impl<'r> Converter<'r> {
                 at.unavailable =
                     required && (!available || !(configured("clean") || configured("process")));
                 if required
+                    || (self.repo.checkout_filters.is_some() && configured("process"))
                     || (available && ["clean", "smudge", "process"].into_iter().any(configured))
                 {
                     at.driver = Some(name.into());
@@ -374,13 +378,25 @@ impl<'r> Converter<'r> {
         id: &ObjectId,
         report: bool,
     ) -> Result<Vec<u8>> {
+        let input = self.worktree_input(at, path, blob, id, report)?;
+        Ok(self.filter(at, path, &input, true)?.unwrap_or(input))
+    }
+
+    fn worktree_input(
+        &self,
+        at: &AtPath,
+        path: &[u8],
+        blob: Vec<u8>,
+        id: &ObjectId,
+        report: bool,
+    ) -> Result<Vec<u8>> {
         if at.lfs
             && let Some(content) = self.smudge_lfs(path, &blob)?
         {
             return Ok(content);
         }
         if at.conversion.is_noop() {
-            return Ok(self.filter(at, path, &blob, true)?.unwrap_or(blob));
+            return Ok(blob);
         }
         let notice = |notice| {
             if report {
@@ -388,9 +404,7 @@ impl<'r> Converter<'r> {
             }
         };
         let content = (at.conversion).to_work_tree(path, Cow::Owned(blob), &id.to_hex(), &notice);
-        Ok(self
-            .filter(at, path, &content, true)?
-            .unwrap_or_else(|| content.into_owned()))
+        Ok(content.into_owned())
     }
 
     /// Brings a blob into the form that staging the file at `path` anew would

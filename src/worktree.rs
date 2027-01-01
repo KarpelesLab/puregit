@@ -42,7 +42,7 @@ use crate::object::tree::FileMode;
 use crate::object::tree::is_safe_path_component;
 use crate::oid::ObjectId;
 use crate::repository::Repository;
-use crate::repository::conversion::Converter;
+use crate::repository::conversion::{Converter, SmudgeQueue};
 use crate::worktree_fs::WorkDir;
 
 /// The status of a path relative to the index / `HEAD` (for `git status`).
@@ -104,6 +104,7 @@ fn materialize(
     let wd = WorkDir::open(dest)?;
     let converter = Converter::for_checkout(repo, tree_id, &wd)?;
     let wd = wd.with_symlinks(converter.symlinks());
+    let mut queue = SmudgeQueue::new(&converter);
     crate::walk::visit_tree(repo.history(), tree_id, |path, entry| {
         if !is_safe_path_component(&entry.name) {
             return Err(Error::Unsupported(alloc::format!(
@@ -114,7 +115,7 @@ fn materialize(
         if entry.mode == FileMode::Tree {
             wd.create_dir_all(path)?;
         } else {
-            let file = write_entry(repo, &wd, &converter, entry.mode, &entry.id, path)?;
+            let file = write_entry(repo, &wd, &mut queue, entry.mode, &entry.id, path)?;
             if let Some(index) = index.as_mut() {
                 let mut staged = match file {
                     Some(file) => crate::repository::build_index_entry(
@@ -131,6 +132,20 @@ fn materialize(
             }
         }
         Ok(true)
+    })?;
+    queue.finish(|path, mode, id, bytes| {
+        let file = wd.write_open(&path, &bytes, mode == FileMode::Executable)?;
+        if let Some(index) = index.as_mut() {
+            let pos = index
+                .entries
+                .binary_search_by(|e| e.path.cmp(&path))
+                .map_err(|_| Error::Parse("missing delayed index entry".into()))?;
+            let mut entry =
+                crate::repository::build_index_entry(&file.metadata()?, false, &path, id);
+            entry.mode = crate::repository::mode_bits(mode);
+            index.entries[pos] = entry;
+        }
+        Ok(())
     })
 }
 
@@ -143,18 +158,18 @@ fn materialize(
 pub(crate) fn write_path(
     repo: &Repository,
     wd: &WorkDir,
-    converter: &Converter<'_>,
+    queue: &mut SmudgeQueue<'_, '_>,
     mode: FileMode,
     id: &ObjectId,
     rel: &[u8],
 ) -> Result<()> {
-    write_entry(repo, wd, converter, mode, id, rel).map(drop)
+    write_entry(repo, wd, queue, mode, id, rel).map(drop)
 }
 
 fn write_entry(
     repo: &Repository,
     wd: &WorkDir,
-    converter: &Converter<'_>,
+    queue: &mut SmudgeQueue<'_, '_>,
     mode: FileMode,
     id: &ObjectId,
     rel: &[u8],
@@ -168,7 +183,9 @@ fn write_entry(
             // Convert, and apply the LFS smudge filter where the attributes ask for it: a
             // pointer whose object is in the local store is materialized to
             // its real content. Elsewhere, a pointer is an ordinary file.
-            let content = converter.smudge(&converter.at(rel)?, rel, blob, id, true)?;
+            let Some(content) = queue.submit(rel, mode, id, blob)? else {
+                return Ok(None);
+            };
             wd.write_open(rel, &content, mode == FileMode::Executable)
                 .map(Some)
         }

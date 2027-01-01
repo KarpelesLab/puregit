@@ -6,7 +6,10 @@ use oscall::{
     AsHandle, OwnedHandle,
     process::{Child, Command, Stdio},
 };
-use puregit::{protocol::pktline, repository::FilterRequest};
+use puregit::{
+    protocol::pktline,
+    repository::{CheckoutFilter, FilterRequest, Smudge, SmudgeCompletion},
+};
 use std::{
     ffi::OsString,
     io::Read,
@@ -14,6 +17,7 @@ use std::{
 };
 
 pub(super) fn enable(repo: &mut Repository) {
+    repo.set_checkout_filter_factory(Some(Arc::new(|| Box::<Checkout>::default())));
     let processes = Mutex::new(BTreeMap::<String, Process>::new());
     repo.set_filter_handler(Some(Arc::new(move |repo, request| {
         let result = if request.process {
@@ -78,7 +82,9 @@ fn persistent(
         pool.insert(req.command.into(), driver);
     }
     let process = pool.get_mut(req.command).unwrap();
-    let result = process.apply(req);
+    let result = process
+        .apply(req.checkout, req.path, req.input, false)
+        .and_then(immediate);
     if result.is_err() {
         let _ = process.child.kill();
         pool.remove(req.command);
@@ -108,6 +114,7 @@ struct Process {
     input: Option<Pipe>,
     output: std::io::BufReader<Pipe>,
     capabilities: [bool; 2],
+    delay: bool,
 }
 
 impl Drop for Process {
@@ -138,6 +145,7 @@ impl Process {
             input: Some(Pipe(input)),
             output: std::io::BufReader::new(Pipe(output)),
             capabilities: [false; 2],
+            delay: false,
         };
         if let Err(e) = driver.negotiate() {
             let _ = driver.child.kill();
@@ -151,11 +159,16 @@ impl Process {
         if self.headers()? != [b"git-filter-server".as_slice(), b"version=2"] {
             return Err("invalid filter protocol greeting".into());
         }
-        self.send(&[b"capability=clean\n", b"capability=smudge\n"])?;
+        self.send(&[
+            b"capability=clean\n",
+            b"capability=smudge\n",
+            b"capability=delay\n",
+        ])?;
         for line in self.headers()? {
             match line.as_slice() {
                 b"capability=clean" => self.capabilities[0] = true,
                 b"capability=smudge" => self.capabilities[1] = true,
+                b"capability=delay" => self.delay = true,
                 _ => return Err("unexpected filter capability".into()),
             }
         }
@@ -210,47 +223,190 @@ impl Process {
         }
     }
 
-    fn status(&mut self, direction: usize, trailing: bool) -> Result<bool, Fail> {
+    fn status(&mut self, direction: usize, trailing: bool) -> Result<Status, Fail> {
         let headers = self.headers()?;
         let status = headers
             .iter()
             .rev()
             .find_map(|line| line.strip_prefix(b"status="));
         match status {
-            Some(b"success") => Ok(true),
-            Some(b"error") => Ok(false),
+            Some(b"success") => Ok(Status::Success),
+            Some(b"delayed") if !trailing => Ok(Status::Delayed),
+            Some(b"error") => Ok(Status::Failed),
             Some(b"abort") => {
                 self.capabilities[direction] = false;
-                Ok(false)
+                Ok(Status::Failed)
             }
-            None if trailing => Ok(true),
+            None if trailing => Ok(Status::Success),
             _ => Err("invalid filter status".into()),
         }
     }
 
-    fn apply(&mut self, req: &FilterRequest<'_>) -> Result<Option<Vec<u8>>, Fail> {
-        let dir = usize::from(req.checkout);
+    fn apply(
+        &mut self,
+        checkout: bool,
+        path: &[u8],
+        data: &[u8],
+        allow_delay: bool,
+    ) -> Result<Smudge, Fail> {
+        let dir = usize::from(checkout);
         if !self.capabilities[dir] {
-            return Ok(None);
+            return Ok(Smudge::Unavailable);
         }
-        let cmd: &[u8] = if req.checkout {
+        let cmd: &[u8] = if checkout {
             b"command=smudge\n"
         } else {
             b"command=clean\n"
         };
-        let name = [b"pathname=".as_slice(), req.path, b"\n"].concat();
-        self.send(&[cmd, &name])?;
+        let name = [b"pathname=".as_slice(), path, b"\n"].concat();
+        let can_delay = checkout && allow_delay && self.delay;
+        if can_delay {
+            self.send(&[cmd, &name, b"can-delay=1\n"])?;
+        } else {
+            self.send(&[cmd, &name])?;
+        }
         let input = self.input.as_mut().unwrap();
-        for chunk in req.input.chunks(pktline::MAX_PKTLINE_LEN - 4) {
+        for chunk in data.chunks(pktline::MAX_PKTLINE_LEN - 4) {
             write!(input, "{:04x}", chunk.len() + 4)?;
             input.write_all(chunk)?;
         }
         input.write_all(b"0000")?;
-        if !self.status(dir, false)? {
-            return Ok(None);
+        match self.status(dir, false)? {
+            Status::Failed => return Ok(Smudge::Unavailable),
+            Status::Delayed if can_delay => return Ok(Smudge::Delayed),
+            Status::Delayed => return Err("unexpected delayed filter result".into()),
+            Status::Success => (),
         }
         let mut result = Vec::new();
         while self.packet(&mut result)? {}
-        Ok(self.status(dir, true)?.then_some(result))
+        if matches!(self.status(dir, true)?, Status::Success) {
+            Ok(Smudge::Ready(result))
+        } else {
+            Ok(Smudge::Unavailable)
+        }
+    }
+}
+
+enum Status {
+    Success,
+    Failed,
+    Delayed,
+}
+
+fn immediate(result: Smudge) -> Result<Option<Vec<u8>>, Fail> {
+    match result {
+        Smudge::Ready(bytes) => Ok(Some(bytes)),
+        Smudge::Unavailable => Ok(None),
+        Smudge::Delayed => Err("unexpected delay".into()),
+    }
+}
+
+/// Separate sessions keep delayed paths private to one checkout, even
+/// when two callers are concurrently using the same repository.
+#[derive(Default)]
+struct Checkout {
+    drivers: BTreeMap<String, Driver>,
+}
+
+struct Driver {
+    process: Process,
+    pending: BTreeSet<Vec<u8>>,
+    available: BTreeSet<Vec<u8>>,
+    delayed: bool,
+}
+
+impl Driver {
+    fn next(&mut self) -> Result<Option<SmudgeCompletion>, Fail> {
+        if !self.delayed {
+            return Ok(None);
+        }
+        if self.available.is_empty() {
+            self.process.send(&[b"command=list_available_blobs\n"])?;
+            // Validate each response against this driver's outstanding
+            // requests before accepting the result. A list may span many
+            // packets, but can never exceed the submitted set of paths.
+            loop {
+                let mut line = Vec::new();
+                if !self.process.packet(&mut line)? {
+                    break;
+                }
+                let path = line
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&line)
+                    .strip_prefix(b"pathname=")
+                    .ok_or("invalid filter path")?;
+                let path = self
+                    .pending
+                    .take(path)
+                    .ok_or("unrequested or repeated filter path")?;
+                self.available.insert(path);
+            }
+            if !matches!(self.process.status(1, false)?, Status::Success) {
+                return Err("failed to list available blobs".into());
+            }
+        }
+        let Some(path) = self.available.pop_first() else {
+            return Ok(None);
+        };
+        // Only the original request carries the content and can-delay flag.
+        let content = immediate(self.process.apply(true, &path, &[], false)?)?;
+        Ok(Some(SmudgeCompletion { path, content }))
+    }
+}
+
+impl CheckoutFilter for Checkout {
+    fn submit(&mut self, repo: &Repository, request: FilterRequest<'_>) -> puregit::Result<Smudge> {
+        let key = request.command;
+        if !self.drivers.contains_key(key) {
+            let process = match Process::start(repo, key) {
+                Ok(process) => process,
+                Err(e) => {
+                    eprintln!("error: external filter '{key}' failed: {e:?}");
+                    return Ok(Smudge::Unavailable);
+                }
+            };
+            self.drivers.insert(
+                key.to_owned(),
+                Driver {
+                    process,
+                    pending: Default::default(),
+                    available: Default::default(),
+                    delayed: false,
+                },
+            );
+        }
+        let driver = self.drivers.get_mut(key).unwrap();
+        match driver
+            .process
+            .apply(true, request.path, request.input, true)
+        {
+            Ok(Smudge::Delayed) => {
+                driver.pending.insert(request.path.to_owned());
+                driver.delayed = true;
+                Ok(Smudge::Delayed)
+            }
+            Ok(other) => Ok(other),
+            Err(e) => {
+                eprintln!("error: external filter '{key}' failed: {e:?}");
+                let _ = driver.process.child.kill();
+                self.drivers.remove(key);
+                Ok(Smudge::Unavailable)
+            }
+        }
+    }
+
+    fn next_available(&mut self) -> puregit::Result<Option<SmudgeCompletion>> {
+        while let Some(mut entry) = self.drivers.first_entry() {
+            match entry.get_mut().next() {
+                Ok(Some(done)) => return Ok(Some(done)),
+                Ok(None) => (),
+                Err(e) => {
+                    eprintln!("error: delayed filter '{}' failed: {e:?}", entry.key());
+                    let _ = entry.get_mut().process.child.kill();
+                }
+            }
+            entry.remove();
+        }
+        Ok(None)
     }
 }

@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Negotiate delayed filter checkout in protocol v2. Accept multiple
+  rounds of available blobs and validate each path against the outstanding
+  requests for its driver. Check clone ownership before starting filters.
+
 - Resolve modify/delete, symbolic link and submodule conflicts with
   `mergetool`. Keep nested checkouts intact and record undo stages.
 
