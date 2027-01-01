@@ -339,6 +339,14 @@ matches git's HEAD, history, and checkout exactly).
   `core.symlinks=true` to create native links with Developer Mode or
   the appropriate privilege. With `core.symlinks=false`, edits to link
   placeholders keep their original link mode in the index.
+- **Merge programs** — configure `merge.<driver>.driver` and select it
+  with the `merge` attribute or `merge.default`. The driver edits a private
+  copy of our side (`%A`). A conflict retains the original index stages.
+  For regular file conflicts run `mergetool -t <name>` with a configured
+  `mergetool.<name>.cmd`. Pass `$LOCAL`, `$BASE`, `$REMOTE` and `$MERGED`
+  as individual arguments. The tool edits a temporary result. Successful
+  resolutions are staged together and keep `.orig` backups by default.
+  Both commands accept quoted arguments without shell expansion.
 - **Diff programs** — configure `diff.<driver>.textconv` for readable
   patches of binary files. Use `--textconv` with `grep`, `cat-file` and
   `show` for individual blobs. Set `diff.<driver>.command`,
@@ -421,7 +429,6 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
-- **External programs** — external merge drivers are not run.
 
 ## Usage
 

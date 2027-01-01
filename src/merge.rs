@@ -45,10 +45,28 @@ pub use replay::{ReplayKind, ReplayOptions, ReplayStep};
 mod tree;
 
 pub use tree::{
-    Conflict, ConflictKind, DirectoryRenames, MergeMessage, Renormalizer, SubmoduleDecider,
-    SubmoduleMerge, TreeMerge, TreeMergeOptions, TreeMergeResult, default_merge_renames,
-    merge_trees, merge_trees_with,
+    Conflict, ConflictKind, ContentDriver, DirectoryRenames, DriverInput, MergeMessage,
+    Renormalizer, SubmoduleDecider, SubmoduleMerge, TreeMerge, TreeMergeOptions, TreeMergeResult,
+    default_merge_renames, merge_trees, merge_trees_with,
 };
+
+/// Opt-in execution policy for configured merge drivers. The second argument
+/// is the command from Git configuration. No program runs by default.
+pub type MergeDriverHandler = alloc::sync::Arc<
+    dyn Fn(&Repository, &str, DriverInput<'_>) -> Result<crate::diff::Merge3>
+        + Send
+        + Sync
+        + std::panic::UnwindSafe
+        + std::panic::RefUnwindSafe
+        + 'static,
+>;
+
+impl Repository {
+    /// Install or clear a handler for configured external merge drivers.
+    pub fn set_merge_driver_handler(&mut self, handler: Option<MergeDriverHandler>) {
+        self.merge_driver = handler;
+    }
+}
 
 /// The outcome of [`Repository::merge`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -708,7 +726,7 @@ impl Repository {
             _ => &label,
         };
         let submodules = |path: &[u8], commits| self.merge_submodule(path, commits);
-        let options = TreeMergeOptions::new()
+        let mut options = TreeMergeOptions::new()
             .with_labels(ancestor, options.our_name, options.name)
             .with_style(style)
             .with_favor(options.favor)
@@ -717,6 +735,18 @@ impl Repository {
             .with_attributes(Some(&converter.attributes))
             .with_renormalize(renormalizer)
             .with_submodules(&submodules);
+        let run = |input: DriverInput<'_>| {
+            if let Some(handler) = &self.merge_driver
+                && let Some(command) = config.get("merge", Some(input.name), "driver")
+            {
+                return handler(self, command, input).map(Some);
+            }
+            Ok(None)
+        };
+        options.driver_config = Some(&config);
+        if self.merge_driver.is_some() {
+            options.driver = Some(&run);
+        }
         let base = match single {
             Some(id) => Some(id),
             None => tree::ancestor_tree(self.history(), bases, &options)?,

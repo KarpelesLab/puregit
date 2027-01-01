@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Select low-level merge drivers with attributes or `merge.default`.
+  Resolve file conflicts with configured `mergetool` commands. Keep
+  private snapshots and check for concurrent edits before publication.
+  Avoid spawning writer threads when a driver reads only files.
+
 - Show converted patches with textconv drivers, search converted files
   and view converted blobs. Run configured diff commands and two-file
   viewers with `difftool`. Keep raw file sizes for binary statistics.

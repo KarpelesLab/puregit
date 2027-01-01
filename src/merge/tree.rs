@@ -19,7 +19,7 @@
 //! of a binary file, the surviving version of one that the other side deleted.
 //! The versions that went into a conflict are listed with it, by index stage.
 //!
-//! What git does and this module does not: running external merge drivers.
+//! External merge drivers require a caller-supplied callback.
 //!
 //! In a few rare situations the result is deliberately not git's (2.55), which
 //! loses content there:
@@ -147,6 +147,23 @@ pub type SubmoduleDecider<'a> = dyn Fn(&[u8], [Option<ObjectId>; 3]) -> Submodul
 /// today: see [`TreeMergeOptions::renormalize`].
 pub type Renormalizer<'a> = dyn Fn(&[u8], Vec<u8>) -> Result<Vec<u8>> + 'a;
 
+/// Inputs to a named low-level merge driver. Arrays use index stage order.
+pub struct DriverInput<'a> {
+    /// Driver selected by attributes or the configured default.
+    pub name: &'a str,
+    /// Repository-relative destination.
+    pub path: &'a [u8],
+    /// Ancestor, local and incoming content.
+    pub versions: [&'a [u8]; 3],
+    /// Labels for the three inputs.
+    pub labels: [&'a [u8]; 3],
+    /// Conflict marker width, including any nesting adjustment.
+    pub marker_size: usize,
+}
+
+/// Return a merge result or None to use the built-in merge logic.
+pub type ContentDriver<'a> = dyn Fn(DriverInput<'_>) -> Result<Option<crate::diff::Merge3>> + 'a;
+
 /// Settings for [`merge_trees_with`].
 #[derive(Clone, Copy)]
 #[non_exhaustive]
@@ -162,10 +179,14 @@ pub struct TreeMergeOptions<'a> {
     pub renames: Option<&'a RenameOptions>,
     /// Whether files follow a directory the other side renamed.
     pub directory_renames: DirectoryRenames,
-    /// The attributes of the files: `merge` (`union`, `binary` or unset; other
-    /// drivers are not run) and `conflict-marker-size` are honoured, and Git
+    /// The attributes of the files: `merge` and `conflict-marker-size`
+    /// are honoured, and Git
     /// LFS pointers are treated as the binary files they stand for.
     pub attributes: Option<&'a Attributes>,
+    /// Configuration for default and recursive driver selection.
+    pub driver_config: Option<&'a crate::config::Config>,
+    /// Optional driver provided by the caller.
+    pub driver: Option<&'a ContentDriver<'a>>,
     /// Decides on submodules both sides moved. Without it, that is always a
     /// conflict.
     pub submodules: Option<&'a SubmoduleDecider<'a>>,
@@ -202,6 +223,8 @@ impl Default for TreeMergeOptions<'_> {
             renames: None,
             directory_renames: DirectoryRenames::default(),
             attributes: None,
+            driver_config: None,
+            driver: None,
             submodules: None,
             renormalize: None,
         }
@@ -1503,7 +1526,21 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             Some(attributes) => attributes.get(path, name),
             None => AttributeValue::Unspecified,
         };
-        let driver = attribute("merge");
+        let mut driver = attribute("merge");
+        if let Some(cfg) = self.options.driver_config {
+            if driver == AttributeValue::Unspecified
+                && let Some(default) = cfg.get("merge", None, "default")
+            {
+                driver = AttributeValue::Value(default.as_bytes().to_vec());
+            }
+            if self.depth > 0
+                && let AttributeValue::Value(name) = &driver
+                && let Ok(name) = core::str::from_utf8(name)
+                && let Some(recursive) = cfg.get("merge", Some(name), "recursive")
+            {
+                driver = AttributeValue::Value(recursive.as_bytes().to_vec());
+            }
+        }
         let pointers = [&ours, &theirs].iter().any(|c| Pointer::parse(c).is_ok())
             && self.options.attributes.is_some_and(|a| a.is_lfs(path));
         let union = matches!(&driver, AttributeValue::Value(v) if v == b"union");
@@ -1524,6 +1561,29 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             }
             _ => self.options.labels.map(<[u8]>::to_vec),
         };
+        let size = match attribute("conflict-marker-size") {
+            AttributeValue::Value(v) => core::str::from_utf8(&v)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|n| (1..=1000).contains(n)),
+            _ => None,
+        };
+        let marker_size = size.unwrap_or(7) + 2 * self.depth + nested;
+        if let Some(run) = self.options.driver
+            && let AttributeValue::Value(name) = &driver
+            && let Ok(name) = core::str::from_utf8(name)
+            && let Some(result) = run(DriverInput {
+                name,
+                path,
+                versions: [&old, &ours, &theirs],
+                labels: labels.each_ref().map(Vec::as_slice),
+                marker_size,
+            })?
+        {
+            let id = self.odb.write(ObjectType::Blob, &result.merged)?;
+            self.say(path, "Auto-merging", &[], &[b"Auto-merging ", path]);
+            return done(id, !result.conflicted);
+        }
         let clean;
         let id;
         if binary || pointers || [&old, &ours, &theirs].iter().any(|c| is_binary(c)) {
@@ -1547,17 +1607,10 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             );
             (id, clean) = (fallback, false);
         } else {
-            let size = match attribute("conflict-marker-size") {
-                AttributeValue::Value(v) => core::str::from_utf8(&v)
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .filter(|n| (1..=1000).contains(n)),
-                _ => None,
-            };
             let options = Merge3Options::new()
                 .with_style(self.options.style)
                 .with_labels(&labels[1], &labels[0], &labels[2])
-                .with_marker_size(size.unwrap_or(7) + 2 * self.depth + nested)
+                .with_marker_size(marker_size)
                 .with_favor(favor)
                 .with_union(union);
             let merged = merge3_with(&old, &ours, &theirs, &options);

@@ -66,6 +66,7 @@ pub struct Repository {
     /// Told about the conversion of files; see `set_notice_handler`.
     pub(crate) notices: Option<NoticeHandler>,
     filter_handler: Option<FilterHandler>,
+    pub(crate) merge_driver: Option<crate::merge::MergeDriverHandler>,
     #[cfg(any(feature = "client", feature = "server"))]
     pub(crate) receive_hooks: Option<crate::server::ReceiveHookFactory>,
 }
@@ -211,6 +212,7 @@ impl Repository {
             refs,
             notices: None,
             filter_handler: None,
+            merge_driver: None,
             #[cfg(any(feature = "client", feature = "server"))]
             receive_hooks: None,
         };

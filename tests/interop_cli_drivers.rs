@@ -100,3 +100,108 @@ fn difftool_with_explicit_and_configured_viewers() {
     }
     assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"different\n");
 }
+
+fn divergent(c: &Ctx, d: &std::path::Path) {
+    c.git_init(d, &[]);
+    write(
+        d,
+        ".gitattributes",
+        "*.txt merge=custom conflict-marker-size=11\n",
+    );
+    write(d, "data file.txt", "base\n");
+    c.git_ok(d, &["add", "."]);
+    c.git_ok(d, &["commit", "-qm", "base"]);
+    c.git_ok(d, &["checkout", "-qb", "topic"]);
+    write(d, "data file.txt", "theirs\n");
+    c.git_ok(d, &["commit", "-qam", "incoming"]);
+    c.git_ok(d, &["checkout", "-q", "main"]);
+    write(d, "data file.txt", "ours\n");
+    c.git_ok(d, &["commit", "-qam", "local"]);
+}
+
+#[test]
+fn external_merge_clean_conflicted_and_failed() {
+    let Some(c) = Ctx::new("mergedriver") else {
+        return;
+    };
+    write(
+        c.root(),
+        "driver",
+        r#"#!/bin/sh
+printf '%s %s\n' "$4" "$5" >"$2"
+cat "$1" "$3" >>"$2"
+exit "$6"
+"#,
+    );
+    let driver = c.root().join("driver");
+    set_exec(&driver);
+    for status in [0, 1, 129] {
+        let (g, p) = (c.dir("g"), c.dir("p"));
+        let command = format!("'{}' %O %A %B %L %P {status}", driver.display());
+        for d in [&g, &p] {
+            divergent(&c, d);
+            c.git_ok(d, &["config", "merge.custom.driver", &command]);
+        }
+        let args = ["merge", "--no-commit", "topic"];
+        if status == 129 {
+            let before = c.state(&p);
+            assert!(!c.pure(&p, &args).ok());
+            assert_eq!(c.state(&p), before);
+            assert_eq!(std::fs::read(p.join("data file.txt")).unwrap(), b"ours\n");
+        } else {
+            let (a, b) = c.both(&g, &p, &args);
+            assert_eq!(a.code, status, "{}", a.err());
+            assert_eq!(b.code, status, "{}", b.err());
+            for d in [&g, &p] {
+                assert_eq!(
+                    std::fs::read(d.join("data file.txt")).unwrap(),
+                    b"11 data file.txt\nbase\ntheirs\n"
+                );
+            }
+            assert_eq!(
+                c.git_ok(&g, &["ls-files", "-s"]),
+                c.git_ok(&p, &["ls-files", "-s"])
+            );
+            assert_eq!(c.state(&g), c.state(&p));
+        }
+    }
+}
+
+#[test]
+fn mergetool_preserves_conflicts_on_failure_and_records_resolution() {
+    let Some(c) = Ctx::new("mergetool") else {
+        return;
+    };
+    let (g, p) = (c.dir("g"), c.dir("p"));
+    for d in [&g, &p] {
+        divergent(&c, d);
+        assert!(!c.git(d, &["merge", "topic"]).ok());
+        c.git_ok(d, &["config", "merge.tool", "demo"]);
+        c.git_ok(d, &["config", "mergetool.demo.trustExitCode", "true"]);
+        c.git_ok(
+            d,
+            &["config", "mergetool.demo.cmd", r#"cp "$REMOTE" "$MERGED""#],
+        );
+    }
+    let file = "data file.txt";
+    let before = c.state(&p);
+    let original = std::fs::read(p.join(file)).unwrap();
+    assert!(
+        !c.pure(&p, &["-c", "mergetool.demo.cmd=false", "mergetool", "-y"])
+            .ok()
+    );
+    assert_eq!(c.state(&p), before);
+    assert_eq!(std::fs::read(p.join(file)).unwrap(), original);
+    let (a, b) = c.both(&g, &p, &["mergetool", "-y", "--", file]);
+    assert!(a.ok() && b.ok(), "{} {}", a.err(), b.err());
+    assert_eq!(c.state(&g), c.state(&p));
+    assert_eq!(std::fs::read(p.join(file)).unwrap(), b"theirs\n");
+    assert_eq!(
+        std::fs::read(p.join("data file.txt.orig")).unwrap(),
+        original
+    );
+    assert_eq!(
+        c.git_ok(&g, &["ls-files", "--resolve-undo"]),
+        c.git_ok(&p, &["ls-files", "--resolve-undo"])
+    );
+}

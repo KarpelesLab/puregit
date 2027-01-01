@@ -62,18 +62,25 @@ pub(super) fn run_env(
     drop((stdin, stdout));
     let mut output = Vec::new();
     let transfer = std::thread::scope(|scope| -> CmdResult {
-        let send = scope.spawn(move || -> CmdResult {
-            let mut data = input;
-            while !data.is_empty() {
-                match oscall::io::write(&writer, data) {
-                    Ok(0) => return Err("short write to child process".into()),
-                    Ok(n) => data = &data[n..],
-                    Err(e) if e.kind() == oscall::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e.to_string().into()),
+        // Drivers that receive filenames need only EOF. Avoid a writer
+        // thread for every converted blob in a history walk.
+        let send = if input.is_empty() {
+            drop(writer);
+            None
+        } else {
+            Some(scope.spawn(move || -> CmdResult {
+                let mut data = input;
+                while !data.is_empty() {
+                    match oscall::io::write(&writer, data) {
+                        Ok(0) => return Err("short write to child process".into()),
+                        Ok(n) => data = &data[n..],
+                        Err(e) if e.kind() == oscall::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.to_string().into()),
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            }))
+        };
         let mut buf = [0; 16384];
         loop {
             match oscall::io::read(&reader, &mut buf) {
@@ -86,8 +93,11 @@ pub(super) fn run_env(
                 }
             }
         }
-        send.join()
-            .map_err(|_| "failed to write to child process")?
+        if let Some(send) = send {
+            send.join()
+                .map_err(|_| "failed to write to child process")??;
+        }
+        Ok(())
     });
     let status = loop {
         match child.wait() {
@@ -111,6 +121,12 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
+    pub fn read(&self) -> Result<Vec<u8>, Fail> {
+        self.root
+            .read_file(self.name.as_bytes())?
+            .ok_or_else(|| "driver removed the output file".into())
+    }
+
     pub fn new(repo: &Repository, data: &[u8]) -> Result<Self, Fail> {
         let mut nonce = [0; 16];
         oscall::rand::fill(&mut nonce).map_err(|e| e.to_string())?;
