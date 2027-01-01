@@ -71,7 +71,7 @@ impl Incoming {
         }
         store.packed = Some(Arc::new(LoadedPack {
             index: PackIndex::parse(algo, &out.idx)?,
-            pack: Pack::new(out.pack, algo)?,
+            pack: Storage::Memory(Pack::new(out.pack, algo)?),
         }));
         Ok((store, ids, Some(out.idx)))
     }
@@ -90,12 +90,9 @@ impl Incoming {
             return self.loose.get(id).cloned().map(Ok);
         };
         let offset = p.index.offset_of(id)?;
-        Some(
-            p.pack
-                .read_at_with(offset, &|id| p.index.offset_of(id), &|_| {
-                    Err(Error::Pack("missing base in completed pack".into()))
-                }),
-        )
+        Some(p.read(offset, &|_| {
+            Err(Error::Pack("missing base in completed pack".into()))
+        }))
     }
 
     pub(crate) fn install<V: Vfs + Clone>(&self, odb: &CombinedOdb<V>, idx: &[u8]) -> Result<()> {
@@ -116,7 +113,55 @@ std::thread_local! {
 /// One loaded pack: its index (for id→offset lookup) and the pack bytes.
 struct LoadedPack {
     index: PackIndex,
-    pack: Pack,
+    pack: Storage,
+}
+
+enum Storage {
+    Memory(Pack),
+    #[cfg(feature = "std")]
+    Disk(crate::pack::FilePack),
+}
+
+impl LoadedPack {
+    fn read(
+        &self,
+        offset: usize,
+        external: &crate::pack::ExternalResolver<'_>,
+    ) -> Result<(crate::object::ObjectType, Vec<u8>)> {
+        match &self.pack {
+            Storage::Memory(pack) => {
+                pack.read_at_with(offset, &|id| self.index.offset_of(id), external)
+            }
+            #[cfg(feature = "std")]
+            Storage::Disk(pack) => pack.read(offset, &self.index, external),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn checksum(&self) -> Option<ObjectId> {
+        match &self.pack {
+            Storage::Memory(pack) => pack.checksum(),
+            Storage::Disk(pack) => Some(pack.hash),
+        }
+    }
+}
+
+impl Storage {
+    fn open(vfs: &impl Vfs, path: &str, algo: HashAlgo) -> Result<Self> {
+        #[cfg(feature = "std")]
+        if let Some(mut file) = vfs.open_pack_file(path)? {
+            use std::io::Read;
+            // Avoid keeping one open descriptor for every small push.
+            let size = file.metadata()?.len();
+            if size >= 512 * 1024 {
+                return Ok(Self::Disk(crate::pack::FilePack::open(file, algo)?));
+            }
+            let mut data = Vec::with_capacity(size as usize);
+            file.read_to_end(&mut data)?;
+            return Ok(Self::Memory(Pack::new(data, algo)?));
+        }
+        Ok(Self::Memory(Pack::new(vfs.read(path)?, algo)?))
+    }
 }
 
 /// A repository object store backed by loose objects plus every packfile.
@@ -168,7 +213,7 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
                     continue; // .idx without its .pack — skip rather than fail
                 }
                 let index = PackIndex::parse(algo, &vfs.read(&idx_path)?)?;
-                let pack = Pack::new(vfs.read(&pack_path)?, algo)?;
+                let pack = Storage::open(&vfs, &pack_path, algo)?;
                 packs.push(LoadedPack { index, pack });
             }
         }
@@ -230,22 +275,26 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
     #[cfg(feature = "std")]
     pub(crate) fn install_pack(&self, output: crate::pack::PackOutput) -> Result<()> {
         let index = PackIndex::parse(self.algo, &output.idx)?;
-        let pack = Pack::new(output.pack, self.algo)?;
+        let pack = Storage::Memory(Pack::new(output.pack, self.algo)?);
         self.install_loaded(Arc::new(LoadedPack { index, pack }), &output.idx)
     }
 
     #[cfg(feature = "std")]
     fn install_loaded(&self, loaded: Arc<LoadedPack>, idx: &[u8]) -> Result<()> {
         let fs = self.loose.vfs();
-        let hash = loaded
-            .pack
+        let Storage::Memory(pack) = &loaded.pack else {
+            return Err(Error::Pack(
+                "expected an in-memory pack for installation".into(),
+            ));
+        };
+        let hash = pack
             .checksum()
             .ok_or_else(|| Error::Pack("missing pack checksum".into()))?;
         let stem = format!("pack/pack-{hash}");
-        fs.write(&format!("{stem}.pack"), loaded.pack.as_bytes())?;
+        fs.write(&format!("{stem}.pack"), pack.as_bytes())?;
         fs.write(&format!("{stem}.idx"), idx)?;
         let mut packs = self.packs.write().unwrap_or_else(|e| e.into_inner());
-        if !packs.iter().any(|p| p.pack.checksum() == Some(hash)) {
+        if !packs.iter().any(|p| p.checksum() == Some(hash)) {
             packs.push(loaded);
         }
         Ok(())
@@ -398,9 +447,8 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
             Some((lp, offset))
         });
         if let Some((lp, offset)) = hit {
-            let locate = |base: &ObjectId| lp.index.offset_of(base);
             let resolver = |base: &ObjectId| self.read_depth(base, depth + 1);
-            return lp.pack.read_at_with(offset, &locate, &resolver);
+            return lp.read(offset, &resolver);
         }
         // Not in this store: try each alternate object store.
         for alt in &self.alternates {

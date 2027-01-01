@@ -62,6 +62,19 @@ impl Vfs for StdFs {
         Ok(fs::read(self.resolve(path)?)?)
     }
 
+    fn open_pack_file(&self, path: &str) -> Result<Option<fs::File>> {
+        use crate::worktree_fs::{fs_err, to_std_file};
+        self.resolve(path)?;
+        let dir = toctou::Dir::open(&self.root)
+            .map_err(fs_err)?
+            .with_resolve(toctou::Resolve::new().symlinks(toctou::Symlinks::Deny));
+        let file = to_std_file(dir.open_file(path).map_err(fs_err)?);
+        if !file.metadata()?.is_file() {
+            return Err(Error::Io("pack is not a regular file".into()));
+        }
+        Ok(Some(file))
+    }
+
     fn write(&self, path: &str, data: &[u8]) -> Result<()> {
         write_file(&self.resolve(path)?, data)
     }

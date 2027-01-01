@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Read large packfiles on demand. Opening an existing repository reads
+  pack headers, indexes and trailers, and keeps handles for random reads.
+  Memory-backed filesystems retain their previous behaviour.
+
 - Bound the cache of expanded delta bases during pack indexing and
   verification. Keep large pushes compressed in quarantine and read
   proposed objects on demand, including from update hooks.

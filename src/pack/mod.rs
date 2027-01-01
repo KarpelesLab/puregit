@@ -23,6 +23,10 @@ pub mod bitmap;
 pub mod delta;
 pub mod ewah;
 mod ingest;
+mod source;
+#[cfg(feature = "std")]
+pub(crate) use source::disk::FilePack;
+use source::{Base, Source};
 mod writer;
 pub use ingest::index_pack_prefix;
 
@@ -110,18 +114,7 @@ impl Pack {
     /// Validates the `PACK` signature and version (2 or 3). Object access is
     /// performed lazily by [`Pack::read_at`].
     pub fn new(data: Vec<u8>, algo: HashAlgo) -> Result<Self> {
-        if data.len() < 12 {
-            return Err(Error::Pack("pack: too short".into()));
-        }
-        if &data[..4] != PACK_SIGNATURE {
-            return Err(Error::Pack("pack: bad signature".into()));
-        }
-        let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-        if version != 2 && version != 3 {
-            use alloc::format;
-            return Err(Error::Pack(format!("pack: unsupported version {version}")));
-        }
-        let object_count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+        let object_count = check_header(&data)?;
         Ok(Pack {
             data,
             algo,
@@ -182,73 +175,25 @@ impl Pack {
         locate: &dyn Fn(&ObjectId) -> Option<usize>,
         resolve_external: &ExternalResolver<'_>,
     ) -> Result<(ObjectType, Vec<u8>)> {
-        let mut deltas = Vec::new();
-        let mut visited = alloc::collections::BTreeSet::new();
-        let mut cur = offset;
-        let (base_ty, mut data) = loop {
-            if deltas.len() > MAX_DELTA_CHAIN_DEPTH {
-                return Err(Error::Pack("pack: delta chain too deep".into()));
-            }
-            if !visited.insert(cur) {
-                return Err(Error::Pack("pack: delta chain is cyclic".into()));
-            }
-            let (ptype, size, hdr_len) = self.parse_entry_header(cur)?;
-            let body_start = cur + hdr_len;
-
-            if let Some(ty) = ptype.as_object_type() {
-                break (
-                    ty,
-                    compress::inflate_capped(&self.data[body_start..], size)?,
-                );
-            }
-            match ptype {
-                PackObjectType::OfsDelta => {
-                    let (rel, n) = read_offset_varint(&self.data, body_start)?;
-                    // The base must lie strictly before this entry. `rel == 0`
-                    // would point the delta at itself; `checked_sub` guards the
-                    // underflow when `rel > cur`.
-                    if rel == 0 {
-                        return Err(Error::Pack(
-                            "pack: ofs-delta base is self-referential".into(),
-                        ));
-                    }
-                    let base_offset = cur.checked_sub(rel).ok_or_else(|| {
-                        Error::Pack("pack: ofs-delta base before pack start".into())
-                    })?;
-                    deltas.push((body_start + n, size));
-                    cur = base_offset;
-                }
-                PackObjectType::RefDelta => {
-                    let id_len = self.algo.raw_len();
-                    if body_start + id_len > self.data.len() {
-                        return Err(Error::Pack("pack: truncated ref-delta base id".into()));
-                    }
-                    let base_id = ObjectId::from_bytes(
-                        self.algo,
-                        &self.data[body_start..body_start + id_len],
-                    )?;
-                    deltas.push((body_start + id_len, size));
-                    match locate(&base_id) {
-                        Some(base_offset) => cur = base_offset,
-                        // The base lives outside this pack (a thin pack's
-                        // base, or another pack / loose object in the store).
-                        None => break resolve_external(&base_id)?,
-                    }
-                }
-                _ => unreachable!("non-delta handled above"),
-            }
-        };
-        for (start, size) in deltas.into_iter().rev() {
-            let delta = compress::inflate_capped(&self.data[start..], size)?;
-            data = delta::apply_delta(&data, &delta)?;
-        }
-        Ok((base_ty, data))
+        self.data
+            .resolve(self.algo, offset, locate, resolve_external)
     }
+}
 
-    /// Parses an entry's `(type, uncompressed-size, header-length)` at `offset`.
-    fn parse_entry_header(&self, offset: usize) -> Result<(PackObjectType, usize, usize)> {
-        parse_entry_header_at(&self.data, offset)
+fn check_header(data: &[u8]) -> Result<u32> {
+    if data.len() < 12 {
+        return Err(Error::Pack("pack: too short".into()));
     }
+    if &data[..4] != PACK_SIGNATURE {
+        return Err(Error::Pack("pack: bad signature".into()));
+    }
+    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if version != 2 && version != 3 {
+        use alloc::format;
+        return Err(Error::Pack(format!("pack: unsupported version {version}")));
+    }
+    let object_count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+    Ok(object_count)
 }
 
 /// A fully-resolved object recovered from a packfile: its id, type, and bytes.
@@ -350,28 +295,8 @@ fn read_offset_varint(data: &[u8], start: usize) -> Result<(usize, usize)> {
 /// error if `data` ends before the frame is complete — the caller reads more
 /// bytes and retries the same offset — or if the entry is malformed.
 pub fn pack_frame_end(data: &[u8], offset: usize, algo: HashAlgo) -> Result<usize> {
-    let (ptype, size, hdr_len) = parse_entry_header_at(data, offset)?;
-    let body = offset + hdr_len;
-    let consumed = match ptype {
-        PackObjectType::OfsDelta => {
-            let (_rel, n) = read_offset_varint(data, body)?;
-            let (_delta, clen) = compress::inflate_exact(&data[body + n..], size)?;
-            hdr_len + n + clen
-        }
-        PackObjectType::RefDelta => {
-            let id_len = algo.raw_len();
-            if body + id_len > data.len() {
-                return Err(Error::Pack("pack: truncated ref-delta base id".into()));
-            }
-            let (_delta, clen) = compress::inflate_exact(&data[body + id_len..], size)?;
-            hdr_len + id_len + clen
-        }
-        _ => {
-            let (_content, clen) = compress::inflate_exact(&data[body..], size)?;
-            hdr_len + clen
-        }
-    };
-    Ok(offset + consumed)
+    let frame = data.frame(offset, algo)?;
+    Ok(frame.body + data.inflate(frame.body, frame.size)?.1)
 }
 
 /// A parsed v1 or v2 pack index (`*.idx`): the id→offset map for a [`Pack`].

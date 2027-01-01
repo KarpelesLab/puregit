@@ -215,13 +215,7 @@ pub(super) fn decode(
     external: &ExternalResolver<'_>,
     window: Option<usize>,
 ) -> Result<Decoded> {
-    if data.len() < 12 || !data.starts_with(PACK_SIGNATURE) {
-        return Err(Error::Pack("pack: bad signature".into()));
-    }
-    if !matches!(be32(&data[4..8]), 2 | 3) {
-        return Err(Error::Pack("pack: unsupported version".into()));
-    }
-    let count = be32(&data[8..12]) as usize;
+    let count = check_header(data)? as usize;
     let reserve = count.min(data.len() / MIN_PACK_ENTRY_SIZE).min(65536);
     let mut decoder = Decoder {
         algo,
@@ -237,45 +231,25 @@ pub(super) fn decode(
     let mut pos = 12;
     for row in 0..count {
         let start = pos;
-        let (kind, size, hdr) = parse_entry_header_at(data, pos)?;
-        pos += hdr;
-        let base = match kind {
-            PackObjectType::OfsDelta => {
-                let (dist, n) = read_offset_varint(data, pos)?;
-                pos += n;
-                let offset = start
-                    .checked_sub(dist)
-                    .filter(|&v| v >= 12 && v < start)
-                    .ok_or_else(|| Error::Pack("pack: invalid ofs-delta base".into()))?;
-                let base = decoder
-                    .entries
-                    .binary_search_by_key(&offset, |e| e.start)
-                    .map_err(|_| Error::Pack("pack: invalid ofs-delta base".into()))?;
-                Some(Key::Row(base))
-            }
-            PackObjectType::RefDelta => {
-                let id = data
-                    .get(pos..pos + algo.raw_len())
-                    .ok_or_else(|| Error::Pack("pack: truncated ref-delta base id".into()))?;
-                pos += id.len();
-                Some(Key::Id(ObjectId::from_bytes(algo, id)?))
-            }
-            _ => None,
-        };
-        let (content, len) = compress::inflate_exact(&data[pos..], size)?;
+        let frame = data.frame(start, algo)?;
+        let size = frame.size;
+        pos = frame.body;
+        let (content, len) = data.inflate(pos, size)?;
         if content.len() != size {
             return Err(Error::Pack("pack: incorrect object length".into()));
         }
         decoder.entries.push(Entry::new(start, pos, size));
         pos += len;
-        match base {
-            Some(base) => decoder.push_delta(row, base, content)?,
-            None => decoder.resolve(
-                row,
-                kind.as_object_type().expect("base type"),
-                content,
-                None,
-            )?,
+        match frame.base {
+            Base::Full(ty) => decoder.resolve(row, ty, content, None)?,
+            Base::Id(id) => decoder.push_delta(row, Key::Id(id), content)?,
+            Base::Offset(offset) => {
+                let base = decoder
+                    .entries
+                    .binary_search_by_key(&offset, |e| e.start)
+                    .map_err(|_| Error::Pack("pack: invalid ofs-delta base".into()))?;
+                decoder.push_delta(row, Key::Row(base), content)?;
+            }
         }
     }
     let end = pos

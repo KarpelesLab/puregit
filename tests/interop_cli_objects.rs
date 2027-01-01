@@ -306,3 +306,42 @@ fn sibling_paths_can_share_a_subtree() {
     let args = ["ls-tree", "-r", id.trim()];
     assert_same(&args, &c.git(&p, &args), &c.pure(&p, &args));
 }
+
+#[test]
+fn random_reads_from_a_large_git_pack() {
+    use puregit::{Repository, object::ObjectType, odb::ObjectDatabase};
+    let Some(c) = Ctx::new("diskpack") else {
+        return;
+    };
+    let p = c.copy("packed");
+    let mut seed = 1u32;
+    let mut content: Vec<u8> = (0..600_000)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    let mut versions = Vec::new();
+    for i in 0..4 {
+        content[100_000 * i] ^= 42;
+        std::fs::write(p.join("data.bin"), &content).unwrap();
+        c.git_ok(&p, &["add", "data.bin"]);
+        c.git_ok(&p, &["commit", "-qm", "data"]);
+        let id = c.git_ok(&p, &["rev-parse", "HEAD:data.bin"]);
+        versions.push((id, content.clone()));
+    }
+    c.git_ok(&p, &["repack", "-adf"]);
+    let repo = Repository::open(&p).unwrap();
+    assert_eq!(repo.objects().pack_count(), 1);
+    for i in [1, 3, 0, 2, 3] {
+        let (id, want) = &versions[i];
+        let id = puregit::ObjectId::from_hex(repo.algo(), id.trim()).unwrap();
+        let (ty, bytes) = repo.objects().read(&id).unwrap();
+        assert_eq!(ty, ObjectType::Blob);
+        assert!(bytes == *want);
+    }
+    c.same(&p, &p, &["log", "--oneline"]);
+    c.same(&p, &p, &["cat-file", "-s", "HEAD~2:data.bin"]);
+}

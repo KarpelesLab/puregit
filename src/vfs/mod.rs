@@ -50,6 +50,13 @@ pub trait Vfs {
     /// Reads an entire file into a byte vector.
     fn read(&self, path: &str) -> Result<Vec<u8>>;
 
+    /// Open a large immutable pack for random reads. Backends without
+    /// seekable files return `None` and the caller uses [`Vfs::read`].
+    #[cfg(feature = "std")]
+    fn open_pack_file(&self, _path: &str) -> Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
     /// Writes `data` to `path`, creating or truncating it. Implementations
     /// should make this as atomic as the backend allows (the std backend writes
     /// to a temporary sibling and renames — see `StdFs::write`).

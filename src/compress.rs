@@ -70,9 +70,42 @@ pub fn gunzip_capped(data: &[u8], max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// The same progress and output checks apply to a memory slice and a
+// buffered file. Leave any bytes beyond this zlib member in the reader.
+trait Input {
+    fn bytes(&mut self) -> Result<&[u8]>;
+    fn advance(&mut self, n: usize);
+}
+
+impl Input for &[u8] {
+    fn bytes(&mut self) -> Result<&[u8]> {
+        Ok(self)
+    }
+    fn advance(&mut self, n: usize) {
+        *self = &self[n..];
+    }
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn inflate_reader(
+    reader: &mut impl std::io::BufRead,
+    max: usize,
+) -> Result<(Vec<u8>, usize)> {
+    struct Stream<'a, R>(&'a mut R);
+    impl<R: std::io::BufRead> Input for Stream<'_, R> {
+        fn bytes(&mut self) -> Result<&[u8]> {
+            Ok(self.0.fill_buf()?)
+        }
+        fn advance(&mut self, n: usize) {
+            self.0.consume(n);
+        }
+    }
+    decode_counted(compcol::zlib::Decoder::new(), Stream(reader), max)
+}
+
 fn decode_counted(
     mut dec: impl compcol::Decoder,
-    data: &[u8],
+    mut data: impl Input,
     max: usize,
 ) -> Result<(Vec<u8>, usize)> {
     use compcol::Status;
@@ -84,9 +117,12 @@ fn decode_counted(
 
     let mut consumed = 0usize;
     loop {
-        let (progress, status) = dec
-            .decode(&data[consumed..], &mut scratch)
-            .map_err(map_err)?;
+        let chunk = data.bytes()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let (progress, status) = dec.decode(chunk, &mut scratch).map_err(map_err)?;
+        data.advance(progress.consumed);
         out.extend_from_slice(&scratch[..progress.written]);
         consumed += progress.consumed;
         if out.len() > max {
@@ -94,6 +130,7 @@ fn decode_counted(
         }
         match status {
             Status::StreamEnd => return Ok((out, consumed)),
+            Status::InputEmpty if progress.consumed != 0 => continue,
             Status::InputEmpty => break,
             Status::OutputFull => {
                 // `OutputFull` with forward progress means our scratch filled —
@@ -141,6 +178,27 @@ mod tests {
         assert_eq!(gunzip_capped(&z, data.len()).unwrap(), data);
         assert!(gunzip_capped(&z, data.len() - 1).is_err());
         assert!(gunzip_capped(&z[..z.len() - 1], data.len()).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn read_fragmented_member() {
+        use std::io::{BufReader, Read};
+        let plain = (0..70000).map(|i| (i * 37) as u8).collect::<Vec<_>>();
+        let mut wire = deflate(&plain).unwrap();
+        let len = wire.len();
+        wire.extend_from_slice(b"next");
+        for cap in [1, 2, 7, 1024] {
+            let mut reader = BufReader::with_capacity(cap, wire.as_slice());
+            assert_eq!(
+                inflate_reader(&mut reader, plain.len()).unwrap(),
+                (plain.clone(), len)
+            );
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest, b"next");
+        }
+        assert!(inflate_reader(&mut &wire[..len - 1], plain.len()).is_err());
     }
 
     #[test]
