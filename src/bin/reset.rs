@@ -42,21 +42,24 @@ pub(super) fn cmd_reset(args: &[String]) -> CmdResult {
         ResetMode::Hard => println!("HEAD is now at {}", one_line(&repo, &commit)),
         // Inside the git directory there are no files to compare with.
         ResetMode::Mixed if repo.work_tree().is_none() => {}
-        ResetMode::Mixed => {
-            let st = puregit::status::status(&repo)?;
-            if !st.unstaged.is_empty() {
-                let mut out = String::from("Unstaged changes after reset:\n");
-                for (p, c) in &st.unstaged {
-                    let l = match c {
-                        puregit::status::Change::Deleted => 'D',
-                        _ => 'M',
-                    };
-                    out.push_str(&format!("{l}\t{}\n", quote_path(p)));
-                }
-                emit(out.as_bytes());
-            }
-        }
+        ResetMode::Mixed => unstaged(&repo)?,
         ResetMode::Soft => {}
+    }
+    Ok(())
+}
+
+pub(super) fn unstaged(repo: &Repository) -> CmdResult {
+    let st = puregit::status::status(repo)?;
+    if !st.unstaged.is_empty() {
+        let mut out = String::from("Unstaged changes after reset:\n");
+        for (p, c) in &st.unstaged {
+            let l = match c {
+                puregit::status::Change::Deleted => 'D',
+                _ => 'M',
+            };
+            out.push_str(&format!("{l}\t{}\n", quote_path(p)));
+        }
+        emit(out.as_bytes());
     }
     Ok(())
 }

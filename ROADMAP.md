@@ -36,8 +36,6 @@ Each item is marked with what there is to build on:
       needs only fetch and merge at first, `--rebase` later.
 - [ ] `remote` and `branch --set-upstream-to` **[new]**: add, remove, rename,
       set-url, show.
-- [ ] `restore` and `checkout [<tree>] -- <path>` **[new]**: undo changes to single
-      files; `reset -- <path>` belongs with it.
 - [ ] `commit --amend`, `-F`, an editor for messages, `--signoff`, `--author`,
       `--date` and committing given paths **[new]**.
 
@@ -93,7 +91,7 @@ Each item is marked with what there is to build on:
 ### Plumbing for scripts
 
 - [ ] `for-each-ref`, `show-ref`, `update-ref`, `symbolic-ref` **[cli]**.
-- [ ] `update-index`, `diff-index`, `diff-files`, `checkout-index` **[new]**.
+- [ ] `update-index`, `diff-index`, `diff-files` **[new]**.
 - [ ] `upload-pack`, `receive-pack`, `http-backend`,
       `daemon` **[cli]**.
 - [ ] `check-attr`, `merge-file`, `merge-tree` **[cli]**; `check-ref-format`, `var`,

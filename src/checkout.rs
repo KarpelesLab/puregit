@@ -38,6 +38,9 @@
 //! All work-tree access is through [`WorkDir`], beneath the root and with
 //! symbolic links refused.
 
+mod restore;
+pub use restore::{RestoreOptions, RestoreSource};
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;

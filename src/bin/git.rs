@@ -38,6 +38,7 @@ mod read_tree;
 mod reflog;
 mod replace;
 mod reset;
+mod restore;
 mod rev_parse;
 mod rm;
 mod show;
@@ -230,6 +231,10 @@ fn main() -> ExitCode {
     let rest = &args[1..];
     // The commands that take the names of files as they are.
     let by_name: Option<PathCommand> = match command.as_str() {
+        "restore" => Some(restore::restore),
+        "checkout-index" => Some(restore::checkout_index),
+        "checkout" if raw[1..].iter().any(|a| a == b"--") => Some(restore::checkout),
+        "reset" if raw[1..].iter().any(|a| a == b"--") => Some(restore::reset),
         "add" => Some(cmd_add),
         "rm" => Some(cmd_rm),
         "mv" => Some(cmd_mv),
@@ -372,6 +377,8 @@ commands:
                                 show working-tree status
     check-ignore <path>...      print the paths the ignore rules exclude
     branch [-d] [<name> [<start>]]  list, create, or delete branches
+    restore [--staged] [--worktree] [--source=<tree>] -- <path>...
+    checkout-index [-a] [-f] [--] [<path>...]
     checkout [-f] [-b <new>] <branch>|<commit>
                                 switch branches or detach HEAD
     switch [-f] [-c <new>] <branch>
@@ -435,6 +442,8 @@ const SUBCOMMANDS: &[&str] = &[
     "status",
     "check-ignore",
     "branch",
+    "restore",
+    "checkout-index",
     "checkout",
     "switch",
     "reset",

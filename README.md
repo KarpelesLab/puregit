@@ -99,7 +99,7 @@ matches git's HEAD, history, and checkout exactly).
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
   `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
-  `checkout`/`switch`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
+  `checkout`/`switch`, `checkout-index`, `restore`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
   (`tests/interop_cli*.rs`).
 
@@ -113,7 +113,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   creates signatures with a key the caller supplies, and keeps no keyring.
 - **Commands not there yet** — `fetch`, `pull` and `push` (the library has them),
   `rebase`, `cherry-pick`, `revert`, `stash`, `bisect`,
-  `checkout -- <path>`/`restore`, and the `submodule` command. `merge` has no
+  and the `submodule` command. `merge` has no
   octopus, `--squash` or `-X`.
 - **Formats** — a split index (`core.splitIndex`) is refused with an error.
 - **Hooks and external programs** — on-disk hooks, clean/smudge filters other than

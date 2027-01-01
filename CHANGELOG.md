@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `restore`, `checkout-index` and the path forms of `checkout` and `reset`,
+  with staging, conflict stages and work tree conversion.
+
 - Shell completion for zsh and fish. Split CLI commands into modules under
   `src/bin`, keeping shared formatting and revision handling in `git.rs`.
 
