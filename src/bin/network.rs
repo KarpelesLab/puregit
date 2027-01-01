@@ -33,11 +33,12 @@ pub(super) fn connect<T>(
     }
     if url.starts_with("https://") || url.starts_with("http://") {
         #[cfg(feature = "http")]
-        return run(
-            &mut puregit::transport::http::HttpTransport::new(url.to_owned(), algo)
-                .with_config(cfg, Some(remote))?,
-            None,
-        );
+        {
+            let transport = puregit::transport::http::HttpTransport::new(url.to_owned(), algo)
+                .with_config(cfg, Some(remote))?;
+            let mut transport = credential::http(transport, url, cfg)?;
+            return run(&mut transport, None);
+        }
         #[cfg(not(feature = "http"))]
         return Err("this build lacks the http feature".into());
     }

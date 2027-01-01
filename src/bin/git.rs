@@ -28,6 +28,7 @@ mod commit_graph;
 mod commit_tree;
 mod completion;
 mod config;
+mod credential;
 mod diff;
 mod diff_driver;
 mod diff_tree;
@@ -358,6 +359,7 @@ fn main() -> ExitCode {
         "get-tar-commit-id" => archive::tar_commit(rest),
         "interpret-trailers" => trailers::run(rest),
         "submodule" => submodule::run(rest),
+        "credential" => credential::run(rest),
         "hash-object" => cmd_hash_object(rest),
         "cat-file" => cmd_cat_file(rest),
         "replace" => replace::run(rest),
@@ -498,6 +500,7 @@ commands:
     notes [--ref=<ref>] [list|show|add|append|copy|edit|remove|prune|get-ref] [<object>]
     var (-l | <variable>)      show a Git logical variable
     count-objects [-v] [-H]    report object storage usage
+    credential (fill|approve|reject|capability)
     hash-object [-w] [-t <type>] [--path=<file>|--no-filters] [--stdin] <file>...
                                 compute an object id (and optionally store it)
     cat-file -t|-p|-s|-e <object>  show an object's type, contents, or size
@@ -637,6 +640,7 @@ const SUBCOMMANDS: &[&str] = &[
     "archive",
     "get-tar-commit-id",
     "interpret-trailers",
+    "credential",
     "hash-object",
     "cat-file",
     "replace",

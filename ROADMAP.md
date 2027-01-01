@@ -18,16 +18,7 @@ Each item is marked with what there is to build on:
 - Behaviour, output and exit codes are compared with real git in `tests/interop_*`.
 - Nothing may lose work that git would keep. Work tree paths go through `WorkDir`.
 
-## 1. Hooks and external programs
-
-The CLI can run client and server hooks and an editor. Running programs named by a repository is a security decision:
-only what git itself would run, after the `safe.directory` check, never from a tree
-being checked out, and always something a library user has to ask for.
-
-- [ ] Credential helpers: `credential.helper` and the `credential` protocol. Library
-      users can supply a callback.
-
-## 2. Windows
+## 1. Windows
 
 CI builds and tests on Windows, and everyday commands work. Missing:
 
@@ -46,13 +37,13 @@ CI builds and tests on Windows, and everyday commands work. Missing:
 On macOS, the host name is not available for guessing an e-mail address, and file
 names are not converted between Unicode forms (`core.precomposeUnicode`).
 
-## 3. Formats and storage
+## 2. Formats and storage
 
 - [ ] Reftable **[partial]**. Support updates across linked-worktree
       stacks and migration between formats.
 - [ ] Untracked cache and file system monitor **[new]**.
 
-## 4. Network and server
+## 3. Network and server
 
 - [ ] `http.*` **[partial]**: cookie files, low-speed limits, encrypted
       client key prompts and remaining TLS and proxy options.
@@ -61,7 +52,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] LFS **[partial]**: automatic lock verification on push, lockable
       file permissions, `prune`, `migrate` and transfers other than `basic`.
 
-## 5. Quality
+## 4. Quality
 
 - [ ] Fuzzing of everything that parses untrusted bytes: packs, pkt-lines, the index,
       trees, patterns, configuration and signatures.

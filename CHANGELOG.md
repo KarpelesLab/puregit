@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Add `credential fill`, `approve`, `reject` and `capability`. Support
+  ordered, URL-scoped helpers and reset entries, credential expiry and
+  state. Smart HTTP Basic challenges consult configured helpers once
+  and report authentication success or rejection.
+
 - Support shell snippets in configured diff and merge tools, textconv
   commands and external drivers. Pass paths and labels separately from
   command text. Preserve temporary snapshots and exit status handling.

@@ -35,13 +35,28 @@ pub(super) fn run_env(
     quiet: bool,
     extra: &[(&str, OsString)],
 ) -> Result<(i32, Vec<u8>), Fail> {
-    let exe = global::program(Some(repo), program)?;
+    run_in(Some(repo), program, args, input, quiet, extra)
+}
+
+pub(super) fn run_in(
+    repo: Option<&Repository>,
+    program: &str,
+    args: &[OsString],
+    input: &[u8],
+    quiet: bool,
+    extra: &[(&str, OsString)],
+) -> Result<(i32, Vec<u8>), Fail> {
+    let exe = global::program(repo, program)?;
+    let cwd = std::env::current_dir()?;
+    let root = repo
+        .map(|r| r.work_tree().unwrap_or(r.git_dir()))
+        .unwrap_or(&cwd);
     let (stdin, writer) = oscall::io::pipe().map_err(|e| e.to_string())?;
     let (reader, stdout) = oscall::io::pipe().map_err(|e| e.to_string())?;
     let command = Command::new(exe.as_path())
         .arg0(program)
         .args(args)
-        .current_dir(repo.work_tree().unwrap_or(repo.git_dir()))
+        .current_dir(root)
         .stdin(Stdio::Handle(stdin.as_handle()))
         .stdout(Stdio::Handle(stdout.as_handle()))
         .stderr(if quiet { Stdio::Null } else { Stdio::Inherit });
@@ -173,7 +188,14 @@ pub(super) fn configured(
     let mut shell = vec!["-c".into(), script.into(), command.into()];
     shell.extend_from_slice(args);
     let mut env = vars.to_vec();
-    if let Some(root) = repo.work_tree()
+    if let Some(path) = shell_path(Some(repo))? {
+        env.push(("PATH", path));
+    }
+    run_env(repo, "sh", &shell, &[], false, &env)
+}
+
+pub(super) fn shell_path(repo: Option<&Repository>) -> Result<Option<OsString>, Fail> {
+    if let Some(root) = repo.and_then(Repository::work_tree)
         && let Some(path) = std::env::var_os("PATH")
     {
         // Do not add executables from the checkout to a shell's search path.
@@ -186,9 +208,9 @@ pub(super) fn configured(
         if safe_path.is_empty() {
             return Err("no program search path outside work tree".into());
         }
-        env.push(("PATH", safe_path));
+        return Ok(Some(safe_path));
     }
-    run_env(repo, "sh", &shell, &[], false, &env)
+    Ok(None)
 }
 
 pub(super) fn needs_shell(command: &str) -> bool {

@@ -71,6 +71,8 @@ pub struct HttpTransport {
     /// Invoked on a `401` to obtain credentials and retry (git's credential-helper
     /// equivalent). `None` disables the challenge-response flow.
     credential: Option<CredentialFn>,
+    credential_result: Option<Arc<dyn Fn(bool)>>,
+    pending_auth: bool,
     /// Whether to follow `3xx` redirects (default on, as git does). Cross-host
     /// redirects never carry the `Authorization` header (`rsurl`'s secure
     /// default), so credentials are not leaked to a redirect target.
@@ -123,6 +125,8 @@ impl HttpTransport {
             algo,
             auth: None,
             credential: None,
+            credential_result: None,
+            pending_auth: false,
             follow_redirects: true,
             max_redirects: 10,
             effective_base: None,
@@ -162,6 +166,30 @@ impl HttpTransport {
     {
         self.credential = Some(Arc::new(f));
         self
+    }
+
+    /// Report the outcome of credentials provided by the callback. A
+    /// successful response reports `true`, a second 401 reports `false`.
+    /// A transport error or unrelated HTTP error makes no trust decision.
+    /// The callback receives no credential data.
+    pub fn with_credential_result(mut self, f: impl Fn(bool) + 'static) -> Self {
+        self.credential_result = Some(Arc::new(f));
+        self
+    }
+
+    fn report_auth(&mut self, url: &str, status: u16) {
+        if !self.pending_auth || !config::same_origin(&self.base_url, url) {
+            return;
+        }
+        if (200..300).contains(&status) || status == 401 {
+            self.pending_auth = false;
+            if let Some(result) = &self.credential_result {
+                result(status != 401);
+            }
+            if status == 401 {
+                self.auth = None;
+            }
+        }
     }
 
     /// Enables or disables following `3xx` redirects (default enabled).
@@ -223,7 +251,9 @@ impl HttpTransport {
             req = self.settings.apply(
                 req,
                 origin,
-                self.follow_redirects && (!self.settings.initial_only || method == "GET"),
+                self.follow_redirects
+                    && (!self.settings.initial_only || method == "GET")
+                    && !(origin && self.credential_result.is_some()),
             )?;
             for (name, value) in headers {
                 req = req.header(name, value);
@@ -266,11 +296,16 @@ impl HttpTransport {
         loop {
             let mut response =
                 self.send_once(method, &target, headers, body, rsurl::Request::send)?;
-            if response.status == 401 && !retried && self.authenticate(&target, &response.headers) {
+            if response.status == 401
+                && !retried
+                && (response.final_url.is_empty()
+                    || config::same_origin(&self.base_url, &response.final_url))
+                && self.authenticate(&target, &response.headers)
+            {
                 retried = true;
                 continue;
             }
-            if self.settings.origin_bound()
+            if (self.settings.origin_bound() || self.credential_result.is_some())
                 && self.follow_redirects
                 && method == "GET"
                 && matches!(response.status, 301 | 302 | 303 | 307 | 308)
@@ -300,6 +335,7 @@ impl HttpTransport {
                 hops += 1;
                 continue;
             }
+            self.report_auth(&target, response.status);
             if hops > 0 {
                 response.final_url = target;
             }
@@ -318,15 +354,19 @@ impl HttpTransport {
             return false;
         };
         self.auth = Some(basic_auth_header(&user, &password));
+        self.pending_auth = self.credential_result.is_some();
         true
     }
 }
 
 impl core::fmt::Debug for HttpTransport {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // Deliberately never print `auth`: it holds Basic/Bearer credentials.
+        // The URL may contain userinfo or a signed query string.
         f.debug_struct("HttpTransport")
-            .field("base_url", &self.base_url)
+            .field(
+                "host",
+                &rsurl::Url::parse(&self.base_url).ok().map(|url| url.host),
+            )
             .field("algo", &self.algo)
             .field("authenticated", &self.auth.is_some())
             .field("has_credential_callback", &self.credential.is_some())
@@ -468,6 +508,7 @@ impl Transport for HttpTransport {
             drop(response);
             response = issue(self)?;
         }
+        self.report_auth(&url, response.status());
         if response.status() != 200 {
             return Err(Error::Protocol(format!(
                 "git-upload-pack returned HTTP {}",
@@ -893,6 +934,7 @@ impl HttpTransport {
             drop(response);
             response = issue(self)?;
         }
+        self.report_auth(uri, response.status());
         if response.status() != 200 {
             return Err(Error::Protocol(format!(
                 "packfile-uris: returned HTTP {}",
@@ -1299,8 +1341,8 @@ mod tests {
 
     #[test]
     fn debug_does_not_leak_credentials() {
-        let t =
-            HttpTransport::new("https://h/r.git", HashAlgo::Sha1).with_basic_auth("u", "sekret");
+        let t = HttpTransport::new("https://u:sekret@h/r.git?token=sekret", HashAlgo::Sha1)
+            .with_basic_auth("u", "sekret");
         let shown = alloc::format!("{t:?}");
         assert!(!shown.contains("sekret"));
         assert!(!shown.contains("dXNlcg")); // nor the base64 of the credential

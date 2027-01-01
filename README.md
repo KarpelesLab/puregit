@@ -357,6 +357,13 @@ matches git's HEAD, history, and checkout exactly).
   configured or default identities. An `IdentityFile` can name a public
   key whose private key stays in the agent. Each jump checks its own host key. No shell commands
   are run from SSH configuration.
+  The CLI uses configured `credential.helper` programs for HTTP Basic
+  challenges, with URL-scoped settings, `credential.username` and
+  `credential.useHttpPath`. It reports successful or refused credentials
+  to the helpers. Use `credential fill`, `approve`, `reject` and
+  `capability` for the line protocol. Noninteractive use requires
+  helpers or an explicit credential. Library callers opt in via
+  `HttpTransport::with_credential_callback` and `with_credential_result`.
   Smart HTTP fetches stream packs to disk,
   including shallow and filtered protocol v2 responses and HTTPS
   `packfile-uris`. Check all offloaded packs before publication. The client
