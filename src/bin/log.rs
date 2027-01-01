@@ -452,7 +452,24 @@ pub(super) fn run(
     printer.parent_ids = listing.parents && !plumbing;
     printer.first_parent = first_parent && merges == MergeDiff::Omit;
     if let Some(full) = decoration {
-        printer.decor = Decorations::load(&repo, full);
+        printer.decor =
+            if printer.colors.active() && !matches!(printer.pretty, Pretty::Format { .. }) {
+                let colors = color::Palette::new(
+                    &repo.effective_config()?,
+                    "decorate",
+                    true,
+                    &[
+                        ("HEAD", "bold cyan"),
+                        ("branch", "bold green"),
+                        ("remoteBranch", "bold red"),
+                        ("tag", "bold yellow"),
+                        ("stash", "bold magenta"),
+                    ],
+                )?;
+                Decorations::render(&repo, full, &printer.colors, &colors)
+            } else {
+                Decorations::load(&repo, full)
+            };
     }
     let count_from_graph = listing.count
         && (filter.since.is_none() || filter.since_filter)
