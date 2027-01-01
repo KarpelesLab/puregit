@@ -829,16 +829,26 @@ fn track_updates_lockability_without_duplicate_rules() {
         let result = c.pure_ok(&p, args);
         if have {
             assert_eq!(result, c.git_ok(&g, args));
-            let text = |dir: &Path| {
-                std::fs::read_to_string(dir.join(".gitattributes"))
-                    .unwrap()
-                    .replace("\r\n", "\n")
+            // Git LFS writes these two disjoint patterns in either order.
+            // Compare every rule, including duplicates. Keep checking
+            // stdout and puregit's stable argument order separately.
+            let rules = |dir: &Path| {
+                let text = std::fs::read_to_string(dir.join(".gitattributes")).unwrap();
+                let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+                lines.sort();
+                lines
             };
-            assert_eq!(text(&p), text(&g));
+            assert_eq!(rules(&p), rules(&g));
         }
     }
     let text = std::fs::read_to_string(p.join(".gitattributes")).unwrap();
-    assert_eq!(text.lines().filter(|l| l.ends_with(" lockable")).count(), 2);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "*.psd filter=lfs diff=lfs merge=lfs -text lockable",
+            "*.bin filter=lfs diff=lfs merge=lfs -text lockable",
+        ]
+    );
 }
 
 #[cfg(unix)]
