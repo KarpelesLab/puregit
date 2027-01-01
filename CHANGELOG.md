@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `remote`, `branch --set-upstream-to` and `ls-remote` with URL rewriting,
+  shared local transport and refspec mapping in both directions.
+
 - Configuration scopes, file editing, listing, source attribution and repeated
   keys. Read command-scope settings from `GIT_CONFIG_COUNT` and follow
   `hasconfig:remote.*.url` includes. Preserve unrelated text and file modes.

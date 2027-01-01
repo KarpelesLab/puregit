@@ -62,7 +62,9 @@
 
 mod access;
 pub mod daemon;
+#[cfg(feature = "server")]
 pub mod http;
+#[cfg(feature = "server")]
 pub mod lfs;
 mod receive;
 mod upload;

@@ -151,6 +151,11 @@ pub mod client;
 
 #[cfg(feature = "server")]
 pub mod server;
+// A local client uses the same negotiation and receive policies as a server.
+// Keep network frontends and public server APIs behind the server feature.
+#[cfg(all(feature = "std", feature = "client", not(feature = "server")))]
+#[allow(dead_code, unused_imports)]
+mod server;
 
 #[cfg(all(feature = "ffi", feature = "std"))]
 pub mod ffi;

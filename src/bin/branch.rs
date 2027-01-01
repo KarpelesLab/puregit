@@ -2,6 +2,11 @@ use super::*;
 
 pub(super) fn cmd_branch(args: &[String]) -> CmdResult {
     const SYN: &str = "branch [<options>] [-l] [<pattern>...]\n   or: git branch [<options>] <branch-name> [<start-point>]\n   or: git branch [<options>] (-d | -D) <branch-name>...";
+    if args.iter().any(|s| {
+        s.starts_with("--set-upstream-to") || s == "--unset-upstream" || s.starts_with("-u")
+    }) {
+        return remote::upstream(args);
+    }
     let mut delete: Option<bool> = None; // Some(force)
     let mut force = false;
     let mut list = false;

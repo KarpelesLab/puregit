@@ -383,7 +383,7 @@ impl PathPattern {
 /// text is lowercased, and so are the letters of the pattern — but not an
 /// escaped one (`\A` matches neither `A` nor `a`), nor those in a class (see
 /// [`match_class`]).
-fn glob_seg(pat: &[u8], text: &[u8], fold: bool) -> bool {
+pub fn glob_seg(pat: &[u8], text: &[u8], fold: bool) -> bool {
     let lower = |c: u8| if fold { c.to_ascii_lowercase() } else { c };
     let (mut p, mut t) = (0usize, 0usize);
     let (mut star_p, mut star_t): (Option<usize>, usize) = (None, 0);

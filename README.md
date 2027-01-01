@@ -72,6 +72,8 @@ matches git's HEAD, history, and checkout exactly).
   refs and grafts, and `Repository::objects()` to read the physical objects.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3 index with `write-tree`; the `.git/config` INI format.
+- **Remotes** can be added, renamed, inspected or removed with `remote`.
+  Use `branch -u` to set an upstream and `ls-remote` to inspect advertised refs.
 - **Configuration** includes system, global, local, worktree and command
   settings, including URL-conditional includes. Use `config --show-origin`
   to inspect their sources or `config --file <path> --edit` to open a file.

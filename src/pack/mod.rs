@@ -25,7 +25,7 @@ pub mod ewah;
 mod ingest;
 mod writer;
 pub use ingest::index_pack_prefix;
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
 pub(crate) use ingest::receive_pack;
 
 pub use writer::{PackOutput, PackWriter};

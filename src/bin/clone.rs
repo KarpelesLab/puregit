@@ -41,7 +41,7 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
 
 /// The local repository path a clone URL names (`file://` or a plain path to
 /// an existing repository), if any.
-fn local_clone_source(url: &str) -> Option<PathBuf> {
+pub(super) fn local_clone_source(url: &str) -> Option<PathBuf> {
     let path = match url.strip_prefix("file://") {
         Some(rest) => {
             // `file:///C:/x` on Windows: drop the slash before the drive letter.
@@ -181,7 +181,7 @@ fn clone_local(url: &str, src: &Path, dir: &str, bare: bool, quiet: bool) -> Cmd
 
 /// Whether `url` looks like an scp-style SSH target (`user@host:path`) rather
 /// than a local path — i.e. it has a `:` before any `/`.
-fn is_scp_like(url: &str) -> bool {
+pub(super) fn is_scp_like(url: &str) -> bool {
     match (url.find(':'), url.find('/')) {
         (Some(colon), Some(slash)) => colon < slash,
         (Some(_), None) => true,

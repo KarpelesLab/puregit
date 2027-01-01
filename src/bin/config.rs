@@ -280,3 +280,32 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
         &cfg.edit_text(&original, positional[0])?,
     )
 }
+
+/// Save a group of related key changes, checking that another process has
+/// not replaced the source in the meantime.
+pub(super) fn save(repo: &Repository, before: &Config, after: &Config) -> CmdResult {
+    let path = repo.common_dir().join("config");
+    let original = read(&path)?;
+    if Config::parse(&original)?.serialize() != before.serialize() {
+        return Err("configuration changed during edit".into());
+    }
+    let keys: BTreeSet<_> = before
+        .iter()
+        .chain(after.iter())
+        .map(|(s, ss, n, _)| (s, ss, n))
+        .collect();
+    let mut updated = original.clone();
+    for (s, ss, n) in keys {
+        if before.get_all(s, ss, n) != after.get_all(s, ss, n) {
+            let key = match ss {
+                Some(ss) => format!("{s}.{ss}.{n}"),
+                None => format!("{s}.{n}"),
+            };
+            updated = after.edit_text(&updated, &key)?;
+        }
+    }
+    if original != updated {
+        write(&path, &original, &updated)?;
+    }
+    Ok(())
+}

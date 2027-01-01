@@ -1,0 +1,187 @@
+//! Shared transport and ref advertisement handling.
+use super::*;
+use puregit::config::Config;
+use puregit::protocol::RefAdvertisement;
+use puregit::transport::{Service, Transport};
+
+pub(super) fn connect<T>(
+    url: &str,
+    algo: HashAlgo,
+    run: impl FnOnce(&mut dyn Transport, Option<&Repository>) -> Result<T, Fail>,
+) -> Result<T, Fail> {
+    if let Some(path) = clone::local_clone_source(url) {
+        let location = Location::at(&path)?.ok_or("not a repository")?;
+        check_owner(&location, location.git_dir())?;
+        let source = Repository::open_at(location)?;
+        return run(
+            &mut puregit::client::LocalTransport::new(&source),
+            Some(&source),
+        );
+    }
+    let _ = algo;
+    if url.starts_with("https://") || url.starts_with("http://") {
+        #[cfg(feature = "http")]
+        return run(
+            &mut puregit::transport::http::HttpTransport::new(url.to_owned(), algo),
+            None,
+        );
+        #[cfg(not(feature = "http"))]
+        return Err("this build lacks the http feature".into());
+    }
+    if url.starts_with("ssh://") || (!url.contains("://") && clone::is_scp_like(url)) {
+        #[cfg(feature = "ssh")]
+        {
+            let mut transport = puregit::transport::ssh::SshTransport::from_url(url, algo)?;
+            if let Ok(password) = std::env::var("GIT_SSH_PASSWORD") {
+                transport = transport.with_password(password);
+            } else if let Ok(key) = std::env::var("GIT_SSH_KEY") {
+                transport = transport.with_key(key, std::env::var("GIT_SSH_KEY_PASSPHRASE").ok());
+            }
+            return run(&mut transport, None);
+        }
+        #[cfg(not(feature = "ssh"))]
+        return Err("this build lacks the ssh feature".into());
+    }
+    Err(format!("'{url}' does not appear to be a git repository").into())
+}
+
+pub(super) fn advertisement(url: &str, algo: HashAlgo) -> Result<RefAdvertisement, Fail> {
+    connect(url, algo, |transport, _| {
+        Ok(transport.discover(Service::UploadPack)?)
+    })
+}
+
+pub(super) fn default_remote(repo: &Repository, cfg: &Config) -> String {
+    if let Some(branch) = head_branch(repo)
+        && let Some(short) = branch.strip_prefix("refs/heads/")
+        && let Some(remote) = cfg.get("branch", Some(short), "remote")
+    {
+        return remote.into();
+    }
+    match cfg.subsections("remote").as_slice() {
+        [only] => (*only).into(),
+        _ => "origin".into(),
+    }
+}
+
+pub(super) fn urls(cfg: &Config, name: &str, push: bool) -> Vec<String> {
+    let mut urls = if push {
+        cfg.get_all("remote", Some(name), "pushurl")
+    } else {
+        Vec::new()
+    };
+    let implicit = urls.is_empty();
+    if implicit {
+        urls = cfg.get_all("remote", Some(name), "url");
+    }
+    urls.into_iter()
+        .map(|url| puregit::remote::rewrite_url(cfg, url, push && implicit))
+        .collect()
+}
+
+pub(super) fn url(cfg: &Config, name: &str, push: bool) -> String {
+    urls(cfg, name, push)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| puregit::remote::rewrite_url(cfg, name, push))
+}
+
+pub(super) fn ls_remote(args: &[String]) -> CmdResult {
+    const SYN: &str = "[--heads] [--tags] [--refs] [--symref] [<repository> [<patterns>...]]";
+    let (mut heads, mut tags, mut refs_only, mut symref, mut exit_code, mut get_url) =
+        (false, false, false, false, false, false);
+    let mut positional = Vec::new();
+    let mut after = false;
+    for arg in args {
+        match arg.as_str() {
+            _ if after => positional.push(arg),
+            "--" => after = true,
+            "--heads" | "--branches" | "-h" | "-b" => heads = true,
+            "--tags" | "-t" => tags = true,
+            "--refs" => refs_only = true,
+            "--symref" => symref = true,
+            "--exit-code" => exit_code = true,
+            "--get-url" => get_url = true,
+            "--quiet" | "-q" => (),
+            s if s.starts_with('-') => return Err(unknown_option("ls-remote", s, SYN)),
+            _ => positional.push(arg),
+        }
+    }
+    let repo =
+        if Location::from_environment(&std::env::current_dir()?, &Environment::from_process())?
+            .is_some()
+        {
+            Some(open_here()?)
+        } else {
+            None
+        };
+    let cfg = match &repo {
+        Some(repo) => repo.effective_config()?,
+        None => Config::of_user()?,
+    };
+    let name = positional
+        .first()
+        .map(|p| (*p).clone())
+        .or_else(|| repo.as_ref().map(|r| default_remote(r, &cfg)))
+        .ok_or("No remote configured to list refs from.")?;
+    let url = url(&cfg, &name, false);
+    if get_url {
+        println!("{url}");
+        return Ok(());
+    }
+    let patterns: Vec<_> = positional.iter().skip(1).collect();
+    let matches = |name: &str| {
+        patterns.is_empty()
+            || patterns.iter().any(|p| {
+                std::iter::once(name)
+                    .chain(name.match_indices('/').map(|(i, _)| &name[i + 1..]))
+                    .any(|tail| puregit::ignore::glob_seg(p.as_bytes(), tail.as_bytes(), false))
+            })
+    };
+    connect(
+        &url,
+        repo.as_ref().map_or(HashAlgo::Sha1, Repository::algo),
+        |transport, local| {
+            let advert = transport.discover(Service::UploadPack)?;
+            let mut found = false;
+            for r in advert.refs {
+                if r.id.is_zero() || refs_only && !r.name.starts_with("refs/") {
+                    continue;
+                }
+                let tag = r.name.starts_with("refs/tags/");
+                if (heads || tags) && !(heads && r.name.starts_with("refs/heads/") || tags && tag) {
+                    continue;
+                }
+                if matches(&r.name) {
+                    if symref
+                        && r.name == "HEAD"
+                        && let Some(dest) = advert
+                            .capabilities
+                            .get("symref")
+                            .and_then(|s| s.strip_prefix("HEAD:"))
+                    {
+                        println!("ref: {dest}\tHEAD");
+                    }
+                    println!("{}\t{}", r.id, r.name);
+                    found = true;
+                }
+                if tag
+                    && !refs_only
+                    && let Some(local) = local
+                    && let Ok(peeled) = peel_tags(local, r.id)
+                    && peeled != r.id
+                {
+                    let name = format!("{}^{{}}", r.name);
+                    if matches(&name) {
+                        println!("{peeled}\t{name}");
+                        found = true;
+                    }
+                }
+            }
+            if !found && exit_code {
+                return Err(Fail::Code(2, String::new()));
+            }
+            Ok(())
+        },
+    )
+}

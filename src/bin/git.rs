@@ -34,9 +34,11 @@ mod merge_base;
 mod mktree;
 mod multi_pack_index;
 mod mv;
+mod network;
 mod packs;
 mod read_tree;
 mod reflog;
+mod remote;
 mod replace;
 mod reset;
 mod restore;
@@ -268,6 +270,8 @@ fn main() -> ExitCode {
         "reflog" => cmd_reflog(rest),
         "show" => cmd_show(rest),
         "branch" => cmd_branch(rest),
+        "remote" => remote::run(rest),
+        "ls-remote" => network::ls_remote(rest),
         "checkout" => cmd_checkout(rest),
         "switch" => cmd_switch(rest),
         "reset" => cmd_reset(rest),
@@ -378,6 +382,8 @@ commands:
     status [--porcelain] [--] [<pathspec>...]
                                 show working-tree status
     check-ignore <path>...      print the paths the ignore rules exclude
+    remote [-v] [add|remove|rename|set-url|get-url|show]
+    ls-remote [--heads|--tags] [<remote>] [<patterns>...]
     branch [-d] [<name> [<start>]]  list, create, or delete branches
     restore [--staged] [--worktree] [--source=<tree>] -- <path>...
     checkout-index [-a] [-f] [--] [<path>...]
@@ -444,6 +450,8 @@ const SUBCOMMANDS: &[&str] = &[
     "status",
     "check-ignore",
     "branch",
+    "remote",
+    "ls-remote",
     "restore",
     "checkout-index",
     "checkout",

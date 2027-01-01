@@ -59,21 +59,24 @@ impl Refspec {
     /// destination wildcard; a literal source maps to the literal destination
     /// (or to itself when the destination is empty).
     pub fn dst_for(&self, name: &str) -> Option<String> {
-        match self.src.strip_suffix('*') {
-            Some(prefix) => {
-                let tail = name.strip_prefix(prefix)?;
-                let dprefix = self.dst.strip_suffix('*')?;
-                Some(alloc::format!("{dprefix}{tail}"))
+        Self::map(&self.src, &self.dst, name)
+    }
+
+    /// The remote name corresponding to a local tracking ref.
+    pub fn src_for(&self, name: &str) -> Option<String> {
+        Self::map(&self.dst, &self.src, name)
+    }
+
+    fn map(from: &str, to: &str, name: &str) -> Option<String> {
+        if let Some((prefix, suffix)) = from.split_once('*') {
+            let middle = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            if to.is_empty() {
+                return Some(name.to_string());
             }
-            None if self.src == name => {
-                if self.dst.is_empty() {
-                    Some(name.to_string())
-                } else {
-                    Some(self.dst.clone())
-                }
-            }
-            None => None,
+            let (start, end) = to.split_once('*')?;
+            return Some(alloc::format!("{start}{middle}{end}"));
         }
+        (from == name).then(|| if to.is_empty() { name } else { to }.to_string())
     }
 
     /// Serializes back to the `[+]src[:dst]` wire/config form.
@@ -140,6 +143,29 @@ pub fn branch_tracking(config: &Config, branch: &str) -> Option<(String, String)
     let remote = config.get("branch", Some(branch), "remote")?.to_string();
     let merge = config.get("branch", Some(branch), "merge")?.to_string();
     Some((remote, merge))
+}
+
+/// Apply the longest configured URL prefix, once. Explicit push URLs use
+/// ordinary insteadOf rules. Otherwise pushInsteadOf takes precedence.
+pub fn rewrite_url(config: &Config, url: &str, push: bool) -> String {
+    let rewrite = |key: &str| {
+        let mut best: Option<(&str, &str)> = None;
+        for (s, sub, n, v) in config.iter() {
+            if s == "url"
+                && n == key
+                && let Some(base) = sub
+                && url.starts_with(v)
+                && best.is_none_or(|(old, _)| old.len() < v.len())
+            {
+                best = Some((v, base));
+            }
+        }
+        best.map(|(prefix, base)| alloc::format!("{base}{}", &url[prefix.len()..]))
+    };
+    push.then(|| rewrite("pushinsteadof"))
+        .flatten()
+        .or_else(|| rewrite("insteadof"))
+        .unwrap_or_else(|| url.to_string())
 }
 
 #[cfg(test)]

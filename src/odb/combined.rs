@@ -31,13 +31,13 @@ type PackList = RwLock<Vec<Arc<LoadedPack>>>;
 #[cfg(not(feature = "std"))]
 type PackList = Vec<LoadedPack>;
 
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
 pub(crate) type Incoming =
     alloc::rc::Rc<alloc::collections::BTreeMap<ObjectId, (crate::object::ObjectType, Vec<u8>)>>;
 
 // A synchronous update hook may look up proposed objects through its repository
 // handle. Scope this view to the invoking thread and store, even during unwinding.
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
 std::thread_local! {
     static PENDING: core::cell::RefCell<Vec<(usize,Incoming)>> = const {core::cell::RefCell::new(Vec::new())};
 }
@@ -171,7 +171,7 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         Ok(())
     }
 
-    #[cfg(feature = "server")]
+    #[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
     pub(crate) fn during_hook<R>(&self, incoming: Incoming, f: impl FnOnce() -> R) -> R {
         struct Guard;
         impl Drop for Guard {
@@ -186,7 +186,7 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         f()
     }
 
-    #[cfg(feature = "server")]
+    #[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
     fn pending(&self) -> Option<Incoming> {
         let key = core::ptr::from_ref(self) as usize;
         PENDING.with_borrow(|v| {
@@ -370,7 +370,7 @@ impl<V: Vfs + Clone> ObjectDatabase for CombinedOdb<V> {
     }
 
     fn contains(&self, id: &ObjectId) -> bool {
-        #[cfg(feature = "server")]
+        #[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
         if self.pending().is_some_and(|m| m.contains_key(id)) {
             return true;
         }
@@ -380,7 +380,7 @@ impl<V: Vfs + Clone> ObjectDatabase for CombinedOdb<V> {
     }
 
     fn read(&self, id: &ObjectId) -> Result<(crate::object::ObjectType, Vec<u8>)> {
-        #[cfg(feature = "server")]
+        #[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
         if let Some(objects) = self.pending()
             && let Some(object) = objects.get(id)
         {

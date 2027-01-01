@@ -21,6 +21,7 @@ use crate::oid::ObjectId;
 use crate::protocol::{AdvertisedRef, FetchRequest, pktline};
 use crate::refs::Reference;
 use crate::repository::Repository;
+pub use crate::server::LocalTransport;
 use crate::transport::{Service, Transport};
 
 /// Upper bound on the number of receiver-held objects offered as thin-pack

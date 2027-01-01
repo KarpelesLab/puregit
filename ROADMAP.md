@@ -31,11 +31,9 @@ Each item is marked with what there is to build on:
 
 ### Everyday commands
 
-- [ ] `fetch`, `pull`, `push` and `ls-remote` **[cli]**: refspecs, upstreams,
+- [ ] `fetch`, `pull` and `push` **[cli]**: refspecs, upstreams,
       `--prune`, `--tags`, `--force-with-lease`, progress, `FETCH_HEAD`. `pull`
       needs only fetch and merge at first, `--rebase` later.
-- [ ] `remote` and `branch --set-upstream-to` **[new]**: add, remove, rename,
-      set-url, show.
 
 ## 2. Commands
 

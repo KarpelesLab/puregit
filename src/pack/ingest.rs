@@ -190,7 +190,7 @@ pub fn index_pack_prefix(
     Ok((output, ids, end))
 }
 
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
 pub(crate) fn receive_pack(
     data: &[u8],
     algo: HashAlgo,
