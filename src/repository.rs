@@ -406,8 +406,8 @@ impl Repository {
     ///
     /// `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL` are
     /// honoured, as are `include.path` and `includeIf` with `gitdir:`,
-    /// `gitdir/i:` or `onbranch:`. Settings from git's `-c` option or from
-    /// `GIT_CONFIG_COUNT` are not. A user or system file that does not parse is
+    /// `gitdir/i:` or `onbranch:`. Command settings supplied with
+    /// `GIT_CONFIG_COUNT` take precedence. A user or system file that does not parse is
     /// skipped; files including each other in circles are an error.
     pub fn effective_config(&self) -> Result<Config> {
         crate::config::layered::Places::current().config(self)

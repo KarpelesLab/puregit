@@ -100,7 +100,9 @@ matches git's HEAD, history, and checkout exactly).
   `--force-with-lease`, branch tracking and deletion. Local transfers use the
   same receive rules as the server, including its default fast-forward policy.
 - **Configuration** includes system, global, local, worktree and command
-  settings, including URL-conditional includes. Use `config --show-origin`
+  settings, including URL-conditional includes. Pass options with `-c` and
+  `--config-env`, and select the checkout with `-C`, `--git-dir` and
+  `--work-tree`. Use `config --show-origin`
   to inspect their sources or `config --file <path> --edit` to open a file.
 - **Tree walks** use `walk::visit_tree` for ordered traversal with optional
   subtree skipping and detection of cyclic replacement trees.

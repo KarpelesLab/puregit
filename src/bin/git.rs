@@ -25,6 +25,7 @@ mod diff_tree;
 mod editor;
 mod fetch;
 mod fsck;
+mod global;
 mod grep;
 mod hash_object;
 mod help;
@@ -221,9 +222,8 @@ thread_local! {
 
 fn main() -> ExitCode {
     let mut raw: Vec<Vec<u8>> = std::env::args_os().skip(1).map(arg_bytes).collect();
-    if raw.first().is_some_and(|v| v == b"--no-replace-objects") {
-        NO_REPLACE.set(true);
-        raw.remove(0);
+    if let Err(e) = global::parse(&mut raw) {
+        return finish(Err(e));
     }
     let args: Vec<String> = raw
         .iter()

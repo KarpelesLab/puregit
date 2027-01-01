@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Handle global `-C`, `-c`, `--config-env`, `--bare`, `--git-dir` and
+  `--work-tree` options before dispatching commands.
+
 - Move registered submodules and their parent directories with `mv`.
   Reconnect submodules when their parent repository moves. Acquire the
   index lock before moving files and check submodule links and config

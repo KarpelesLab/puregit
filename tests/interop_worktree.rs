@@ -1289,3 +1289,47 @@ fn relocating_a_superproject_and_refusing_busy_module_config() {
         );
     }
 }
+
+#[test]
+fn command_line_directory_and_config_options() {
+    let ctx = ctx!("wt-global-options");
+    let pair = Pair::new(&ctx);
+    pair.same("", &["-C", "main", "-C", "d", "rev-parse", "--show-prefix"])
+        .same(
+            "",
+            &[
+                "--git-dir=main/.git",
+                "--work-tree",
+                "main",
+                "status",
+                "--porcelain",
+            ],
+        )
+        .same(
+            "",
+            &[
+                "-C",
+                "main",
+                "-c",
+                "demo.key=first",
+                "-c",
+                "demo.key=last",
+                "config",
+                "--get-all",
+                "demo.key",
+            ],
+        )
+        .same_env(
+            "",
+            &[
+                "-C",
+                "main",
+                "--config-env=demo.key=MY_VALUE",
+                "config",
+                "--get",
+                "demo.key",
+            ],
+            &[("MY_VALUE", "a=b")],
+        )
+        .same("main", &["config", "--get", "demo.key"]);
+}
