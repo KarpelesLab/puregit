@@ -9,7 +9,7 @@ permissions:
   contents: write
   pull-requests: write
 
-# Don't run two release-plz jobs in parallel.
+# Keep only the newest pending run. Let any active publication finish.
 concurrency:
   group: release-plz-${{ github.ref }}
   cancel-in-progress: false
