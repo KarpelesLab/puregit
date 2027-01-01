@@ -175,3 +175,58 @@ fn apply_copies_and_selected_paths() {
     }
     assert_eq!(std::fs::read(p.join("copy")).unwrap(), b"hello\n");
 }
+
+fn diverged(ctx: &Ctx, name: &str, local: usize) -> (PathBuf, Vec<u8>) {
+    let d = ctx.dir(name);
+    ctx.git_init(&d, &[]);
+    let text = |edits: &[(usize, &str)]| {
+        (1..=20)
+            .map(|i| {
+                let line = edits
+                    .iter()
+                    .find(|(n, _)| *n == i)
+                    .map_or_else(|| i.to_string(), |(_, s)| s.to_string());
+                format!("{line}\n")
+            })
+            .collect::<String>()
+    };
+    write(&d, "a", &text(&[]));
+    ctx.git_ok(&d, &["add", "."]);
+    ctx.git_ok(&d, &["commit", "-qm", "base"]);
+    write(&d, "a", &text(&[(2, "second"), (17, "seventeen")]));
+    let patch = ctx.git(&d, &["diff"]).stdout;
+    write(&d, "a", &text(&[(local, "other")]));
+    ctx.git_ok(&d, &["commit", "-qam", "local"]);
+    (d, patch)
+}
+
+#[test]
+fn rejected_hunks() {
+    let Some(ctx) = Ctx::new("reject") else {
+        return;
+    };
+    for option in ["--index", "--cached", "--check", "--verbose", "-R"] {
+        let (g, patch) = diverged(&ctx, "git", 2);
+        let (p, _) = diverged(&ctx, "pure", 2);
+        let args = ["apply", "--reject", option];
+        let (a, b) = ctx.both_stdin(&g, &p, &args, &patch);
+        assert_same(&args, &a, &b);
+        for f in ["a", "a.rej"] {
+            assert_eq!(
+                std::fs::read(g.join(f)).ok(),
+                std::fs::read(p.join(f)).ok(),
+                "{option} {f}"
+            );
+        }
+        assert_eq!(
+            ctx.git_ok(&g, &["ls-files", "-s"]),
+            ctx.git_ok(&p, &["ls-files", "-s"])
+        );
+    }
+    let (p, patch) = diverged(&ctx, "existing", 2);
+    write(&p, "a.rej", "keep");
+    let out = ctx.run_full(Tool::Pure, &p, &["apply", "--reject"], Some(&patch), &[]);
+    assert_eq!(out.code, 1);
+    assert_eq!(std::fs::read(p.join("a.rej")).unwrap(), b"keep");
+    assert_eq!(ctx.git_ok(&p, &["diff"]), "");
+}

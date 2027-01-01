@@ -5,8 +5,7 @@ use puregit::index::{EXT_INTENT_TO_ADD, EXT_SKIP_WORKTREE, Index, is_safe_index_
 use puregit::patch::{FilePatch, Line};
 use std::io::Read;
 
-const SYN: &str =
-    "[--check] [--index | --cached] [-R] [-p<n>] [--stat] [--numstat] [--summary] [<patch>...]";
+const SYN: &str = "[--check] [--reject] [--index | --cached] [-R] [-p<n>] [--stat] [--numstat] [--summary] [<patch>...]";
 
 #[derive(Default)]
 struct Options {
@@ -16,6 +15,7 @@ struct Options {
     check: bool,
     apply: bool,
     reverse: bool,
+    reject: bool,
     recount: bool,
     zero: bool,
     empty: bool,
@@ -65,6 +65,7 @@ impl Options {
                     opt.cached = true;
                 }
                 "--check" => opt.check = true,
+                "--reject" => opt.reject = true,
                 "--apply" => opt.apply = true,
                 "-R" | "--reverse" => opt.reverse = true,
                 "--stat" => opt.stat = true,
@@ -291,6 +292,7 @@ fn transform(
     opts: &Options,
     base: &[u8],
     algo: HashAlgo,
+    rejects: &mut Images,
 ) -> Result<Vec<u8>, Fail> {
     let name = lossy(path(file)).into_owned();
     let fail = || problem(format!("{name}: patch does not apply"));
@@ -312,7 +314,7 @@ fn transform(
         return Ok(data);
     }
     let mut whitespace = 0;
-    let limit = base.split_inclusive(|&b| b == b'\n').count();
+    let mut limit = None;
     for h in &mut file.hunks {
         if !opts.zero && file.old.is_some() && file.new.is_some() {
             if !matches!(h.lines.first(), Some(Line::Context(_))) && h.old != 0 {
@@ -323,7 +325,9 @@ fn transform(
                 .iter()
                 .filter(|l| !matches!(l, Line::Add(_)))
                 .count();
-            if !matches!(h.lines.last(), Some(Line::Context(_))) && h.old.saturating_add(n) != limit
+            if !matches!(h.lines.last(), Some(Line::Context(_)))
+                && h.old.saturating_add(n)
+                    != *limit.get_or_insert_with(|| base.split_inclusive(|&b| b == b'\n').count())
             {
                 return Err(fail());
             }
@@ -353,6 +357,42 @@ fn transform(
     if whitespace > 0 && opts.whitespace != "nowarn" {
         eprintln!("warning: {whitespace} lines add whitespace errors.");
     }
+    if opts.reject && file.old == file.new {
+        let (data, failed) = puregit::patch::apply_with_rejects(base, &file.hunks, true)?;
+        if !failed.is_empty() {
+            let key = [path(file), b".rej"].concat();
+            let mut out = [
+                b"diff a/".as_slice(),
+                path(file),
+                b" b/",
+                path(file),
+                b"\t(rejected hunks)\n",
+            ]
+            .concat();
+            for n in failed {
+                let mut hunk = file.hunks[n].clone();
+                eprintln!("error: patch failed: {name}:{}", hunk.old.saturating_add(1));
+                if opts.reverse {
+                    hunk.reverse();
+                }
+                out.extend(hunk.serialize());
+            }
+            if !is_safe_index_path(&key)
+                || rejects
+                    .insert(
+                        key,
+                        Some(Image {
+                            mode: FileMode::Regular,
+                            data: out,
+                        }),
+                    )
+                    .is_some()
+            {
+                return Err(problem("invalid or duplicate reject path"));
+            }
+        }
+        return Ok(data);
+    }
     puregit::patch::apply(base, &file.hunks, true).map_err(|_| {
         let line = file.hunks.first().map_or(1, |h| h.old.saturating_add(1));
         problem(format!(
@@ -362,6 +402,13 @@ fn transform(
 }
 
 type Images = BTreeMap<Vec<u8>, Option<Image>>;
+
+#[derive(Default)]
+struct Prepared {
+    original: Images,
+    ready: Images,
+    rejects: Images,
+}
 
 fn conflict(path: &[u8]) -> Fail {
     problem(format!("{}: does not match index", lossy(path)))
@@ -373,7 +420,8 @@ fn prepare(
     index: Option<&Index>,
     files: &mut [FilePatch],
     opts: &Options,
-) -> Result<(Images, Images), Fail> {
+) -> Result<Prepared, Fail> {
+    let mut state = Prepared::default();
     let algo = repo.map_or(HashAlgo::Sha1, Repository::algo);
     let mut original = Images::new();
     let mut result = Images::new();
@@ -426,7 +474,7 @@ fn prepare(
     }
     let mut changed = BTreeSet::new();
     for file in files {
-        if opts.verbose {
+        if opts.verbose || opts.reject {
             eprintln!("Checking patch {}...", lossy(path(file)));
         }
         let old = file.old.clone();
@@ -462,7 +510,7 @@ fn prepare(
             return Err(problem("unsupported patch mode"));
         }
         let base = prior.map_or(&[][..], |img| img.data.as_slice());
-        let bytes = transform(file, opts, base, algo)?;
+        let bytes = transform(file, opts, base, algo, &mut state.rejects)?;
         if new.is_none() && !bytes.is_empty() {
             return Err(problem("removal patch leaves file contents"));
         }
@@ -483,11 +531,22 @@ fn prepare(
     }
     result.retain(|path, _| changed.contains(path));
     for (p, item) in &result {
-        if item.is_some() && parents(p).any(|d| result.contains_key(d)) {
+        if parents(p)
+            .any(|d| (item.is_some() && result.contains_key(d)) || state.rejects.contains_key(d))
+        {
             return Err(problem("patch has overlapping file and directory paths"));
         }
     }
-    Ok((original, result))
+    for reject in state.rejects.keys() {
+        if result.contains_key(reject)
+            || parents(reject).any(|p| result.contains_key(p) || state.rejects.contains_key(p))
+        {
+            return Err(problem("reject path overlaps patch"));
+        }
+    }
+    state.original = original;
+    state.ready = result;
+    Ok(state)
 }
 
 fn rollback<'a>(
@@ -564,11 +623,19 @@ fn execute(
     {
         return Err("Dirty index: cannot apply patches".into());
     }
-    let (original, mut ready) = prepare(repo, wd.as_ref(), index.as_ref(), files, opts)?;
+    let Prepared {
+        mut original,
+        mut ready,
+        rejects,
+    } = prepare(repo, wd.as_ref(), index.as_ref(), files, opts)?;
     if opts.check {
         return Ok(None);
     }
-    if let (Some(repo), Some(index), Some(lock)) = (indexed, index.as_mut(), lock.as_mut()) {
+    let rejected = !rejects.is_empty();
+    // Git leaves the index as it was if any hunk was rejected.
+    if !rejected
+        && let (Some(repo), Some(index), Some(lock)) = (indexed, index.as_mut(), lock.as_mut())
+    {
         index.entries.retain(|e| !ready.contains_key(&e.path));
         for (p, image) in &ready {
             if let Some(image) = image {
@@ -599,18 +666,39 @@ fn execute(
         }
         lock.prepare(index)?;
     }
-    if let Some(wd) = wd.as_ref() {
-        if let Some(repo) = repo {
-            for (path, image) in &mut ready {
-                if let Some(image) = image
-                    && image.mode != FileMode::Symlink
-                {
-                    image.data =
-                        repo.convert_to_work_tree(path, std::mem::take(&mut image.data))?;
-                }
+    if wd.is_some()
+        && let Some(repo) = repo
+    {
+        for (path, image) in &mut ready {
+            if let Some(image) = image
+                && image.mode != FileMode::Symlink
+            {
+                image.data = repo.convert_to_work_tree(path, std::mem::take(&mut image.data))?;
             }
         }
+    }
+    let wd = if rejected && wd.is_none() {
+        Some(WorkDir::open(&root)?)
+    } else {
+        wd
+    };
+    if rejected && let Some(wd) = &wd {
+        if opts.cached {
+            ready.clear();
+        }
+        for (name, image) in rejects {
+            if wd.kind(&name)?.is_some() {
+                return Err(problem(format!("{} already exists", lossy(&name))));
+            }
+            original.insert(name.clone(), None);
+            ready.insert(name, image);
+        }
+    }
+    if let Some(wd) = wd.as_ref() {
         worktree(wd, &original, &ready)?;
+    }
+    if rejected {
+        return Err(Fail::Code(1, String::new()));
     }
     if let Some(lock) = lock
         && let Err(e) = lock.publish()

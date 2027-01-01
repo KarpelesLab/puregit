@@ -125,7 +125,8 @@ matches git's HEAD, history, and checkout exactly).
   or `--quit`. Imports use per-worktree state and protect dirty index entries.
 - **Patch application** supports `apply` with `--check`, `--cached`,
   `--index`, `-R`, path stripping and selection, whitespace fixes,
-  recounting and change summaries. Parse Git and unified diffs including
+  recounting and change summaries. Use `--reject` to apply matching text
+  hunks and save the rest in new `.rej` files. Parse Git and unified diffs including
   binary data, modes, copies and renames. Validate preimages before writing.
 - **Interactive changes** use `add -p`, `commit -p`, `reset -p`,
   `restore -p`, `restore --staged -p` and `checkout -p` on text files.

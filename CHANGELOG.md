@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Add `apply --reject` and `patch::apply_with_rejects`. Restrict offset searches
+  to the remaining input and avoid counting lines when trailing context
+  already bounds the patch.
+
 - Import mail series with `am`, including sign-offs, date options and
   conflict recovery. Check the index under lock and save worktree-local
   state that Git can resume. Roll back checkout edits on index publication

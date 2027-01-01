@@ -223,10 +223,32 @@ impl Hunk {
 /// When `offsets` is set, also try nearby lines if the expected position
 /// has moved. Any unmatched or overlapping edit rejects the whole result.
 pub fn apply(input: &[u8], hunks: &[Hunk], offsets: bool) -> Result<Vec<u8>> {
+    apply_inner(input, hunks, offsets, None)
+}
+
+/// Apply all non-overlapping hunks whose preimages match. Return the resulting
+/// bytes and the zero-based indices of rejected hunks, in input order. A
+/// malformed hunk remains a hard error. This scans the input into lines once.
+pub fn apply_with_rejects(
+    input: &[u8],
+    hunks: &[Hunk],
+    offsets: bool,
+) -> Result<(Vec<u8>, Vec<usize>)> {
+    let mut rejected = Vec::new();
+    let out = apply_inner(input, hunks, offsets, Some(&mut rejected))?;
+    Ok((out, rejected))
+}
+
+fn apply_inner(
+    input: &[u8],
+    hunks: &[Hunk],
+    offsets: bool,
+    mut rejects: Option<&mut Vec<usize>>,
+) -> Result<Vec<u8>> {
     let lines: Vec<_> = input.split_inclusive(|&b| b == b'\n').collect();
-    let mut out = Vec::new();
-    let mut cursor = 0;
-    for hunk in hunks {
+    let mut out = Vec::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for (number, hunk) in hunks.iter().enumerate() {
         let old: Vec<_> = hunk
             .lines
             .iter()
@@ -244,18 +266,29 @@ pub fn apply(input: &[u8], hunks: &[Hunk], offsets: bool) -> Result<Vec<u8>> {
                 hunk.old.saturating_add(1)
             ))
         };
-        let max = lines.len().checked_sub(old.len()).ok_or_else(fail)?;
-        let matches = |n: usize| n <= max && n + lead >= cursor && lines[n..n + old.len()] == old;
-        let start = if matches(hunk.old) {
-            hunk.old
-        } else if offsets && !old.is_empty() {
-            let center = hunk.old.min(max);
-            (0..=max)
+        let start = lines.len().checked_sub(old.len()).and_then(|max| {
+            let first = cursor.saturating_sub(lead);
+            if first > max {
+                return None;
+            }
+            let matches = |n: usize| n >= first && n <= max && lines[n..n + old.len()] == old;
+            if matches(hunk.old) {
+                return Some(hunk.old);
+            }
+            if !offsets || old.is_empty() {
+                return None;
+            }
+            let center = hunk.old.clamp(first, max);
+            (0..=(max - center).max(center - first))
                 .flat_map(|i| [center.checked_add(i), center.checked_sub(i)])
                 .flatten()
                 .find(|&n| matches(n))
-                .ok_or_else(fail)?
-        } else {
+        });
+        let Some(start) = start else {
+            if let Some(rejected) = rejects.as_mut() {
+                rejected.push(number);
+                continue;
+            }
             return Err(fail());
         };
         for line in &lines[cursor..start + lead] {
