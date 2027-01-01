@@ -29,8 +29,23 @@ pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
             }
             Ok(())
         }
+        "checkout" => {
+            let paths = &args[1..];
+            let paths = if paths.first().is_some_and(|s| s == "--") {
+                &paths[1..]
+            } else {
+                paths
+            };
+            let spec = Cwd::in_work_tree(&repo)?.pathspec(paths)?;
+            repo.lfs_checkout(&spec)?;
+            Ok(())
+        }
+        "pointer" => pointer(&repo, &args[1..]),
         "pull" => cmd_lfs_pull(&repo),
-        other => Err(format!("lfs: unknown subcommand '{other}' (try track|ls-files|pull)").into()),
+        other => Err(format!(
+            "lfs: unknown subcommand '{other}' (try track|ls-files|checkout|pointer|pull)"
+        )
+        .into()),
     }
 }
 
@@ -61,4 +76,58 @@ pub(super) fn cmd_lfs_pull(repo: &Repository) -> CmdResult {
 #[cfg(not(feature = "http"))]
 pub(super) fn cmd_lfs_pull(_repo: &Repository) -> CmdResult {
     Err("lfs pull: this build lacks the `http` feature".into())
+}
+
+fn pointer(repo: &Repository, args: &[String]) -> CmdResult {
+    use puregit::lfs::Pointer;
+    use std::io::Read;
+    let mut file = None;
+    let (mut stdin, mut check, mut strict) = (false, false, false);
+    let bad = || {
+        usage(
+            "lfs pointer",
+            "--file=<path> | --check [--strict] (--stdin | --file=<path>)",
+        )
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--strict" => strict = true,
+            "--no-strict" => strict = false,
+            "--stdin" => stdin = true,
+            "--file" => file = Some(args.next().ok_or_else(bad)?.as_str()),
+            _ => file = Some(arg.strip_prefix("--file=").ok_or_else(bad)?),
+        }
+    }
+    if file.is_some() == stdin || !check && (strict || stdin) {
+        return Err(bad());
+    }
+    let mut input: Box<dyn Read> = if let Some(name) = file {
+        let cwd = Cwd::in_work_tree(repo)?;
+        Box::new(WorkDir::open(&cwd.root)?.open_file(&cwd.spec(name)?)?)
+    } else {
+        Box::new(std::io::stdin().lock())
+    };
+    if check {
+        let mut buf = Vec::new();
+        input
+            .take(puregit::lfs::MAX_POINTER_LEN as u64)
+            .read_to_end(&mut buf)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let (pointer, steps) =
+            Pointer::parse_with_extensions(&buf).map_err(|_| Fail::Code(1, String::new()))?;
+        if strict && (pointer.size == 0 || pointer.serialize_with_extensions(&steps)? != buf) {
+            return Err(Fail::Code(2, String::new()));
+        }
+    } else {
+        let pointer = Pointer::from_reader(&mut input)?;
+        eprintln!("Git LFS pointer for {}\n", file.ok_or_else(bad)?);
+        if pointer.size > 0 {
+            std::io::stdout().lock().write_all(&pointer.serialize())?;
+        }
+    }
+    Ok(())
 }

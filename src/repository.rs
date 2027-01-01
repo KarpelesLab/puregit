@@ -1162,7 +1162,7 @@ impl Repository {
     /// [`Pointer::for_clean`](crate::lfs::Pointer::for_clean)) is returned
     /// unchanged and not stored, and so is empty content, as by `git lfs clean`.
     pub fn lfs_clean(&self, content: &[u8]) -> Result<alloc::vec::Vec<u8>> {
-        if crate::lfs::Pointer::for_clean(content).is_none() {
+        if content.is_empty() || crate::lfs::Pointer::parse(content).is_ok() {
             return Ok(content.to_vec());
         }
         let pointer = self.lfs_store().write(content)?;
@@ -1180,7 +1180,9 @@ impl Repository {
     /// ordinary file, which git leaves alone — is for the caller to ask
     /// [`lfs_attributes_for_checkout`](Self::lfs_attributes_for_checkout).
     pub fn lfs_smudge(&self, blob: &[u8]) -> Result<alloc::vec::Vec<u8>> {
-        if let Ok((pointer, false)) = crate::lfs::Pointer::parse_with_extensions(blob) {
+        if let Ok((pointer, steps)) = crate::lfs::Pointer::parse_with_extensions(blob)
+            && steps.is_empty()
+        {
             if pointer.size == 0 {
                 return Ok(alloc::vec::Vec::new());
             }
@@ -1204,24 +1206,40 @@ impl Repository {
     /// file still is the pointer recorded in the index: if the object is
     /// missing from the local store it is obtained via `fetch` and stored
     /// (hash-verified), then the file is rewritten with the content, keeping
-    /// its executable bit. A pointer to something else is a local change, and
-    /// one made by way of an LFS extension cannot be expanded here; both are
-    /// left alone.
+    /// its executable bit. Leave local changes and pointers whose
+    /// extensions are unavailable alone. Check intermediate hashes before
+    /// publishing any bytes returned by extension commands.
     ///
     /// The index's stat data is brought up to date for the files rewritten, so
     /// that git does not take them for modified. `fetch` is the transfer
     /// callback — the HTTP `LfsClient`, or any closure. If it fails, that ends
     /// the operation, with the files done so far in place. Returns the number
     /// of files smudged.
-    pub fn lfs_smudge_worktree<F>(&self, fetch: F) -> Result<usize>
+    pub fn lfs_smudge_worktree<F>(&self, mut fetch: F) -> Result<usize>
     where
         F: FnMut(&crate::lfs::Pointer) -> Result<alloc::vec::Vec<u8>>,
     {
+        self.materialize_lfs(&crate::pathspec::Pathspec::default(), |p| {
+            fetch(p).map(Some)
+        })
+    }
+
+    /// Expand selected unchanged pointer files using only locally stored
+    /// LFS objects. Missing objects leave their pointers in place.
+    pub fn lfs_checkout(&self, paths: &crate::pathspec::Pathspec) -> Result<usize> {
+        self.materialize_lfs(paths, |_| Ok(None))
+    }
+
+    fn materialize_lfs<F>(&self, paths: &crate::pathspec::Pathspec, fetch: F) -> Result<usize>
+    where
+        F: FnMut(&crate::lfs::Pointer) -> Result<Option<alloc::vec::Vec<u8>>>,
+    {
         let mut smudged = alloc::vec::Vec::new();
-        let result = self.lfs_smudge_files(fetch, &mut smudged);
+        let result = self.lfs_smudge_files(paths, fetch, &mut smudged);
         if !smudged.is_empty() {
             // Downloading takes its time: start from the index as it is now,
             // and touch only what still is the entry that was looked at.
+            let mut lock = self.lock_index()?;
             let mut index = self.index()?;
             smudged.sort_by(|a, b| a.path.cmp(&b.path));
             for e in index.entries.iter_mut().filter(|e| e.stage == 0) {
@@ -1235,7 +1253,8 @@ impl Repository {
                     e.size = s.size;
                 }
             }
-            self.write_index(&index)?;
+            lock.prepare(&index)?;
+            lock.publish()?;
         }
         result
     }
@@ -1245,11 +1264,12 @@ impl Repository {
     /// that is unmodified now.
     fn lfs_smudge_files<F>(
         &self,
+        selection: &crate::pathspec::Pathspec,
         mut fetch: F,
         smudged: &mut alloc::vec::Vec<crate::index::IndexEntry>,
     ) -> Result<usize>
     where
-        F: FnMut(&crate::lfs::Pointer) -> Result<alloc::vec::Vec<u8>>,
+        F: FnMut(&crate::lfs::Pointer) -> Result<Option<alloc::vec::Vec<u8>>>,
     {
         use crate::lfs::Pointer;
         use crate::object::tree::FileMode;
@@ -1262,7 +1282,10 @@ impl Repository {
         let mut count = 0;
 
         for entry in &index.entries {
-            if entry.stage != 0 || !converter.attributes.is_lfs(&entry.path) {
+            if entry.stage != 0
+                || !selection.matches(&entry.path)
+                || !converter.attributes.is_lfs(&entry.path)
+            {
                 continue;
             }
             // Defense in depth (D4): `Index::parse` already rejects unsafe
@@ -1275,35 +1298,60 @@ impl Repository {
             // Read through `WorkDir`: beneath the root, no link crossed. A
             // missing or unreadable file is skipped, as is a symbolic link —
             // its target is never read, nor written through below.
-            let Ok(Some(file)) = wd.read(&entry.path) else {
+            // Already materialized files may be many gigabytes. Inspect
+            // the open handle before allocating space to read a pointer.
+            let Ok(crate::worktree_fs::WorkRead::Entry(file)) = wd.read_unless(&entry.path, |m| {
+                m.len() >= crate::lfs::MAX_POINTER_LEN as u64
+            }) else {
                 continue;
             };
             if file.mode == FileMode::Symlink {
                 continue;
             }
-            let Ok((pointer, false)) = Pointer::parse_with_extensions(&file.content) else {
+            let Ok((pointer, steps)) = Pointer::parse_with_extensions(&file.content) else {
                 continue;
             };
             let recorded = match self.read_object(&entry.id) {
-                Ok(Object::Blob(blob)) => Pointer::parse(&blob),
+                Ok(Object::Blob(blob)) => Pointer::parse_with_extensions(&blob),
                 _ => continue,
             };
-            if !recorded.is_ok_and(|r| r.oid == pointer.oid) {
+            if !recorded.is_ok_and(|(r, ext)| r == pointer && ext == steps)
+                || !converter.can_expand(&steps)
+            {
                 continue;
             }
 
-            let content = if pointer.size == 0 {
+            let content = if pointer.size == 0 && steps.is_empty() {
                 alloc::vec::Vec::new()
-            } else {
-                if !store.contains(&pointer.oid) {
-                    let content = fetch(&pointer)?;
-                    store.write_verified(&pointer, &content)?;
-                }
+            } else if store.contains(&pointer.oid) {
                 store.read(&pointer.oid)?
+            } else {
+                let Some(content) = fetch(&pointer)? else {
+                    continue;
+                };
+                store.write_verified(&pointer, &content)?;
+                content
             };
-            // Replace the pointer file with the content, keeping its
-            // executable bit (an in-place rewrite used to preserve the mode).
-            wd.write_file(&entry.path, &content, file.mode == FileMode::Executable)?;
+            if content.len() as u64 != pointer.size {
+                return Err(Error::InvalidOid(
+                    "LFS object size differs from pointer".into(),
+                ));
+            }
+            let content = converter.undo_extensions(&entry.path, &steps, content)?;
+            // Downloads and extension programs can take time. Preserve a
+            // concurrent edit and leave the pointer intact on write error.
+            if !wd
+                .read(&entry.path)?
+                .is_some_and(|now| now.content == file.content && now.mode == file.mode)
+            {
+                continue;
+            }
+            let mode = if file.mode == FileMode::Executable {
+                0o777
+            } else {
+                0o666
+            };
+            wd.write_atomic(&entry.path, &content, mode)?;
             count += 1;
 
             // Vouch for the file only if staging it would record the very blob

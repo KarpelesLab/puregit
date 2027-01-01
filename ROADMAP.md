@@ -67,7 +67,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
 - [ ] Partial clones **[partial]**. Batch more history reads and support
       promisor-aware connectivity checks during maintenance.
-- [ ] LFS **[partial]**: locking, `prune`, `migrate`, pointer extensions, and transfers
+- [ ] LFS **[partial]**: locking, `prune`, `migrate` and transfers
       other than `basic`.
 
 ## 5. Signing, library and C interface

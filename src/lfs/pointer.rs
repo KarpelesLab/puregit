@@ -51,6 +51,18 @@ pub struct Pointer {
     pub size: u64,
 }
 
+/// A transformation recorded by an LFS pointer. The digest identifies
+/// the input to the clean operation, checked when smudging in reverse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extension {
+    /// Zero-based position among transformations that changed the content.
+    pub priority: u8,
+    /// Extension name, looked up in trusted configuration.
+    pub name: String,
+    /// Lowercase SHA-256 of the bytes before this transformation.
+    pub oid: String,
+}
+
 impl Pointer {
     /// Builds the pointer for a piece of content (hashes it with SHA-256).
     pub fn for_content(content: &[u8]) -> Pointer {
@@ -59,6 +71,31 @@ impl Pointer {
             oid: hex_lower(digest.as_ref()),
             size: content.len() as u64,
         }
+    }
+
+    /// Hash a file or other byte stream in constant space.
+    #[cfg(feature = "std")]
+    pub fn from_reader(mut input: impl std::io::Read) -> Result<Pointer> {
+        let mut hash = Sha256::new();
+        let mut size = 0u64;
+        let mut buf = [0; 64 * 1024];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    size = size
+                        .checked_add(n as u64)
+                        .ok_or_else(|| Error::Io("LFS file too large".into()))?;
+                    hash.update(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Pointer {
+            oid: hex_lower(hash.finalize().as_ref()),
+            size,
+        })
     }
 
     /// The `sha256:<hex>` object id string used in the LFS API and pointer.
@@ -133,10 +170,36 @@ impl Pointer {
         Self::parse_with_extensions(blob).map(|(pointer, _)| pointer)
     }
 
-    /// [`parse`](Self::parse), also telling whether the pointer went through
-    /// *extensions*: further filters, configured by the user, whose output is
-    /// what the oid names. Only undoing them gives the file's content back.
-    pub(crate) fn parse_with_extensions(blob: &[u8]) -> Result<(Pointer, bool)> {
+    /// Serialize with extensions in ascending priority order. Check each
+    /// extension key and digest and enforce the pointer size limit.
+    pub fn serialize_with_extensions(&self, extensions: &[Extension]) -> Result<Vec<u8>> {
+        let mut lines = alloc::format!("version {VERSION_URL}\n");
+        let mut ordered: Vec<_> = extensions.iter().collect();
+        ordered.sort_unstable_by_key(|e| e.priority);
+        for e in ordered {
+            if e.name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(Error::Parse("lfs pointer: invalid extension name".into()));
+            }
+            lines.push_str(&alloc::format!(
+                "ext-{}-{} sha256:{}\n",
+                e.priority,
+                e.name,
+                e.oid
+            ));
+        }
+        lines.push_str(&alloc::format!(
+            "oid sha256:{}\nsize {}\n",
+            self.oid,
+            self.size
+        ));
+        let bytes = lines.into_bytes();
+        Self::parse_with_extensions(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Parse the pointer and the extensions in clean order. Only undoing
+    /// these steps in reverse gives back the original file content.
+    pub fn parse_with_extensions(blob: &[u8]) -> Result<(Pointer, Vec<Extension>)> {
         if blob.len() >= MAX_POINTER_LEN {
             return Err(Error::Parse("lfs pointer: too large".into()));
         }
@@ -148,7 +211,7 @@ impl Pointer {
         let mut oid = "";
         let mut size = "";
         // The priorities (the digit) of the extensions seen; each is unique.
-        let mut extensions = Vec::new();
+        let mut extensions: Vec<Extension> = Vec::new();
         for line in text.trim().lines().filter(|l| !l.is_empty()) {
             let (key, value) = line
                 .split_once(' ')
@@ -167,10 +230,15 @@ impl Pointer {
             }
             // Only extensions may come in between, and nothing after `size`.
             let priority = extension_priority(key)
-                .filter(|p| expected.peek().is_some() && !extensions.contains(p))
+                .filter(|p| {
+                    expected.peek().is_some() && !extensions.iter().any(|e| e.priority == *p)
+                })
                 .ok_or_else(|| Error::Parse("lfs pointer: unexpected line".into()))?;
-            parse_oid(value)?;
-            extensions.push(priority);
+            extensions.push(Extension {
+                priority,
+                name: key[6..].into(),
+                oid: parse_oid(value)?.into(),
+            });
         }
         if let Some(key) = expected.next() {
             return Err(Error::Parse(alloc::format!("lfs pointer: missing {key}")));
@@ -186,7 +254,8 @@ impl Pointer {
             oid: oid.into(),
             size,
         };
-        Ok((pointer, !extensions.is_empty()))
+        extensions.sort_unstable_by_key(|e| e.priority);
+        Ok((pointer, extensions))
     }
 }
 
@@ -210,7 +279,7 @@ fn extension_priority(key: &str) -> Option<u8> {
         [digit @ b'0'..=b'9', b'-', first, ..]
             if first.is_ascii_alphanumeric() || *first == b'_' =>
         {
-            Some(*digit)
+            Some(*digit - b'0')
         }
         _ => None,
     }
@@ -331,7 +400,18 @@ mod tests {
             );
         }
         let ext = alloc::format!("{v}ext-0-a sha256:{O}\noid sha256:{O}\nsize 1");
-        assert!(Pointer::parse_with_extensions(ext.as_bytes()).unwrap().1);
-        assert!(!Pointer::parse_with_extensions(good.as_bytes()).unwrap().1);
+        let (p, steps) = Pointer::parse_with_extensions(ext.as_bytes()).unwrap();
+        assert_eq!(steps[0].name, "a");
+        assert_eq!(steps[0].priority, 0);
+        assert_eq!(
+            p.serialize_with_extensions(&steps).unwrap(),
+            alloc::format!("{ext}\n").as_bytes()
+        );
+        assert!(
+            Pointer::parse_with_extensions(good.as_bytes())
+                .unwrap()
+                .1
+                .is_empty()
+        );
     }
 }

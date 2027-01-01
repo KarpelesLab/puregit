@@ -587,6 +587,8 @@ commands:
     lfs track <pattern>         track a path pattern with Git LFS
     lfs ls-files                list LFS-pointer files in the index
     lfs pull                    download LFS objects for the current checkout
+    lfs checkout [<path>...]    expand pointers using locally stored objects
+    lfs pointer                 create or check an LFS pointer
     tag [-a|-s|-v] [-m <msg>] [-d] <name> [<commit>]
                                 create, delete, or list tags
     ls-tree [-r] [-t] [-d] [--name-only] <tree-ish> [<path>...]

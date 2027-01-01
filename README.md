@@ -395,7 +395,13 @@ matches git's HEAD, history, and checkout exactly).
 - **Git LFS** — pointer format, the local `.git/lfs/objects` store, clean/smudge
   filters wired into `add`/checkout, `.gitattributes` tracking, and the batch
   API + object transfer over HTTP — with a dependency-free JSON reader. The
-  pointers it writes are byte-compatible with `git lfs`.
+  pointers it writes are byte-compatible with `git lfs`. Configure
+  `lfs.extension.<name>.clean`, `.smudge` and `.priority` to transform
+  objects. Each step is checked on the way back. Library extensions
+  require an explicit filter handler. Use `lfs checkout [<path>...]` to
+  expand unchanged pointers from local storage, `lfs pointer --file=<path>`
+  to stream a file into a pointer, or `lfs pointer --check --strict --stdin`
+  to check the canonical encoding.
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
   `rev-list`, `cherry`, `range-diff`, `shortlog`, `check-mailmap`, `describe`, `name-rev`, `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),

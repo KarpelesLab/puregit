@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Apply Git LFS extensions in priority order and verify each intermediate
+  digest on checkout. Add local `lfs checkout`, streaming `lfs pointer`
+  creation and strict pointer checks. Skip large materialized files during
+  pull and avoid hashing untransformed files twice during staging.
+
 - Reuse creation tokens from explicit bundle lists on fetch. Skip already
   installed bundles and retry unavailable updates on later fetches. Keep
   the previous token if a download fails.

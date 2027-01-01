@@ -23,7 +23,7 @@ use crate::convert::{
 };
 use crate::error::Result;
 use crate::index::{Index, IndexEntry};
-use crate::lfs::Pointer;
+mod lfs;
 use crate::lfs::attribute_files;
 use crate::lfs::attributes::{AttributeValue, Attributes};
 use crate::object::{Object, ObjectType};
@@ -331,10 +331,8 @@ impl<'r> Converter<'r> {
         if at.lfs {
             // A file that still holds a pointer (its object was never fetched)
             // stays that pointer.
-            if how.write {
-                content = Cow::Owned(self.repo.lfs_clean(&content)?);
-            } else if let Some(pointer) = Pointer::for_clean(&content) {
-                content = Cow::Owned(pointer.serialize());
+            if let Some(pointer) = self.clean_lfs(path, &content, how.write)? {
+                content = Cow::Owned(pointer);
             }
         }
         if at.conversion.is_noop() {
@@ -376,11 +374,10 @@ impl<'r> Converter<'r> {
         id: &ObjectId,
         report: bool,
     ) -> Result<Vec<u8>> {
-        if at.lfs {
-            let content = self.repo.lfs_smudge(&blob)?;
-            if content != blob {
-                return Ok(content);
-            }
+        if at.lfs
+            && let Some(content) = self.smudge_lfs(path, &blob)?
+        {
+            return Ok(content);
         }
         if at.conversion.is_noop() {
             return Ok(self.filter(at, path, &blob, true)?.unwrap_or(blob));

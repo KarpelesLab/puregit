@@ -595,3 +595,117 @@ fn commit_uses_the_global_identity() {
     assert!(commit.contains("committer Glo Bal <glo@bal>"), "{commit}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lfs_pointer_streams_content_and_distinguishes_noncanonical_encodings() {
+    let Some(c) = Ctx::new("lfs-pointer-command") else {
+        return;
+    };
+    let (dir, have) = lfs_repo(&c, "p");
+    let payload = b"large file\n".repeat(65537);
+    write(&dir, "payload", &payload);
+    let cmd = ["lfs", "pointer", "--file=payload"];
+    let pointer = c.pure_ok(&dir, &cmd);
+    assert_eq!(
+        pointer.as_bytes(),
+        puregit::lfs::Pointer::for_content(&payload).serialize()
+    );
+    if have {
+        c.same_err(&dir, &dir, &cmd);
+    }
+    for (input, expected) in [
+        (pointer.as_bytes(), 0),
+        (pointer.trim_end().as_bytes(), 2),
+        (b"", 0),
+        (b"invalid", 1),
+    ] {
+        let args = ["lfs", "pointer", "--check", "--strict", "--stdin"];
+        let pure = c.run_full(Tool::Pure, &dir, &args, Some(input), &[]);
+        assert_eq!(pure.code, expected, "{}", pure.err());
+        if have {
+            let git = c.run_full(Tool::Git, &dir, &args, Some(input), &[]);
+            assert_eq!(git.code, pure.code, "{}", git.err());
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn lfs_extensions_round_trip_and_verify_intermediate_hashes() {
+    let Some(c) = Ctx::new("lfs-extensions") else {
+        return;
+    };
+    let (dir, have) = lfs_repo(&c, "ext");
+    for (name, priority, clean, smudge) in [
+        ("shift", "6", "tr A-Z N-ZA-M", "tr A-Z N-ZA-M"),
+        ("noop", "4", "cat", "cat"),
+        ("upper", "2", "tr a-z A-Z", "tr A-Z a-z"),
+    ] {
+        for (key, value) in [("priority", priority), ("clean", clean), ("smudge", smudge)] {
+            c.git_ok(
+                &dir,
+                &["config", &format!("lfs.extension.{name}.{key}"), value],
+            );
+        }
+    }
+    let input = b"some text\n";
+    write(&dir, "a.bin", input);
+    write(&dir, "b.bin", input);
+    c.pure_ok(&dir, &["add", "a.bin", "b.bin", ".gitattributes"]);
+    let pointer = c.git_ok(&dir, &["cat-file", "blob", ":a.bin"]);
+    assert!(pointer.contains("ext-0-upper sha256:"), "{pointer}");
+    assert!(pointer.contains("ext-1-shift sha256:"));
+    assert!(!pointer.contains("noop"));
+    // Compare the two recorded steps. Git LFS 3.7.1 fails to launch
+    // this pipeline with a third, pass-through command in the middle.
+    c.git_ok(&dir, &["config", "--remove-section", "lfs.extension.noop"]);
+    if have {
+        let git = c.run_full(
+            Tool::Git,
+            &dir,
+            &["lfs", "clean", "--", "a.bin"],
+            Some(input),
+            &[],
+        );
+        assert!(git.ok(), "{}", git.err());
+        assert_eq!(git.out(), pointer);
+        let git = c.run_full(
+            Tool::Git,
+            &dir,
+            &["lfs", "smudge", "--", "a.bin"],
+            Some(pointer.as_bytes()),
+            &[],
+        );
+        assert!(git.ok(), "{}", git.err());
+        assert_eq!(git.stdout, input);
+    }
+    write(&dir, "a.bin", &pointer);
+    write(&dir, "b.bin", &pointer);
+    c.pure_ok(&dir, &["lfs", "checkout", "a.bin"]);
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), input);
+    assert_eq!(
+        std::fs::read(dir.join("b.bin")).unwrap(),
+        pointer.as_bytes()
+    );
+    c.git_ok(&dir, &["config", "lfs.extension.shift.smudge", "cat"]);
+    let broken = c.pure(&dir, &["lfs", "checkout"]);
+    assert!(!broken.ok(), "{}", broken.out());
+    assert_eq!(
+        std::fs::read(dir.join("b.bin")).unwrap(),
+        pointer.as_bytes()
+    );
+    c.git_ok(
+        &dir,
+        &["config", "lfs.extension.shift.smudge", "tr A-Z N-ZA-M"],
+    );
+    write(&dir, "a.bin", "keep\n");
+    c.pure_ok(&dir, &["lfs", "checkout"]);
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"keep\n");
+    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), input);
+    std::fs::remove_file(dir.join("b.bin")).unwrap();
+    c.pure_ok(&dir, &["checkout-index", "b.bin"]);
+    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), input);
+    c.git_ok(&dir, &["config", "lfs.extension.upper.priority", "6"]);
+    assert!(!c.pure(&dir, &["add", "a.bin"]).ok());
+    assert_eq!(c.git_ok(&dir, &["cat-file", "blob", ":a.bin"]), pointer);
+}

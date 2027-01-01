@@ -26,7 +26,7 @@ pub mod json;
 mod pointer;
 mod store;
 
-pub use pointer::Pointer;
+pub use pointer::{Extension, MAX_POINTER_LEN, Pointer};
 pub use store::LfsStore;
 
 /// The LFS object transfer client (batch API + basic transfer over HTTP).
