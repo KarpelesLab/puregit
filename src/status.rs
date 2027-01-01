@@ -542,6 +542,7 @@ fn compare<'r>(
         .filter(|_| trust_stat)
         .and_then(|m| monitor::State::start(repo, &index, m));
     let mut omitted = BTreeSet::new();
+    let mut same_tree = false;
     // HEAD tree, flattened to path → (mode, id) (empty on an unborn branch).
     let head_map: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = match repo.head_id() {
         Ok(commit_id) => {
@@ -549,7 +550,19 @@ fn compare<'r>(
                 Object::Commit(c) => c,
                 _ => return Err(Error::Parse("HEAD is not a commit".into())),
             };
-            if !index.is_sparse() {
+            // An unchanged stage needs no HEAD map or per-path lookups.
+            // Compute the ID from actual entries, even when a cached TREE
+            // extension is present. A replacement can change a subtree
+            // without changing the commit's root ID.
+            if trust_stat
+                && !repo.modified_history()
+                && !index.is_sparse()
+                && !index.entries.iter().any(is_intent_to_add)
+                && crate::tree_builder::hash_tree_from_index(&index).ok() == Some(commit.tree)
+            {
+                same_tree = true;
+                BTreeMap::new()
+            } else if !index.is_sparse() {
                 crate::walk::flatten_tree(repo.history(), &commit.tree)?
             } else {
                 let sparse: BTreeMap<_, _> = index
@@ -619,40 +632,42 @@ fn compare<'r>(
     // a placeholder, not staged content: git reports it as added in the work
     // tree instead, and a `HEAD` file of that name as deleted from the index.
     let mut staged = Vec::new();
-    for (&path, &e) in &index_map {
-        if is_intent_to_add(e) {
-            continue;
-        }
-        let new = (FileMode::from_mode_bits(e.mode)?, e.id);
-        let old = head_map.get(path).copied();
-        if old == Some(new) {
-            continue;
-        }
-        staged.push(RawChange {
-            path: path.to_vec(),
-            kind: match old {
-                None => ChangeKind::Added,
-                Some((mode, _)) if !same_type(mode, new.0) => ChangeKind::TypeChanged,
-                Some(_) => ChangeKind::Modified,
-            },
-            old,
-            new: Some(new),
-            submodule: None,
-        });
-    }
-    for (path, old) in &head_map {
-        if !tracked.contains(path)
-            || index_map
-                .get(path.as_slice())
-                .is_some_and(|e| is_intent_to_add(e))
-        {
+    if !same_tree {
+        for (&path, &e) in &index_map {
+            if is_intent_to_add(e) {
+                continue;
+            }
+            let new = (FileMode::from_mode_bits(e.mode)?, e.id);
+            let old = head_map.get(path).copied();
+            if old == Some(new) {
+                continue;
+            }
             staged.push(RawChange {
                 path: path.to_vec(),
-                kind: ChangeKind::Deleted,
-                old: Some(*old),
-                new: None,
+                kind: match old {
+                    None => ChangeKind::Added,
+                    Some((mode, _)) if !same_type(mode, new.0) => ChangeKind::TypeChanged,
+                    Some(_) => ChangeKind::Modified,
+                },
+                old,
+                new: Some(new),
                 submodule: None,
             });
+        }
+        for (path, old) in &head_map {
+            if !tracked.contains(path)
+                || index_map
+                    .get(path.as_slice())
+                    .is_some_and(|e| is_intent_to_add(e))
+            {
+                staged.push(RawChange {
+                    path: path.to_vec(),
+                    kind: ChangeKind::Deleted,
+                    old: Some(*old),
+                    new: None,
+                    submodule: None,
+                });
+            }
         }
     }
 

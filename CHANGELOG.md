@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compute tree IDs from the index without writing any objects. Skip
+  expanding HEAD for a matching index in status.
+
 - Read Git v2 file-monitor tokens and dirty bitmaps. Use an explicit
   hook or library callback to skip clean tracked files in status.
 

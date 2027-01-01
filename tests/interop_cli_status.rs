@@ -557,3 +557,23 @@ cat .git/events
     );
     assert_eq!(tokens, fs::read(d.join(".git/tokens")).unwrap());
 }
+
+#[test]
+fn clean_index_does_not_mask_a_replaced_subtree() {
+    let ctx = ctx!("st-replaced-subtree");
+    let d = repo(&ctx, "replace");
+    let original = ctx.git_ok(&d, &["rev-parse", "HEAD:dir"]);
+    write(&d, "dir/c.txt", "replacement");
+    ctx.git_ok(&d, &["add", "dir/c.txt"]);
+    let changed = ctx.git_ok(&d, &["write-tree", "--prefix=dir/"]);
+    ctx.git_ok(&d, &["reset", "--hard", "-q", "HEAD"]);
+    ctx.git_ok(&d, &["replace", original.trim(), changed.trim()]);
+    assert_eq!(
+        ctx.pure_ok(&d, &["status", "--porcelain"]),
+        "M  dir/c.txt\n"
+    );
+    assert_eq!(
+        ctx.pure_ok(&d, &["--no-replace-objects", "status", "--porcelain"]),
+        ""
+    );
+}

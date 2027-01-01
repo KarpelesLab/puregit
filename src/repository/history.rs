@@ -121,6 +121,10 @@ impl Repository {
         &self.odb
     }
 
+    pub(crate) fn modified_history(&self) -> bool {
+        self.odb.modified()
+    }
+
     /// Ignore replace refs for the lifetime of this repository handle.
     pub fn disable_replacements(&mut self) {
         self.location.no_replace_objects = true;

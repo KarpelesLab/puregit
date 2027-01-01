@@ -26,6 +26,22 @@ use crate::oid::ObjectId;
 /// Writes the tree objects described by `index` into `odb`, returning the root
 /// tree id. Errors if the index has conflict-stage entries.
 pub fn write_tree_from_index<D: ObjectDatabase>(odb: &D, index: &Index) -> Result<ObjectId> {
+    tree_from_index(index, &|bytes| odb.write(ObjectType::Tree, bytes))
+}
+
+/// Compute the tree ID a write of this index would produce, without
+/// reading objects or writing any intermediate trees to the database.
+pub fn hash_tree_from_index(index: &Index) -> Result<ObjectId> {
+    tree_from_index(index, &|bytes| {
+        Ok(crate::hash::hash_object(
+            index.algo,
+            ObjectType::Tree,
+            bytes,
+        ))
+    })
+}
+
+fn tree_from_index(index: &Index, store: &impl Fn(&[u8]) -> Result<ObjectId>) -> Result<ObjectId> {
     if index.entries.iter().any(|e| e.stage != 0) {
         return Err(Error::Reference(
             "cannot write-tree: index has unmerged (conflict) entries".into(),
@@ -37,13 +53,13 @@ pub fn write_tree_from_index<D: ObjectDatabase>(odb: &D, index: &Index) -> Resul
     // slash on sparse directories. Only sort pointers for unsorted input.
     if index.entries.is_sorted_by(|a, b| a.path <= b.path) {
         build(
-            odb,
+            store,
             index.entries.iter().filter(|e| file(e)).map(index_entry),
         )
     } else {
         let mut sorted: Vec<_> = index.entries.iter().filter(|e| file(e)).collect();
         sorted.sort_by(|a, b| a.path.cmp(&b.path));
-        build(odb, sorted.into_iter().map(index_entry))
+        build(store, sorted.into_iter().map(index_entry))
     }
 }
 
@@ -66,7 +82,7 @@ pub fn write_tree_from_entries<D: ObjectDatabase>(
 ) -> Result<ObjectId> {
     entries.sort_by(|a, b| cmp_names(&a.0, a.1, &b.0, b.1));
     build(
-        odb,
+        &|bytes| odb.write(ObjectType::Tree, bytes),
         entries
             .iter()
             .map(|(path, mode, id)| Ok((path.as_slice(), *mode, *id))),
@@ -80,10 +96,13 @@ struct Directory<'a> {
     bytes: Vec<u8>,
 }
 
-fn finish<D: ObjectDatabase>(odb: &D, stack: &mut Vec<Directory<'_>>) -> Result<()> {
+fn finish(
+    store: &impl Fn(&[u8]) -> Result<ObjectId>,
+    stack: &mut Vec<Directory<'_>>,
+) -> Result<()> {
     let dir = stack.pop().unwrap();
     let parent = stack.last_mut().unwrap();
-    let id = odb.write(ObjectType::Tree, &dir.bytes)?;
+    let id = store(&dir.bytes)?;
     let name = &dir.prefix[parent.prefix.len()..dir.prefix.len() - 1];
     append_entry(&mut parent.bytes, FileMode::Tree, name, &id);
     Ok(())
@@ -91,8 +110,8 @@ fn finish<D: ObjectDatabase>(odb: &D, stack: &mut Vec<Directory<'_>>) -> Result<
 
 /// Consume sorted paths once. As soon as a path leaves a directory its
 /// payload is complete and can be written directly into the object store.
-fn build<'a, D: ObjectDatabase>(
-    odb: &D,
+fn build<'a>(
+    store: &impl Fn(&[u8]) -> Result<ObjectId>,
     entries: impl IntoIterator<Item = Result<(&'a [u8], FileMode, ObjectId)>>,
 ) -> Result<ObjectId> {
     let mut stack = alloc::vec![Directory {
@@ -102,7 +121,7 @@ fn build<'a, D: ObjectDatabase>(
     for entry in entries {
         let (path, mode, id) = entry?;
         while !path.starts_with(stack.last().unwrap().prefix) {
-            finish(odb, &mut stack)?;
+            finish(store, &mut stack)?;
         }
         let mut start = stack.last().unwrap().prefix.len();
         while let Some(slash) = path[start..].iter().position(|&b| b == b'/') {
@@ -126,9 +145,9 @@ fn build<'a, D: ObjectDatabase>(
         );
     }
     while stack.len() > 1 {
-        finish(odb, &mut stack)?;
+        finish(store, &mut stack)?;
     }
-    odb.write(ObjectType::Tree, &stack[0].bytes)
+    store(&stack[0].bytes)
 }
 
 #[cfg(test)]
@@ -167,7 +186,10 @@ mod tests {
         index.entries.push(entry(b"a.txt", blob));
         index.entries.push(entry(b"a0", blob));
         index.entries.push(entry(b"a-b", blob));
+        let expected = hash_tree_from_index(&index).unwrap();
+        assert!(!odb.contains(&expected));
         let id = write_tree_from_index(&odb, &index).unwrap();
+        assert_eq!(expected, id);
         let crate::object::Object::Tree(root) = odb.read_object(&id).unwrap() else {
             panic!()
         };
