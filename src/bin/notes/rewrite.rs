@@ -126,4 +126,13 @@ pub(crate) fn after_rewrite(repo: &Repository, command: &str, pairs: &[(ObjectId
         };
         eprintln!("warning: could not rewrite notes: {msg}");
     }
+    if let Ok(hooks) = hooks::Hooks::new(repo)
+        && hooks.installed("post-rewrite").unwrap_or(false)
+    {
+        let input: String = pairs
+            .iter()
+            .map(|(old, new)| format!("{old} {new}\n"))
+            .collect();
+        hooks.notify("post-rewrite", &[command.as_ref()], Some(input.as_bytes()));
+    }
 }

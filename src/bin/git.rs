@@ -38,6 +38,7 @@ mod global;
 mod grep;
 mod hash_object;
 mod help;
+mod hooks;
 mod info;
 mod init;
 mod interactive;
@@ -324,6 +325,7 @@ fn main() -> ExitCode {
         #[cfg(feature = "server")]
         "http-backend" => serve::http_backend(rest),
         "init" => cmd_init(rest),
+        "hook" => hooks::command(rest),
         "var" => info::var(rest),
         "count-objects" => info::count(rest),
         "bundle" => bundle::run(rest),
@@ -459,6 +461,7 @@ const USAGE: &str = "\
 usage: git <command> [<args>]
 
 commands:
+    hook run [--ignore-missing] <name> [-- <args>...]
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
     interpret-trailers [--parse] [--trailer <key>=<value>]... [<file>...]
@@ -591,6 +594,7 @@ commands:
 /// dispatch and `USAGE`).
 const SUBCOMMANDS: &[&str] = &[
     "init",
+    "hook",
     "var",
     "count-objects",
     "bundle",
@@ -4161,7 +4165,8 @@ fn checkout_in_place(repo: &Repository, opts: SwitchOpts) -> CmdResult {
         .map_err(|_| Fail::Fatal("You are on a branch yet to be born".into()))?;
     plan_switch(repo, &id, opts.mode)?.apply(repo)?;
     repo.clear_merge_state()?;
-    show_carried(repo, opts)
+    show_carried(repo, opts)?;
+    hooks::checkout(repo, Some(id), true)
 }
 
 /// Lists the local changes a switch kept (`M\tfile`), on stdout.
@@ -4356,7 +4361,7 @@ fn switch_branch(repo: &Repository, name: &str, opts: SwitchOpts) -> CmdResult {
             eprintln!("Switched to branch '{name}'");
         }
     }
-    Ok(())
+    hooks::checkout(repo, prev, true)
 }
 
 /// Detaches `HEAD` at `spec`, printing git's messages to stderr.
@@ -4374,7 +4379,7 @@ fn switch_detached(repo: &Repository, spec: &str, opts: SwitchOpts) -> CmdResult
         }
         eprintln!("HEAD is now at {}", one_line(repo, &id));
     }
-    Ok(())
+    hooks::checkout(repo, prev, true)
 }
 
 /// Creates branch `name` at `start` (default `HEAD`) and switches to it. Without
@@ -4388,6 +4393,7 @@ fn switch_new(repo: &Repository, name: &str, start: Option<&str>, opts: SwitchOp
     if repo.refs().lookup(&full).is_ok() {
         return Err(format!("a branch named '{name}' already exists").into());
     }
+    let prev = repo.head_id().ok();
     let id = match start {
         Some(s) => resolve_commit(repo, s)?,
         None => match repo.head_id() {
@@ -4399,7 +4405,7 @@ fn switch_new(repo: &Repository, name: &str, start: Option<&str>, opts: SwitchOp
                 if !opts.quiet {
                     eprintln!("Switched to a new branch '{name}'");
                 }
-                return Ok(());
+                return hooks::checkout(repo, prev, true);
             }
             Err(e) => return Err(e.into()),
         },
@@ -4418,7 +4424,7 @@ fn switch_new(repo: &Repository, name: &str, start: Option<&str>, opts: SwitchOp
     if !opts.quiet {
         eprintln!("Switched to a new branch '{name}'");
     }
-    Ok(())
+    hooks::checkout(repo, prev, true)
 }
 
 #[cfg(test)]

@@ -36,16 +36,13 @@ Each item is marked with what there is to build on:
 
 ## 2. Hooks and external programs
 
-The CLI can run an editor. Running programs named by a repository is a security decision:
+The CLI can run client hooks and an editor. Running programs named by a repository is a security decision:
 only what git itself would run, after the `safe.directory` check, never from a tree
 being checked out, and always something a library user has to ask for.
 
-- [ ] Client hooks: `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`,
-      `pre-merge-commit`, `post-checkout`, `post-merge`, `pre-push`, `pre-rebase`.
 - [ ] Server hooks: `pre-receive`, `update`, `post-receive`, `post-update`,
       `reference-transaction`. Callbacks in Rust exist for the update and post-receive
       steps.
-- [ ] `core.hooksPath`, and `--no-verify`.
 - [ ] Clean and smudge filters other than LFS, including the long-running process
       protocol. A filter marked `required` is an error until then.
 - [ ] `textconv`, external diff and merge drivers, `difftool` and `mergetool`.

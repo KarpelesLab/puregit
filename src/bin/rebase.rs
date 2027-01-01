@@ -109,6 +109,7 @@ pub(super) fn rebase_in(
     let mut commands = Vec::new();
     let mut onto = None;
     let mut reapply = false;
+    let mut verify = true;
     let mut names = Vec::new();
     let mut rest = args.iter().map(String::as_str);
     let usage = || usage("rebase", SYN);
@@ -157,7 +158,9 @@ pub(super) fn rebase_in(
             "--empty=drop" => opts.keep_redundant = false,
             "--signoff" => opts.signoff = true,
             "--no-signoff" => opts.signoff = false,
-            "--merge" | "-m" | "--no-stat" | "--no-verify" => (),
+            "--merge" | "-m" | "--no-stat" => (),
+            "--no-verify" => verify = false,
+            "--verify" => verify = true,
             "-X" | "--strategy-option" => {
                 opts.favor = Some(replay::parse_favor(rest.next().ok_or_else(usage)?)?)
             }
@@ -334,6 +337,20 @@ If you wish to set tracking information for this branch you can do so with:
     };
     if !rb.opts.autostash {
         require_clean(repo, false)?;
+    }
+    if verify && (!current || rb.opts.force) {
+        let mut args = vec![std::ffi::OsStr::new(&upstream)];
+        if let Some(branch) = names.get(1) {
+            args.push(branch.as_ref());
+        }
+        hooks::Hooks::new(repo)?
+            .check("pre-rebase", &args, None)
+            .map_err(|e| match e {
+                Fail::Code(..) => {
+                    Fail::Code(1, "error: The pre-rebase hook refused to rebase.".into())
+                }
+                other => other,
+            })?;
     }
     rb.dir
         .root()

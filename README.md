@@ -200,6 +200,11 @@ matches git's HEAD, history, and checkout exactly).
   allow object IDs absent from the local store.
 - **Batch staging** uses `Repository::stage_paths` to apply many edits in memory.
   Acquire `Repository::lock_index` before reading, then prepare and publish once.
+- **Client hooks** — the CLI runs commit, merge, checkout, pre-rebase,
+  pre-push and post-rewrite hooks. It honors `core.hooksPath` and
+  `--no-verify`, and supports `hook run`. Hook programs must live outside
+  the checked-out files. Hooks in the repository's Git directory are
+  supported. Library operations never start hook programs implicitly.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename
   detection, `log`, checkout and `reset`. Checkout and merge refuse to overwrite
   uncommitted or untracked work. Merges follow renamed files and directories,
@@ -362,7 +367,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
-- **Hooks and external programs** — on-disk hooks, clean/smudge filters other than
+- **Hooks and external programs** — server hooks, clean/smudge filters other than
   LFS, textconv and external merge or diff drivers are not run. A filter that the
   configuration says is required (`filter.<driver>.required`) is an error.
 - **Encodings other than UTF-8 and UTF-16** — a file with such a

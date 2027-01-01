@@ -15,6 +15,7 @@ struct Options {
     tags: bool,
     delete: bool,
     dry_run: bool,
+    no_verify: bool,
     leases: Vec<String>,
     args: Vec<String>,
 }
@@ -30,6 +31,8 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
             "--force-with-lease" => opts.leases.push(String::new()),
             "--no-force-with-lease" => opts.leases.clear(),
             "--delete" => opts.delete = true,
+            "--no-verify" => opts.no_verify = true,
+            "--verify" => opts.no_verify = false,
             "--dry-run" => opts.dry_run = true,
             "--atomic" => opts.atomic = true,
             "--all" | "--branches" => opts.all = true,
@@ -196,6 +199,7 @@ fn plan(
     opts: &Options,
 ) -> Result<Update, Fail> {
     let zero = ObjectId::zero(repo.algo());
+    let from_head = spec.src == "HEAD";
     let mut source = spec.src.clone();
     let new = if source.is_empty() {
         zero
@@ -269,6 +273,9 @@ fn plan(
             }
         }
     }
+    if from_head {
+        source = "HEAD".into();
+    }
     Ok(Update {
         command: RefUpdateCommand { name, old, new },
         source,
@@ -306,6 +313,31 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             let mut updates = Vec::new();
             for spec in refspecs(&repo, &cfg, &remote, &opts, &refs)? {
                 updates.push(plan(&repo, configured.as_ref(), &refs, spec, &opts)?);
+            }
+            if !opts.no_verify {
+                let hooks = hooks::Hooks::new(&repo)?;
+                if hooks.installed("pre-push")? {
+                    let mut input = Vec::new();
+                    for update in &updates {
+                        let RefUpdateCommand { name, old, new } = &update.command;
+                        if new != old {
+                            let src = if new.is_zero() {
+                                "(delete)"
+                            } else {
+                                &update.source
+                            };
+                            writeln!(input, "{src} {new} {name} {old}")?;
+                        }
+                    }
+                    hooks
+                        .check("pre-push", &[remote.as_ref(), url.as_ref()], Some(&input))
+                        .map_err(|e| match e {
+                            Fail::Code(..) => {
+                                Fail::Code(1, format!("error: failed to push some refs to '{url}'"))
+                            }
+                            other => other,
+                        })?;
+                }
             }
             if opts.dry_run {
                 return Ok(());
@@ -365,7 +397,12 @@ pub(super) fn run(args: &[String]) -> CmdResult {
                 if (opts.upstream
                     || opts.args.len() <= 1
                         && cfg.get_bool("push", None, "autoSetupRemote") == Some(true))
-                    && let Some(branch) = update.source.strip_prefix("refs/heads/")
+                    && let Some(branch) = (if update.source == "HEAD" {
+                        branch.as_deref()
+                    } else {
+                        Some(update.source.as_str())
+                    })
+                    .and_then(|src| src.strip_prefix("refs/heads/"))
                     && name.starts_with("refs/heads/")
                 {
                     remote::set_tracking(&repo, branch, &remote, &name, opts.quiet)?;

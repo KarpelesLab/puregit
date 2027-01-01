@@ -17,6 +17,7 @@ struct MergeArgs {
     into_name: Option<String>,
     fast_forward: Option<puregit::merge::FastForward>,
     commit: bool,
+    verify: bool,
     quiet: bool,
     stat: Option<bool>,
     /// How many commits to list in the message.
@@ -44,6 +45,7 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
         into_name: None,
         fast_forward: None,
         commit: true,
+        verify: true,
         quiet: false,
         stat: None,
         log: None,
@@ -133,9 +135,9 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
             ("--no-quiet" | "-v" | "--verbose", _) => m.quiet = false,
             ("--allow-unrelated-histories", _) => m.allow_unrelated = true,
             ("--no-allow-unrelated-histories", _) => m.allow_unrelated = false,
-            // What happens anyway: there is no editor, hook, signing,
-            // or progress display here.
-            ("--no-edit" | "--no-verify" | "--no-gpg-sign" | "--no-progress", _) => {}
+            ("--no-verify", _) => m.verify = false,
+            ("--verify", _) => m.verify = true,
+            ("--no-edit" | "--no-gpg-sign" | "--no-progress", _) => {}
             ("--", _) => {
                 m.commits.extend(rest.cloned());
                 break;
@@ -409,6 +411,20 @@ pub(super) fn merge_in(
     if opts.signoff {
         commit::signoff(&mut message, &committer);
     }
+    let mut hooks = hooks::Hooks::new(repo)?;
+    hooks.set(
+        "GIT_REFLOG_ACTION",
+        pull.map_or_else(|| format!("merge {name}"), |(action, _)| action.to_owned()),
+    );
+    // With pre-commit hooks, ask the merge machinery to leave a resumable
+    // merge in the index. A veto then needs no rollback or second checkout.
+    let deferred = options.commit
+        && (hooks.installed("prepare-commit-msg")?
+            || opts.verify
+                && (hooks.installed("pre-merge-commit")? || hooks.installed("commit-msg")?));
+    if deferred {
+        options.commit = false;
+    }
     let auto = opts
         .autostash
         .unwrap_or(config.get_bool("merge", None, "autostash") == Some(true));
@@ -426,10 +442,67 @@ pub(super) fn merge_in(
             .zip(&opts.commits)
             .map(|(&id, n)| (id, n.as_bytes()))
             .collect();
-        repo.start_octopus(&tips, author, committer, &message, &options)
+        repo.start_octopus(&tips, author.clone(), committer.clone(), &message, &options)
     } else {
-        repo.start_merge(&their, author, committer, &message, &options)
+        repo.start_merge(
+            &their,
+            author.clone(),
+            committer.clone(),
+            &message,
+            &options,
+        )
     };
+    let mut report = report;
+    if let Ok(result) = &mut report
+        && deferred
+        && result.status == MergeStatus::Uncommitted
+    {
+        let mut before = hooks.clone();
+        before.set("GIT_EDITOR", ":");
+        before.index(&repo.git_path("index"));
+        let path = repo.git_dir().join("MERGE_MSG");
+        let arg = before.relative(&path).as_os_str();
+        let prepare = || -> CmdResult {
+            if opts.verify {
+                before.check("pre-merge-commit", &[], None)?;
+            }
+            // Git presents the un-terminated subject to the message hooks,
+            // then normalizes the edited message for the commit.
+            WorkDir::open(repo.git_dir())?.write_atomic(
+                b"MERGE_MSG",
+                message.strip_suffix(b"\n").unwrap_or(&message),
+                0o666,
+            )?;
+            before.check("prepare-commit-msg", &[arg, "merge".as_ref()], None)?;
+            if opts.verify {
+                before.check("commit-msg", &[arg], None)?;
+            }
+            Ok(())
+        };
+        let refused = "Not committing merge; use 'git commit' to complete the merge.";
+        if let Err(e) = prepare() {
+            return Err(match e {
+                Fail::Code(..) => Fail::Code(1, refused.into()),
+                other => other,
+            });
+        }
+        let raw = WorkDir::open(repo.git_dir())?
+            .read_file(b"MERGE_MSG")?
+            .ok_or("missing merge message")?;
+        let message = clean_prepared(&raw, false);
+        if message.is_empty() || message.contains(&0) {
+            return Err(Fail::Code(
+                1,
+                format!("error: Invalid commit message.\n{refused}"),
+            ));
+        }
+        if repo.merge_state()?.is_none() {
+            return Err("merge state removed by hook".into());
+        }
+        let tree = puregit::tree_builder::write_tree_from_index(repo.objects(), &repo.index()?)?;
+        let id = repo.commit_snapshot(tree, head, false, &message, author, committer)?;
+        result.status = MergeStatus::Merged(id);
+    }
     if let Some(id) = saved {
         if matches!(
             report.as_ref().map(|r| r.status),
@@ -468,6 +541,10 @@ pub(super) fn merge_in(
             .as_bytes(),
         );
     }
+    let post_merge = || {
+        let squash = if opts.squash { "1" } else { "0" };
+        hooks.notify("post-merge", &[squash.as_ref()], None);
+    };
     let mut out = Vec::new();
     for line in &report.messages {
         out.extend_from_slice(line);
@@ -528,6 +605,9 @@ pub(super) fn merge_in(
                 ));
             }
             emit(&out);
+            if opts.squash {
+                post_merge();
+            }
             eprintln!("Automatic merge went well; stopped before committing as requested");
             return Ok(());
         }
@@ -572,6 +652,7 @@ pub(super) fn merge_in(
     };
     let Some(head) = head.filter(|_| !opts.quiet) else {
         emit(&out);
+        post_merge();
         return Ok(());
     };
     let stat = opts.stat.unwrap_or_else(|| {
@@ -592,6 +673,7 @@ pub(super) fn merge_in(
         out.extend(tree_stat(repo, Some(&trees[0]), &trees[1], formats)?);
     }
     emit(&out);
+    post_merge();
     Ok(())
 }
 

@@ -77,6 +77,8 @@ fn parse(args: &[String], pull: bool) -> Result<Options, Fail> {
             | "--ff"
             | "--no-ff"
             | "--no-edit"
+            | "--no-verify"
+            | "--verify"
             | "--no-commit"
             | "--squash"
             | "--signoff"

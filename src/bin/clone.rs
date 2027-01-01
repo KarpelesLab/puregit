@@ -493,6 +493,13 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
                 puregit::client::backfill_tree(&mut repo, transport, &tree)?;
             }
             puregit::worktree::checkout_and_index(&repo, &tree)?;
+            if admin.is_none() {
+                check_owner(
+                    repo.location(),
+                    repo.work_tree().ok_or("missing clone worktree")?,
+                )?;
+                hooks::checkout(&repo, None, true)?;
+            }
             if opts.recurse {
                 submodule::recurse_clone(
                     &repo,

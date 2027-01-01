@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Run client hooks from the CLI, including `hook run`, `core.hooksPath`,
+  `--no-verify` and post-rewrite notifications. Let pre-commit inspect
+  and change a proposed index, and keep rejected merges resumable.
+  Avoid reading the index twice for ordinary commits.
+
 - Export history with `fast-export`, including path filtering, reference
   mapping, marks, parent links, tags and signature handling. Keep newly
   created children when a directory replaces a file in a stream.

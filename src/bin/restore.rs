@@ -146,6 +146,9 @@ fn run(command: &str, args: &[Vec<u8>]) -> CmdResult {
             other => other.into(),
         });
     }
+    if checkout || command == "restore" {
+        hooks::checkout(&repo, repo.head_id().ok(), false)?;
+    }
     if reset && !quiet {
         reset::unstaged(&repo)?;
     }

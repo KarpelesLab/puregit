@@ -17,6 +17,7 @@ struct Options {
     patch: bool,
     amend: bool,
     no_post_rewrite: bool,
+    no_verify: bool,
     reset_author: bool,
     signoff: bool,
     include: bool,
@@ -60,6 +61,8 @@ fn parse(args: &[Vec<u8>]) -> Result<Options, Fail> {
             "--no-edit" => opt.edit = Some(false),
             "--edit" => opt.edit = Some(true),
             "--amend" => opt.amend = true,
+            "--no-verify" => opt.no_verify = true,
+            "--verify" => opt.no_verify = false,
             "--no-post-rewrite" => opt.no_post_rewrite = true,
             "--signoff" => opt.signoff = true,
             "--no-signoff" => opt.signoff = false,
@@ -71,6 +74,7 @@ fn parse(args: &[Vec<u8>]) -> Result<Options, Fail> {
             s if !s.starts_with("--") && s.len() > 1 => {
                 for (pos, ch) in s.char_indices().skip(1) {
                     match ch {
+                        'n' => opt.no_verify = true,
                         'a' => opt.all = true,
                         'p' => opt.patch = true,
                         'q' => opt.quiet = true,
@@ -266,17 +270,36 @@ pub(super) fn signoff(message: &mut Vec<u8>, who: &Signature) {
     message.extend(comments);
 }
 
+impl Options {
+    fn editing(&self) -> bool {
+        self.edit
+            .unwrap_or(self.messages.is_empty() && self.file.is_none())
+    }
+}
+
+// The path-only snapshot is distinct from both the installed index and
+// the index that will be published. A hook may replace it with git add.
+struct PartialIndex {
+    dir: WorkDir,
+    name: String,
+}
+
+impl Drop for PartialIndex {
+    fn drop(&mut self) {
+        let _ = self.dir.remove_file(self.name.as_bytes());
+    }
+}
+
 fn message(
     repo: &Repository,
     opt: &Options,
     tip: Option<&Commit>,
     committer: &Signature,
+    hooks: &hooks::Hooks<'_>,
 ) -> Result<Vec<u8>, Fail> {
     use std::io::Read;
     let gitdir = WorkDir::open(repo.git_dir())?;
-    let editing = opt
-        .edit
-        .unwrap_or(opt.messages.is_empty() && opt.file.is_none());
+    let editing = opt.editing();
     let raw = if let Some(file) = &opt.file {
         if file == "-" {
             let mut bytes = Vec::new();
@@ -320,12 +343,32 @@ fn message(
         message.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n");
     }
     gitdir.write_file(b"COMMIT_EDITMSG", &message, false)?;
+    let path = repo.git_dir().join("COMMIT_EDITMSG");
+    let arg = hooks.relative(&path).as_os_str();
+    let mut args = vec![arg];
+    if !opt.messages.is_empty() || opt.file.is_some() {
+        args.push("message".as_ref());
+    } else if opt.amend {
+        args.push("commit".as_ref());
+        args.push("HEAD".as_ref());
+    } else if gitdir.kind(b"MERGE_MSG")?.is_some() {
+        args.push("merge".as_ref());
+    } else if gitdir.kind(b"SQUASH_MSG")?.is_some() {
+        args.push("squash".as_ref());
+    } else if replay {
+        args.push("commit".as_ref());
+        args.push("CHERRY_PICK_HEAD".as_ref());
+    }
+    let prepared = hooks.check("prepare-commit-msg", &args, None)?;
     if editing {
-        super::editor::run(Some(repo), &repo.git_dir().join("COMMIT_EDITMSG"))?;
+        super::editor::run(Some(repo), &path)?;
+    }
+    let verified = !opt.no_verify && hooks.check("commit-msg", &[arg], None)?;
+    if editing || prepared || verified {
         let edited = gitdir
             .read_file(b"COMMIT_EDITMSG")?
             .ok_or("commit message file missing")?;
-        message = clean_prepared(&edited, true);
+        message = clean_prepared(&edited, editing);
     }
     if message.contains(&0) {
         return Err("a NUL byte in commit log message not allowed.".into());
@@ -366,8 +409,9 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
     let mut lock = (opt.patch || opt.all || !opt.paths.is_empty())
         .then(|| repo.lock_index())
         .transpose()?;
+    let initial = repo.index()?;
     if !opt.all {
-        refuse_unmerged(&repo)?;
+        refuse_unmerged(&repo, &initial)?;
     }
     let parent = match repo.head_id() {
         Ok(id) => Some(id),
@@ -401,12 +445,50 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
         selection.append(&mut opt.paths);
         match interactive::prepare(&repo, "add", &selection)? {
             Some(index) => index,
-            None => repo.index()?,
+            None => initial,
         }
     } else {
-        repo.index()?
+        initial
     };
-    let selected = select(&repo, &opt, tip.as_ref(), &mut index)?;
+    let mut selected = select(&repo, &opt, tip.as_ref(), &mut index)?;
+    let mut hooks = hooks::Hooks::new(&repo)?;
+    hooks.commit(&author, opt.editing());
+    let index_path = repo.git_path("index");
+    let mut hook_path = index_path.clone();
+    let mut partial = None;
+    if let Some(lock) = lock.as_mut() {
+        lock.prepare(&index)?;
+        if let Some(snapshot) = selected.as_ref() {
+            if (!opt.no_verify
+                && (hooks.installed("pre-commit")? || hooks.installed("commit-msg")?))
+                || hooks.installed("prepare-commit-msg")?
+            {
+                let dir = WorkDir::open(repo.git_dir())?;
+                let name = format!("next-index-{}", std::process::id());
+                let mut file = dir.create_new(name.as_bytes(), &[], false)?;
+                hook_path = repo.git_dir().join(&name);
+                partial = Some(PartialIndex { dir, name });
+                file.write_all(&snapshot.serialize())?;
+            }
+        } else {
+            hook_path.as_mut_os_string().push(".lock");
+        }
+    }
+    hooks.index(&hook_path);
+    if !opt.no_verify && hooks.check("pre-commit", &[], None)? {
+        // Re-read only after running a hook. In particular a failed or
+        // missing temporary index must never turn into an empty tree.
+        let dir = WorkDir::open(hook_path.parent().ok_or("invalid index path")?)?;
+        let name = path_bytes(Path::new(
+            hook_path.file_name().ok_or("invalid index path")?,
+        ));
+        let data = dir.read_file(&name)?;
+        if let Some(data) = data {
+            selected = Some(repo.expand_index(repo.parse_index(&data)?)?);
+        } else if lock.is_some() || !index.entries.is_empty() {
+            return Err("index disappeared during pre-commit hook".into());
+        }
+    }
     let snapshot = selected.as_ref().unwrap_or(&index);
     let tree = puregit::tree_builder::write_tree_from_index(repo.objects(), snapshot)?;
     let parent_tree = if opt.amend {
@@ -430,16 +512,14 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
         emit(&view.long(&repo, &report, options.untracked)?);
         return Err(Fail::Code(1, String::new()));
     }
-    let message = message(&repo, &opt, tip.as_ref(), &committer.signature)?;
+    let message = message(&repo, &opt, tip.as_ref(), &committer.signature, &hooks)?;
+    drop(partial);
     let who = identity_notes(
         &repo,
         &author,
         &committer,
         opt.date.is_some() || (opt.amend || picking.is_some()) && !opt.reset_author,
     )?;
-    if let Some(lock) = lock.as_mut() {
-        lock.prepare(&index)?;
-    }
     let id = rerere::commit(&repo, || {
         Ok(repo.commit_snapshot(
             tree,
@@ -453,6 +533,8 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
     if let Some(lock) = lock {
         lock.publish()?;
     }
+    hooks.index(&index_path);
+    hooks.notify("post-commit", &[], None);
     if opt.amend
         && !opt.no_post_rewrite
         && let Some(old) = parent
@@ -508,8 +590,7 @@ pub(super) fn summary(
 }
 
 /// Fails, listing them, if there are unresolved conflicts to commit.
-fn refuse_unmerged(repo: &Repository) -> CmdResult {
-    let index = repo.index()?;
+fn refuse_unmerged(repo: &Repository, index: &Index) -> CmdResult {
     let unmerged = index.entries.iter().filter(|e| e.stage != 0);
     let unmerged: BTreeSet<&[u8]> = unmerged.map(|e| &e.path[..]).collect();
     if unmerged.is_empty() {

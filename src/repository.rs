@@ -455,11 +455,17 @@ impl Repository {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         let mut bytes = Vec::with_capacity(meta.len().min(64 << 20) as usize);
         file.read_to_end(&mut bytes)?;
-        let mut index = Index::parse_with_shared(self.algo, &bytes, |id| {
-            split_index::read_shared(&crate::worktree_fs::WorkDir::open(self.git_dir())?, id)
-        })?;
+        let mut index = self.parse_index(&bytes)?;
         index.read_from = time.map(|t| t.as_secs() as u32);
         Ok((index, time))
+    }
+
+    /// Decode a standalone or split index using this repository's shared bases.
+    /// Like [`Self::sparse_index`], this retains sparse directory entries.
+    pub fn parse_index(&self, bytes: &[u8]) -> Result<Index> {
+        Index::parse_with_shared(self.algo, bytes, |id| {
+            split_index::read_shared(&crate::worktree_fs::WorkDir::open(self.git_dir())?, id)
+        })
     }
 
     /// Writes the staging index back to `.git/index`.
