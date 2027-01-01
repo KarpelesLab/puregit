@@ -146,7 +146,9 @@ matches git's HEAD, history, and checkout exactly).
   attributes, wherever a file meets a blob; `merge.renormalize` and
   `add --renormalize`.
 - **Linked worktrees, submodules' work trees and separate git directories** — opened
-  as git does; `worktree add`/`list`/`remove`/`prune`/`lock`.
+  as git does. Use `worktree add`, `list`, `remove`, `prune`, `lock` and
+  `unlock`. New worktrees support `--orphan`, tracking branches from
+  remote refs, `--guess-remote` and `worktree.guessRemote`.
 - **Networking** — native `git://` over TCP, smart HTTP(S) over `rsurl` and SSH over
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP
@@ -183,6 +185,8 @@ matches git's HEAD, history, and checkout exactly).
   (`tests/interop_cli*.rs`). `commit` supports amending, selected paths,
   author and date overrides, signoffs, files, stdin and a configurable editor.
   Editor commands accept quoted arguments without shell expansion.
+  Query config keys with `config --get-regexp`, filter values by pattern
+  or exact match and supply defaults for missing keys.
   `log`, `show` and `shortlog` resolve identities through `.mailmap`,
   `mailmap.blob` and `mailmap.file`. Use `shortlog -sne HEAD` for counts
   by contributor or `--group=trailer:Reviewed-by` to count reviewers.

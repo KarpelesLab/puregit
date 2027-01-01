@@ -86,6 +86,8 @@ fn write(path: &Path, before: &str, after: &str) -> CmdResult {
 
 pub(super) fn cmd_config(args: &[String]) -> CmdResult {
     let mut action = "auto";
+    let (mut regexp, mut show_names, mut all, mut fixed) = (false, false, false, false);
+    let (mut value, mut default) = (None, None);
     let mut scope = None;
     let mut file = None;
     let mut positional = Vec::new();
@@ -97,6 +99,19 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
         match s {
             "--get" => action = "get",
             "--get-all" => action = "get-all",
+            "--get-regexp" => {
+                action = "get-all";
+                regexp = true;
+                show_names = true;
+            }
+            "--regexp" if action == "get" => regexp = true,
+            "--all" if action == "get" => all = true,
+            "--show-names" if action == "get" => show_names = true,
+            "--fixed-value" => fixed = true,
+            "--value" if action == "get" => value = Some(args.next().ok_or_else(bad)?.as_str()),
+            s if s.starts_with("--value=") && action == "get" => value = Some(&s[8..]),
+            "--default" => default = Some(args.next().ok_or_else(bad)?.as_str()),
+            s if s.starts_with("--default=") => default = Some(&s[10..]),
             "--unset" => action = "unset",
             "--unset-all" => action = "unset-all",
             "--replace-all" => action = "replace-all",
@@ -143,7 +158,13 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
             _ => return Err(bad()),
         };
     }
+    if all {
+        action = "get-all";
+    }
     let reading = matches!(action, "get" | "get-all" | "list");
+    if (fixed || default.is_some()) && !reading {
+        return Err(bad());
+    }
     let repo = if matches!(scope, Some("--global" | "--system" | "--file" | "-f"))
         && action != "edit"
     {
@@ -188,18 +209,69 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
     } else {
         Config::with_origins(repo.as_ref())?
     };
-    let (section, sub, name) = if action == "list" {
+    let (section, sub, name) = if action == "list" || regexp {
         ("", None, "")
     } else {
         Config::split_key(positional.first().ok_or_else(bad)?)
             .map_err(|e| Fail::Code(1, format!("error: {e}")))?
     };
     if reading {
+        if positional.len() > 2 {
+            return Err(bad());
+        }
+        let key_match =
+            if regexp {
+                let original = *positional.first().ok_or_else(bad)?;
+                let mut pattern = original.to_owned();
+                // Section and variable names are case-insensitive. Subsections
+                // such as remote and branch names keep their original case.
+                if let Some(dot) = pattern.find('.') {
+                    pattern[..dot].make_ascii_lowercase();
+                    let last = pattern.rfind('.').unwrap();
+                    pattern[last..].make_ascii_lowercase();
+                } else {
+                    pattern.make_ascii_lowercase();
+                }
+                Some(regex::Regex::new(&pattern).map_err(|_| {
+                    Fail::Code(6, format!("error: invalid key pattern: {original}"))
+                })?)
+            } else {
+                None
+            };
+        let value = value.or_else(|| positional.get(1).copied());
+        let mut invert = false;
+        let value_match = if let Some(text) = value
+            && !fixed
+        {
+            invert = text.starts_with('!');
+            let text = text.strip_prefix('!').unwrap_or(text);
+            Some(
+                regex::Regex::new(text)
+                    .map_err(|_| Fail::Code(6, format!("error: invalid pattern: {text}")))?,
+            )
+        } else {
+            None
+        };
         let mut out = String::new();
         let mut found = false;
         for (i, (s, ss, n, v)) in cfg.iter().enumerate() {
-            if action != "list"
+            if let Some(pattern) = &key_match {
+                let key = match ss {
+                    Some(sub) => format!("{s}.{sub}.{n}"),
+                    None => format!("{s}.{n}"),
+                };
+                if !pattern.is_match(&key) {
+                    continue;
+                }
+            } else if action != "list"
                 && !(s.eq_ignore_ascii_case(section) && ss == sub && n.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            if (fixed && value.is_some_and(|expected| expected != v))
+                || value_match
+                    .as_ref()
+                    .is_some_and(|r| r.is_match(v) == invert)
             {
                 continue;
             }
@@ -215,7 +287,7 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
                 ));
                 out.push(if null { '\0' } else { '\t' });
             }
-            if action == "list" || names {
+            if action == "list" || names || show_names {
                 out.push_str(s);
                 out.push('.');
                 if let Some(sub) = ss {
@@ -224,7 +296,13 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
                 }
                 out.push_str(n);
                 if !names {
-                    out.push(if null { '\n' } else { '=' });
+                    out.push(if null {
+                        '\n'
+                    } else if action == "list" {
+                        '='
+                    } else {
+                        ' '
+                    });
                 }
             }
             if !names {
@@ -241,6 +319,19 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
                 } else {
                     v
                 });
+            }
+            out.push(if null { '\0' } else { '\n' });
+        }
+        if !found && let Some(value) = default {
+            found = true;
+            if boolean {
+                out.push_str(if status_bool(value).ok_or("bad boolean default")? {
+                    "true"
+                } else {
+                    "false"
+                });
+            } else {
+                out.push_str(value);
             }
             out.push(if null { '\0' } else { '\n' });
         }
@@ -289,11 +380,12 @@ pub(super) fn save(repo: &Repository, before: &Config, after: &Config) -> CmdRes
     if Config::parse(&original)?.serialize() != before.serialize() {
         return Err("configuration changed during edit".into());
     }
-    let keys: BTreeSet<_> = before
+    let mut seen = BTreeSet::new();
+    let keys = before
         .iter()
         .chain(after.iter())
         .map(|(s, ss, n, _)| (s, ss, n))
-        .collect();
+        .filter(|key| seen.insert(*key));
     let mut updated = original.clone();
     for (s, ss, n) in keys {
         if before.get_all(s, ss, n) != after.get_all(s, ss, n) {

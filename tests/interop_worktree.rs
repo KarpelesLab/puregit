@@ -956,3 +956,66 @@ fn repositories_of_somebody_else() {
         }
     }
 }
+
+#[test]
+fn worktree_orphan_and_tracking() {
+    let ctx = ctx!("wt-orphan");
+    let pair = Pair::new(&ctx);
+    pair.setup("main", &["remote", "add", "origin", "../elsewhere"]);
+    for name in ["guess", "explicit", "chosen", "noauto"] {
+        pair.setup(
+            "main",
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{name}"),
+                "HEAD~1",
+            ],
+        );
+    }
+    for (dir, args) in [
+        ("guess", &["--guess-remote", "../guess"][..]),
+        ("newdir", &["../newdir", "explicit"]),
+        ("mine", &["-b", "my-branch", "../mine", "origin/chosen"]),
+        (
+            "none",
+            &[
+                "--no-track",
+                "-b",
+                "independent",
+                "../none",
+                "origin/noauto",
+            ],
+        ),
+        ("direct", &["--track", "-b", "direct", "../direct", "main"]),
+    ] {
+        pair.step(
+            "main",
+            &[&["worktree", "add"], args].concat(),
+            &["main", dir],
+        );
+        pair.same(dir, &["config", "--get-regexp", "^branch\\."]);
+    }
+    for (dir, args) in [
+        ("blank", &["--orphan", "../blank"][..]),
+        ("new", &["--orphan", "-b", "unborn", "../new"]),
+    ] {
+        pair.step("main", &[&["worktree", "add"], args].concat(), &["main"]);
+        pair.same(dir, &["status", "--porcelain=v2", "--branch"]);
+        pair.same(dir, &["symbolic-ref", "HEAD"]);
+        pair.same(dir, &["ls-files", "--stage"]);
+        pair.write(&format!("{dir}/first"), "new\n");
+        pair.same(dir, &["add", "first"]);
+        pair.step(dir, &["commit", "-m", "first"], &["main", dir]);
+    }
+    for (args, msg) in [
+        (&["--orphan", "../x", "main"][..], "commit-ish"),
+        (&["--orphan", "--detach", "../x"], "cannot be used together"),
+        (
+            &["--orphan", "--no-checkout", "../x"],
+            "cannot be used together",
+        ),
+        (&["--orphan", "-b", "main", "../x"], "is already used"),
+    ] {
+        pair.refused("main", &[&["worktree", "add"], args].concat(), msg);
+    }
+}

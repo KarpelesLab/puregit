@@ -56,8 +56,7 @@ Each item is marked with what there is to build on:
       comes from strangers: its names, paths and URLs need git's checks.
 - [ ] `sparse-checkout` **[new]**: skip-worktree entries are respected, but patterns are
       neither read nor applied.
-- [ ] `worktree move` and `repair`, `add --orphan`, and a branch made from a remote
-      one **[new]**.
+- [ ] `worktree move` and `repair` **[new]**.
 - [ ] `init --separate-git-dir` for an existing repository, and `mv` of a submodule
       listed in `.gitmodules` **[new]**.
 

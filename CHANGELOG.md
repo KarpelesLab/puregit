@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Create orphan and remote-tracking branches in linked worktrees.
+  Support configuration queries by key and value pattern, fixed values
+  and defaults, and preserve key insertion order during grouped edits.
+
 - Apply HTTP configuration by URL and remote. Support proxy overrides,
   repeated extra headers and resets, user agent, protocol version, initial
   redirects and custom CA paths for smart and dumb HTTP.

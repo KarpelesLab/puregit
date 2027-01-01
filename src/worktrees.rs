@@ -74,6 +74,8 @@ impl Worktree {
 pub enum WorktreeHead {
     /// A branch, which must exist, by its full name (`refs/heads/...`).
     Branch(String),
+    /// An unborn local branch with an empty index and no commit.
+    Orphan(String),
     /// A commit.
     Detached(ObjectId),
 }
@@ -281,10 +283,18 @@ impl Repository {
     pub fn create_worktree(&self, new: &NewWorktree) -> Result<Repository> {
         let shown = new.path.display();
         let commit = match &new.head {
-            WorktreeHead::Branch(full) => self.refs().resolve(full)?,
-            WorktreeHead::Detached(id) => *id,
+            WorktreeHead::Branch(full) => Some(self.refs().resolve(full)?),
+            WorktreeHead::Detached(id) => Some(*id),
+            WorktreeHead::Orphan(full) => {
+                if !full.starts_with("refs/heads/") || !crate::refs::is_valid_ref_name(full) {
+                    return Err(Error::Io("invalid orphan branch".into()));
+                }
+                None
+            }
         };
-        self.commit_tree(&commit)?;
+        if let Some(commit) = commit {
+            self.commit_tree(&commit)?;
+        }
         if new.path.as_os_str().is_empty() {
             return Err(Error::Io("'' is not a path for a worktree".into()));
         }
@@ -316,11 +326,19 @@ impl Repository {
                 )));
             }
         }
-        if let WorktreeHead::Branch(full) = &new.head
+        if let WorktreeHead::Branch(full) | WorktreeHead::Orphan(full) = &new.head
             && new.force == 0
             && let Some(user) = list.iter().find(|w| w.uses(full))
         {
             return Err(already_used(full, user));
+        }
+        if let WorktreeHead::Orphan(full) = &new.head
+            && self.refs().lookup(full).is_ok()
+        {
+            let name = &full["refs/heads/".len()..];
+            return Err(Error::Io(alloc::format!(
+                "a branch named '{name}' already exists"
+            )));
         }
         if let Some(old) = old {
             self.forget_worktree(old)?;
@@ -332,7 +350,7 @@ impl Repository {
             .last()
             .map(Path::to_path_buf);
         let git_dir = self.new_linked_dir(&path)?;
-        let made = self.fill_worktree(new, &path, &git_dir, &commit);
+        let made = self.fill_worktree(new, &path, &git_dir, commit.as_ref());
         if made.is_err() {
             let _ = std::fs::remove_dir_all(&git_dir);
             if let Some(created) = created {
@@ -379,7 +397,7 @@ impl Repository {
         new: &NewWorktree,
         path: &Path,
         git_dir: &Path,
-        commit: &ObjectId,
+        commit: Option<&ObjectId>,
     ) -> Result<Repository> {
         // Until it is complete, nobody is to take it for an abandoned one.
         let reason = new.lock.as_deref().unwrap_or("initializing");
@@ -391,7 +409,9 @@ impl Repository {
         write_line(&git_dir.join("commondir"), b"../..")?;
         std::fs::create_dir_all(git_dir.join("refs"))?;
         let head = match &new.head {
-            WorktreeHead::Branch(full) => Reference::Symbolic(full.clone()),
+            WorktreeHead::Branch(full) | WorktreeHead::Orphan(full) => {
+                Reference::Symbolic(full.clone())
+            }
             WorktreeHead::Detached(id) => Reference::Direct(*id),
         };
         std::fs::write(git_dir.join("HEAD"), head.to_file_contents())?;
@@ -418,9 +438,13 @@ impl Repository {
             .ok_or_else(|| Error::Io(alloc::format!("no worktree at {}", path.display())))?;
         let mut made = Repository::open_at(location)?;
         made.notices = self.notices.clone();
-        made.write_reflog("HEAD", &ObjectId::zero(self.algo()), commit, "");
-        if new.checkout {
-            made.reset_to(ResetMode::Hard, commit, "HEAD")?;
+        if let Some(commit) = commit {
+            made.write_reflog("HEAD", &ObjectId::zero(self.algo()), commit, "");
+            if new.checkout {
+                made.reset_to(ResetMode::Hard, commit, "HEAD")?;
+            }
+        } else if new.checkout {
+            made.write_index(&crate::index::Index::new(self.algo()))?;
         }
         if new.lock.is_none() {
             std::fs::remove_file(git_dir.join("locked"))?;

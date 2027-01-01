@@ -1,4 +1,6 @@
 use super::*;
+use puregit::config::Config;
+use puregit::remote::Refspec;
 
 const WORKTREE_ADD_SYN: &str = "add [-f] [--detach] [--checkout] [--lock [--reason <string>]]\n                        [(-b | -B) <new-branch>] <path> [<commit-ish>]";
 
@@ -54,6 +56,86 @@ fn the_worktree(repo: &Repository, arg: &str) -> Result<Worktree, Fail> {
         .ok_or_else(|| format!("'{arg}' is not a working tree").into())
 }
 
+/// Match remote branches through the configured fetch refspecs. A default
+/// remote can disambiguate the same branch name on several remotes.
+fn remote_start(repo: &Repository, cfg: &Config, name: &str) -> Option<String> {
+    let source = format!("refs/heads/{name}");
+    let mut refs = BTreeSet::new();
+    for remote in cfg.subsections("remote") {
+        for spec in cfg.get_all("remote", Some(remote), "fetch") {
+            if let Some(dest) = Refspec::parse(spec).ok().and_then(|r| r.dst_for(&source))
+                && repo.refs().resolve(&dest).is_ok()
+            {
+                if cfg.get("checkout", None, "defaultremote") == Some(remote) {
+                    return Some(dest);
+                }
+                refs.insert(dest);
+            }
+        }
+    }
+    if refs.len() == 1 {
+        refs.pop_first()
+    } else {
+        None
+    }
+}
+
+fn tracking(
+    repo: &Repository,
+    cfg: &Config,
+    start: &str,
+    name: &str,
+    track: Option<bool>,
+) -> Result<Option<(String, String)>, Fail> {
+    if track == Some(false) {
+        return Ok(None);
+    }
+    let setting = cfg
+        .get("branch", None, "autosetupmerge")
+        .unwrap_or("true")
+        .to_ascii_lowercase();
+    if track.is_none() && matches!(setting.as_str(), "no" | "0" | "false" | "off") {
+        return Ok(None);
+    }
+    let full = if start == "HEAD" {
+        head_branch(repo)
+    } else {
+        dwim_ref_name(repo, start)
+    };
+    if let Some(full) = full {
+        if let Some(branch) = full.strip_prefix("refs/heads/") {
+            if track == Some(true) || setting == "always" {
+                return Ok(Some((".".into(), full)));
+            }
+            if setting == "inherit" {
+                return Ok(puregit::remote::branch_tracking(cfg, branch));
+            }
+        } else {
+            for remote in cfg.subsections("remote") {
+                for spec in cfg.get_all("remote", Some(remote), "fetch") {
+                    if let Some(src) = Refspec::parse(spec)?.src_for(&full) {
+                        if track.is_none()
+                            && (setting == "inherit"
+                                || setting == "simple"
+                                    && src.strip_prefix("refs/heads/") != Some(name))
+                        {
+                            return Ok(None);
+                        }
+                        return Ok(Some((remote.into(), src)));
+                    }
+                }
+            }
+        }
+    }
+    if track == Some(true) {
+        return Err(format!(
+            "cannot set up tracking information; starting point '{start}' is not a branch"
+        )
+        .into());
+    }
+    Ok(None)
+}
+
 /// `worktree add <path> [<commit-ish>]` — checks out a branch or commit in a new
 /// linked worktree. Without either, a branch named after the directory is
 /// checked out, and created first if there is none.
@@ -61,6 +143,8 @@ fn worktree_add(args: &[String]) -> CmdResult {
     let bad_usage = || usage("worktree", WORKTREE_ADD_SYN);
     let (mut quiet, mut detach, mut lock) = (false, false, false);
     let mut checkout = true;
+    let mut orphan = false;
+    let (mut track, mut guess) = (None, None);
     let mut force = 0u8;
     // The branch to create, and whether it may exist already (`-B`).
     let mut create: Option<(String, bool)> = None;
@@ -72,6 +156,11 @@ fn worktree_add(args: &[String]) -> CmdResult {
             "-f" | "--force" => force = force.saturating_add(1),
             "-q" | "--quiet" => quiet = true,
             "-d" | "--detach" => detach = true,
+            "--orphan" => orphan = true,
+            "--track" | "--track=direct" | "-t" => track = Some(true),
+            "--no-track" => track = Some(false),
+            "--guess-remote" => guess = Some(true),
+            "--no-guess-remote" => guess = Some(false),
             "--checkout" => checkout = true,
             "--no-checkout" => checkout = false,
             "--lock" => lock = true,
@@ -105,6 +194,22 @@ fn worktree_add(args: &[String]) -> CmdResult {
         _ => return Err(bad_usage()),
     };
 
+    if orphan {
+        if commit_ish.is_some() {
+            return Err("option '--orphan' and commit-ish cannot be used together".into());
+        }
+        for (bad, flag) in [
+            (detach, "--detach"),
+            (!checkout, "--no-checkout"),
+            (track == Some(true), "--track"),
+        ] {
+            if bad {
+                return Err(
+                    format!("options '--orphan' and '{flag}' cannot be used together").into(),
+                );
+            }
+        }
+    }
     let repo = open_here()?;
     let exists = |name: &str| repo.refs().lookup(&format!("refs/heads/{name}")).is_ok();
     // The branch to check out, if it is one.
@@ -122,9 +227,51 @@ fn worktree_add(args: &[String]) -> CmdResult {
             }
         }
     }
-    let start = commit_ish.unwrap_or("HEAD");
-    let commit = resolve_commit(&repo, start)
-        .map_err(|_| Fail::Fatal(format!("invalid reference: {start}")))?;
+    let cfg = repo.effective_config()?;
+    let guess =
+        guess.unwrap_or_else(|| cfg.get_bool("worktree", None, "guessremote") == Some(true));
+    let mut start = commit_ish.unwrap_or("HEAD").to_owned();
+    if !orphan && !detach && create.is_none() {
+        if let Some(name) = commit_ish {
+            if branch.is_none()
+                && resolve_commit(&repo, name).is_err()
+                && let Some(remote) = remote_start(&repo, &cfg, name)
+            {
+                branch = Some(name.into());
+                start = remote;
+                new = true;
+            }
+        } else if new
+            && guess
+            && let Some(remote) = remote_start(&repo, &cfg, branch.as_deref().unwrap())
+        {
+            start = remote;
+        }
+    }
+    if !orphan
+        && !detach
+        && commit_ish.is_none()
+        && start == "HEAD"
+        && repo.head_id().is_err()
+        && !repo
+            .refs()
+            .list()?
+            .keys()
+            .any(|name| name.starts_with("refs/heads/"))
+    {
+        if !quiet {
+            eprintln!("No possible source branch, inferring '--orphan'");
+        }
+        orphan = true;
+    }
+    new |= orphan;
+    let start = start.as_str();
+    let commit = if orphan {
+        ObjectId::zero(repo.algo())
+    } else {
+        resolve_commit(&repo, start)
+            .map_err(|_| Fail::Fatal(format!("invalid reference: {start}")))?
+    };
 
     let full = branch.as_ref().map(|name| format!("refs/heads/{name}"));
     let user = match &full {
@@ -159,8 +306,22 @@ fn worktree_add(args: &[String]) -> CmdResult {
         );
     }
 
+    if track.is_some() && !new {
+        return Err("--[no-]track can only be used if a new branch is created".into());
+    }
+    let upstream = if new && !orphan {
+        tracking(&repo, &cfg, start, branch.as_deref().unwrap(), track)?
+    } else {
+        None
+    };
+    if orphan
+        && let (Some(name), Some(full)) = (&branch, &full)
+        && (!puregit::refs::is_valid_ref_name(full) || name.starts_with('-') || name == "HEAD")
+    {
+        return Err(format!("'{name}' is not a valid branch name").into());
+    }
     let mut undo = None;
-    if let (Some(name), Some(full), true) = (&branch, &full, new) {
+    if let (Some(name), Some(full), true) = (&branch, &full, new && !orphan) {
         // Git has another process of its own create the branch, which is
         // where this exit code is from.
         if !puregit::refs::is_valid_ref_name(full) || name.starts_with('-') {
@@ -178,6 +339,7 @@ fn worktree_add(args: &[String]) -> CmdResult {
         undo = Some((full.clone(), old));
     }
     let head = match full {
+        Some(full) if orphan => WorktreeHead::Orphan(full),
         Some(full) => WorktreeHead::Branch(full),
         None => WorktreeHead::Detached(commit),
     };
@@ -202,7 +364,10 @@ fn worktree_add(args: &[String]) -> CmdResult {
             return Err(plain(e));
         }
     };
-    if !quiet && checkout {
+    if let Some((remote, source)) = upstream {
+        remote::set_tracking(&repo, branch.as_deref().unwrap(), &remote, &source, quiet)?;
+    }
+    if !quiet && checkout && !orphan {
         println!("HEAD is now at {}", one_line(&made, &made.head_id()?));
     }
     Ok(())

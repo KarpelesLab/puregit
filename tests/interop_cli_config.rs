@@ -218,3 +218,62 @@ fn edit_named_config_with_editor() {
         );
     }
 }
+
+#[test]
+fn regular_expression_config_queries() {
+    let Some(c) = Ctx::new("config-regexp") else {
+        return;
+    };
+    let p = &c.copy("options");
+    for (key, v) in [
+        ("demo.One.value", "A"),
+        ("demo.One.value", "B"),
+        ("demo.Two.key", "alpha"),
+        ("demo.other", "beta"),
+    ] {
+        c.git_ok(p, &["config", "--add", key, v]);
+    }
+    for args in [
+        &["config", "--get-regexp", "^DEMO\\."][..],
+        &["config", "--get-regexp", "^demo\\.One\\.value$", "!^B"],
+        &["config", "--get-regexp", "^demo\\.one\\.value$"],
+        &[
+            "config",
+            "--show-origin",
+            "--get-regexp",
+            "^demo",
+            "alpha|beta",
+        ],
+        &["config", "--null", "--get-regexp", "^demo"],
+        &["config", "--name-only", "--get-regexp", "^demo"],
+        &["config", "--get-all", "demo.One.value", "^A"],
+        &["config", "--get", "--fixed-value", "demo.One.value", "B"],
+        &[
+            "config",
+            "--get",
+            "--default",
+            "unspecified",
+            "demo.missing",
+        ],
+        &["config", "--get-regexp", "["],
+        &["config", "--get-regexp", "^demo", "["],
+    ] {
+        c.same_err(p, p, args);
+    }
+    if c.git(p, &["config", "get", "demo.One.value"]).ok() {
+        for args in [
+            &["config", "get", "--regexp", "^demo"][..],
+            &[
+                "config",
+                "get",
+                "--all",
+                "--show-names",
+                "--regexp",
+                "^demo",
+            ],
+            &["config", "get", "--value=^A", "demo.One.value"],
+        ] {
+            c.same(p, p, args);
+        }
+    }
+}
