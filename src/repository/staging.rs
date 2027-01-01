@@ -155,7 +155,40 @@ impl Repository {
                 }
                 _ => {}
             }
-            let Some(entry) = wd.read(path)? else {
+            use crate::worktree_fs::WorkRead;
+            let link_in_index = !converter.symlinks()
+                && previous
+                    .get(path.as_slice())
+                    .is_some_and(|e| e.mode == 0o120000);
+            let read = wd.read_inspecting(path, |file, meta| {
+                let entry = |content| {
+                    WorkRead::Entry(crate::worktree_fs::WorkEntry {
+                        mode: crate::worktree::file_mode_of(meta),
+                        metadata: meta.clone(),
+                        content,
+                    })
+                };
+                if matches!(action, Stage::Intent) {
+                    return Ok(Some(entry(Vec::new())));
+                }
+                if meta.len() < 128 * 1024 || link_in_index {
+                    return Ok(None);
+                }
+                let at = converter.at(path)?;
+                if at.is_noop() {
+                    let id = self.write_blob_stream(meta.len(), file)?;
+                    entries.push(build_index_entry(meta, false, path, id));
+                    return Ok(Some(WorkRead::Handled));
+                }
+                if at.is_lfs() && !converter.has_lfs_extensions() {
+                    // This is too large to be a pointer already. Feed the
+                    // resulting pointer through the usual conversion rules.
+                    let pointer = self.write_lfs_stream(meta.len(), file)?;
+                    return Ok(Some(entry(pointer.serialize())));
+                }
+                Ok(None)
+            })?;
+            let WorkRead::Entry(entry) = read else {
                 continue;
             };
             if matches!(action, Stage::Intent) {
@@ -165,11 +198,7 @@ impl Repository {
                 entries.push(intent);
                 continue;
             }
-            let is_link = entry.mode == FileMode::Symlink
-                || (!converter.symlinks()
-                    && previous
-                        .get(path.as_slice())
-                        .is_some_and(|e| e.mode == 0o120000));
+            let is_link = entry.mode == FileMode::Symlink || link_in_index;
             let id = if is_link {
                 self.odb.write(ObjectType::Blob, &entry.content)?
             } else {
@@ -265,7 +294,7 @@ impl Repository {
             let verified = match check.read_compared(&wd, e, index.read_from, false, |meta| {
                 crate::status::trusted_stat(e, written, meta)
             })? {
-                WorkRead::Unchanged => continue,
+                WorkRead::Handled => continue,
                 WorkRead::Compared { matches, metadata } => matches.then_some((metadata, false)),
                 WorkRead::Entry(file) => (e.extended_flags & EXT_INTENT_TO_ADD == 0
                     && check.entry_matches(index.read_from, e, &file)?)

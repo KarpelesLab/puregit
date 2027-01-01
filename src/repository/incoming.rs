@@ -1,5 +1,5 @@
-//! Stage a single incoming pack in the object directory. An index is the
-//! publication point. Transfer and validation failures leave neither file.
+//! Stage incoming objects and packs in their destination store. A pack's
+//! index is its publication point. Never publish an incomplete stream.
 use super::*;
 use crate::pack::{FilePack, PackIndex, index_pack_file};
 use crate::worktree_fs::{fs_err, to_std_file};
@@ -45,6 +45,22 @@ impl Temporary {
         Err(Error::Io("could not allocate temporary pack name".into()))
     }
 
+    // Both stores are content-addressed. Never overwrite a destination
+    // that another process may have published in the meantime.
+    fn install(self, root: &crate::worktree_fs::WorkDir, path: &str) -> Result<()> {
+        let (parent, _) = path.rsplit_once('/').expect("object fanout");
+        root.create_dir_all(parent.as_bytes())?;
+        let name = self.name.as_ref().unwrap();
+        match self.dir.hard_link(name, root.root(), path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == oscall::ErrorKind::AlreadyExists => {
+                // Only accept an existing regular object, never a symlink.
+                root.open_file(path.as_bytes()).map(drop)
+            }
+            Err(e) => Err(fs_err(e)),
+        }
+    }
+
     fn publish(mut self, dest: &str) -> Result<()> {
         self.dir
             .rename(self.name.as_ref().unwrap(), &self.dir, dest)
@@ -63,6 +79,45 @@ impl Drop for Temporary {
 }
 
 impl Repository {
+    /// Store a known-length blob with bounded memory. Check the length
+    /// while compressing and hashing, then publish the finished loose file.
+    pub fn write_blob_stream(&self, size: u64, input: impl Read) -> Result<ObjectId> {
+        let root = crate::worktree_fs::WorkDir::open(&self.git_path("objects"))?;
+        let dir = Arc::new(root.root().try_clone().map_err(fs_err)?);
+        let (temp, file) = Temporary::create(&dir)?;
+        let mut encoder = compcol::io::EncoderWriter::new(file, compcol::zlib::Encoder::new());
+        write!(encoder, "blob {size}\0")?;
+        let id = crate::hash::copy_object_reader(
+            self.algo(),
+            ObjectType::Blob,
+            size,
+            input,
+            &mut encoder,
+        )?;
+        drop(encoder.finish()?);
+        let hex = id.to_hex();
+        temp.install(&root, &format!("{}/{}", &hex[..2], &hex[2..]))?;
+        Ok(id)
+    }
+
+    /// Store a large Git LFS file while computing its pointer. Never
+    /// publish a file whose length changed during the copy.
+    pub fn write_lfs_stream(&self, size: u64, input: impl Read) -> Result<crate::lfs::Pointer> {
+        let root = crate::worktree_fs::WorkDir::open(self.common_dir())?;
+        root.create_dir_all(b"lfs/objects")?;
+        let objects = root.subdir(b"lfs/objects")?;
+        let dir = Arc::new(objects.root().try_clone().map_err(fs_err)?);
+        let (temp, mut file) = Temporary::create(&dir)?;
+        let pointer =
+            crate::lfs::Pointer::copy_and_hash(input.take(size.saturating_add(1)), &mut file)?;
+        drop(file);
+        if pointer.size != size {
+            return Err(Error::Io("LFS file changed size during copy".into()));
+        }
+        temp.install(&objects, &pointer.storage_path()?)?;
+        Ok(pointer)
+    }
+
     /// Stream a single pack to disk, verify it and publish its index.
     /// Equivalent to `index-pack --stdin`, optionally with `--fix-thin`.
     pub fn index_pack_stream(&self, mut input: impl Read, fix_thin: bool) -> Result<ObjectId> {

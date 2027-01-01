@@ -455,7 +455,7 @@ impl Repository {
             let file = match compare.read_compared(&wd, e, index.read_from, true, |meta| {
                 e.stage == 0 && crate::status::trusted_stat(e, written, meta)
             }) {
-                Ok(WorkRead::Unchanged | WorkRead::Compared { matches: true, .. }) => continue,
+                Ok(WorkRead::Handled | WorkRead::Compared { matches: true, .. }) => continue,
                 Ok(WorkRead::Entry(file)) => file,
                 _ => {
                     if e.extended_flags & EXT_SKIP_WORKTREE == 0 {
@@ -1109,7 +1109,7 @@ impl<'r> WorkCompare<'r> {
         use std::io::Seek;
         wd.read_inspecting(&entry.path, |file, meta| {
             if trusted(meta) {
-                return Ok(Some(WorkRead::Unchanged));
+                return Ok(Some(WorkRead::Handled));
             }
             if meta.len() < 128 * 1024
                 || entry.stage != 0

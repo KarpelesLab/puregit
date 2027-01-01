@@ -93,13 +93,15 @@ pub(super) fn cmd_hash_object(args: &[String]) -> CmdResult {
             ))
         })?;
         let metadata = file.metadata()?;
-        let id = if !write
-            && ty == ObjectType::Blob
+        let id = if ty == ObjectType::Blob
             && (!filters || repo.is_none())
             && metadata.is_file()
             && metadata.len() >= 128 * 1024
         {
-            puregit::hash::hash_object_reader(algo, ty, metadata.len(), file)?
+            match (&repo, write) {
+                (Some(r), true) => r.write_blob_stream(metadata.len(), file)?,
+                _ => puregit::hash::hash_object_reader(algo, ty, metadata.len(), file)?,
+            }
         } else {
             let mut content = Vec::new();
             std::io::Read::read_to_end(&mut file, &mut content)?;

@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream large plain and Git LFS files during staging. Hash and
+  compress known-length blobs into temporary files before publishing.
+  Skip reading regular file contents for intent-to-add.
+
 - Compress and index large full pack entries in bounded memory.
   Load a large base into the delta cache only when another object uses it.
 

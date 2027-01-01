@@ -777,7 +777,7 @@ fn compare<'r>(
         let entry = match compare.read_compared(&wd, e, index.read_from, false, |meta| {
             trust_stat && trusted_stat(e, written, meta)
         }) {
-            Ok(WorkRead::Unchanged) => {
+            Ok(WorkRead::Handled) => {
                 if let Some(state) = &mut monitor {
                     state.clean(position);
                 }

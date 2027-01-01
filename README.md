@@ -193,6 +193,9 @@ matches git's HEAD, history, and checkout exactly).
   can check large unconverted files and basic LFS files in a fixed-size
   buffer. Use `hash::hash_object_reader` to hash a known-length object
   from a stream, or `hash-object --no-filters` for files on disk.
+  Use `Repository::write_blob_stream` or `write_lfs_stream` to store
+  known-length files. Large plain and basic LFS files use this path
+  during staging. `hash-object -w --no-filters` streams large files too.
   The raw and name formats
   support `-z` and patches accept `--abbrev`, `--full-index` and `--binary`.
   Binary patches include forward and reverse data for use with Git.

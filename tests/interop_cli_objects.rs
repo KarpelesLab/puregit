@@ -686,3 +686,62 @@ fn large_pack_entries_stream_in_both_directions() {
         }
     }
 }
+
+#[test]
+fn streaming_writes_publish_only_complete_objects() {
+    use puregit::{Repository, lfs::Pointer};
+    let Some(c) = Ctx::new("staged-stream") else {
+        return;
+    };
+    for format in ["sha1", "sha256"] {
+        let dir = c.dir(format);
+        c.git_init(&dir, &[&format!("--object-format={format}")]);
+        let repo = Repository::open(&dir).unwrap();
+        let large = b"binary\0data\r\n".repeat(28_000);
+        for size in [large.len() - 1, large.len() + 1] {
+            assert!(
+                repo.write_blob_stream(size as u64, large.as_slice())
+                    .is_err()
+            );
+            assert!(
+                repo.write_lfs_stream(size as u64, large.as_slice())
+                    .is_err()
+            );
+        }
+        assert!(repo.loose_object_ids().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_dir(dir.join(".git/lfs/objects"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let pointer = Pointer::for_content(&large);
+        std::fs::write(dir.join("plain"), &large).unwrap();
+        std::fs::write(dir.join("file.bin"), &large).unwrap();
+        write(&dir, ".gitattributes", "*.bin filter=lfs -text\n");
+        let want = c.git_ok(&dir, &["hash-object", "--no-filters", "plain"]);
+        c.pure_ok(&dir, &["add", "--intent-to-add", "plain", "file.bin"]);
+        assert!(!repo.lfs_store().contains(&pointer.oid));
+        c.pure_ok(&dir, &["add", "plain", "file.bin"]);
+        assert_eq!(c.git_ok(&dir, &["rev-parse", ":plain"]), want);
+        assert_eq!(
+            c.git(&dir, &["cat-file", "blob", ":file.bin"]).stdout,
+            pointer.serialize()
+        );
+        assert!(c.git(&dir, &["cat-file", "blob", ":plain"]).stdout == large);
+        assert!(repo.lfs_store().read(&pointer.oid).unwrap() == large);
+        assert_eq!(
+            c.pure_ok(&dir, &["hash-object", "--no-filters", "-w", "plain"]),
+            want
+        );
+        c.pure_ok(&dir, &["add", "--renormalize", "plain", "file.bin"]);
+        c.git_ok(&dir, &["fsck", "--no-reflogs"]);
+        for folder in ["objects", "lfs/objects"] {
+            assert!(
+                std::fs::read_dir(dir.join(".git").join(folder))
+                    .unwrap()
+                    .all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("tmp_"))
+            );
+        }
+    }
+}

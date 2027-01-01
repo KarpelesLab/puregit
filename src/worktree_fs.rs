@@ -60,7 +60,8 @@ pub struct WorkEntry {
     reason = "temporary return value, avoid a heap allocation per file"
 )]
 pub(crate) enum WorkRead {
-    Unchanged,
+    /// The inspection callback handled this path. Skip the buffered read.
+    Handled,
     /// Contents were checked directly on the open handle.
     Compared {
         matches: bool,
@@ -149,7 +150,7 @@ impl WorkDir {
         unchanged: impl FnOnce(&std::fs::Metadata) -> bool,
     ) -> Result<WorkRead> {
         self.read_inspecting(rel, |_, meta| {
-            Ok(unchanged(meta).then_some(WorkRead::Unchanged))
+            Ok(unchanged(meta).then_some(WorkRead::Handled))
         })
     }
 
