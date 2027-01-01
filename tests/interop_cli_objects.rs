@@ -345,3 +345,49 @@ fn random_reads_from_a_large_git_pack() {
     c.same(&p, &p, &["log", "--oneline"]);
     c.same(&p, &p, &["cat-file", "-s", "HEAD~2:data.bin"]);
 }
+
+#[test]
+fn streaming_index_completes_thin_packs_and_cleans_up_errors() {
+    use puregit::{Repository, object::ObjectType, odb::ObjectDatabase, pack::PackWriter};
+    let Some(c) = Ctx::new("stream-thin") else {
+        return;
+    };
+    for format in ["sha1", "sha256"] {
+        let p = c.dir(format);
+        c.git_init(&p, &[&format!("--object-format={format}")]);
+        let repo = Repository::open(&p).unwrap();
+        let mut w = PackWriter::new(repo.algo());
+        let mut targets = Vec::new();
+        for step in [3, 7] {
+            let mut base: Vec<u8> = (0..6000u32)
+                .map(|i| i.wrapping_mul(2246822519).rotate_left(step) as u8)
+                .collect();
+            repo.write_object(ObjectType::Blob, &base).unwrap();
+            w.add_external_base(ObjectType::Blob, &base);
+            base[200] ^= 0x7f;
+            targets.push((w.add(ObjectType::Blob, &base), base));
+        }
+        let thin = w.finish().unwrap().pack;
+        let packdir = repo.git_path("objects/pack");
+        assert!(repo.index_pack_stream(&thin[..], false).is_err());
+        assert!(
+            repo.index_pack_stream(&thin[..thin.len() - 1], true)
+                .is_err()
+        );
+        let mut trailing = thin.clone();
+        trailing.push(1);
+        assert!(repo.index_pack_stream(&trailing[..], true).is_err());
+        let mut broken = thin.clone();
+        *broken.last_mut().unwrap() ^= 0x80;
+        assert!(repo.index_pack_stream(&broken[..], true).is_err());
+        assert_eq!(std::fs::read_dir(&packdir).unwrap().count(), 0);
+        let id = repo.index_pack_stream(&thin[..], true).unwrap();
+        let path = packdir.join(format!("pack-{id}.idx"));
+        c.git_ok(&p, &["verify-pack", path.to_str().unwrap()]);
+        assert_eq!(std::fs::read_dir(&packdir).unwrap().count(), 2);
+        for (id, data) in targets {
+            assert_eq!(repo.objects().read(&id).unwrap().1, data);
+            c.same(&p, &p, &["cat-file", "-s", &id.to_hex()]);
+        }
+    }
+}

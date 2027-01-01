@@ -46,46 +46,57 @@ pub(super) fn index_pack(args: &[String]) -> CmdResult {
         open_here().ok()
     };
     let algo = repo.as_ref().map_or(HashAlgo::Sha1, Repository::algo);
-    let mut bytes = Vec::new();
-    if stdin {
-        std::io::stdin().read_to_end(&mut bytes)?;
-    } else {
-        bytes = std::fs::read(file.as_ref().unwrap())?;
-    }
+    let Some(file) = file else {
+        let hash = repo
+            .as_ref()
+            .unwrap()
+            .index_pack_stream(std::io::stdin().lock(), fix)?;
+        println!("pack\t{hash}");
+        return Ok(());
+    };
     let lookup = |id: &ObjectId| match &repo {
         Some(repo) if fix => repo.objects().read(id),
         _ => Err(puregit::Error::NotFound(
             puregit::error::ObjectKindHint::Object(id.to_hex()),
         )),
     };
-    let (out, _, end) = puregit::pack::index_pack_prefix(&bytes, algo, fix, &lookup)?;
-    if end != bytes.len() {
-        return Err("pack has trailing junk".into());
+    let idx = match output {
+        Some(idx) => idx,
+        None if file.extension().is_some_and(|s| s == "pack") => file.with_extension("idx"),
+        None => return Err("packfile name does not end with '.pack'".into()),
+    };
+    if file == idx {
+        return Err("index and pack paths are the same".into());
     }
-    if let Some(file) = file {
-        let idx = match output {
-            Some(idx) => idx,
-            None if file.extension().is_some_and(|s| s == "pack") => file.with_extension("idx"),
-            None => return Err("packfile name does not end with '.pack'".into()),
-        };
-        if file == idx {
-            return Err("index and pack paths are the same".into());
+    let parent = file
+        .parent()
+        .filter(|v| !v.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = file
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or("invalid pack name")?;
+    let fs = StdFs::new(parent);
+    let (index, hash) = if stdin {
+        // Explicit output paths must be created exclusively, only after validation.
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes)?;
+        let (out, _, end) = puregit::pack::index_pack_prefix(&bytes, algo, fix, &lookup)?;
+        if end != bytes.len() {
+            return Err("pack has trailing junk".into());
         }
-        if stdin {
-            let name = file
-                .file_name()
-                .and_then(|v| v.to_str())
-                .ok_or("invalid pack name")?;
-            StdFs::new(file.parent().unwrap_or(Path::new("."))).create_new(name, &out.pack)?;
-        }
-        write(&idx, &out.idx)?;
+        fs.create_new(name, &out.pack)?;
+        (out.idx, out.hash)
     } else {
-        repo.as_ref().unwrap().write_pack(&out)?;
-    }
+        let mut input = fs.open_pack_file(name)?.ok_or("cannot open pack")?;
+        let (idx, _, hash) = puregit::pack::index_pack_file(&mut input, algo, false, &lookup)?;
+        (idx, hash)
+    };
+    write(&idx, &index)?;
     if stdin {
         print!("pack\t");
     }
-    println!("{}", out.hash);
+    println!("{hash}");
     Ok(())
 }
 

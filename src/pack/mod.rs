@@ -28,6 +28,8 @@ mod source;
 pub(crate) use source::disk::FilePack;
 use source::{Base, Source};
 mod writer;
+#[cfg(feature = "std")]
+pub use ingest::index_pack_file;
 pub use ingest::index_pack_prefix;
 
 pub use writer::{PackOutput, PackWriter};

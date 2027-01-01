@@ -111,13 +111,15 @@ pub(crate) mod disk {
     pub(crate) struct FilePack {
         reader: Mutex<BufReader<File>>,
         pub(crate) hash: ObjectId,
+        pub(crate) count: usize,
     }
 
     impl FilePack {
         pub(crate) fn open(mut file: File, algo: HashAlgo) -> Result<Self> {
             let mut header = [0; 12];
+            file.rewind()?;
             file.read_exact(&mut header)?;
-            check_header(&header)?;
+            let count = check_header(&header)? as usize;
             if file.seek(SeekFrom::End(-(algo.raw_len() as i64)))? < 12 {
                 return Err(Error::Pack("pack: missing trailer".into()));
             }
@@ -127,10 +129,14 @@ pub(crate) mod disk {
             Ok(Self {
                 reader: Mutex::new(BufReader::new(file)),
                 hash,
+                count,
             })
         }
 
-        fn at(&self, pos: usize) -> Result<std::sync::MutexGuard<'_, BufReader<File>>> {
+        pub(in crate::pack) fn at(
+            &self,
+            pos: usize,
+        ) -> Result<std::sync::MutexGuard<'_, BufReader<File>>> {
             let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
             let delta = pos as i128 - reader.stream_position()? as i128;
             reader.seek_relative(

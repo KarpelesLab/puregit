@@ -270,6 +270,17 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         &self.packs
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn attach_file(&self, pack: crate::pack::FilePack, index: PackIndex) {
+        let mut packs = self.packs.write().unwrap_or_else(|e| e.into_inner());
+        if !packs.iter().any(|p| p.checksum() == Some(pack.hash)) {
+            packs.push(Arc::new(LoadedPack {
+                index,
+                pack: Storage::Disk(pack),
+            }));
+        }
+    }
+
     /// Publish a freshly indexed pack and make it visible to this handle
     /// without reading all the other packs from disk again.
     #[cfg(feature = "std")]

@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Index seekable files and stream `index-pack --stdin` into the repository
+  with checksum verification, thin-pack completion and temporary file
+  cleanup. Library users can call `Repository::ingest_fetch_stream` for
+  a single incoming pack.
+
 - Read large packfiles on demand. Opening an existing repository reads
   pack headers, indexes and trailers, and keeps handles for random reads.
   Memory-backed filesystems retain their previous behaviour.

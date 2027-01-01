@@ -40,9 +40,10 @@ impl Entry {
     }
 }
 
-struct Decoder<'a> {
+struct Decoder<'a, S: ?Sized> {
     algo: HashAlgo,
-    data: &'a [u8],
+    data: &'a S,
+    body_end: usize,
     entries: Vec<Entry>,
     ids: BTreeMap<ObjectId, usize>,
     waiting: BTreeMap<Key, Vec<usize>>,
@@ -53,15 +54,14 @@ struct Decoder<'a> {
     used: usize,
 }
 
-impl Decoder<'_> {
+impl<S: Source + ?Sized> Decoder<'_, S> {
     fn inflate(&self, row: usize) -> Result<Vec<u8>> {
         let e = &self.entries[row];
-        let src = if e.body < self.data.len() {
-            &self.data[e.body..]
+        if e.body < self.body_end {
+            Ok(self.data.inflate(e.body, e.size)?.0)
         } else {
-            &self.extra[e.body - self.data.len()..]
-        };
-        compress::inflate_capped(src, e.size)
+            compress::inflate_capped(&self.extra[e.body - self.body_end..], e.size)
+        }
     }
 
     // Revisit only the part of a chain missing from the cache. All offsets
@@ -182,11 +182,11 @@ impl Decoder<'_> {
             if hash_object(self.algo, ty, &bytes) != id {
                 return Err(Error::Pack("pack: wrong external delta base".into()));
             }
-            let start = self.data.len() + self.extra.len();
+            let start = self.body_end + self.extra.len();
             if self.window.is_some() {
                 writer::write_entry_header(&mut self.extra, writer::pack_tag(ty), bytes.len());
             }
-            let body = self.data.len() + self.extra.len();
+            let body = self.body_end + self.extra.len();
             if self.window.is_some() {
                 self.extra.extend_from_slice(&compress::deflate(&bytes)?);
             }
@@ -216,10 +216,28 @@ pub(super) fn decode(
     window: Option<usize>,
 ) -> Result<Decoded> {
     let count = check_header(data)? as usize;
-    let reserve = count.min(data.len() / MIN_PACK_ENTRY_SIZE).min(65536);
+    decode_from(data, algo, count, data.len(), external, window, |pos, _| {
+        if hash_bytes(algo, &data[..pos]) != data[pos..pos + algo.raw_len()] {
+            return Err(Error::Pack("pack is corrupt: checksum mismatch".into()));
+        }
+        Ok(())
+    })
+}
+
+fn decode_from<S: Source + ?Sized>(
+    data: &S,
+    algo: HashAlgo,
+    count: usize,
+    len: usize,
+    external: &ExternalResolver<'_>,
+    window: Option<usize>,
+    verify: impl FnOnce(usize, &[Entry]) -> Result<()>,
+) -> Result<Decoded> {
+    let reserve = count.min(len / MIN_PACK_ENTRY_SIZE).min(65536);
     let mut decoder = Decoder {
         algo,
         data,
+        body_end: len,
         entries: Vec::with_capacity(reserve),
         ids: BTreeMap::new(),
         waiting: BTreeMap::new(),
@@ -254,12 +272,10 @@ pub(super) fn decode(
     }
     let end = pos
         .checked_add(algo.raw_len())
-        .filter(|&n| n <= data.len())
+        .filter(|&n| n <= len)
         .ok_or_else(|| Error::Pack("pack: truncated trailing checksum".into()))?;
-    if hash_bytes(algo, &data[..pos]) != data[pos..end] {
-        return Err(Error::Pack("pack is corrupt: checksum mismatch".into()));
-    }
-    decoder.data = &data[..pos];
+    verify(pos, &decoder.entries)?;
+    decoder.body_end = pos;
     decoder.complete(external)?;
     let mut objects = Vec::with_capacity(count);
     let mut offsets = Vec::with_capacity(count);
@@ -357,6 +373,124 @@ fn index(data: &[u8], algo: HashAlgo, fix_thin: bool, decoded: Decoded) -> Resul
         idx,
         hash: ObjectId::from_bytes(algo, &hash)?,
     })
+}
+
+/// Verify a single seekable pack, returning its index, received ids and
+/// final checksum. With `fix_thin`, a *private writable* file is required:
+/// missing bases are appended in place after verifying the original pack.
+/// Never pass a published pack with `fix_thin` enabled.
+#[cfg(feature = "std")]
+pub fn index_pack_file(
+    file: &mut std::fs::File,
+    algo: HashAlgo,
+    fix_thin: bool,
+    external: &ExternalResolver<'_>,
+) -> Result<(Vec<u8>, Vec<ObjectId>, ObjectId)> {
+    use std::io::{Seek, SeekFrom, Write};
+    let len = usize::try_from(file.metadata()?.len())
+        .map_err(|_| Error::Pack("pack: file too large".into()))?;
+    let source = FilePack::open(file.try_clone()?, algo)?;
+    let mut crcs = Vec::new();
+    let decoded = decode_from(
+        &source,
+        algo,
+        source.count,
+        len,
+        external,
+        Some(BASE_CACHE),
+        |end, entries| {
+            if end + algo.raw_len() != len {
+                return Err(Error::Pack("unexpected bytes after pack".into()));
+            }
+            let mut reader = source.at(0)?;
+            let hash = file_checksum(&mut *reader, algo, end, entries, &mut crcs)?;
+            if hash != source.hash {
+                return Err(Error::Pack("pack is corrupt: checksum mismatch".into()));
+            }
+            Ok(())
+        },
+    )?;
+    let mut hash = source.hash;
+    drop(source);
+    let mut ids = Vec::with_capacity(decoded.objects.len());
+    let mut meta = Vec::with_capacity(decoded.objects.len() + decoded.extra_offsets.len());
+    for (((id, _, _), start), crc) in decoded.objects.into_iter().zip(decoded.offsets).zip(crcs) {
+        ids.push(id);
+        meta.push((id, start as u64, crc));
+    }
+    if !decoded.extra_offsets.is_empty() {
+        if !fix_thin {
+            return Err(Error::Pack("pack: thin pack requires --fix-thin".into()));
+        }
+        let body = len - algo.raw_len();
+        let mut stop = body + decoded.extra.len();
+        for (id, start) in decoded.extra_offsets.into_iter().rev() {
+            meta.push((
+                id,
+                start as u64,
+                writer::crc32(&decoded.extra[start - body..stop - body]),
+            ));
+            stop = start;
+        }
+        let count =
+            u32::try_from(meta.len()).map_err(|_| Error::Pack("pack: too many objects".into()))?;
+        file.seek(SeekFrom::Start(8))?;
+        file.write_all(&count.to_be_bytes())?;
+        file.seek(SeekFrom::Start(body as u64))?;
+        file.write_all(&decoded.extra)?;
+        file.rewind()?;
+        hash = file_checksum(file, algo, body + decoded.extra.len(), &[], &mut Vec::new())?;
+        file.write_all(hash.as_bytes())?;
+    }
+    let idx = writer::build_index(algo, &mut meta, hash.as_bytes());
+    if meta.windows(2).any(|r| r[0].0 == r[1].0) {
+        return Err(Error::Pack("pack: duplicate object".into()));
+    }
+    Ok((idx, ids, hash))
+}
+
+// Hash the pack and all of its compressed entries in one sequential pass.
+#[cfg(feature = "std")]
+fn file_checksum(
+    reader: &mut impl std::io::Read,
+    algo: HashAlgo,
+    end: usize,
+    entries: &[Entry],
+    crcs: &mut Vec<u32>,
+) -> Result<ObjectId> {
+    use purecrypto::hash::{Digest, Sha1, Sha256};
+    fn run<D: Digest>(
+        reader: &mut impl std::io::Read,
+        algo: HashAlgo,
+        end: usize,
+        entries: &[Entry],
+        crcs: &mut Vec<u32>,
+    ) -> Result<ObjectId> {
+        let mut digest = D::new();
+        let mut buf = [0u8; 32768];
+        let mut pos = 0;
+        for stop in entries.iter().map(|e| e.start).chain(core::iter::once(end)) {
+            let mut crc = compcol::checksum::Crc32::new();
+            let is_entry = pos != 0;
+            while pos < stop {
+                let take = (stop - pos).min(buf.len());
+                reader.read_exact(&mut buf[..take])?;
+                digest.update(&buf[..take]);
+                if is_entry {
+                    crc.update(&buf[..take]);
+                }
+                pos += take;
+            }
+            if is_entry {
+                crcs.push(crc.finalize());
+            }
+        }
+        ObjectId::from_bytes(algo, digest.finalize().as_ref())
+    }
+    match algo {
+        HashAlgo::Sha1 => run::<Sha1>(reader, algo, end, entries, crcs),
+        HashAlgo::Sha256 => run::<Sha256>(reader, algo, end, entries, crcs),
+    }
 }
 
 #[cfg(test)]

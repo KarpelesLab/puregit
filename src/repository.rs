@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 pub(crate) mod conversion;
 mod history;
 pub mod identity;
+mod incoming;
 mod maintenance;
 mod staging;
 pub use staging::{IndexLock, Stage};
@@ -804,14 +805,7 @@ impl Repository {
     /// back to transfer.unpackLimit, then 100). A packfile-uris response can
     /// contain several packs, each depending on objects from the previous one.
     pub fn ingest_fetch(&mut self, mut data: &[u8]) -> Result<alloc::vec::Vec<ObjectId>> {
-        let cfg = self.effective_config()?;
-        let limit = cfg
-            .get("fetch", None, "unpacklimit")
-            .or_else(|| cfg.get("transfer", None, "unpacklimit"))
-            .unwrap_or("100")
-            .parse::<u32>()
-            .map_err(|_| Error::Config("invalid unpack limit".into()))?;
-        let promisor = cfg.get("extensions", None, "partialclone").is_some();
+        let (limit, promisor) = self.fetch_settings()?;
         let mut received = alloc::vec::Vec::new();
         while !data.is_empty() {
             let count = data

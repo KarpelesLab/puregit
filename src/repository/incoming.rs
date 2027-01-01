@@ -1,0 +1,175 @@
+//! Stage a single incoming pack in the object directory. An index is the
+//! publication point. Transfer and validation failures leave neither file.
+use super::*;
+use crate::pack::{FilePack, PackIndex, index_pack_file};
+use crate::worktree_fs::{fs_err, to_std_file};
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use toctou::{Dir, OpenOptions, Resolve, Symlinks};
+
+struct Temporary<'a> {
+    dir: &'a Dir,
+    name: Option<String>,
+}
+
+impl<'a> Temporary<'a> {
+    fn create(dir: &'a Dir) -> Result<(Self, File)> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let opts = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o444);
+        for _ in 0..128 {
+            let name = format!(
+                "tmp_pack_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            match dir.open_with(&name, &opts) {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            dir,
+                            name: Some(name),
+                        },
+                        to_std_file(file),
+                    ));
+                }
+                Err(e) if e.kind() == oscall::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(fs_err(e)),
+            }
+        }
+        Err(Error::Io("could not allocate temporary pack name".into()))
+    }
+
+    fn publish(mut self, dest: &str) -> Result<()> {
+        self.dir
+            .rename(self.name.as_ref().unwrap(), self.dir, dest)
+            .map_err(fs_err)?;
+        self.name = None;
+        Ok(())
+    }
+}
+
+impl Drop for Temporary<'_> {
+    fn drop(&mut self) {
+        if let Some(name) = &self.name {
+            let _ = self.dir.remove_file(name);
+        }
+    }
+}
+
+impl Repository {
+    /// Stream a single pack to disk, verify it and publish its index.
+    /// Equivalent to `index-pack --stdin`, optionally with `--fix-thin`.
+    pub fn index_pack_stream(&self, mut input: impl Read, fix_thin: bool) -> Result<ObjectId> {
+        self.stage_pack(
+            |out| {
+                std::io::copy(&mut input, out)?;
+                Ok(())
+            },
+            fix_thin,
+            0,
+            false,
+        )
+        .map(|(id, _)| id)
+    }
+
+    /// Receive one pack with the same unpack threshold and promisor policy
+    /// as [`Self::ingest_fetch`]. No compressed response buffer is required.
+    pub fn ingest_fetch_stream(&self, mut input: impl Read) -> Result<Vec<ObjectId>> {
+        self.receive_fetch(|out| {
+            std::io::copy(&mut input, out)?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn fetch_settings(&self) -> Result<(u32, bool)> {
+        let cfg = self.effective_config()?;
+        let limit = cfg
+            .get("fetch", None, "unpacklimit")
+            .or_else(|| cfg.get("transfer", None, "unpacklimit"))
+            .unwrap_or("100")
+            .parse::<u32>()
+            .map_err(|_| Error::Config("invalid unpack limit".into()))?;
+        let promisor = cfg.get("extensions", None, "partialclone").is_some();
+        Ok((limit, promisor))
+    }
+
+    pub(crate) fn receive_fetch(
+        &self,
+        write: impl FnOnce(&mut dyn Write) -> Result<()>,
+    ) -> Result<Vec<ObjectId>> {
+        let (limit, promisor) = self.fetch_settings()?;
+        self.stage_pack(write, true, limit, promisor)
+            .map(|(_, ids)| ids)
+    }
+
+    fn stage_pack(
+        &self,
+        write: impl FnOnce(&mut dyn Write) -> Result<()>,
+        fix_thin: bool,
+        limit: u32,
+        promisor: bool,
+    ) -> Result<(ObjectId, Vec<ObjectId>)> {
+        let root = Dir::open(&self.git_path("objects"))
+            .map_err(fs_err)?
+            .with_resolve(Resolve::new().symlinks(Symlinks::Deny));
+        let dir = match root.open_dir("pack") {
+            Ok(d) => d,
+            Err(e) if e.kind() == oscall::ErrorKind::NotFound => {
+                if let Err(e) = root.create_dir("pack", 0o777)
+                    && e.kind() != oscall::ErrorKind::AlreadyExists
+                {
+                    return Err(fs_err(e));
+                }
+                root.open_dir("pack").map_err(fs_err)?
+            }
+            Err(e) => return Err(fs_err(e)),
+        };
+        let (temp, mut file) = Temporary::create(&dir)?;
+        {
+            let mut out = BufWriter::with_capacity(65536, &mut file);
+            write(&mut out)?;
+            out.flush()?;
+        }
+        let resolver = |id: &ObjectId| {
+            if fix_thin {
+                self.objects().read(id)
+            } else {
+                Err(Error::NotFound(crate::error::ObjectKindHint::Object(
+                    id.to_hex(),
+                )))
+            }
+        };
+        let (idx, ids, hash) = index_pack_file(&mut file, self.algo(), fix_thin, &resolver)?;
+        let index = PackIndex::parse(self.algo(), &idx)?;
+        let pack = FilePack::open(file, self.algo())?;
+        if ids.len() < limit as usize && !promisor {
+            for id in &ids {
+                if !self.objects().contains(id) {
+                    let offset = index
+                        .offset_of(id)
+                        .ok_or_else(|| Error::Pack("missing pack entry".into()))?;
+                    let (ty, data) = pack.read(offset, &index, &resolver)?;
+                    self.write_object(ty, &data)?;
+                }
+            }
+            return Ok((hash, ids));
+        }
+        let (idx_temp, mut index_file) = Temporary::create(&dir)?;
+        index_file.write_all(&idx)?;
+        drop(index_file);
+        if promisor {
+            let (marker, file) = Temporary::create(&dir)?;
+            drop(file);
+            marker.publish(&format!("pack-{hash}.promisor"))?;
+        }
+        temp.publish(&format!("pack-{hash}.pack"))?;
+        idx_temp.publish(&format!("pack-{hash}.idx"))?;
+        self.objects().attach_file(pack, index);
+        Ok((hash, ids))
+    }
+}
