@@ -709,3 +709,49 @@ fn lfs_extensions_round_trip_and_verify_intermediate_hashes() {
     assert!(!c.pure(&dir, &["add", "a.bin"]).ok());
     assert_eq!(c.git_ok(&dir, &["cat-file", "blob", ":a.bin"]), pointer);
 }
+
+#[test]
+fn large_lfs_checkout_verifies_the_store_and_rechecks_worktree_edits() {
+    use puregit::{Repository, lfs::Pointer, pathspec::Pathspec};
+    let Some(c) = Ctx::new("stream-lfs") else {
+        return;
+    };
+    let (d, _) = lfs_repo(&c, "large");
+    let bytes = b"payload\n".repeat(65536);
+    let pointer = Pointer::for_content(&bytes);
+    write(&d, "a.bin", pointer.serialize());
+    write(&d, "b.bin", pointer.serialize());
+    c.pure_ok(&d, &["add", ".gitattributes", "a.bin", "b.bin"]);
+    let repo = Repository::open(&d).unwrap();
+    let path = d
+        .join(".git/lfs/objects")
+        .join(pointer.storage_path().unwrap());
+    let paths = Pathspec::default();
+    let mut calls = 0;
+    let written = repo
+        .lfs_checkout_with_fetch(&paths, |requests| {
+            assert_eq!(requests, std::slice::from_ref(&pointer));
+            calls += 1;
+            repo.lfs_store().write_verified(&pointer, &bytes)?;
+            write(&d, "a.bin", b"edited while downloading");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((calls, written), (1, 1));
+    assert_eq!(
+        std::fs::read(d.join("a.bin")).unwrap(),
+        b"edited while downloading"
+    );
+    assert_eq!(std::fs::read(d.join("b.bin")).unwrap(), bytes);
+    assert_eq!(
+        repo.index().unwrap().get(b"b.bin").unwrap().size,
+        bytes.len() as u32
+    );
+    write(&d, "b.bin", pointer.serialize());
+    for incorrect in [vec![1; bytes.len()], vec![2; bytes.len() - 1]] {
+        std::fs::write(&path, incorrect).unwrap();
+        assert!(repo.lfs_checkout(&paths).is_err());
+        assert_eq!(std::fs::read(d.join("b.bin")).unwrap(), pointer.serialize());
+        assert!(!d.join("b.bin.lock").exists());
+    }
+}

@@ -85,6 +85,32 @@ impl Converter<'_> {
         }))
     }
 
+    pub(in crate::repository) fn matches_lfs_pointer(
+        &self,
+        path: &[u8],
+        pointer: &Pointer,
+        id: &ObjectId,
+    ) -> Result<bool> {
+        if self
+            .config
+            .subsections("lfs")
+            .iter()
+            .any(|s| s.starts_with("extension."))
+        {
+            return Ok(false);
+        }
+        // Run the normal conversion rules on the canonical pointer. The
+        // LFS clean step passes pointer files through unchanged.
+        let bytes = pointer.serialize();
+        let cleaned = self.clean(
+            &self.at(path)?,
+            path,
+            bytes.as_slice().into(),
+            Clean::compare(Some(id)),
+        )?;
+        Ok(crate::hash::hash_object(self.repo.algo(), ObjectType::Blob, &cleaned) == *id)
+    }
+
     pub(in crate::repository) fn can_expand(&self, steps: &[Extension]) -> bool {
         steps.iter().all(|step| {
             self.repo.filter_handler.is_some()

@@ -449,8 +449,11 @@ matches git's HEAD, history, and checkout exactly).
   Use `lfs fetch [--dry-run] [remote [ref...]]` to fetch missing objects
   from selected snapshots (default `origin HEAD`). Downloads stream into
   the local store and are published only after size and SHA-256 checks.
-  The working tree stays untouched. The allocating `LfsClient::download`
-  and `lfs pull` still limit individual downloads to 2 GiB.
+  The working tree stays untouched. `lfs pull` batches missing objects
+  and, like `lfs checkout`, streams large files without extensions to disk.
+  The allocating `LfsClient::download` convenience method has a 2 GiB
+  limit. Extension commands and ordinary Git checkout filters still work
+  on complete files in memory.
   Use `lfs lock <path>`, `lfs locks`
   and `lfs unlock <path>` with an HTTP(S) endpoint. Listings support
   pagination, `--verify`, `--limit`, `--json` and path or ID filters.

@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Batch missing LFS objects for pull. Stream large objects into worktree
+  files during LFS pull and checkout, checking size and SHA-256 while
+  copying. Recheck the pointer before publishing to preserve local edits.
+
 - Sign commits, tags and arbitrary Git SSH payloads with caller-supplied
   Ed25519, RSA or NIST ECDSA keys, including in no_std builds.
 

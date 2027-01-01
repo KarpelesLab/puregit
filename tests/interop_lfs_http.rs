@@ -211,7 +211,7 @@ fn fetch_streams_verified_batches_without_changing_the_checkout() {
         &c,
         Tool::Pure,
         args,
-        vec![reply, first_data.clone(), second_data.clone()],
+        vec![reply.clone(), first_data.clone(), second_data.clone()],
     );
     assert!(out.ok(), "{}", out.err());
     assert_eq!(requests.len(), 3);
@@ -233,4 +233,27 @@ fn fetch_streams_verified_batches_without_changing_the_checkout() {
         std::fs::read(dir.join("other.bin")).unwrap(),
         second_data.as_bytes()
     );
+    std::fs::remove_dir_all(dir.join(".git/lfs/objects")).unwrap();
+    std::fs::write(dir.join("other.bin"), second.serialize()).unwrap();
+    let (out, requests) = run(
+        &c,
+        Tool::Pure,
+        &["lfs", "pull"],
+        vec![reply, first_data.clone(), second_data.clone()],
+    );
+    assert!(out.ok(), "{}", out.err());
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        batch::parse_request(&requests[0].1).unwrap().1,
+        [first.clone(), second.clone()]
+    );
+    assert_eq!(
+        std::fs::read(dir.join("same.bin")).unwrap(),
+        first_data.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(dir.join("other.bin")).unwrap(),
+        second_data.as_bytes()
+    );
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"local edit");
 }

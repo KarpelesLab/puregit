@@ -68,14 +68,27 @@ pub(super) fn run(repo: &Repository, args: &[String]) -> CmdResult {
         return Ok(());
     }
     let client = client(repo, remote)?;
+    Ok(download(
+        repo,
+        &client,
+        &objects.into_values().collect::<Vec<_>>(),
+    )?)
+}
+
+pub(super) fn download(
+    repo: &Repository,
+    client: &puregit::lfs::transfer::LfsClient,
+    pointers: &[Pointer],
+) -> puregit::Result<()> {
     let common = WorkDir::open(repo.common_dir())?;
-    let pointers = objects.into_values().collect::<Vec<_>>();
     for batch in pointers.chunks(100) {
         let actions = client.batch(Operation::Download, batch)?;
         let mut by_id = BTreeMap::new();
         for action in actions {
             if by_id.insert(action.oid.clone(), action).is_some() {
-                return Err("lfs fetch: duplicate action".into());
+                return Err(puregit::Error::Protocol(
+                    "lfs fetch: duplicate action".into(),
+                ));
             }
         }
         for pointer in batch {
@@ -84,7 +97,10 @@ pub(super) fn run(repo: &Repository, args: &[String]) -> CmdResult {
                 .filter(|r| r.size == pointer.size && r.error.is_none())
                 .and_then(|r| r.download)
                 .ok_or_else(|| {
-                    format!("lfs fetch: no matching download action for {}", pointer.oid)
+                    puregit::Error::Protocol(format!(
+                        "lfs fetch: no matching download action for {}",
+                        pointer.oid
+                    ))
                 })?;
             let path = format!("lfs/objects/{}", pointer.storage_path()?);
             common.create_dir_all(path.rsplit_once('/').unwrap().0.as_bytes())?;

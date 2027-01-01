@@ -83,16 +83,9 @@ pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
 
 #[cfg(feature = "http")]
 pub(super) fn cmd_lfs_pull(repo: &Repository) -> CmdResult {
-    use puregit::lfs::batch::Operation;
     let client = client(repo, "origin")?;
-
-    let n = repo.lfs_smudge_worktree(|p| {
-        let results = client.batch(Operation::Download, std::slice::from_ref(p))?;
-        let action = results
-            .first()
-            .and_then(|r| r.download.as_ref())
-            .ok_or_else(|| puregit::Error::Protocol("lfs pull: no download action".into()))?;
-        client.download(p, action)
+    let n = repo.lfs_checkout_with_fetch(&puregit::pathspec::Pathspec::default(), |pointers| {
+        fetch::download(repo, &client, pointers)
     })?;
     println!("Downloaded {n} LFS object(s).");
     Ok(())

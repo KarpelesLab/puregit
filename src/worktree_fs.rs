@@ -308,6 +308,18 @@ impl WorkDir {
         mode: u32,
         write: impl FnOnce(&mut std::fs::File) -> Result<()>,
     ) -> Result<()> {
+        self.write_atomic_checked(rel, mode, |file| write(file).map(Some))
+            .map(drop)
+    }
+
+    /// The callback may abandon a staged write after checking its preimage.
+    /// Return metadata or another value only if the rename succeeds.
+    pub(crate) fn write_atomic_checked<T>(
+        &self,
+        rel: &[u8],
+        mode: u32,
+        write: impl FnOnce(&mut std::fs::File) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         let rel = check_rel(rel)?;
         let lock = [rel, b".lock"].concat();
         let options = OpenOptions::new()
@@ -317,9 +329,15 @@ impl WorkDir {
         let mut file = to_std_file(self.root.open_with(&lock[..], &options).map_err(fs_err)?);
         let result = write(&mut file);
         drop(file);
-        let result =
-            result.and_then(|_| self.root.rename(&lock[..], &self.root, rel).map_err(fs_err));
-        if result.is_err() {
+        let result = result.and_then(|value| {
+            if value.is_some() {
+                self.root
+                    .rename(&lock[..], &self.root, rel)
+                    .map_err(fs_err)?;
+            }
+            Ok(value)
+        });
+        if !matches!(result, Ok(Some(_))) {
             let _ = self.root.remove_file(&lock[..]);
         }
         result
