@@ -335,6 +335,10 @@ matches git's HEAD, history, and checkout exactly).
   use an explicit signer via `Repository::commit_snapshot_with_signer`.
   The optional `signing` feature supplies native Ed25519 SSH and OpenPGP
   signing and verification with caller-supplied keys.
+- **Windows checkouts** record file times in the index. Set
+  `core.symlinks=true` to create native links with Developer Mode or
+  the appropriate privilege. With `core.symlinks=false`, edits to link
+  placeholders keep their original link mode in the index.
 - **Content filters** — configure `filter.<driver>.clean`, `.smudge` or
   `.process` and select a driver with `.gitattributes`. Commands accept
   quoted arguments without shell expansion. One-shot commands accept

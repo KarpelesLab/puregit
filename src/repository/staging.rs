@@ -165,7 +165,11 @@ impl Repository {
                 entries.push(intent);
                 continue;
             }
-            let is_link = entry.mode == FileMode::Symlink;
+            let is_link = entry.mode == FileMode::Symlink
+                || (!converter.symlinks()
+                    && previous
+                        .get(path.as_slice())
+                        .is_some_and(|e| e.mode == 0o120000));
             let id = if is_link {
                 self.odb.write(ObjectType::Blob, &entry.content)?
             } else {

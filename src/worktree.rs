@@ -103,6 +103,7 @@ fn materialize(
     std::fs::create_dir_all(dest)?;
     let wd = WorkDir::open(dest)?;
     let converter = Converter::for_checkout(repo, tree_id, &wd)?;
+    let wd = wd.with_symlinks(converter.symlinks());
     crate::walk::visit_tree(repo.history(), tree_id, |path, entry| {
         if !is_safe_path_component(&entry.name) {
             return Err(Error::Unsupported(alloc::format!(

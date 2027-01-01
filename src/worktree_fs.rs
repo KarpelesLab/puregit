@@ -34,6 +34,7 @@ use crate::object::tree::FileMode;
 /// docs](self).
 pub struct WorkDir {
     root: Dir,
+    symlinks: bool,
     /// The root's path, only for describing a symbolic link by name (see
     /// [`WorkDir::read`]); never used to open anything.
     root_path: std::path::PathBuf,
@@ -80,7 +81,16 @@ impl WorkDir {
         Ok(WorkDir {
             root: Dir::open(root).map_err(fs_err)?.with_resolve(POLICY),
             root_path: root.to_path_buf(),
+            symlinks: cfg!(unix),
         })
+    }
+
+    /// Configure how links are written, as with Git's `core.symlinks`.
+    /// Real links require suitable privileges or Developer Mode on Windows.
+    /// Reading an existing link always returns its target bytes.
+    pub fn with_symlinks(mut self, enabled: bool) -> Self {
+        self.symlinks = enabled && cfg!(any(unix, windows));
+        self
     }
 
     /// Hold a directory beneath this worktree open with the same restrictions.
@@ -93,6 +103,7 @@ impl WorkDir {
                 .open_dir(rel)
                 .map_err(fs_err)?
                 .with_resolve(POLICY),
+            symlinks: self.symlinks,
             root_path: self.root_path.join(crate::discovery::path_from_bytes(rel)),
         })
     }
@@ -352,37 +363,46 @@ impl WorkDir {
         Ok(file)
     }
 
-    /// Creates a symbolic link at `rel` pointing at `target` (the bytes of a
-    /// symlink blob), replacing a non-directory already there. Off Unix —
-    /// where links need privileges — it writes a regular file holding the
-    /// target instead, as git does with `core.symlinks=false`.
+    /// Create or replace a link, or a regular file holding its target
+    /// when link creation is disabled. Prepare the new link first so a
+    /// permission failure cannot remove the old file.
     pub fn write_symlink(&self, rel: &[u8], target: &[u8]) -> Result<()> {
-        if !cfg!(unix) {
+        if !self.symlinks {
             return self.write_file(rel, target, false);
         }
         let rel = check_rel(rel)?;
-        self.prepare_leaf(rel)?;
-        self.create_symlink(rel, target)
+        if let Some(at) = rel.iter().rposition(|&b| b == b'/') {
+            self.create_dir_all(&rel[..at])?;
+        }
+        if self.kind(rel)?.is_none() {
+            self.create_symlink(rel, target)
+        } else {
+            self.write_symlink_atomic(rel, target)
+        }
     }
 
-    /// Create a symlink without replacing an existing entry. Like
-    /// [`write_symlink`](Self::write_symlink), write plain files off Unix.
+    /// Create a symlink without replacing an existing entry.
     pub fn create_symlink(&self, rel: &[u8], target: &[u8]) -> Result<()> {
-        if !cfg!(unix) {
+        if !self.symlinks {
             return self.create_new(rel, target, false).map(drop);
         }
+        #[cfg(windows)]
+        let target = &target
+            .iter()
+            .map(|&b| if b == b'/' { b'\\' } else { b })
+            .collect::<Vec<_>>()[..];
         self.root.symlink(target, check_rel(rel)?).map_err(fs_err)
     }
 
     /// Install a symlink via an exclusive sibling lock so failure to create
     /// the new link preserves the original file. The parent must exist.
     pub fn write_symlink_atomic(&self, rel: &[u8], target: &[u8]) -> Result<()> {
-        if !cfg!(unix) {
+        if !self.symlinks {
             return self.write_atomic(rel, target, 0o666);
         }
         let rel = check_rel(rel)?;
         let lock = [rel, b".lock"].concat();
-        self.root.symlink(target, &lock[..]).map_err(fs_err)?;
+        self.create_symlink(&lock, target)?;
         if let Err(e) = self.root.rename(&lock[..], &self.root, rel) {
             let _ = self.root.remove_file(&lock[..]);
             return Err(fs_err(e));

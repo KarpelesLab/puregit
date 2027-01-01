@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Write Windows creation and modification timestamps into index entries.
+  Honor `core.symlinks` for checkouts, including opt-in native links on
+  Windows. Keep symlink mode when staging edits to plain-file placeholders.
+
 - Apply one-shot clean and smudge filters and long-running v2 filter
   processes during conversion. Add a Rust callback and CLI `cat-file
   --filters`. Skip unchanged files in `checkout-index` without overwriting

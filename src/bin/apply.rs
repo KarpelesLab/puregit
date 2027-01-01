@@ -707,7 +707,12 @@ fn execute(
         if repo.is_some_and(|r| r.work_tree().is_none()) {
             return Err("this operation must be run in a work tree".into());
         }
-        Some(WorkDir::open(&root)?)
+        let symlinks = repo
+            .map(Repository::effective_config)
+            .transpose()?
+            .and_then(|cfg| cfg.get_bool("core", None, "symlinks"))
+            .unwrap_or(cfg!(unix));
+        Some(WorkDir::open(&root)?.with_symlinks(symlinks))
     };
     let indexed = if opts.index {
         Some(repo.ok_or("--index outside a repository")?)

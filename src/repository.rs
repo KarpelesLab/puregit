@@ -123,8 +123,8 @@ impl Repository {
             if cfg!(unix) { "true" } else { "false" },
         );
         if !cfg!(unix) {
-            // puregit's checkout writes symlinks as plain files holding the
-            // target there; tell git and libgit2 so, as `git init` does.
+            // Windows requires Developer Mode or a privilege for real links.
+            // Use portable placeholders until explicitly enabled.
             config.set("core", None, "symlinks", "false");
         }
         let bare = if work_tree.is_none() { "true" } else { "false" };
@@ -1672,7 +1672,7 @@ impl Repository {
 }
 
 /// Builds an index entry for a freshly-staged file, capturing stat metadata
-/// where the platform exposes it (full on Unix; size/mode only elsewhere).
+/// where the platform exposes it (including Windows file times).
 ///
 /// `meta` is the [`WorkEntry::metadata`](crate::worktree_fs::WorkEntry) of
 /// the very read whose content was hashed — for a symlink (`is_link`) the
@@ -1757,10 +1757,25 @@ fn stat_fields(meta: &std::fs::Metadata) -> ((u32, u32), (u32, u32), u32, u32, u
 
 #[cfg(not(unix))]
 #[allow(clippy::type_complexity)]
-fn stat_fields(_meta: &std::fs::Metadata) -> ((u32, u32), (u32, u32), u32, u32, u32, u32, u32) {
-    // Non-Unix: git stores a normalized regular-file mode and leaves the
-    // platform-specific stat fields zero (they only feed the racy-clean check).
-    ((0, 0), (0, 0), 0, 0, 0o100644, 0, 0)
+fn stat_fields(meta: &std::fs::Metadata) -> ((u32, u32), (u32, u32), u32, u32, u32, u32, u32) {
+    // Git for Windows uses creation time as st_ctime. This is useful to
+    // Git's index reader but is not proof that a file has not been edited.
+    let time = |value: std::io::Result<std::time::SystemTime>| {
+        value
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as u32, d.subsec_nanos()))
+            .unwrap_or_default()
+    };
+    (
+        time(meta.created()),
+        time(meta.modified()),
+        0,
+        0,
+        0o100644,
+        0,
+        0,
+    )
 }
 
 /// The first line of a commit message (its summary), for reflog entries.

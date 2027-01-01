@@ -341,3 +341,103 @@ fn resolve_undo_cross_tool_round_trip() {
     check(&ctx, &["update-index", "--clear-resolve-undo"], None);
     assert!(ctx.git_ok(&p, &args).is_empty());
 }
+
+#[test]
+fn staged_file_times_and_link_placeholders() {
+    let Some(c) = Ctx::new("link-placeholder") else {
+        return;
+    };
+    let (g, p) = (c.dir("g"), c.dir("p"));
+    for d in [&g, &p] {
+        c.git_init(d, &[]);
+        c.git_ok(d, &["config", "core.symlinks", "false"]);
+        write(d, "target", "test\n");
+        let oid = c
+            .run_full(
+                Tool::Git,
+                d,
+                &["hash-object", "-w", "--stdin"],
+                Some(b"target"),
+                &[],
+            )
+            .out();
+        c.git_ok(
+            d,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "120000",
+                oid.trim(),
+                "link",
+            ],
+        );
+    }
+    assert!(c.same(&g, &p, &["checkout-index", "link"]).1.ok());
+    for d in [&g, &p] {
+        assert!(d.join("link").symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read(d.join("link")).unwrap(), b"target");
+        write(d, "link", "changed");
+    }
+    c.same(&g, &p, &["status", "--porcelain"]);
+    c.same(&g, &p, &["diff"]);
+    c.same(&g, &p, &["add", "link", "target"]);
+    assert_eq!(
+        c.git_ok(&g, &["ls-files", "-s"]),
+        c.git_ok(&p, &["ls-files", "-s"])
+    );
+    let index = puregit::Repository::open(&p).unwrap().index().unwrap();
+    for entry in index.entries {
+        let path = p.join(std::str::from_utf8(&entry.path).unwrap());
+        let stamp = path
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(entry.mtime, (stamp.as_secs() as u32, stamp.subsec_nanos()));
+        assert_ne!(entry.ctime, (0, 0));
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn native_links_when_enabled() {
+    let Some(c) = Ctx::new("native-links") else {
+        return;
+    };
+    let d = c.dir("repo");
+    c.git_init(&d, &[]);
+    write(&d, "dir/target", "test\n");
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file("dir/target", d.join("probe")).is_err() {
+        return;
+    }
+    c.git_ok(&d, &["config", "core.symlinks", "true"]);
+    let oid = c
+        .run_full(
+            Tool::Git,
+            &d,
+            &["hash-object", "-w", "--stdin"],
+            Some(b"dir/target"),
+            &[],
+        )
+        .out();
+    c.git_ok(
+        &d,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "120000",
+            oid.trim(),
+            "link",
+        ],
+    );
+    c.pure_ok(&d, &["checkout-index", "link"]);
+    assert!(d.join("link").is_symlink());
+    assert_eq!(std::fs::read(d.join("link")).unwrap(), b"test\n");
+    c.pure_ok(&d, &["add", "link"]);
+    assert_eq!(c.git_ok(&d, &["rev-parse", ":link"]), oid);
+}

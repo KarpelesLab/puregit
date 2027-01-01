@@ -133,6 +133,7 @@ impl Repository {
                     paths.iter().map(Vec::as_slice),
                 )?,
             };
+            let wd = wd.with_symlinks(converter.symlinks());
             let filemode = opts.no_clobber && core_bool(self, "filemode", cfg!(unix))?;
             let mut writes = Vec::new();
             let mut removes = Vec::new();

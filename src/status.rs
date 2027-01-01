@@ -731,18 +731,17 @@ fn compare(
         } else if !compare.entry_matches(index.read_from, e, &entry)? {
             // Without symbolic links, a link is checked out as a plain file:
             // that is not a change of type.
-            let kind = if same_type(index_mode, entry.mode)
-                || (index_mode == FileMode::Symlink && !cfg!(unix))
-            {
+            let mode = if index_mode == FileMode::Symlink && !compare.symlinks() {
+                FileMode::Symlink
+            } else {
+                entry.mode
+            };
+            let kind = if same_type(index_mode, mode) {
                 ChangeKind::Modified
             } else {
                 ChangeKind::TypeChanged
             };
-            change(
-                kind,
-                Some(old),
-                Some((entry.mode, ObjectId::zero(repo.algo()))),
-            );
+            change(kind, Some(old), Some((mode, ObjectId::zero(repo.algo()))));
         }
     }
 

@@ -115,7 +115,7 @@ impl SparsePlan<'_> {
     /// On failure, undo only files whose contents are still ours.
     pub fn apply(mut self) -> Result<()> {
         self.lock.prepare(&self.index)?;
-        let wd = &self.wd;
+
         let entries = &self.index.entries;
         let compare = WorkCompare::new(self.repo)?;
         let converter = Converter::for_paths(
@@ -127,6 +127,7 @@ impl SparsePlan<'_> {
                 .chain(&self.remove)
                 .map(|&i| entries[i].path.as_slice()),
         )?;
+        let wd = &self.wd.with_symlinks(converter.symlinks());
         let (mut added, mut removed) = (0, 0);
         let result = (|| {
             for &i in &self.add {

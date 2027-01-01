@@ -199,6 +199,7 @@ impl SwitchPlan {
             return lock.publish();
         }
         let converter = Converter::for_checkout(repo, &self.tree, &wd)?;
+        let wd = wd.with_symlinks(converter.symlinks());
         let filemode = core_bool(repo, "filemode", cfg!(unix))?;
         // The entries kept from before with something to say about their file.
         let kept: BTreeMap<&[u8], &IndexEntry> = (self.index.entries.iter())
@@ -1016,7 +1017,7 @@ fn is_checked_out(
     let Some(file) = wd.read(path)? else {
         return Ok(false);
     };
-    if !modes_agree(mode, file.mode, filemode) {
+    if !modes_agree(mode, file.mode, filemode, converter.symlinks()) {
         return Ok(false);
     }
     let repo = converter.repo();
@@ -1198,10 +1199,18 @@ impl<'r> WorkCompare<'r> {
         Ok(content.into_owned())
     }
 
-    /// Whether a file's mode is the recorded one, as far as the platform and
-    /// `core.filemode` let it tell.
+    /// Whether a checked-out link must be a native symlink.
+    pub(crate) fn symlinks(&self) -> bool {
+        config_bool(&self.config, "symlinks", cfg!(unix))
+    }
+
     fn modes_agree(&self, recorded: FileMode, file: FileMode) -> bool {
-        modes_agree(recorded, file, self.filemode)
+        modes_agree(
+            recorded,
+            file,
+            self.filemode,
+            recorded != FileMode::Symlink || self.symlinks(),
+        )
     }
 
     fn converter(&self) -> Result<&Converter<'r>> {
@@ -1217,11 +1226,11 @@ impl<'r> WorkCompare<'r> {
 
 /// Whether a file's mode is the recorded one, as far as the platform and
 /// `core.filemode` let it tell.
-fn modes_agree(recorded: FileMode, file: FileMode, filemode: bool) -> bool {
+fn modes_agree(recorded: FileMode, file: FileMode, filemode: bool, symlinks: bool) -> bool {
     match (recorded, file) {
         (FileMode::Symlink, FileMode::Symlink) => true,
         // Without symbolic links, a link is checked out as a plain file.
-        (FileMode::Symlink, _) => !cfg!(unix),
+        (FileMode::Symlink, _) => !symlinks,
         (_, FileMode::Symlink) => false,
         (a, b) => !filemode || a == b,
     }

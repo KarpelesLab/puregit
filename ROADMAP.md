@@ -39,10 +39,9 @@ CI builds and tests on Windows, and everyday commands work. Missing:
 - [ ] The `safe.directory` ownership check: `oscall` does not report the owner of a
       file there. Until then, opening a repository made by someone else gives no
       warning.
-- [ ] File times in index entries: they are written as zero, so git and puregit compare
-      such files by content, which is slower.
-- [ ] Symbolic links: always checked out as plain files, as with
-      `core.symlinks=false`. Create real ones where the system permits it.
+- [ ] File metadata **[partial]**: index entries record Windows timestamps.
+      Keep checking file contents until a reliable change time is available
+      for detecting same-size edits with a restored modification time.
 - [ ] Long paths, reserved names (`nul`, `con`) and 8.3 short names (`RUNNER~1`) in
       `includeIf "gitdir:"`: find out what git does and test it.
 - [ ] Real `git daemon` client tests, which are skipped there.

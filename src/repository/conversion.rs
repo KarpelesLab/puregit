@@ -135,6 +135,7 @@ pub(crate) struct Converter<'r> {
     /// Most repositories have neither, so files need not be asked about.
     converts: bool,
     filters: bool,
+    symlinks: bool,
 }
 
 /// What applies to one path.
@@ -202,6 +203,9 @@ impl<'r> Converter<'r> {
             repo,
             converts: settings.may_convert(&attributes),
             filters: !attributes.is_empty(),
+            symlinks: config
+                .get_bool("core", None, "symlinks")
+                .unwrap_or(cfg!(unix)),
             settings,
             config,
             attributes,
@@ -230,6 +234,10 @@ impl<'r> Converter<'r> {
         let config = repo.effective_config()?;
         let attributes = attribute_files::for_checkout_with(repo, &config, tree, dest)?;
         Self::new(repo, config, attributes)
+    }
+
+    pub(crate) fn symlinks(&self) -> bool {
+        self.symlinks
     }
 
     pub(crate) fn repo(&self) -> &'r Repository {
