@@ -342,6 +342,12 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             },
         );
     }
+    // Wait for pathspec and export-ignore filtering before requesting data.
+    repo.prefetch_objects(
+        entries.iter().filter_map(|e| {
+            (!matches!(e.mode, FileMode::Tree | FileMode::Gitlink)).then_some(e.id)
+        }),
+    )?;
     let settings = ConvertSettings::from_config(&config, Eol::NATIVE)?;
     let archive = Archive {
         repo: &repo,

@@ -909,6 +909,9 @@ impl FileFilter<'_> {
                     .flat_map(|c| [c.old_path(), c.path.as_slice()]),
             )?;
         }
+        if !self.all {
+            self.differ.prefetch_changes(&changes)?;
+        }
         let mut hits = Vec::new();
         for (index, change) in changes.iter().enumerate() {
             if search.matches(&self.differ, change)? {

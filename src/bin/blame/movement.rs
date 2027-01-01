@@ -197,6 +197,7 @@ pub(super) fn across(
             Some((change.path, blob))
         })
         .collect();
+        repo.prefetch_objects(candidates.iter().map(|(_, id)| *id))?;
         let hits = search(pending, data, minimum, &opts.diff, candidates.len(), |i| {
             blob(repo, &candidates[i].1)
         })?;

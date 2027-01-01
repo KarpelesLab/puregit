@@ -996,3 +996,60 @@ fn promisor_batch_is_deduplicated_and_shared() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(repo.objects().contains(&d));
 }
+
+#[test]
+fn partial_clone_batches_selected_history_blobs() {
+    use puregit::{ObjectId, Repository, odb::ObjectDatabase};
+    let c = ctx!("partial-read-batch");
+    let src = c.dir("source");
+    c.git_init(&src, &[]);
+    c.git_ok(&src, &["config", "uploadpack.allowFilter", "true"]);
+    c.git_ok(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    for i in 0..24 {
+        write(&src, &format!("files/{i}"), &format!("needle {i}\n"));
+    }
+    write(&src, "other", "not requested\n");
+    c.git_ok(&src, &["add", "."]);
+    c.git_ok(&src, &["commit", "-qm", "root"]);
+    let url = file_url(&src);
+    let oid = |path: &str| {
+        let hex = c.git_ok(&src, &["rev-parse", &format!("HEAD:{path}")]);
+        ObjectId::from_hex(puregit::HashAlgo::Sha1, hex.trim()).unwrap()
+    };
+    let (first, last, skipped) = (oid("files/0"), oid("files/23"), oid("other"));
+    for args in [
+        &["grep", "needle", "HEAD", "--", "files"][..],
+        &["archive", "HEAD", "files"],
+        &["log", "--oneline", "-Sneedle", "--", "files"],
+    ] {
+        let dir = c.dir(args[0]);
+        c.git_ok(
+            &dir,
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                "--filter=blob:none",
+                &url,
+                ".",
+            ],
+        );
+        let before = Repository::open(&dir).unwrap();
+        assert!(!before.objects().contains(&first) && !before.objects().contains(&last));
+        let packs = before.objects().pack_count();
+        drop(before);
+        let expected = c.git(&src, args);
+        let actual = c.pure(&dir, args);
+        assert!(
+            expected.ok() && actual.ok(),
+            "{args:?}: {} {}",
+            expected.err(),
+            actual.err()
+        );
+        assert_eq!(expected.stdout, actual.stdout, "{args:?}");
+        let repo = Repository::open(&dir).unwrap();
+        assert!(repo.objects().contains(&first) && repo.objects().contains(&last));
+        assert!(!repo.objects().contains(&skipped));
+        assert_eq!(repo.objects().pack_count(), packs + 1, "{args:?}");
+    }
+}

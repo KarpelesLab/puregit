@@ -111,7 +111,9 @@ matches git's HEAD, history, and checkout exactly).
   `fetch.bundleURI` and `fetch.bundleCreationToken`. Dry runs, atomic
   updates, appended fetches and shallow fetches skip this optimization.
   History reads in partial clones fetch missing objects from configured
-  promisor remotes. Use `--no-lazy-fetch` before the command or set
+  promisor remotes. Archive, grep, history searches, blame copy detection,
+  checkout, restore and patch output batch selected blob requests.
+  Use `--no-lazy-fetch` before the command or set
   `GIT_NO_LAZY_FETCH=1` to disable automatic downloads. Library callers
   opt in with `Repository::set_promisor_handler` and can batch requests
   with `prefetch_objects`. Physical object store queries stay local.

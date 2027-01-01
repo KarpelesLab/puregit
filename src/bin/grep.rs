@@ -468,6 +468,11 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
         if let Some(conv) = &converter {
             conv.load_attributes(files.keys().map(Vec::as_slice))?;
         }
+        // A quiet search stops at its first match, and should not need a
+        // remote for later files when a local result is sufficient.
+        if !search.opts.quiet {
+            repo.prefetch_objects(files.values().copied().flatten())?;
+        }
         for (path, id) in files {
             let mut data = match id {
                 Some(id) => repo.history().read_typed(&id, ObjectType::Blob)?,
@@ -511,6 +516,9 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
             })?;
             if let Some(conv) = &converter {
                 conv.load_attributes(files.iter().map(|(path, _)| path.as_slice()))?;
+            }
+            if !search.opts.quiet {
+                repo.prefetch_objects(files.iter().map(|(_, id)| *id))?;
             }
             for (path, id) in files {
                 let file = [name.as_bytes(), b":", &display(&path)].concat();

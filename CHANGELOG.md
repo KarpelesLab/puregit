@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Batch missing blobs for selected archive entries, grep, blame copy
+  candidates and pickaxe searches. Keep quiet searches lazy and exclude
+  ignored archive entries from downloads.
+
 - Check partial clones offline in `fsck`, `gc` and `prune`. Recognize
   promised dependencies from marked packs and keep protecting local
   objects when history has unrelated missing or damaged objects.

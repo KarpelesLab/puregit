@@ -3770,18 +3770,24 @@ impl<'r> Differ<'r> {
         out.push(b'\n');
     }
 
+    /// Load both sides of a history comparison from the promisor in one request.
+    fn prefetch_changes(&self, changes: &[Change]) -> CmdResult {
+        self.repo
+            .prefetch_objects(changes.iter().filter(|c| !c.unmerged).flat_map(|c| {
+                [c.old, c.new.filter(|_| c.content.is_none())]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(mode, id)| {
+                        matches!(mode, 0o100644 | 0o100755 | 0o120000).then_some(id)
+                    })
+            }))?;
+        Ok(())
+    }
+
     /// Prints ordinary changes.
     fn print(&self, changes: &[Change], formats: Formats, out: &mut Vec<u8>) -> CmdResult {
         if formats.patch || formats.stat || formats.shortstat || formats.numstat {
-            self.repo
-                .prefetch_objects(changes.iter().filter(|c| !c.unmerged).flat_map(|c| {
-                    [c.old, c.new.filter(|_| c.content.is_none())]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|(mode, id)| {
-                            matches!(mode, 0o100644 | 0o100755 | 0o120000).then_some(id)
-                        })
-                }))?;
+            self.prefetch_changes(changes)?;
         }
         let start = out.len();
         self.lists(changes, formats, out)?;
