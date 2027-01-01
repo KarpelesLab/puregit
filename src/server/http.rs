@@ -31,6 +31,9 @@ use crate::transport::Service;
 
 use super::{advertise_refs, receive_pack, upload_pack};
 
+mod gzip;
+pub use gzip::GzipBody;
+
 /// The default cap on a smart-HTTP request body, in bytes.
 ///
 /// Sized generously enough for ordinary interactive fetch/push negotiations and

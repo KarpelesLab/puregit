@@ -1091,3 +1091,78 @@ fn cli_daemon_concurrent_and_opt_in_push() {
         env.fsck(&fx.bare, "daemon CLI");
     }
 }
+
+#[cfg(feature = "client")]
+#[test]
+fn gzip_push_requires_verified_trailer_before_publication() {
+    require_git!();
+    let env = GitEnv::new("cgi-gzip");
+    let fx = make_fixture(&env, "push.git", "sha1", 4);
+    let old = env.rev_parse(&fx.bare, "main");
+    let zero = "0".repeat(40);
+    let name = "refs/heads/compressed";
+    let send = |data: &[u8], length: usize| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_puregit"));
+        env.apply(&mut cmd);
+        cmd.arg("http-backend")
+            .env("REQUEST_METHOD", "POST")
+            .env("GIT_PROJECT_ROOT", env.root())
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("REMOTE_USER", "test")
+            .env("PATH_INFO", "/push.git/git-receive-pack")
+            .env("CONTENT_TYPE", "application/x-git-receive-pack-request")
+            .env("CONTENT_LENGTH", length.to_string())
+            .env("HTTP_CONTENT_ENCODING", "gzip");
+        let out = run_with_input(cmd, data, Duration::from_secs(10), "gzip receive-pack");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (before, after) in [(&zero, &old), (&old, &zero)] {
+        let mut body = puregit::protocol::pktline::encode_data(
+            format!("{before} {after} {name}\0report-status\n").as_bytes(),
+        )
+        .unwrap();
+        body.extend_from_slice(b"0000");
+        if after != &zero {
+            body.extend(
+                puregit::pack::PackWriter::new(puregit::HashAlgo::Sha1)
+                    .finish()
+                    .unwrap()
+                    .pack,
+            );
+        }
+        let data = compcol::vec::compress_to_vec::<compcol::gzip::Gzip>(&body).unwrap();
+        let exists = || {
+            env.try_git(&fx.bare, &["show-ref", "--verify", "--quiet", name])
+                .status
+                .success()
+        };
+        for bad in [
+            data[..data.len() - 1].to_vec(),
+            [data.as_slice(), b"junk"].concat(),
+            {
+                let mut corrupt = data.clone();
+                let crc = corrupt.len() - 8;
+                corrupt[crc] ^= 1;
+                corrupt
+            },
+        ] {
+            let reply = send(&bad, bad.len());
+            assert!(reply.starts_with("Status: 400"), "{reply}");
+            assert_eq!(exists(), before != &zero);
+        }
+        assert!(send(&data, data.len() + 1).starts_with("Status: 400"));
+        assert_eq!(exists(), before != &zero);
+        let reply = send(&data, data.len());
+        assert!(
+            reply.starts_with("Status: 200") && reply.contains("ok refs/heads/compressed"),
+            "{reply}"
+        );
+        assert_eq!(exists(), after != &zero);
+    }
+    env.fsck(&fx.bare, "CGI gzip");
+}

@@ -26,8 +26,8 @@ Each item is marked with what there is to build on:
       `fetch.unpackLimit` and receive uses `receive.unpackLimit`. Indexing and
       verification use a bounded cache of delta bases. TCP and SSH stream
       in both directions. Smart HTTP streams single-pack fetches and the CGI
-      server streams outgoing packs and uncompressed pushes. Client HTTP pushes
-      spill to disk. Stream gzip requests and offloaded packs.
+      server streams outgoing packs and incoming pushes, including gzip. HTTP pushes
+      spill to disk. Stream offloaded packs.
 
 ### Everyday commands
 
@@ -81,7 +81,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
       certificates and remaining TLS and proxy options.
 - [ ] `~/.ssh/config` **[partial]**: `Include`, `Match`, token expansion, `ProxyJump`.
 - [ ] Push options, signed pushes and `receive.shallowUpdate` **[new]**.
-- [ ] Streaming **[partial]**: smart HTTP still buffers gzip requests and offloaded packs. The largest individual object still has to fit in memory.
+- [ ] Streaming **[partial]**: smart HTTP still buffers offloaded packs. The largest individual object still has to fit in memory.
 - [ ] `bundle-uri`, and partial clones that fetch missing objects on demand in every
       command rather than only at checkout **[partial]**.
 - [ ] LFS **[partial]**: locking, `prune`, `migrate`, pointer extensions, and transfers

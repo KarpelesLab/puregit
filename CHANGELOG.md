@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream gzip request bodies in `http-backend`. Check compressed and
+  expanded sizes and reject invalid trailers before updating refs,
+  including deletion-only requests. Expose `server::http::GzipBody`.
+
 - Bound smart HTTP push buffering with `http.postBuffer`. Send large packs
   from anonymous temporary storage and reuse them for authentication
   challenges and interrupted push recovery.

@@ -409,35 +409,45 @@ pub(super) fn http_backend(args: &[String]) -> CmdResult {
             }
             n
         };
-        if endpoint == "/git-receive-pack" && matches!(encoding.as_str(), "" | "identity") {
+        let length = (!length.is_empty()).then_some(limit as u64);
+        let compressed = matches!(encoding.as_str(), "gzip" | "x-gzip");
+        let mut input = io::stdin().lock();
+        let mut gzip;
+        let (reader, expected): (&mut dyn Read, _) = if compressed {
+            gzip = Some(server::http::GzipBody::new(
+                input,
+                length,
+                policy.max_body as u64,
+            ));
+            (gzip.as_mut().unwrap(), None)
+        } else {
+            gzip = None;
+            (&mut input, length)
+        };
+        if endpoint == "/git-receive-pack" {
             let report = server::receive_pack_from(
                 &repo,
-                io::stdin().lock(),
-                (!length.is_empty()).then_some(limit as u64),
+                reader,
+                expected,
                 policy.max_body as u64,
                 &|_| Ok(()),
                 &|_| {},
             );
             return match report {
-                Ok(bytes) => response(200, "application/x-git-receive-pack-result", &bytes, false),
-                Err(_) => reject(400),
+                Ok(bytes) if gzip.as_ref().is_none_or(|r| r.complete()) => {
+                    response(200, "application/x-git-receive-pack-result", &bytes, false)
+                }
+                _ => reject(400),
             };
         }
-        io::stdin()
-            .lock()
-            .take(limit as u64)
-            .read_to_end(&mut body)?;
-        if !length.is_empty() && body.len() != limit {
+        let limit = expected.unwrap_or(policy.max_body as u64 + 1);
+        if reader.take(limit).read_to_end(&mut body).is_err()
+            || expected.is_some_and(|size| body.len() as u64 != size)
+        {
             return reject(400);
         }
         if body.len() > policy.max_body {
             return reject(413);
-        }
-        if matches!(encoding.as_str(), "gzip" | "x-gzip") {
-            let Ok(decoded) = puregit::compress::gunzip_capped(&body, policy.max_body) else {
-                return reject(400);
-            };
-            body = decoded;
         }
         if endpoint == "/git-upload-pack" {
             let mut cgi = CgiOutput {
