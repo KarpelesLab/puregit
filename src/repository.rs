@@ -1383,7 +1383,7 @@ impl Repository {
             }
         }
         if (result.is_ok() || !reconnect)
-            && let Err(e) = modules.publish(staged, self, &mut index, lock)
+            && let Err(e) = crate::worktrees::ModuleChanges::publish(staged, self, &mut index, lock)
         {
             result = Err(e);
         }

@@ -35,8 +35,8 @@ use crate::object::tree::FileMode;
 pub struct WorkDir {
     root: Dir,
     symlinks: bool,
-    /// The root's path, only for describing a symbolic link by name (see
-    /// [`WorkDir::read`]); never used to open anything.
+    /// The root's path for describing links and, on Windows, reopening
+    /// a relocated directory after checking its identity.
     root_path: std::path::PathBuf,
 }
 
@@ -112,6 +112,20 @@ impl WorkDir {
             symlinks: self.symlinks,
             root_path: self.root_path.join(crate::discovery::path_from_bytes(rel)),
         })
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            root: self.root.try_clone().map_err(fs_err)?,
+            symlinks: self.symlinks,
+            root_path: self.root_path.clone(),
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn relocation_path(&self) -> &Path {
+        &self.root_path
     }
 
     /// The root directory handle (lookups under the work-tree policy), for

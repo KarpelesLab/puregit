@@ -59,40 +59,101 @@ fn gitfile(work: &WorkDir, root: &Path) -> Result<Option<PathBuf>> {
 
 // Stage both links before moving a directory. Failure to acquire a lock
 // leaves the other link untouched, including an existing user's lock.
-pub(crate) struct Update<'a> {
-    dir: &'a WorkDir,
+pub(crate) struct Update {
+    #[cfg(not(windows))]
+    dir: WorkDir,
+    #[cfg(windows)]
+    original: PathBuf,
+    #[cfg(windows)]
+    destination: Option<PathBuf>,
+    #[cfg(windows)]
+    identity: (u64, u64),
     file: &'static [u8],
+    data: Vec<u8>,
     lock: Vec<u8>,
     pending: bool,
 }
 
-impl<'a> Update<'a> {
-    fn stage(dir: &'a WorkDir, file: &'static [u8], data: &[u8]) -> Result<Self> {
-        let lock = [file, b".lock"].concat();
+impl Update {
+    fn stage(
+        dir: &WorkDir,
+        file: &'static [u8],
+        data: Vec<u8>,
+        _destination: Option<&Path>,
+    ) -> Result<Self> {
+        #[cfg(windows)]
+        let meta = dir.root().metadata().map_err(fs_err)?;
+        let mut update = Self {
+            #[cfg(not(windows))]
+            dir: dir.try_clone()?,
+            #[cfg(windows)]
+            original: dir.relocation_path().to_owned(),
+            #[cfg(windows)]
+            destination: _destination.map(Path::to_owned),
+            #[cfg(windows)]
+            identity: (meta.device(), meta.inode()),
+            file,
+            data,
+            lock: [file, b".lock"].concat(),
+            pending: false,
+        };
         let opts = toctou::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o666);
-        let handle = dir.root().open_with(&lock[..], &opts).map_err(fs_err)?;
-        let update = Self {
-            dir,
-            file,
-            lock,
-            pending: true,
-        };
-        to_std_file(handle).write_all(data)?;
+        let handle = dir
+            .root()
+            .open_with(&update.lock[..], &opts)
+            .map_err(fs_err)?;
+        update.pending = true;
+        to_std_file(handle).write_all(&update.data)?;
         Ok(update)
     }
-    fn publish(mut self) -> Result<()> {
-        self.dir.rename(&self.lock, self.file)?;
+
+    #[cfg(not(windows))]
+    fn directory(&self, _moved: bool) -> Result<&WorkDir> {
+        Ok(&self.dir)
+    }
+
+    // Windows can reject a directory rename while any child directory is
+    // open. Retain the identity instead and verify the reopened directory
+    // before touching the lock, both after a move and during rollback.
+    #[cfg(windows)]
+    fn directory(&self, moved: bool) -> Result<WorkDir> {
+        let path = if moved {
+            self.destination.as_ref().unwrap_or(&self.original)
+        } else {
+            &self.original
+        };
+        let dir = WorkDir::open(path)?;
+        let meta = dir.root().metadata().map_err(fs_err)?;
+        if self.identity != (meta.device(), meta.inode()) {
+            return Err(Error::Io("worktree directory changed during move".into()));
+        }
+        Ok(dir)
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        self.directory(true)?.rename(&self.lock, self.file)?;
         self.pending = false;
         Ok(())
     }
+
+    fn restore(&self, moved: bool, previous: &[u8]) -> Result<()> {
+        let dir = self.directory(moved)?;
+        if dir.read_file(self.file)?.as_ref() == Some(&self.data) {
+            dir.write_atomic(self.file, previous, 0o666)?;
+        }
+        Ok(())
+    }
 }
-impl Drop for Update<'_> {
+
+impl Drop for Update {
     fn drop(&mut self) {
-        if self.pending {
-            let _ = self.dir.remove_file(&self.lock);
+        if self.pending
+            && let Ok(dir) = self.directory(false).or_else(|_| self.directory(true))
+        {
+            let _ = dir.remove_file(&self.lock);
         }
     }
 }
@@ -138,29 +199,25 @@ impl Links {
         })
     }
 
-    fn prepare<'a>(
-        &'a self,
-        path: &Path,
-        use_relative: bool,
-    ) -> Result<(Option<Update<'a>>, Option<Update<'a>>)> {
+    fn prepare(&self, path: &Path, use_relative: bool) -> Result<(Option<Update>, Option<Update>)> {
         self.prepare_at(path, &self.git_dir, use_relative)
     }
 
-    fn prepare_at<'a>(
-        &'a self,
+    fn prepare_at(
+        &self,
         path: &Path,
         git_dir: &Path,
         use_relative: bool,
-    ) -> Result<(Option<Update<'a>>, Option<Update<'a>>)> {
+    ) -> Result<(Option<Update>, Option<Update>)> {
         let front = contents(path, git_dir, b"gitdir: ", use_relative)?;
         let back = contents(git_dir, &path.join(".git"), b"", use_relative)?;
         let gitfile = if self.work.read_file(b".git")?.as_ref() != Some(&front) {
-            Some(Update::stage(&self.work, b".git", &front)?)
+            Some(Update::stage(&self.work, b".git", front, Some(path))?)
         } else {
             None
         };
         let gitdir = if self.admin.read_file(b"gitdir")?.as_ref() != Some(&back) {
-            Some(Update::stage(&self.admin, b"gitdir", &back)?)
+            Some(Update::stage(&self.admin, b"gitdir", back, Some(git_dir))?)
         } else {
             None
         };
@@ -227,27 +284,42 @@ impl Repository {
                 .is_some_and(|s| path_from_bytes(&s).is_relative());
             linked.push((links, root, new_admin, relative));
         }
-        // Acquire all locks before moving any user's directory. The handles
-        // to administrative files remain valid across the directory rename.
-        let main = Update::stage(&work, b".git", &contents(&path, &dst, b"gitdir: ", false)?)?;
+        // Acquire all locks before moving any user's directory.
+        let mut main = Update::stage(
+            &work,
+            b".git",
+            contents(&path, &dst, b"gitdir: ", false)?,
+            None,
+        )?;
         let mut staged = modules.stage()?;
         for (links, root, admin, relative) in &linked {
             let (front, back) = links.prepare_at(root, admin, *relative)?;
             for update in [front, back].into_iter().flatten() {
-                let previous = update.dir.read_file(update.file)?.ok_or_else(invalid)?;
+                let previous = update
+                    .directory(false)?
+                    .read_file(update.file)?
+                    .ok_or_else(invalid)?;
                 staged.push((update, previous));
             }
         }
-        source
-            .root()
-            .rename(&from[..], parent.root(), &to[..])
-            .map_err(fs_err)?;
-        let mut undo = Vec::new();
+        // Release descendant handles before renaming their ancestor.
+        drop((self, linked));
+        // Windows cannot rename a directory over an empty directory. Wait
+        // until all the locks are held, and restore the empty target on error.
+        #[cfg(windows)]
+        if existed.is_some() {
+            parent.root().remove_dir(&to[..]).map_err(fs_err)?;
+        }
+        if let Err(e) = source.root().rename(&from[..], parent.root(), &to[..]) {
+            #[cfg(windows)]
+            if existed.is_some() {
+                parent.create_dir_all(&to)?;
+            }
+            return Err(fs_err(e));
+        }
         let result = (|| {
-            for (update, previous) in staged {
-                let restore = (update.dir, update.file, previous);
+            for (update, _) in &mut staged {
                 update.publish()?;
-                undo.push(restore);
             }
             main.publish()
         })();
@@ -256,8 +328,10 @@ impl Repository {
                 .root()
                 .rename(&to[..], source.root(), &from[..])
                 .map_err(fs_err)?;
-            for (dir, file, data) in undo {
-                dir.write_atomic(file, &data, 0o666)?;
+            for (update, data) in staged.iter().rev() {
+                if !update.pending {
+                    update.restore(false, data)?;
+                }
             }
             if existed.is_some() {
                 parent.create_dir_all(&to)?;
@@ -346,10 +420,10 @@ impl Repository {
             .rename(&from[..], parent.root(), &to[..])
             .map_err(fs_err)?;
         let result = (|| {
-            if let Some(update) = front {
+            if let Some(mut update) = front {
                 update.publish()?;
             }
-            if let Some(update) = back {
+            if let Some(mut update) = back {
                 update.publish()?;
             }
             Ok(())
@@ -408,11 +482,11 @@ impl Repository {
         let links = Links::open(self, &path, git_dir)?;
         let (front, back) = links.prepare(&path, use_relative)?;
         let mut messages = Vec::new();
-        if let Some(update) = front {
+        if let Some(mut update) = front {
             update.publish()?;
             messages.push(format!("repair: .git file broken: {}", path.display()));
         }
-        if let Some(update) = back {
+        if let Some(mut update) = back {
             update.publish()?;
             messages.push(format!(
                 "repair: gitdir incorrect: {}",

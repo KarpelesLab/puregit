@@ -11,6 +11,7 @@ const FILE: &[u8] = b".gitmodules";
 
 struct Edit {
     dir: WorkDir,
+    destination: Option<PathBuf>,
     file: &'static [u8],
     before: Vec<u8>,
     after: Vec<u8>,
@@ -132,6 +133,7 @@ impl ModuleChanges {
         if after != before {
             self.0.push(Edit {
                 dir: admin,
+                destination: (cfg!(windows) && old != new).then(|| new.clone()),
                 file: b"config",
                 before,
                 after,
@@ -142,6 +144,7 @@ impl ModuleChanges {
         if after != before {
             self.0.push(Edit {
                 dir: work,
+                destination: (cfg!(windows) && src != dst).then_some(dst),
                 file: b".git",
                 before,
                 after,
@@ -227,6 +230,7 @@ impl ModuleChanges {
         if after.as_bytes() != file.content {
             edits.0.push(Edit {
                 dir: wd,
+                destination: None,
                 file: FILE,
                 before: file.content,
                 after: after.into_bytes(),
@@ -235,42 +239,46 @@ impl ModuleChanges {
         Ok(edits)
     }
 
-    pub(crate) fn stage(&self) -> Result<Vec<(Update<'_>, Vec<u8>)>> {
+    // Consume the edits to release their directory handles before moving
+    // a containing directory. Updates keep the information for rollback.
+    pub(crate) fn stage(self) -> Result<Vec<(Update, Vec<u8>)>> {
         self.0
-            .iter()
+            .into_iter()
             .map(|edit| {
-                let update = Update::stage(&edit.dir, edit.file, &edit.after)?;
+                let update = Update::stage(
+                    &edit.dir,
+                    edit.file,
+                    edit.after,
+                    edit.destination.as_deref(),
+                )?;
                 if edit.dir.read_file(edit.file)?.as_ref() != Some(&edit.before) {
                     return Err(invalid());
                 }
-                Ok((update, edit.before.clone()))
+                Ok((update, edit.before))
             })
             .collect()
     }
 
     pub(crate) fn publish(
-        &self,
-        staged: Vec<(Update<'_>, Vec<u8>)>,
+        mut staged: Vec<(Update, Vec<u8>)>,
         repo: &Repository,
         index: &mut Index,
         mut lock: IndexLock<'_>,
     ) -> Result<()> {
-        let mut published = 0;
         let result = (|| {
-            for (update, _) in staged {
+            for (update, _) in &mut staged {
                 update.publish()?;
-                published += 1;
             }
-            if self.0.iter().any(|edit| edit.file == FILE) {
+            if staged.iter().any(|(update, _)| update.file == FILE) {
                 repo.stage_paths(index, &[(FILE.to_vec(), Stage::File)].into())?;
             }
             lock.prepare(index)?;
             lock.publish()
         })();
         if result.is_err() {
-            for edit in self.0[..published].iter().rev() {
-                if edit.dir.read_file(edit.file)?.as_ref() == Some(&edit.after) {
-                    edit.dir.write_atomic(edit.file, &edit.before, 0o666)?;
+            for (update, before) in staged.iter().rev() {
+                if !update.pending {
+                    update.restore(true, before)?;
                 }
             }
         }
