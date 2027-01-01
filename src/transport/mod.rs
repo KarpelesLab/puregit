@@ -80,6 +80,16 @@ pub trait Transport {
         self.exchange(Service::ReceivePack, &commands)
     }
 
+    /// Open a pack offloaded by a v2 fetch. Implementations must validate
+    /// the scheme and enforce their origin and credential policy. The client
+    /// verifies both the pack trailer and the announced object ID.
+    #[cfg(feature = "std")]
+    fn packfile_uri_stream(&mut self, _uri: &str) -> Result<Box<dyn std::io::Read>> {
+        Err(crate::Error::Protocol(
+            "unexpected packfile-uris response".into(),
+        ))
+    }
+
     /// Optionally send a final upload-pack request and return the live
     /// response, including negotiation packets and sideband framing.
     /// Return `None` without sending to use [`Transport::exchange`] instead.

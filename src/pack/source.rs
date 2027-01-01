@@ -133,6 +133,16 @@ pub(crate) mod disk {
             })
         }
 
+        /// A few packfile-URI servers advertise the digest of the entire
+        /// file, including the trailer. Only read it again for that case.
+        #[cfg(feature = "client")]
+        pub(crate) fn file_digest(&self) -> Result<ObjectId> {
+            let mut input = self.at(0)?;
+            let size = usize::try_from(input.get_ref().metadata()?.len())
+                .map_err(|_| Error::Pack("pack too large".into()))?;
+            crate::pack::checksum_file(&mut *input, self.hash.algo(), size)
+        }
+
         pub(in crate::pack) fn at(
             &self,
             pos: usize,

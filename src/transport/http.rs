@@ -418,9 +418,8 @@ impl Transport for HttpTransport {
 
     fn upload_pack_stream(&mut self, request: &[u8]) -> Result<Option<Box<dyn std::io::Read>>> {
         validate_base_url(&self.base_url)?;
-        // Dumb HTTP synthesizes packs. A packfile-uris response may also
-        // contain multiple packs whose announced checksums need validation.
-        if self.dumb || (self.v2 && self.v2_packfile_uris) {
+        // Only dumb HTTP needs to synthesize the pack locally.
+        if self.dumb {
             return Ok(None);
         }
         let url = self.service_url(Service::UploadPack);
@@ -470,6 +469,13 @@ impl Transport for HttpTransport {
             ));
         }
         Ok(Some(Box::new(response)))
+    }
+
+    fn packfile_uri_stream(&mut self, uri: &str) -> Result<Box<dyn std::io::Read>> {
+        if !self.v2 || !self.v2_packfile_uris {
+            return Err(Error::Protocol("unexpected packfile-uris response".into()));
+        }
+        self.open_offload(uri)
     }
 
     fn push_pack(
@@ -829,19 +835,54 @@ impl HttpTransport {
     /// hash equals the announced `hash`, so a tampered or substituted pack is
     /// rejected before ingestion.
     fn download_packfile_uri(&mut self, hash: &str, uri: &str) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        self.open_offload(uri)?.read_to_end(&mut bytes)?;
+        verify_downloaded_pack(self.algo, hash, bytes)
+    }
+
+    fn open_offload(&mut self, uri: &str) -> Result<Box<dyn std::io::Read>> {
         if !uri.starts_with("https://") {
-            return Err(Error::Protocol(alloc::format!(
-                "packfile-uris: refusing non-https uri {uri:?}"
+            return Err(Error::Protocol(
+                "packfile-uris: refusing non-https uri".into(),
+            ));
+        }
+        validate_base_url(uri)?;
+        let target = rsurl::Url::parse(uri).map_err(map_rsurl_err)?;
+        if target.userinfo.is_some() {
+            return Err(Error::Protocol("packfile-uris: unexpected userinfo".into()));
+        }
+        // The URL is chosen by the server. Do not follow a redirect to
+        // another scheme or forward credentials to a different origin.
+        let issue = |transport: &Self| {
+            transport.send_once(
+                "GET",
+                uri,
+                &[("Accept", "*/*"), ("Accept-Encoding", "identity")],
+                None,
+                |req| req.follow_redirects(false).send_reader(),
+            )
+        };
+        let mut response = issue(self)?;
+        if response.status() == 401 && self.authenticate(uri, &response.head().headers) {
+            drop(response);
+            response = issue(self)?;
+        }
+        if response.status() != 200 {
+            return Err(Error::Protocol(format!(
+                "packfile-uris: returned HTTP {}",
+                response.status()
             )));
         }
-        let response = self.request("GET", uri, &[("Accept", "*/*")], None)?;
-        if response.status != 200 {
-            return Err(Error::Protocol(alloc::format!(
-                "packfile-uris: {uri} returned HTTP {}",
-                response.status
-            )));
+        if response
+            .header("Content-Encoding")
+            .is_some_and(|s| !s.eq_ignore_ascii_case("identity"))
+        {
+            return Err(Error::Protocol(
+                "unexpected encoding for offloaded pack".into(),
+            ));
         }
-        verify_downloaded_pack(self.algo, hash, response.body)
+        Ok(Box::new(response))
     }
 
     /// After a redirected `info/refs`, adopts the redirected base URL for later

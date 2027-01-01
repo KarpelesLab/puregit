@@ -383,22 +383,55 @@ fn receive_pack(
     shallow: bool,
 ) -> Result<usize> {
     let mut updates = (Vec::new(), Vec::new());
-    let ids = if let Some(stream) = transport.upload_pack_stream(request)? {
-        repo.receive_fetch(|out| {
-            updates = stream_pack(stream, out, repo.algo(), sideband)?;
-            Ok(())
-        })?
+    let received = if let Some(stream) = transport.upload_pack_stream(request)? {
+        use std::io::Read;
+        let (limit, promisor) = repo.fetch_settings()?;
+        let (inline, offloaded) = repo.prepare_pack_group(
+            |out| {
+                let info = stream_pack(stream, out, repo.algo(), sideband)?;
+                updates = info.shallow;
+                let mut remaining = crate::transport::stream::MAX_RESPONSE_BYTES;
+                let mut packs = Vec::with_capacity(info.uris.len());
+                for (expected, uri) in info.uris {
+                    let mut body = transport.packfile_uri_stream(&uri)?.take(remaining + 1);
+                    let pack = repo.prepare_pack(
+                        |file| {
+                            let size = std::io::copy(&mut body, file)?;
+                            remaining = remaining.checked_sub(size).ok_or_else(|| {
+                                Error::Protocol("offloaded packs exceeded size limit".into())
+                            })?;
+                            Ok(())
+                        },
+                        false,
+                    )?;
+                    // Indexing verified the pack trailer. Independently bind it
+                    // to the hash announced by the original upload-pack server.
+                    if pack.pack.hash != expected && pack.pack.file_digest()? != expected {
+                        return Err(Error::Protocol(
+                            "packfile-uris: announced hash mismatch".into(),
+                        ));
+                    }
+                    packs.push(pack);
+                }
+                Ok(packs)
+            },
+            true,
+        )?;
+        let mut count = 0;
+        for pack in offloaded.into_iter().chain([inline]) {
+            count += repo.install_prepared(pack, limit, promisor)?.1.len();
+        }
+        count
     } else {
-        // Stateless transports may concatenate several independent packs,
-        // e.g. an inline v2 pack followed by its packfile-uris.
+        // Buffered transports can also return concatenated independent packs.
         let response = transport.exchange(Service::UploadPack, request)?;
         if shallow {
             updates = parse_shallow_updates(repo.algo(), &response)?;
         }
         if sideband {
-            repo.ingest_fetch(&demux_sideband_pack(&response)?)?
+            repo.ingest_fetch(&demux_sideband_pack(&response)?)?.len()
         } else {
-            repo.ingest_fetch(strip_to_pack(&response)?)?
+            repo.ingest_fetch(strip_to_pack(&response)?)?.len()
         }
     };
     if shallow {
@@ -413,7 +446,13 @@ fn receive_pack(
     }
 
     transport.check_received(repo)?;
-    Ok(ids.len())
+    Ok(received)
+}
+
+#[derive(Debug, Default)]
+struct StreamInfo {
+    shallow: (Vec<ObjectId>, Vec<ObjectId>),
+    uris: Vec<(ObjectId, String)>,
 }
 
 /// Drain a single v0/v1 or v2 stream. Retain only the current packet and shallow
@@ -423,13 +462,14 @@ fn stream_pack(
     out: &mut dyn std::io::Write,
     algo: crate::oid::HashAlgo,
     mut sideband: bool,
-) -> Result<(Vec<ObjectId>, Vec<ObjectId>)> {
+) -> Result<StreamInfo> {
     use crate::transport::stream::MAX_RESPONSE_BYTES;
     use std::io::{BufReader, Read};
     let mut input = BufReader::new(input).take(MAX_RESPONSE_BYTES + 1);
     let mut payload = Vec::new();
     let mut started = false;
-    let mut updates = (Vec::new(), Vec::new());
+    let mut info = StreamInfo::default();
+    let mut in_uris = false;
     let mut prefix = [0u8; 4];
     let mut n = 0;
     loop {
@@ -440,7 +480,7 @@ fn stream_pack(
             if input.limit() == 0 {
                 return Err(Error::Protocol("response exceeded size limit".into()));
             }
-            return Ok(updates);
+            return Ok(info);
         }
         if !started && n >= MAX_PREPACK_PKTLINES {
             return Err(Error::Protocol("too many pre-pack pkt-lines".into()));
@@ -451,8 +491,11 @@ fn stream_pack(
         }
         let len = pktline::parse_len_prefix(&prefix)? as usize;
         match len {
-            0 if started => return Ok(updates),
-            0..=2 => continue,
+            0 if started => return Ok(info),
+            0..=2 => {
+                in_uris = false;
+                continue;
+            }
             4..=pktline::MAX_PKTLINE_LEN => {}
             _ => return Err(Error::Protocol("invalid upload-pack packet length".into())),
         }
@@ -467,6 +510,30 @@ fn stream_pack(
         // A v2 fetch response is divided into named sections. Shallow
         // updates have the same wire format as v0, but the packfile section
         // always uses sidebands, even when none were requested.
+        if in_uris {
+            // Bound both directory handles and the memory for pending
+            // indexes. A line contains only the hash and one URL.
+            if info.uris.len() >= 256 || payload.len() > 8192 {
+                return Err(Error::Protocol(
+                    "packfile-uris section exceeds limits".into(),
+                ));
+            }
+            let bad = || Error::Protocol("invalid packfile-uris entry".into());
+            let (hash, uri) = core::str::from_utf8(payload.strip_suffix(b"\n").unwrap_or(&payload))
+                .ok()
+                .and_then(|s| s.split_once(' '))
+                .ok_or_else(bad)?;
+            if uri.is_empty() || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(bad());
+            }
+            let id = ObjectId::from_hex(algo, hash).map_err(|_| bad())?;
+            info.uris.push((id, uri.to_string()));
+            continue;
+        }
+        if !started && payload.trim_ascii_end() == b"packfile-uris" {
+            in_uris = true;
+            continue;
+        }
         if !started && payload.trim_ascii_end() == b"packfile" {
             sideband = true;
             continue;
@@ -486,9 +553,9 @@ fn stream_pack(
             _ if started => return Err(Error::Protocol("unexpected upload-pack sideband".into())),
             _ => {
                 if let Some(rest) = payload.strip_prefix(b"shallow ") {
-                    updates.0.push(parse_oid_line(algo, rest)?);
+                    info.shallow.0.push(parse_oid_line(algo, rest)?);
                 } else if let Some(rest) = payload.strip_prefix(b"unshallow ") {
-                    updates.1.push(parse_oid_line(algo, rest)?);
+                    info.shallow.1.push(parse_oid_line(algo, rest)?);
                 }
             }
         }
@@ -978,7 +1045,9 @@ mod tests {
         let mut raw = wire.clone();
         raw.extend_from_slice(b"PACKraw");
         let mut out = Vec::new();
-        let (add, _) = stream_pack(&raw[..], &mut out, algo, false).unwrap();
+        let (add, _) = stream_pack(&raw[..], &mut out, algo, false)
+            .unwrap()
+            .shallow;
         assert_eq!(out, b"PACKraw");
         assert_eq!(add, [id]);
         for part in [&b"\x01PA"[..], b"\x02progress", b"\x01CKdata"] {
@@ -995,7 +1064,9 @@ mod tests {
         assert!(stream_pack(&wire[..], &mut Vec::new(), algo, true).is_err());
         wire.extend_from_slice(b"0000");
         out.clear();
-        let (add, _) = stream_pack(&wire[..], &mut out, algo, true).unwrap();
+        let (add, _) = stream_pack(&wire[..], &mut out, algo, true)
+            .unwrap()
+            .shallow;
         assert_eq!(out, b"PACKdata");
         assert_eq!(add, [id]);
         let mut v2 = pktline::encode_data(b"shallow-info\n").unwrap();
@@ -1005,7 +1076,7 @@ mod tests {
         v2.extend(pktline::encode_data(b"\x01PACKv2").unwrap());
         v2.extend_from_slice(b"0000");
         out.clear();
-        let (add, _) = stream_pack(&v2[..], &mut out, algo, false).unwrap();
+        let (add, _) = stream_pack(&v2[..], &mut out, algo, false).unwrap().shallow;
         assert_eq!(out, b"PACKv2");
         assert_eq!(add, [id]);
     }

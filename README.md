@@ -282,12 +282,13 @@ matches git's HEAD, history, and checkout exactly).
 - **Networking** — native `git://` over TCP, smart HTTP(S) over `rsurl` and SSH over
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP
-  handler and a `git://` daemon. Smart HTTP fetches stream a single
-  pack to disk, including shallow and filtered protocol v2 responses.
+  handler and a `git://` daemon. Smart HTTP fetches stream packs to disk,
+  including shallow and filtered protocol v2 responses and HTTPS
+  `packfile-uris`. Check all offloaded packs before publication. The client
+  accepts up to 256 offloaded packs totaling at most 2 GiB per fetch.
   Push requests use a replayable body and spill to an anonymous file above
   `http.postBuffer` (1 MiB by default). This keeps the content length known
   and allows authentication retries without rebuilding a pack.
-  The multi-pack `packfile-uris` path still buffers the response.
   The CLI and `HttpTransport::with_config` read URL-specific `http.proxy`,
   `http.extraHeader`, `http.userAgent`, `http.followRedirects`, `http.version`,
   `http.sslCAInfo` and `http.sslCAPath`. A remote's proxy overrides the

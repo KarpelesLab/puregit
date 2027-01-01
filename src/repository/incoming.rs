@@ -87,7 +87,7 @@ impl Repository {
         })
     }
 
-    pub(super) fn fetch_settings(&self) -> Result<(u32, bool)> {
+    pub(crate) fn fetch_settings(&self) -> Result<(u32, bool)> {
         let cfg = self.effective_config()?;
         let limit = cfg
             .get("fetch", None, "unpacklimit")
@@ -115,12 +115,22 @@ impl Repository {
         limit: u32,
         promisor: bool,
     ) -> Result<(ObjectId, Vec<ObjectId>)> {
+        let prepared = self.prepare_pack(write, fix_thin)?;
+        self.install_prepared(prepared, limit, promisor)
+    }
+
+    pub(crate) fn install_prepared(
+        &self,
+        prepared: Prepared,
+        limit: u32,
+        promisor: bool,
+    ) -> Result<(ObjectId, Vec<ObjectId>)> {
         let Prepared {
             pack,
             index,
             ids,
             pending,
-        } = self.prepare_pack(write, fix_thin)?;
+        } = prepared;
         let hash = pack.hash;
         if ids.len() < limit as usize && !promisor {
             for id in &ids {
@@ -144,6 +154,23 @@ impl Repository {
         write: impl FnOnce(&mut dyn Write) -> Result<()>,
         fix_thin: bool,
     ) -> Result<Prepared> {
+        self.prepare_pack_group(
+            |out| {
+                write(out)?;
+                Ok(Vec::new())
+            },
+            fix_thin,
+        )
+        .map(|(pack, _)| pack)
+    }
+
+    // Keep downloaded packs private until all have passed validation.
+    // The inline pack may use a downloaded object as a thin delta base.
+    pub(crate) fn prepare_pack_group(
+        &self,
+        write: impl FnOnce(&mut dyn Write) -> Result<Vec<Prepared>>,
+        fix_thin: bool,
+    ) -> Result<(Prepared, Vec<Prepared>)> {
         let root = Dir::open(&self.git_path("objects"))
             .map_err(fs_err)?
             .with_resolve(Resolve::new().symlinks(Symlinks::Deny));
@@ -160,13 +187,21 @@ impl Repository {
             Err(e) => return Err(fs_err(e)),
         };
         let (temp, mut file) = Temporary::create(&Arc::new(dir))?;
-        {
+        let related = {
             let mut out = BufWriter::with_capacity(65536, &mut file);
-            write(&mut out)?;
+            let packs = write(&mut out)?;
             out.flush()?;
-        }
+            packs
+        };
         let resolver = |id: &ObjectId| {
             if fix_thin {
+                for other in &related {
+                    if let Some(offset) = other.index.offset_of(id) {
+                        return other
+                            .pack
+                            .read(offset, &other.index, &|base| self.objects().read(base));
+                    }
+                }
                 self.objects().read(id)
             } else {
                 Err(Error::NotFound(crate::error::ObjectKindHint::Object(
@@ -177,12 +212,15 @@ impl Repository {
         let (idx, ids, hash) = index_pack_file(&mut file, self.algo(), fix_thin, &resolver)?;
         let index = PackIndex::parse(self.algo(), &idx)?;
         let pack = FilePack::open(file, self.algo())?;
-        Ok(Prepared {
-            pack,
-            index,
-            ids,
-            pending: PendingPack { temp, idx, hash },
-        })
+        Ok((
+            Prepared {
+                pack,
+                index,
+                ids,
+                pending: PendingPack { temp, idx, hash },
+            },
+            related,
+        ))
     }
 }
 

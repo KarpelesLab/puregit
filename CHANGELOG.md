@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream protocol v2 fetches with `packfile-uris`. Check each downloaded
+  pack against its advertised hash, allow inline deltas to use downloaded
+  bases and discard the staged files if validation fails.
+
 - Stream gzip request bodies in `http-backend`. Check compressed and
   expanded sizes and reject invalid trailers before updating refs,
   including deletion-only requests. Expose `server::http::GzipBody`.

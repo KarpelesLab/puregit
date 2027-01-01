@@ -862,3 +862,90 @@ fn replay_large_http_push_after_challenge() {
     assert_eq!(builds, 1);
     server.join().unwrap();
 }
+
+#[test]
+fn stage_all_offloaded_packs_before_installing_any() {
+    use puregit::{
+        ObjectType,
+        odb::ObjectDatabase,
+        pack::PackWriter,
+        protocol::{AdvertisedRef, v2},
+    };
+    struct Offloads {
+        wire: Vec<u8>,
+        downloads: BTreeMap<String, Vec<u8>>,
+    }
+    impl Transport for Offloads {
+        fn discover(&mut self, _: Service) -> puregit::Result<RefAdvertisement> {
+            unreachable!()
+        }
+        fn exchange(&mut self, _: Service, _: &[u8]) -> puregit::Result<Vec<u8>> {
+            panic!("unexpected buffered fetch")
+        }
+        fn upload_pack_stream(&mut self, _: &[u8]) -> puregit::Result<Option<Box<dyn Read>>> {
+            Ok(Some(Box::new(std::io::Cursor::new(std::mem::take(
+                &mut self.wire,
+            )))))
+        }
+        fn packfile_uri_stream(&mut self, uri: &str) -> puregit::Result<Box<dyn Read>> {
+            Ok(Box::new(std::io::Cursor::new(
+                self.downloads.remove(uri).unwrap(),
+            )))
+        }
+    }
+    for algo in [HashAlgo::Sha1, HashAlgo::Sha256] {
+        let tmp = TempDir::new("offload");
+        let mut repo = Repository::init_with(tmp.path(), algo).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set("fetch", None, "unpackLimit", "0");
+        repo.write_config(&cfg).unwrap();
+        let blob = |data: &[u8]| {
+            let mut w = PackWriter::new(algo);
+            let id = w.add(ObjectType::Blob, data);
+            (id, w.finish().unwrap())
+        };
+        let (a, first) = blob(b"base");
+        let (b, second) = blob(b"other");
+        let (c, inline) = blob(b"inline");
+        let digest =
+            ObjectId::from_bytes(algo, &puregit::hash::hash_bytes(algo, &second.pack)).unwrap();
+        for valid in [false, true] {
+            let expected = if valid { digest } else { first.hash };
+            let uris = vec![
+                (first.hash.to_hex(), "https://cdn.example/first".to_owned()),
+                (expected.to_hex(), "https://cdn.example/second".to_owned()),
+            ];
+            let mut transport = Offloads {
+                wire: v2::encode_fetch_sections(None, &[], &[], &[], &uris, &inline.pack).unwrap(),
+                downloads: BTreeMap::from([
+                    (uris[0].1.clone(), first.pack.clone()),
+                    (uris[1].1.clone(), second.pack.clone()),
+                ]),
+            };
+            let ad = RefAdvertisement {
+                refs: vec![AdvertisedRef {
+                    name: "refs/tags/data".into(),
+                    id: c,
+                }],
+                object_format: algo,
+                capabilities: Default::default(),
+                peeled: Default::default(),
+            };
+            let result = client::fetch_advertised(&mut repo, &mut transport, ad, None, None);
+            if valid {
+                assert_eq!(result.unwrap().received_objects, 3);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("hash mismatch"));
+                assert_eq!(
+                    std::fs::read_dir(repo.git_path("objects/pack"))
+                        .unwrap()
+                        .count(),
+                    0
+                );
+            }
+            for id in [a, b, c] {
+                assert_eq!(repo.objects().contains(&id), valid);
+            }
+        }
+    }
+}
