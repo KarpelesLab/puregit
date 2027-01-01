@@ -234,6 +234,8 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
     let mut abbrev = 7;
     let mut show_short = None;
     let mut patterns = Vec::new();
+    let (mut follow, mut regex, mut all) = (false, false, false);
+    let (mut needle, mut lines) = (None, None);
     let (mut syntax, mut insensitive) = (Syntax::Basic, false);
     let mut before = Vec::new();
     let dashes = args.iter().position(|a| a == "--");
@@ -255,6 +257,14 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
             "--max-count" | "-n" => max = number(value()?)?,
             "--skip" => skip = number(value()?)?,
             "--reverse" => reverse = true,
+            "--follow" => follow = true,
+            "--no-follow" => follow = false,
+            "--pickaxe-all" => all = true,
+            "--pickaxe-regex" => regex = true,
+            "-S" => needle = Some(value()?),
+            "-G" => lines = Some(value()?),
+            s if s.starts_with("-S") => needle = Some(&a[2..]),
+            s if s.starts_with("-G") => lines = Some(&a[2..]),
             "--first-parent" => first_parent = true,
             "--merges" => filter.min_parents = 2,
             "--no-merges" => filter.max_parents = Some(1),
@@ -354,6 +364,33 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
         patch: merges != MergeDiff::Omit,
         ..Formats::NONE
     };
+    if follow && spec.items().len() != 1 {
+        return Err("--follow requires exactly one pathspec".into());
+    }
+    let search = match (needle, lines) {
+        (Some(_), Some(_)) => return Err("-S and -G are mutually exclusive".into()),
+        (Some(s), None) => Some(Pickaxe::Count(
+            if regex {
+                Syntax::Extended
+            } else {
+                Syntax::Fixed
+            }
+            .compile(s, insensitive)?,
+        )),
+        (None, Some(s)) => Some(Pickaxe::ChangedLines(
+            Syntax::Extended.compile(s, insensitive)?,
+        )),
+        _ => None,
+    };
+    if follow {
+        opts.renames = true;
+    }
+    let files = (follow || search.is_some()).then(|| FileFilter {
+        differ: Differ::new(&repo, opts.clone()),
+        follow,
+        search,
+        all,
+    });
     let mut printer = CommitPrinter::new(&repo, opts, pretty, merges, default, spec.clone())?;
     listing.abbrev = show_short
         .unwrap_or(matches!(printer.pretty, Pretty::Oneline))
@@ -378,7 +415,7 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
     let mut trees = Vec::new();
     let (mut count, mut left_count) = (0, 0);
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    let mut output = |id: ObjectId, c: Commit| -> CmdResult {
+    let mut output = |id: ObjectId, c: Commit, selected: Option<Vec<Change>>| -> CmdResult {
         let is_left = left.contains(&id);
         count += 1;
         left_count += usize::from(is_left);
@@ -414,7 +451,7 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
                 writeln!(out, "commit {}", hash(&id))?;
             }
             let mut buf = Vec::new();
-            printer.commit(&id, c, &mut buf)?;
+            printer.selected_commit(&id, c, selected.as_deref(), &mut buf)?;
             out.write_all(&buf)?;
         }
         Ok(())
@@ -422,6 +459,24 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
     while max > 0
         && let Some((id, c)) = walk.next()?
     {
+        let selected = if let Some(files) = &files
+            && !(reverse && follow)
+        {
+            if c.parents.len() > 1 && !first_parent {
+                if files.search.is_some() {
+                    continue;
+                }
+                None
+            } else {
+                let changes = files.select(&c, &mut walk.spec)?;
+                if changes.is_empty() {
+                    continue;
+                }
+                Some(changes)
+            }
+        } else {
+            None
+        };
         if !filter.matches(&c)
             || (listing.left_only && !left.contains(&id))
             || (listing.right_only && left.contains(&id))
@@ -434,13 +489,21 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
         }
         max -= 1;
         if reverse {
-            deferred.push((id, c));
+            deferred.push((id, c, selected));
         } else {
-            output(id, c)?;
+            output(id, c, selected)?;
         }
     }
-    for (id, c) in deferred.into_iter().rev() {
-        output(id, c)?;
+    for (id, c, mut selected) in deferred.into_iter().rev() {
+        // Git applies rename following in display order for --reverse.
+        if follow && let Some(files) = &files {
+            let changes = files.select(&c, &mut walk.spec)?;
+            if changes.is_empty() {
+                continue;
+            }
+            selected = Some(changes);
+        }
+        output(id, c, selected)?;
     }
     if listing.objects && !listing.quiet {
         count += list_objects(&repo, &revisions, &trees, &spec, &listing, &mut out)?;
@@ -520,4 +583,84 @@ fn list_objects(
         }
     }
     Ok(count)
+}
+
+enum Pickaxe {
+    Count(Regex),
+    ChangedLines(Regex),
+}
+
+impl Pickaxe {
+    fn matches(&self, differ: &Differ<'_>, change: &Change) -> Result<bool, Fail> {
+        if change.old.map(|s| s.1) == change.new.map(|s| s.1) {
+            return Ok(false);
+        }
+        let (old, new) = differ.contents(change)?;
+        Ok(match self {
+            Self::Count(pattern) => {
+                pattern.find_iter(&old).count() != pattern.find_iter(&new).count()
+            }
+            Self::ChangedLines(pattern) => {
+                if differ.is_binary(&change.path, &old) || differ.is_binary(&change.path, &new) {
+                    return Ok(false);
+                }
+                puregit::diff::any_changed_line(&old, &new, &differ.opts.hunks, |line| {
+                    pattern.is_match(line.strip_suffix(b"\n").unwrap_or(line))
+                })
+            }
+        })
+    }
+}
+
+struct FileFilter<'a> {
+    differ: Differ<'a>,
+    follow: bool,
+    search: Option<Pickaxe>,
+    all: bool,
+}
+
+impl FileFilter<'_> {
+    // Follow a single path back across a rename. Only widen the diff to
+    // consider other paths if this looks like a new file at its current name.
+    fn select(&self, commit: &Commit, spec: &mut Pathspec) -> Result<Vec<Change>, Fail> {
+        let before = commit
+            .parents
+            .first()
+            .map(|p| read_commit(self.differ.repo, p).map(|c| c.tree))
+            .transpose()?;
+        let mut changes = self.differ.trees(before, Some(commit.tree), spec)?;
+        if self.follow && before.is_some() && changes.len() == 1 && changes[0].old.is_none() {
+            let mut all = self
+                .differ
+                .trees(before, Some(commit.tree), &Pathspec::default())?;
+            if let Some(at) = all
+                .iter()
+                .position(|ch| ch.path == changes[0].path && ch.from.is_some())
+            {
+                let renamed = all.swap_remove(at);
+                let path = &renamed.from.as_ref().unwrap().path;
+                let mut magic = pathspec::Magic::default();
+                magic.literal = true;
+                *spec = Pathspec::from_items(vec![PathspecItem::new(path, magic, path.clone(), 0)]);
+                changes[0] = renamed;
+            }
+        }
+        let Some(search) = &self.search else {
+            return Ok(changes);
+        };
+        if matches!(search, Pickaxe::ChangedLines(_)) {
+            self.differ
+                .load_attributes(changes.iter().map(|c| c.path.as_slice()))?;
+        }
+        let mut hits = Vec::new();
+        for (index, change) in changes.iter().enumerate() {
+            if search.matches(&self.differ, change)? {
+                if self.all {
+                    return Ok(changes);
+                }
+                hits.push(index);
+            }
+        }
+        Ok(hits.into_iter().map(|at| changes[at].clone()).collect())
+    }
 }

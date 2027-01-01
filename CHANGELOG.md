@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Follow files across renames with `log --follow`. Search for changed lines
+  with `-G` or a change in occurrence counts with `-S`, including regular
+  expressions, matching paths and whole changesets.
+
 - `rev-list`, revision ranges, negative tips, history filters, decorations and
   additional pretty formats. Respect shallow boundaries even with borrowed
   parent objects. Buffer history output and skip reading queued parents twice.

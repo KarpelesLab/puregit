@@ -139,3 +139,38 @@ fn strict_iso_dates_keep_the_offset() {
     );
     c.same(&p, &p, &["log", "-1", "--format=%aI %cI"]);
 }
+
+#[test]
+fn changes_to_matching_lines_and_rename_history() {
+    let Some(c) = Ctx::new("log-changes") else {
+        return;
+    };
+    let p = c.copy("changes");
+    c.git_ok(&p, &["mv", "a.txt", "moved"]);
+    c.git_ok(&p, &["commit", "-m", "move"]);
+    support::write(&p, "moved", "world\nhello\nagain\n");
+    support::write(&p, "unrelated", "new file\n");
+    c.git_ok(&p, &["add", "."]);
+    c.git_ok(&p, &["commit", "-m", "edit"]);
+    for args in [
+        &["--oneline", "--follow", "--", "moved"][..],
+        &["--name-status", "--follow", "--", "moved"],
+        &["--follow", "-p", "--", "moved"],
+        &["--reverse", "--follow", "--", "moved"],
+        &["--oneline", "-Sworld"],
+        &["--oneline", "-S", "hello", "--follow", "--", "moved"],
+        &["--oneline", "-G^world$"],
+        &["--oneline", "-G", "c[0-9]+ changed"],
+        &["--oneline", "--pickaxe-regex", "-Sc[0-9]+ changed"],
+        &["--name-only", "-Sagain"],
+        &["--name-status", "-Sagain", "--pickaxe-all"],
+        &["--oneline", "-i", "-SAGAIN"],
+        &["-p", "-Gagain"],
+        &["--oneline", "--follow"],
+        &["--oneline", "--follow", "--", "moved", "dir"],
+    ] {
+        let mut flags = vec!["log"];
+        flags.extend_from_slice(args);
+        c.same(&p, &p, &flags);
+    }
+}

@@ -2189,6 +2189,16 @@ impl<'r> CommitPrinter<'r> {
 
     /// Prints a commit and what it changed.
     fn commit(&mut self, id: &ObjectId, c: Commit, out: &mut Vec<u8>) -> CmdResult {
+        self.selected_commit(id, c, None, out)
+    }
+
+    fn selected_commit(
+        &mut self,
+        id: &ObjectId,
+        c: Commit,
+        selected: Option<&[Change]>,
+        out: &mut Vec<u8>,
+    ) -> CmdResult {
         let c = commit_in_utf8(c);
         // An empty format prints nothing at all for the commit itself.
         let silent = matches!(&self.pretty, Pretty::Format { template, .. } if template.is_empty());
@@ -2209,7 +2219,16 @@ impl<'r> CommitPrinter<'r> {
             out.push(b'\n');
         }
         let mut changes = Vec::new();
-        let set_off = self.changes(&c, &mut changes)?;
+        let set_off = if let Some(selected) = selected {
+            if self.formats != Formats::NONE {
+                self.differ.print(selected, self.formats, &mut changes)?;
+                !selected.is_empty()
+            } else {
+                false
+            }
+        } else {
+            self.changes(&c, &mut changes)?
+        };
         let combined = c.parents.len() > 1 && !self.first_parent;
         if set_off && !silent && (combined || !one_line) {
             if self.formats.stat && self.formats.patch && !one_line && !combined {
@@ -2534,6 +2553,7 @@ impl Formats {
 
 /// The options common to `diff`, `show`, `log` and `diff-tree`, preset from the
 /// configuration.
+#[derive(Clone)]
 struct DiffOpts {
     /// What was asked for; `None` is `-s`, nothing.
     formats: Option<Formats>,

@@ -767,6 +767,26 @@ impl HunkOptions {
     }
 }
 
+/// Test only lines that were added or removed, without formatting a patch.
+/// Lines include a final newline if present in the source.
+pub fn any_changed_line(
+    old: &[u8],
+    new: &[u8],
+    options: &HunkOptions,
+    mut predicate: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    if old == new {
+        return false;
+    }
+    let left = split_lines(old);
+    let right = split_lines(new);
+    let changed = compare(&left, &right, options.method());
+    left.into_iter()
+        .zip(changed.old)
+        .chain(right.into_iter().zip(changed.new))
+        .any(|(line, changed)| changed && predicate(line))
+}
+
 /// The hunks of a unified diff of `old` vs `new`, without a file header; empty
 /// when the inputs are identical.
 ///
