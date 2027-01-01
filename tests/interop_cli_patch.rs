@@ -266,3 +266,30 @@ fn stash_selected_changes() {
         }
     }
 }
+
+#[test]
+fn staging_menu() {
+    let Some(ctx) = Ctx::new("menu") else { return };
+    for script in [
+        "q\n",
+        "s\n2\n1-2\n-2\n\n6\n1\nr\n*\ns\nq\n",
+        "a\n1,2\n\nr\n1\n\nh\nq\n",
+        "p\n*\ny\nn\ny\ns\nq\n",
+        "u\nf\n\ns\nq\n",
+    ] {
+        let g = fixture(&ctx, "git");
+        let p = fixture(&ctx, "pure");
+        for d in [&g, &p] {
+            write(d, "abc1", "new\n");
+            write(d, "abcde", "two\n");
+        }
+        let args = ["add", "-i"];
+        let (a, b) = ctx.both_stdin(&g, &p, &args, script.as_bytes());
+        assert_same(&args, &a, &b);
+        assert_eq!(
+            ctx.git_ok(&g, &["write-tree"]),
+            ctx.git_ok(&p, &["write-tree"])
+        );
+        assert_eq!(ctx.git_ok(&g, &["diff"]), ctx.git_ok(&p, &["diff"]));
+    }
+}

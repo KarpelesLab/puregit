@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stage files and review diffs with the `add -i` menu. Revert selected
+  index entries by reusing their original object IDs.
+
 - Stash selected hunks with `stash -p` and restore changes interactively from
   explicit tree snapshots to the index and worktree. Share rollback and
   preimage checks with `apply` and reuse the loaded content for hunk display.

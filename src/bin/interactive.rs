@@ -1,5 +1,6 @@
 //! Interactive hunk selection. Never invoke a patch program or stage a
 //! later version of a file than the one displayed to the user.
+pub(super) mod menu;
 use super::*;
 use puregit::index::{EXT_INTENT_TO_ADD, EXT_SKIP_WORKTREE, Index};
 use puregit::patch::{Hunk, Line, apply};
@@ -434,6 +435,10 @@ fn update_index(repo: &Repository, mut index: Index, updates: Vec<Update>) -> Re
                 .push(puregit::checkout::fresh_entry(&update.path, mode, id));
         }
     }
+    sorted_index(index)
+}
+
+fn sorted_index(mut index: Index) -> Result<Index, Fail> {
     index
         .entries
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));

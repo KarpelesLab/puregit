@@ -266,6 +266,14 @@ fn main() -> ExitCode {
     }
 
     let rest = &args[1..];
+    if command == "add"
+        && rest
+            .iter()
+            .take_while(|s| s.as_str() != "--")
+            .any(|s| matches!(s.as_str(), "-i" | "--interactive"))
+    {
+        return finish(interactive::menu::run(&raw[1..]));
+    }
     if matches!(command.as_str(), "add" | "reset" | "restore" | "checkout")
         && rest
             .iter()
@@ -464,7 +472,7 @@ commands:
     cat-file -t|-p|-s|-e <object>  show an object's type, contents, or size
     cat-file --batch[-check]    print type/size[/contents] for names on stdin
     rev-parse <rev>...          resolve revisions to object ids
-    add [-p|-A|-u|--renormalize] [-f] [-n] [-N] <pathspec>...
+    add [-i|-p|-A|-u|--renormalize] [-f] [-n] [-N] <pathspec>...
                                 stage working-tree files (or deletions)
     rm [--cached] [-r] [-f] <file>...
                                 remove files from the index and work tree

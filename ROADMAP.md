@@ -55,10 +55,6 @@ Each item is marked with what there is to build on:
 - [ ] `sparse-checkout` **[new]**: skip-worktree entries are respected, but patterns are
       neither read nor applied.
 
-### Merge, diff and status
-
-- [ ] Interactive modes **[partial]**: the `add -i` menu.
-
 ### Plumbing for scripts
 
 - [ ] `merge-tree -z` **[partial]**: report all associated paths for complex

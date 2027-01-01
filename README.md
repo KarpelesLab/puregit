@@ -131,6 +131,9 @@ matches git's HEAD, history, and checkout exactly).
   `apply --3way` and `am -3` can reconstruct the original blob for content
   merges. Inspect unresolved index stages with `ls-files -u` or select
   `--ours`, `--theirs` or `--union` during three-way application.
+- **Interactive staging** with `add -i` includes status, update, revert,
+  adding untracked files, patch selection and staged diff review. Select
+  files by number, range or unique prefix.
 - **Interactive changes** use `add -p`, `commit -p`, `reset -p`,
   `stash -p`, `restore -p` and `checkout -p` on text files. Restore hunks
   from an explicit tree, select the index or worktree, or update both.
