@@ -1101,6 +1101,8 @@ fn dwim_ref_name(repo: &Repository, name: &str) -> Option<String> {
 
 /// Resolves the base of a revision (before any `~`/`^` suffix).
 fn resolve_base(repo: &Repository, base: &str) -> Result<ObjectId, RevErr> {
+    let previous = switch::previous(repo, base);
+    let base = previous.as_deref().unwrap_or(base);
     let algo = repo.algo();
     if base == "FETCH_HEAD" {
         let data = WorkDir::open(repo.git_dir())
@@ -1144,11 +1146,11 @@ fn resolve_base(repo: &Repository, base: &str) -> Result<ObjectId, RevErr> {
             return Err(RevErr::Unknown);
         }
         let log = read_log(repo, &refname).ok_or(RevErr::Unknown)?;
-        let lines: Vec<&str> = log.lines().filter(|l| !l.is_empty()).collect();
-        let line = lines
-            .len()
-            .checked_sub(n + 1)
-            .and_then(|i| lines.get(i))
+        let line = log
+            .lines()
+            .rev()
+            .filter(|l| !l.is_empty())
+            .nth(n)
             .ok_or(RevErr::Unknown)?;
         let new = line.split(' ').nth(1).ok_or(RevErr::Unknown)?;
         return ObjectId::from_hex(algo, new).map_err(|_| RevErr::Unknown);

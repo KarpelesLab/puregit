@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Resolve previous checkouts with `@{-n}` in revisions, including suffixes
+  and paths. Accept `-` in `switch`, `checkout` and `merge`. Read numeric
+  reflog selectors from the end without allocating a separate line index.
+
 - Negotiate delayed filter checkout in protocol v2. Accept multiple
   rounds of available blobs and validate each path against the outstanding
   requests for its driver. Check clone ownership before starting filters.

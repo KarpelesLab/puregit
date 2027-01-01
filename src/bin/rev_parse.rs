@@ -137,7 +137,11 @@ pub(super) fn cmd_rev_parse(args: &[String]) -> CmdResult {
     }
     for spec in &revs {
         if abbrev_ref || full_name {
-            let base = spec.as_str();
+            let previous = switch::previous(&repo, spec);
+            let base = previous.as_deref().unwrap_or(spec);
+            if previous.is_some() && ObjectId::from_hex(repo.algo(), base).is_ok() {
+                continue;
+            }
             let full = if base == "HEAD" || base == "@" {
                 // An unborn HEAD does not resolve, so it has no name either.
                 match (repo.refs().lookup("HEAD"), repo.head_id()) {

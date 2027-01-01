@@ -20,12 +20,18 @@ pub(super) fn cmd_checkout(args: &[String]) -> CmdResult {
                 i += 1;
                 new_branch = Some(args.get(i).ok_or_else(|| usage("checkout", SYN))?.clone());
             }
+            "-" => positional.push("@{-1}".to_owned()),
             s if s.starts_with('-') => return Err(unknown_option("checkout", s, SYN)),
             s => positional.push(s.to_string()),
         }
         i += 1;
     }
     let repo = open_here()?;
+    if let Some(first) = positional.first_mut()
+        && let Some(previous) = switch::previous(&repo, first)
+    {
+        *first = previous;
+    }
     let opts = SwitchOpts {
         quiet,
         mode,

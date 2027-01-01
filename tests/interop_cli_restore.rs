@@ -99,3 +99,43 @@ fn selection_is_checked_before_writing() {
         assert_eq!(fs::read(out.join("b.txt")).unwrap(), b"outside");
     }
 }
+
+#[test]
+fn previous_checkout_uses_branch_names_and_detached_commits() {
+    let Some(c) = Ctx::new("previous-checkout") else {
+        return;
+    };
+    let (g, p) = c.pair("previous");
+    for args in [
+        &["switch", "-c", "sample", "HEAD~1"][..],
+        &["rev-parse", "@{-1}", "@{-1}^", "@{-1}:a.txt"],
+        &["rev-parse", "--symbolic-full-name", "@{-1}"],
+        &["switch", "-"],
+        &["rev-parse", "--abbrev-ref", "@{-1}"],
+        &["checkout", "-"],
+        &["checkout", "--detach", "main"],
+        &["switch", "@{-1}"],
+        &["rev-parse", "@{-1}", "@{-2}", "@{-3}"],
+        &["rev-parse", "--abbrev-ref", "@{-1}"],
+        &["checkout", "-"],
+        &["switch", "-"],
+    ] {
+        let (git, pure) = c.same(&g, &p, args);
+        assert!(git.ok(), "{args:?} {} {}", git.err(), pure.err());
+        c.same(&g, &p, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        c.same(&g, &p, &["rev-parse", "HEAD"]);
+    }
+    c.same(&g, &p, &["switch", "main"]);
+    c.same(&g, &p, &["switch", "sample"]);
+    let (a, b) = c.same(&g, &p, &["merge", "--ff-only", "-"]);
+    assert!(a.ok(), "{} {}", a.err(), b.err());
+    c.same(&g, &p, &["rev-parse", "HEAD"]);
+    for spec in [
+        "@{-0}",
+        "@{-999}",
+        "@{-999999999999999999999999}",
+        "HEAD@{18446744073709551615}",
+    ] {
+        assert_eq!(c.pure(&p, &["rev-parse", "--verify", "-q", spec]).code, 1);
+    }
+}

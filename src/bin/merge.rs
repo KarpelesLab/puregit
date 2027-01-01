@@ -219,6 +219,12 @@ pub(super) fn merge_in(
 ) -> CmdResult {
     use puregit::merge::{FastForward, MergeOptions, MergeStatus};
     let mut opts = parse_merge(args)?;
+    if let [name] = opts.commits.as_mut_slice() {
+        let spec = if name == "-" { "@{-1}" } else { name.as_str() };
+        if let Some(previous) = switch::previous(repo, spec) {
+            *name = previous;
+        }
+    }
     if repo.work_tree().is_none() {
         return Err("this operation must be run in a work tree".into());
     }
