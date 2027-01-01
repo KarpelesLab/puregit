@@ -314,6 +314,13 @@ impl WorkDir {
     ) -> Result<std::fs::File> {
         let rel = check_rel(rel)?;
         self.prepare_leaf(rel)?;
+        self.create_new(rel, content, exec)
+    }
+
+    /// Create a regular file without replacing an existing entry. Parent
+    /// directories must already exist. No component may be a symlink.
+    pub fn create_new(&self, rel: &[u8], content: &[u8], exec: bool) -> Result<std::fs::File> {
+        let rel = check_rel(rel)?;
         let mode = if exec { 0o777 } else { 0o666 };
         let handle = self
             .root

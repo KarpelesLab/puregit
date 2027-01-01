@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Export patch series with `format-patch`, including UTF-8 mail headers,
+  revision ranges, numbered files, sign-offs, diffstats and binary patches.
+  Add exclusive file creation to `WorkDir`.
+
 - Apply text and binary patches to the worktree, index or both. Add path
   and preimage checks, summary and stats modes, reverse application, and
   rollback of earlier worktree writes on a later failure.

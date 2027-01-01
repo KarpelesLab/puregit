@@ -30,6 +30,7 @@ mod diff_driver;
 mod diff_tree;
 mod editor;
 mod fetch;
+mod format_patch;
 mod fsck;
 mod global;
 mod grep;
@@ -314,6 +315,7 @@ fn main() -> ExitCode {
         "bisect" => bisect::run(rest),
         "blame" => blame::run(rest, false),
         "annotate" => blame::run(rest, true),
+        "format-patch" => format_patch::run(rest),
         "apply" => apply::run(rest),
         "archive" => archive::run(rest),
         "get-tar-commit-id" => archive::tar_commit(rest),
@@ -438,6 +440,7 @@ commands:
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
     interpret-trailers [--parse] [--trailer <key>=<value>]... [<file>...]
+    format-patch [--stdout | -o <dir>] [--root] [-<n>] [<range>]
     apply [--check] [--index | --cached] [-R] [-p<n>] [<patch>...]
     archive [--format=<fmt>] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]
     get-tar-commit-id         read the commit ID from a Git tar archive
@@ -565,6 +568,7 @@ const SUBCOMMANDS: &[&str] = &[
     "bisect",
     "blame",
     "annotate",
+    "format-patch",
     "apply",
     "archive",
     "get-tar-commit-id",
@@ -3845,7 +3849,18 @@ impl<'r> Differ<'r> {
         if old_id == new_id {
             return Ok(s);
         }
-        s.extend(format!("index {}..{}", self.short_id(old_id), self.short_id(new_id)).bytes());
+        self.load_attributes([c.old_path(), &c.path[..]].into_iter())?;
+        let (old, new) = self.contents(c)?;
+        let binary = self.is_binary(c.old_path(), &old) || self.is_binary(&c.path, &new);
+        let display = |id: Option<ObjectId>| {
+            if binary && self.opts.binary_patch {
+                id.unwrap_or_else(|| ObjectId::zero(self.repo.algo()))
+                    .to_hex()
+            } else {
+                self.short_id(id)
+            }
+        };
+        s.extend(format!("index {}..{}", display(old_id), display(new_id)).bytes());
         if let (Some(old), Some(new)) = (old_mode, new_mode)
             && old == new
         {
@@ -3853,8 +3868,6 @@ impl<'r> Differ<'r> {
         }
         s.push(b'\n');
 
-        self.load_attributes([c.old_path(), &c.path[..]].into_iter())?;
-        let (old, new) = self.contents(c)?;
         let label = |present: bool, label: &[u8]| {
             if present {
                 label.to_vec()
@@ -3863,7 +3876,7 @@ impl<'r> Differ<'r> {
             }
         };
         let (from, to) = (label(c.old.is_some(), &a), label(c.new.is_some(), &b));
-        if self.is_binary(c.old_path(), &old) || self.is_binary(&c.path, &new) {
+        if binary {
             if self.opts.binary_patch {
                 s.extend(puregit::patch::binary_patch(&old, &new)?);
             } else {

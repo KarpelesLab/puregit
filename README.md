@@ -113,6 +113,10 @@ matches git's HEAD, history, and checkout exactly).
 - **Message trailers** can be read or edited with `interpret-trailers`
   and added with `commit --trailer`. Supports configured keys, separators,
   placement and duplicate policies, and preserves patch text after a divider.
+- **Patch series** can be exported with `format-patch` to an mbox stream or
+  individual files. Select a range, a count or paths, configure subjects,
+  numbering, addresses, signatures and sign-offs, and include binary data.
+  Existing output files are protected against replacement.
 - **Patch application** supports `apply` with `--check`, `--cached`,
   `--index`, `-R`, path stripping and selection, whitespace fixes,
   recounting and change summaries. Parse Git and unified diffs including
