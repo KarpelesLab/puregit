@@ -83,13 +83,6 @@ impl Repository {
     }
 }
 
-/// The entry that says what a new version of the file at `path` replaces: of a
-/// path with conflicts, our side.
-pub(crate) fn staged_version<'i>(index: &'i Index, path: &[u8]) -> Option<&'i IndexEntry> {
-    let mut entries = index.entries.iter().filter(|e| e.path == path);
-    entries.find(|e| matches!(e.stage, 0 | 2))
-}
-
 /// The settings and attributes that decide how files are converted.
 pub(crate) struct Converter<'r> {
     repo: &'r Repository,

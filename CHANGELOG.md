@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Batch staging for `add` and `commit -a`, with one conversion setup and
+  index write per batch. Index writers respect Git's exclusive lock file.
+
 - `restore`, `checkout-index` and the path forms of `checkout` and `reset`,
   with staging, conflict stages and work tree conversion.
 

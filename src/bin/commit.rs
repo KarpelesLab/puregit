@@ -53,18 +53,19 @@ pub(super) fn cmd_commit(args: &[String]) -> CmdResult {
             .with_ignore_submodules(Some(IgnoreSubmodules::Dirty));
         let status = puregit::status::status_with(&repo, &options)?;
         let wd = open_work_dir(&work_tree(&repo, "commit")?)?;
-        let before = repo.index()?;
+        let mut lock = repo.lock_index()?;
+        let mut index = repo.index()?;
+        let mut edits = BTreeMap::new();
         for (path, now) in tracked_changes(&repo, &wd, status.unstaged, status.unmerged) {
-            let staged = match now {
-                Tracked::Submodule => add_repository(&repo, &path),
-                _ => add_file(&repo, &path),
+            let action = match now {
+                Tracked::Submodule => add::gitlink(&repo, &path)?,
+                _ => puregit::repository::Stage::File,
             };
-            if staged.is_err() {
-                // As if none had been staged.
-                repo.write_index(&before)?;
-            }
-            staged?;
+            edits.insert(path, action);
         }
+        repo.stage_paths(&mut index, &edits)?;
+        lock.prepare(&index)?;
+        lock.publish()?;
     }
     let index = repo.index()?;
     let tree = puregit::tree_builder::write_tree_from_index(repo.objects(), &index)?;

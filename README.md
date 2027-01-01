@@ -72,6 +72,8 @@ matches git's HEAD, history, and checkout exactly).
   refs and grafts, and `Repository::objects()` to read the physical objects.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3 index with `write-tree`; the `.git/config` INI format.
+- **Batch staging** uses `Repository::stage_paths` to apply many edits in memory.
+  Acquire `Repository::lock_index` before reading, then prepare and publish once.
 - **Local porcelain** — `add`, `rm`, `mv`, `commit`, `status` with rename
   detection, `log`, checkout and `reset`. Checkout and merge refuse to overwrite
   uncommitted or untracked work. Merges follow renamed files and directories,

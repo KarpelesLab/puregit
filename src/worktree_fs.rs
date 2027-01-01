@@ -442,7 +442,7 @@ fn link_target_from_raw(target: Vec<u8>) -> Vec<u8> {
 }
 
 /// Adopts an `oscall` handle as a `std::fs::File` (same descriptor/handle).
-fn to_std_file(handle: toctou::oscall::OwnedHandle) -> std::fs::File {
+pub(crate) fn to_std_file(handle: toctou::oscall::OwnedHandle) -> std::fs::File {
     #[cfg(unix)]
     {
         std::fs::File::from(std::os::fd::OwnedFd::from(handle))

@@ -638,3 +638,27 @@ fn unicode_and_space_paths() {
     ctx.same(&g, &p, &["log", "--format=%s", "-1"]);
     ctx.fsck_clean(&p);
 }
+
+#[test]
+fn add_respects_index_lock_and_batches_edits() {
+    let ctx = ctx!("batch-add");
+    let (g, p) = ctx.pair("batch");
+    for dir in [&g, &p] {
+        for i in 0..100 {
+            write(dir, &format!("batch/{i}"), &format!("{i}\n"));
+        }
+        write(dir, "a.txt", "edit\n");
+        std::fs::remove_file(dir.join("dir/d.txt")).unwrap();
+        write(dir, ".git/index.lock", "another writer");
+    }
+    for (tool, dir) in [(Tool::Git, &g), (Tool::Pure, &p)] {
+        let before = read(dir, ".git/index");
+        assert!(!ctx.run(tool, dir, &["add", "-A"]).ok());
+        assert_eq!(read(dir, ".git/index"), before);
+        assert_eq!(read(dir, ".git/index.lock").unwrap(), b"another writer");
+        std::fs::remove_file(dir.join(".git/index.lock")).unwrap();
+    }
+    ctx.same(&g, &p, &["add", "-A"]);
+    same_tree(&ctx, &g, &p);
+    same_state(&ctx, &g, &p);
+}

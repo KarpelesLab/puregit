@@ -18,6 +18,8 @@ pub(crate) mod conversion;
 mod history;
 pub mod identity;
 mod maintenance;
+mod staging;
+pub use staging::{IndexLock, Stage};
 pub(crate) mod submodule;
 
 pub use conversion::NoticeHandler;
@@ -427,9 +429,9 @@ impl Repository {
 
     /// Writes the staging index back to `.git/index`.
     pub fn write_index(&self, index: &Index) -> Result<()> {
-        let checked = self.smudge_racy_entries(index)?;
-        let bytes = checked.as_ref().unwrap_or(index).serialize();
-        crate::vfs::write_file(&self.git_path("index"), &bytes)
+        let mut lock = self.lock_index()?;
+        lock.prepare(index)?;
+        lock.publish()
     }
 
     /// Clears the cached size of every entry whose file was edited within the
@@ -506,7 +508,7 @@ impl Repository {
 
     /// Builds an [`Index`] mirroring a tree (stage-0 entries, zeroed stat
     /// fields). Shared by [`read_tree`](Self::read_tree) and worktree setup.
-    fn index_from_tree(&self, tree_id: &ObjectId) -> Result<Index> {
+    pub fn index_from_tree(&self, tree_id: &ObjectId) -> Result<Index> {
         let flat = crate::walk::flatten_tree(&self.odb, tree_id)?;
         let mut index = Index::new(self.algo);
         for (path, (mode, id)) in flat {
@@ -1062,67 +1064,17 @@ impl Repository {
     }
 
     fn stage_file(&self, path: &[u8], renormalize: bool) -> Result<ObjectId> {
-        use conversion::{Clean, Converter, staged_version};
-        let wd = self.work_dir("cannot add: bare repository has no work tree")?;
-        if !crate::index::is_safe_index_path(path) {
-            let shown = String::from_utf8_lossy(path);
-            return Err(Error::Io(alloc::format!("add: unsafe path '{shown}'")));
-        }
-
-        // A symlink is staged as itself — a blob holding the link target, mode
-        // 120000 — never as the file it points at (`WorkDir::read` reports
-        // the link, not its target).
-        //
-        // `git add` of a file removed from the work tree stages its deletion;
-        // so does a path that is not a file or link at all (a directory, or
-        // one reached only through a link), and — as before — one that could
-        // not be read.
-        let entry = match wd.read(path) {
-            Ok(Some(entry)) => entry,
-            Ok(None) | Err(_) => {
-                let mut index = self.index()?;
-                index.entries.retain(|e| e.path != path);
-                self.write_index(&index)?;
-                return Ok(ObjectId::zero(self.algo));
-            }
-        };
-        let is_link = entry.mode == crate::object::tree::FileMode::Symlink;
+        let mut lock = self.lock_index()?;
         let mut index = self.index()?;
-        // Of a file that goes through Git LFS, the real content is put in the LFS
-        // store and the small pointer blob committed instead (unless the file
-        // still is that pointer). Line endings and the like are converted.
-        let id = if is_link {
-            self.odb.write(ObjectType::Blob, &entry.content)?
+        let action = if renormalize {
+            Stage::Renormalize
         } else {
-            let converter =
-                Converter::for_paths(self, self.effective_config()?, Some(&index), [path])?;
-            let at = converter.at(path)?;
-            let old = staged_version(&index, path).filter(|_| !renormalize);
-            if let Some(old) = old
-                && !at.is_noop()
-                && old.mode & 0o170000 == 0o100000
-                && converter.vouched(&at, index.read_from, old, &entry)
-            {
-                // Not modified as far as git is concerned.
-                return Ok(old.id);
-            }
-            let how = Clean {
-                write: true,
-                // Changing the line endings is the purpose of renormalizing.
-                safe_crlf: match renormalize {
-                    true => crate::convert::SafeCrlf::Off,
-                    false => converter.settings.safe_crlf,
-                },
-                ..Clean::compare(old.map(|e| &e.id))
-            };
-            let blob = converter.clean(&at, path, (&entry.content[..]).into(), how)?;
-            self.odb.write(ObjectType::Blob, &blob)?
+            Stage::File
         };
-
-        let entry = build_index_entry(&entry.metadata, is_link, path, id);
-        index.entries.retain(|e| e.path != path);
-        index.entries.push(entry);
-        self.write_index(&index)?;
+        self.stage_paths(&mut index, &[(path.to_vec(), action)].into())?;
+        let id = index.get(path).map_or(ObjectId::zero(self.algo), |e| e.id);
+        lock.prepare(&index)?;
+        lock.publish()?;
         Ok(id)
     }
 

@@ -50,7 +50,7 @@ mod verify_pack;
 mod worktree;
 mod write_tree;
 
-use add::{Tracked, add_file, add_repository, cmd_add, is_trackable, tracked_changes};
+use add::{Tracked, cmd_add, is_trackable, tracked_changes};
 use branch::cmd_branch;
 use cat_file::cmd_cat_file;
 use check_ignore::cmd_check_ignore;

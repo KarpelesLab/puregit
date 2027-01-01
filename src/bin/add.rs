@@ -1,4 +1,5 @@
 use super::*;
+use puregit::repository::Stage;
 
 /// `add [-A | -u | --renormalize] [-f] [-n] [-N] [-v] <pathspec>...` — stages files, or their
 /// deletion. Pathspecs are relative to the current directory; `-A` and `-u`
@@ -56,7 +57,8 @@ pub(super) fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
         return Ok(());
     }
     let wd = open_work_dir(&cwd.root)?;
-    let index = repo.index()?;
+    let lock = (!dry_run).then(|| repo.lock_index()).transpose()?;
+    let mut index = repo.index()?;
     let tracked: BTreeMap<&[u8], u32> = index
         .entries
         .iter()
@@ -159,25 +161,27 @@ pub(super) fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
             out.extend_from_slice(b"'\n");
         }
     };
+    let mut edits = BTreeMap::new();
     let mut stage = || -> CmdResult {
         for (path, now) in &changed {
             let gone = *now == Tracked::Gone;
             say(if gone { "remove" } else { "add" }, path);
             // With `-N`, the changes to a file already tracked are left alone.
             if !dry_run && (gone || !intent) {
-                match now {
-                    Tracked::Submodule => add_repository(&repo, path)?,
-                    Tracked::File if renormalize => {
-                        repo.renormalize_path(path)?;
-                    }
-                    _ => add_file(&repo, path)?,
-                }
+                check_trackable(path)?;
+                let action = match now {
+                    Tracked::Submodule => gitlink(&repo, path)?,
+                    Tracked::File if renormalize => Stage::Renormalize,
+                    _ => Stage::File,
+                };
+                edits.insert(path.clone(), action);
             }
         }
         for path in &unchanged {
             // Nothing to stage, but the file's times are recorded anew.
             if !dry_run && !intent && !changed.contains_key(path) && spec.matches(path) {
-                add_file(&repo, path)?;
+                check_trackable(path)?;
+                edits.insert(path.clone(), Stage::File);
             }
         }
         for path in &untracked {
@@ -194,29 +198,37 @@ pub(super) fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
                 .map(|(p, _)| *p)
                 .take_while(|p| p.starts_with(&dir));
             for other in above.chain(beneath) {
-                drop_entry(&repo, other)?;
+                edits.insert(other.to_vec(), Stage::Remove);
             }
             match path.strip_suffix(b"/") {
                 Some(module) => {
-                    add_repository(&repo, module)?;
+                    edits.insert(module.to_vec(), gitlink(&repo, module)?);
                     eprintln!(
                         "warning: adding embedded git repository: {}",
                         String::from_utf8_lossy(module)
                     );
                 }
-                None if intent => add_intent(&repo, path)?,
-                None => add_file(&repo, path)?,
+                None => {
+                    check_trackable(path)?;
+                    edits.insert(
+                        path.clone(),
+                        if intent { Stage::Intent } else { Stage::File },
+                    );
+                }
             }
         }
         Ok(())
     };
     let result = stage();
-    if result.is_err() && !dry_run {
-        // As if nothing had been staged before the file that cannot be.
-        repo.write_index(&index)?;
-    }
     emit(&out);
     result?;
+    if let Some(mut lock) = lock
+        && !edits.is_empty()
+    {
+        repo.stage_paths(&mut index, &edits)?;
+        lock.prepare(&index)?;
+        lock.publish()?;
+    }
     if ignored.is_empty() {
         return Ok(());
     }
@@ -318,13 +330,6 @@ fn list_untracked(
     Ok(())
 }
 
-/// Stages the file `path` as it is in the work tree, or its deletion.
-pub(super) fn add_file(repo: &Repository, path: &[u8]) -> CmdResult {
-    check_trackable(path)?;
-    repo.add_path_bytes(path)?;
-    Ok(())
-}
-
 /// Fails, as `add` does, for a path that cannot be in the index.
 fn check_trackable(path: &[u8]) -> CmdResult {
     if !is_trackable(path) {
@@ -348,51 +353,6 @@ pub(super) fn is_trackable(path: &[u8]) -> bool {
         .all(puregit::object::tree::is_safe_path_component)
 }
 
-/// Removes `path` from the index, whatever the work tree has there.
-fn drop_entry(repo: &Repository, path: &[u8]) -> CmdResult {
-    let mut index = repo.index()?;
-    index.entries.retain(|e| e.path != path);
-    repo.write_index(&index)?;
-    Ok(())
-}
-
-/// Replaces the index entry for `path` by one with this mode, id and extended
-/// flags that says nothing about the file in the work tree.
-fn set_entry(repo: &Repository, path: &[u8], mode: u32, id: ObjectId, flags: u16) -> CmdResult {
-    let mut index = repo.index()?;
-    index.entries.retain(|e| e.path != path);
-    index.entries.push(puregit::index::IndexEntry {
-        ctime: (0, 0),
-        mtime: (0, 0),
-        dev: 0,
-        ino: 0,
-        mode,
-        uid: 0,
-        gid: 0,
-        size: 0,
-        id,
-        stage: 0,
-        assume_valid: false,
-        extended_flags: flags,
-        path: path.to_vec(),
-    });
-    repo.write_index(&index)?;
-    Ok(())
-}
-
-/// Records that the new file `path` will be added later (`add -N`): an entry
-/// with its mode and the id of the empty blob, flagged as intent-to-add.
-fn add_intent(repo: &Repository, path: &[u8]) -> CmdResult {
-    check_trackable(path)?;
-    // Only the mode of the file matters, not whether its content can be stored.
-    let Some(file) = open_work_dir(&work_tree(repo, "add")?)?.read(path)? else {
-        return Ok(());
-    };
-    let empty = puregit::hash::hash_object(repo.algo(), ObjectType::Blob, b"");
-    let flags = puregit::index::EXT_INTENT_TO_ADD;
-    set_entry(repo, path, mode_num(file.mode), empty, flags)
-}
-
 /// The commit checked out in the repository at the work-tree directory `path`.
 /// `None` if there is no repository right there, or it has no commit.
 fn submodule_head(repo: &Repository, path: &[u8]) -> Option<ObjectId> {
@@ -401,7 +361,7 @@ fn submodule_head(repo: &Repository, path: &[u8]) -> Option<ObjectId> {
 
 /// Stages the repository at `path` as a submodule: the commit it is at, not its
 /// files.
-pub(super) fn add_repository(repo: &Repository, path: &[u8]) -> CmdResult {
+pub(super) fn gitlink(repo: &Repository, path: &[u8]) -> Result<Stage, Fail> {
     let Some(head) = submodule_head(repo, path) else {
         let shown = String::from_utf8_lossy(path);
         return Err(Fail::Code(
@@ -413,5 +373,5 @@ pub(super) fn add_repository(repo: &Repository, path: &[u8]) -> CmdResult {
             ),
         ));
     };
-    set_entry(repo, path, 0o160000, head, 0)
+    Ok(Stage::Gitlink(head))
 }
