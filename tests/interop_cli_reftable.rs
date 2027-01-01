@@ -296,3 +296,67 @@ fn seek_through_multiple_levels_of_unaligned_blocks() {
         assert_eq!(repo.refs().resolve(&edits[n].name).unwrap(), id);
     }
 }
+
+#[test]
+fn automatic_compaction_keeps_large_base_and_hides_deleted_records() {
+    let Some(c) = context("table-auto") else {
+        return;
+    };
+    let d = c.dir("auto");
+    c.git_ok(&d, &["init", "-q", "-b", "main", "--ref-format=reftable"]);
+    c.git_ok(&d, &["commit", "-qm", "base", "--allow-empty"]);
+    let repo = puregit::Repository::open(&d).unwrap();
+    let head = repo.head_id().unwrap();
+    let refs = repo.refs();
+    let edits: Vec<_> = (0..1000)
+        .map(|n| RefEdit {
+            name: format!("refs/heads/b{n:05}"),
+            expected: Expected::Missing,
+            change: RefChange::Set(Reference::Direct(head)),
+        })
+        .collect();
+    refs.prepare(&edits).unwrap().commit().unwrap();
+    c.pure_ok(&d, &["pack-refs", "--all"]);
+    let dir = d.join(".git/reftable");
+    let read_list = || std::fs::read_to_string(dir.join("tables.list")).unwrap();
+    let base = read_list();
+    assert_eq!(base.lines().count(), 1);
+    refs.delete_if(&edits[4].name, &Expected::from(head))
+        .unwrap();
+    c.pure_ok(&d, &["reflog", "expire", "--expire=now", "--all"]);
+    for _ in read_list().lines().count()..7 {
+        refs.update("refs/heads/new", &Reference::Direct(head))
+            .unwrap();
+    }
+    let before = read_list();
+    assert_eq!(before.lines().count(), 7);
+    let tx = refs
+        .prepare(&[RefEdit {
+            name: "refs/heads/abort".into(),
+            expected: Expected::Missing,
+            change: RefChange::Set(Reference::Direct(head)),
+        }])
+        .unwrap();
+    assert_eq!(read_list(), before);
+    drop(tx);
+    assert_eq!(read_list(), before);
+    assert!(refs.lookup("refs/heads/abort").is_err());
+    for n in 0..72 {
+        refs.update(&format!("refs/heads/s{n:03}"), &Reference::Direct(head))
+            .unwrap();
+    }
+    let after = read_list();
+    assert!(after.starts_with(&base));
+    assert!(after.lines().count() < 12, "{after}");
+    assert!(refs.lookup(&edits[4].name).is_err());
+    assert!(!c.git(&d, &["rev-parse", "--verify", &edits[4].name]).ok());
+    assert!(c.git_ok(&d, &["reflog"]).is_empty());
+    assert_eq!(c.git_ok(&d, &["show-ref"]).lines().count(), 1073);
+    c.same(&d, &d, &["show-ref"]);
+    c.git_ok(&d, &["fsck", "--strict"]);
+    c.pure_ok(&d, &["pack-refs", "--all"]);
+    assert_eq!(read_list().lines().count(), 1);
+    assert!(refs.lookup(&edits[4].name).is_err());
+    assert!(c.git_ok(&d, &["reflog"]).is_empty());
+    c.git_ok(&d, &["fsck", "--strict"]);
+}

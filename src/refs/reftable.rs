@@ -18,6 +18,9 @@ pub(super) struct Stack {
 
 #[derive(Default, PartialEq, Eq)]
 struct Records {
+    // A suffix still needs to hide records in earlier tables. For logs,
+    // an empty payload denotes a tombstone (live payloads start with IDs).
+    keep_deletes: bool,
     min: Option<u64>,
     refs: BTreeMap<String, (u64, u8, Vec<u8>)>,
     logs: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -289,7 +292,11 @@ impl Stack {
                 let Some(value) = ref_value(algo, kind, &mut input)? else {
                     self.refs.remove(&key);
                     if let Some(raw) = &mut self.raw {
-                        raw.refs.remove(&key);
+                        if raw.keep_deletes {
+                            raw.refs.insert(key, (min + delta, 0, Vec::new()));
+                        } else {
+                            raw.refs.remove(&key);
+                        }
                     }
                     continue;
                 };
@@ -315,7 +322,11 @@ impl Stack {
                     0 => {
                         self.logs.remove(&key);
                         if let Some(raw) = &mut self.raw {
-                            raw.logs.remove(binary_key);
+                            if raw.keep_deletes {
+                                raw.logs.insert(binary_key.clone(), Vec::new());
+                            } else {
+                                raw.logs.remove(binary_key);
+                            }
                         }
                     }
                     1 => {

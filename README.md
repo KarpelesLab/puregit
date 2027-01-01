@@ -94,7 +94,8 @@ matches git's HEAD, history, and checkout exactly).
   before publication. Large transactions use multiple blocks, with
   separate indexes for refs and compressed logs. Individual ref lookups
   seek through the index from newest to oldest and binary search the
-  restart points in each candidate block.
+  restart points in each candidate block. Writes automatically combine
+  similarly sized recent tables and leave a large base table in place.
   See [remaining storage work](ROADMAP.md#3-formats-and-storage).
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
   Use `clone --bundle-uri=<uri>` to seed a clone from a local or HTTP(S)

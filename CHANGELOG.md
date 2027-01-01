@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compact similarly sized reftables during updates. Retain deletion
+  records when older tables remain and retire obsolete files only after
+  publishing the verified replacement.
+
 - Seek individual references through Git and puregit reftable indexes.
   Read only the candidate blocks in larger files and binary search their
   restart keys. Stop at the most recent update or deletion.

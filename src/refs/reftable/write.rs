@@ -179,6 +179,7 @@ pub(in crate::refs) struct Update<'a, V: Vfs> {
     fs: &'a V,
     held: bool,
     new_file: Option<String>,
+    retire: Vec<String>,
 }
 
 impl<V: Vfs> Drop for Update<'_, V> {
@@ -199,17 +200,41 @@ impl<'a, V: Vfs> Update<'a, V> {
             fs,
             held: true,
             new_file: None,
+            retire: Vec::new(),
         })
     }
 
-    fn stage(&mut self, table: &[u8], replace: bool) -> Result<()> {
+    // Compact the newest similarly sized tables while the writer holds
+    // tables.list.lock. A large base stays put until the accumulated
+    // updates are large enough to justify rewriting it.
+    fn stage(&mut self, algo: HashAlgo, table: &[u8]) -> Result<()> {
+        let list = self.fs.read(LIST)?;
+        let files = core::str::from_utf8(&list).map_err(|_| invalid())?;
+        if files.lines().count() >= 7 {
+            let mut size = table.len() as u64;
+            let mut start = files.len();
+            for line in files.split_inclusive('\n').rev() {
+                let path = table_path(line.trim_end_matches(['\r', '\n']))?;
+                let len = table_size(self.fs, &path)?;
+                if len > size.saturating_mul(2) {
+                    break;
+                }
+                size = size.saturating_add(len);
+                start -= line.len();
+                self.retire.push(path);
+            }
+            if !self.retire.is_empty() {
+                let (merged, _) =
+                    merge_tables(self.fs, algo, &list[start..], Some(table), start > 0)?;
+                return self.publish(&merged, list[..start].to_vec());
+            }
+        }
+        self.publish(table, list)
+    }
+
+    fn publish(&mut self, table: &[u8], mut list: Vec<u8>) -> Result<()> {
         let min = int(&table[8..16]);
         let index = int(&table[16..24]);
-        let mut list = if replace {
-            Vec::new()
-        } else {
-            self.fs.read(LIST)?
-        };
         if !list.is_empty() && !list.ends_with(b"\n") {
             list.push(b'\n')
         }
@@ -240,6 +265,11 @@ impl<'a, V: Vfs> Update<'a, V> {
         if self.new_file.is_some() {
             self.fs.rename(LOCK, LIST)?;
             self.held = false;
+            // Retire only after publishing the new list. Readers holding
+            // the old list retry if an old path disappears in the meantime.
+            for path in &self.retire {
+                let _ = self.fs.remove_file(path);
+            }
         }
         Ok(())
     }
@@ -251,45 +281,11 @@ impl<'a, V: Vfs> Update<'a, V> {
         if files.lines().count() < 2 {
             return Ok(0);
         }
-        let mut stack = Stack {
-            raw: Some(Records::default()),
-            ..Stack::default()
-        };
-        stack.apply(fs, algo, true, &list)?;
-        let raw = stack.raw.take().ok_or_else(invalid)?;
-        let min = raw.min.ok_or_else(invalid)?;
-        let mut refs = Section::default();
-        let mut value = Vec::new();
-        for (key, (index, kind, data)) in &raw.refs {
-            value.clear();
-            number(&mut value, index - min);
-            value.extend_from_slice(data);
-            refs.add(key.as_bytes(), *kind, &value, header(algo), false)?;
-        }
-        let mut logs = Section::default();
-        let h = if refs.is_empty() { header(algo) } else { 0 };
-        for (key, data) in &raw.logs {
-            logs.add(key, 1, data, h, false)?;
-        }
-        let table = encode(algo, min, stack.max, refs, logs)?;
-        let mut check = Stack {
-            raw: Some(Records::default()),
-            ..Stack::default()
-        };
-        check.read(algo, true, &table)?;
-        if check.raw.as_ref() != Some(&raw) || check.max != stack.max {
-            return Err(Error::Reference(
-                "compaction changed reftable records".into(),
-            ));
-        }
-        tx.stage(&table, true)?;
+        let (table, count) = merge_tables(fs, algo, &list, None, false)?;
+        tx.retire = files.lines().map(table_path).collect::<Result<_>>()?;
+        tx.publish(&table, Vec::new())?;
         tx.commit()?;
-        // A reader with the old list retries if it can no longer open
-        // one of the listed files. Open files may remain on Windows.
-        for file in files.lines() {
-            let _ = fs.remove_file(&format!("reftable/{file}"));
-        }
-        Ok(raw.refs.len())
+        Ok(count)
     }
 
     pub fn prepare(fs: &'a V, algo: HashAlgo, ordered: BTreeMap<&str, &RefEdit>) -> Result<Self> {
@@ -358,8 +354,8 @@ impl<'a, V: Vfs> Update<'a, V> {
         }
         if !block.is_empty() {
             tx.stage(
+                algo,
                 &encode(algo, index, index, block, Section::default())?,
-                false,
             )?;
         }
         Ok(tx)
@@ -378,8 +374,8 @@ impl<'a, V: Vfs> Update<'a, V> {
         let mut block = Section::default();
         block.log_entry(algo, key, index, Some(line), header(algo))?;
         tx.stage(
+            algo,
             &encode(algo, index, index, Section::default(), block)?,
-            false,
         )?;
         tx.commit()
     }
@@ -451,7 +447,7 @@ impl<'a, V: Vfs> Update<'a, V> {
             logs.log_entry(algo, key, sequence, *line, h)?;
         }
         if !refs.is_empty() || !logs.is_empty() {
-            tx.stage(&encode(algo, index, index, refs, logs)?, false)?;
+            tx.stage(algo, &encode(algo, index, index, refs, logs)?)?;
         }
         tx.commit()
     }
@@ -496,4 +492,62 @@ impl Section {
         string(out, fields.next().unwrap_or_default());
         self.add(&log_key, 1, out, prefix, false)
     }
+}
+
+fn table_size(fs: &impl Vfs, path: &str) -> Result<u64> {
+    #[cfg(feature = "std")]
+    if let Some(file) = fs.open_reftable_file(path)? {
+        return Ok(file.metadata()?.len());
+    }
+    Ok(fs.read(path)?.len() as u64)
+}
+
+fn merge_tables(
+    fs: &impl Vfs,
+    algo: HashAlgo,
+    list: &[u8],
+    extra: Option<&[u8]>,
+    keep_deletes: bool,
+) -> Result<(Vec<u8>, usize)> {
+    let mut stack = Stack {
+        raw: Some(Records {
+            keep_deletes,
+            ..Records::default()
+        }),
+        ..Stack::default()
+    };
+    stack.apply(fs, algo, true, list)?;
+    if let Some(table) = extra {
+        stack.read(algo, true, table)?;
+    }
+    let raw = stack.raw.take().ok_or_else(invalid)?;
+    let min = raw.min.ok_or_else(invalid)?;
+    let mut refs = Section::default();
+    let mut value = Vec::new();
+    for (key, (index, kind, data)) in &raw.refs {
+        value.clear();
+        number(&mut value, index - min);
+        value.extend_from_slice(data);
+        refs.add(key.as_bytes(), *kind, &value, header(algo), false)?;
+    }
+    let mut logs = Section::default();
+    let h = if refs.is_empty() { header(algo) } else { 0 };
+    for (key, data) in &raw.logs {
+        logs.add(key, u8::from(!data.is_empty()), data, h, false)?;
+    }
+    let table = encode(algo, min, stack.max, refs, logs)?;
+    let mut check = Stack {
+        raw: Some(Records {
+            keep_deletes,
+            ..Records::default()
+        }),
+        ..Stack::default()
+    };
+    check.read(algo, true, &table)?;
+    if check.raw.as_ref() != Some(&raw) || check.max != stack.max {
+        return Err(Error::Reference(
+            "compaction changed reftable records".into(),
+        ));
+    }
+    Ok((table, raw.refs.len()))
 }
