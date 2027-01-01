@@ -99,6 +99,8 @@ matches git's HEAD, history, and checkout exactly).
 
 ### Not supported
 
+The main limits; the [roadmap](ROADMAP.md) has the complete list.
+
 - **GSSAPI/Kerberos SSH auth** — there is no pure-Rust GSSAPI implementation
   (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
