@@ -180,27 +180,14 @@ impl HttpTransport {
 
     /// Issues one request (no `401` retry), applying the current auth header,
     /// redirect policy, and any extra headers.
-    fn send_once(
+    fn send_once<T>(
         &self,
         method: &str,
         url: &str,
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
-    ) -> Result<rsurl::Response> {
-        let mut req = rsurl::Request::new(method, url)
-            .map_err(map_rsurl_err)?
-            .header("User-Agent", USER_AGENT)
-            .follow_redirects(self.follow_redirects)
-            .max_redirs(self.max_redirects);
-        for (name, value) in headers {
-            req = req.header(name, value);
-        }
-        if let Some(auth) = &self.auth {
-            req = req.header("Authorization", auth);
-        }
-        if let Some(body) = body {
-            req = req.body(body.to_vec());
-        }
+        send: fn(rsurl::Request) -> rsurl::Result<T>,
+    ) -> Result<T> {
         // A blocking socket call can fail with `EINTR` when a signal lands on
         // this thread; `std::io::Read`'s contract leaves retrying to the
         // caller, and rsurl's raw read loops propagate it instead. Retry such
@@ -211,7 +198,21 @@ impl HttpTransport {
             method.eq_ignore_ascii_case("GET") || url.ends_with(Service::UploadPack.name());
         let mut attempts = 0;
         loop {
-            match req.clone().send() {
+            let mut req = rsurl::Request::new(method, url)
+                .map_err(map_rsurl_err)?
+                .header("User-Agent", USER_AGENT)
+                .follow_redirects(self.follow_redirects)
+                .max_redirs(self.max_redirects);
+            for (name, value) in headers {
+                req = req.header(name, value);
+            }
+            if let Some(auth) = &self.auth {
+                req = req.header("Authorization", auth);
+            }
+            if let Some(body) = body {
+                req = req.body(body.to_vec());
+            }
+            match send(req) {
                 Err(e) if idempotent && attempts < MAX_EINTR_RETRIES && is_interrupted(&e) => {
                     attempts += 1;
                 }
@@ -237,19 +238,22 @@ impl HttpTransport {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<rsurl::Response> {
-        let response = self.send_once(method, url, headers, body)?;
-        if response.status != 401 {
-            return Ok(response);
+        let response = self.send_once(method, url, headers, body, rsurl::Request::send)?;
+        if response.status == 401 && self.authenticate(url, &response.headers) {
+            return self.send_once(method, url, headers, body, rsurl::Request::send);
         }
-        let Some(callback) = self.credential.clone() else {
-            return Ok(response);
+        Ok(response)
+    }
+
+    fn authenticate(&mut self, url: &str, headers: &[(String, String)]) -> bool {
+        let Some(callback) = self.credential.as_ref() else {
+            return false;
         };
-        let challenge = parse_auth_challenge(url, &response.headers);
-        let Some((user, password)) = callback(&challenge) else {
-            return Ok(response);
+        let Some((user, password)) = callback(&parse_auth_challenge(url, headers)) else {
+            return false;
         };
         self.auth = Some(basic_auth_header(&user, &password));
-        self.send_once(method, url, headers, body)
+        true
     }
 }
 
@@ -347,6 +351,62 @@ impl Transport for HttpTransport {
                 dumb_http::discover(&self.dumb_config(), &response.body)
             }
         }
+    }
+
+    fn upload_pack_stream(&mut self, request: &[u8]) -> Result<Option<Box<dyn std::io::Read>>> {
+        validate_base_url(&self.base_url)?;
+        // Dumb HTTP synthesizes packs. A packfile-uris response may also
+        // contain multiple packs whose announced checksums need validation.
+        if self.dumb || (self.v2 && self.v2_packfile_uris) {
+            return Ok(None);
+        }
+        let url = self.service_url(Service::UploadPack);
+        let mut headers = vec![
+            ("Content-Type", "application/x-git-upload-pack-request"),
+            ("Accept", "application/x-git-upload-pack-result"),
+            ("Accept-Encoding", "identity"),
+        ];
+        let body;
+        let request = if self.v2 {
+            let (encoded, done) = self.v2_fetch_command(request)?;
+            if !done {
+                return Ok(None);
+            }
+            body = encoded;
+            headers.push(("Git-Protocol", "version=2"));
+            body.as_slice()
+        } else {
+            request
+        };
+        let issue = |transport: &Self| {
+            transport.send_once(
+                "POST",
+                &url,
+                &headers,
+                Some(request),
+                rsurl::Request::send_reader,
+            )
+        };
+        let mut response = issue(self)?;
+        if response.status() == 401 && self.authenticate(&url, &response.head().headers) {
+            drop(response);
+            response = issue(self)?;
+        }
+        if response.status() != 200 {
+            return Err(Error::Protocol(format!(
+                "git-upload-pack returned HTTP {}",
+                response.status()
+            )));
+        }
+        if response
+            .header("Content-Encoding")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
+        {
+            return Err(Error::Protocol(
+                "unexpected content encoding in upload-pack stream".into(),
+            ));
+        }
+        Ok(Some(Box::new(response)))
     }
 
     fn exchange(&mut self, service: Service, request: &[u8]) -> Result<Vec<u8>> {
@@ -550,7 +610,7 @@ impl HttpTransport {
     /// Serves a fetch by translating the v0-style request into a v2 `fetch`
     /// command, then demuxing the `packfile` section back into a `NAK`+pack the
     /// client's v0 ingest path expects.
-    fn v2_fetch(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+    fn v2_fetch_command(&self, request: &[u8]) -> Result<(Vec<u8>, bool)> {
         use crate::protocol::{FetchRequest, v2};
 
         let packets = pktline::decode_all(request)?;
@@ -598,7 +658,15 @@ impl HttpTransport {
             args.push("done".to_string());
         }
 
-        let body = v2::encode_command("fetch", &self.v2_command_caps(), &args)?;
+        Ok((
+            v2::encode_command("fetch", &self.v2_command_caps(), &args)?,
+            req.done,
+        ))
+    }
+
+    fn v2_fetch(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        use crate::protocol::v2;
+        let (body, done) = self.v2_fetch_command(request)?;
         let url = self.service_url(Service::UploadPack);
         let response = self.request(
             "POST",
@@ -616,7 +684,7 @@ impl HttpTransport {
                 response.status
             )));
         }
-        if !req.done {
+        if !done {
             return v2_acks_as_v0(self.algo, &response.body);
         }
         let resp =

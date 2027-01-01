@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream single-pack smart HTTP fetches and clones through the on-disk
+  indexer, including v2 packfile sections. Avoid an extra copy of every
+  HTTP POST body on the first attempt.
+
 - Write and read Git's version 1 and 2 changed-path Bloom filters.
   Skip first-parent tree comparisons when a filter rules out a change
   to a literal file or directory in a path-limited history walk.

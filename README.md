@@ -150,7 +150,9 @@ matches git's HEAD, history, and checkout exactly).
 - **Networking** — native `git://` over TCP, smart HTTP(S) over `rsurl` and SSH over
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP
-  handler and a `git://` daemon.
+  handler and a `git://` daemon. Smart HTTP fetches stream a single
+  pack to disk, including shallow and filtered protocol v2 responses.
+  The multi-pack `packfile-uris` path still buffers the response.
   Build with `--features server` for the `upload-pack`, `receive-pack`,
   `http-backend` and `daemon` commands. The daemon defaults to
   `127.0.0.1:9418`, eight workers and read-only access. Set `--base-path`

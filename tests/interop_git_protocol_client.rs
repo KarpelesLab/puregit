@@ -764,3 +764,38 @@ fn cli_follows_tags_in_selected_history() {
         env.fsck(&dest, "CLI auto-followed tags");
     }
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn http_stream_starts_before_last_chunk() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/repo", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+        }
+        assert!(head.starts_with("POST /repo/git-upload-pack HTTP/1.1"));
+        let mut request = [0; 4];
+        reader.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"0000");
+        socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nPACK\r\n").unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        socket.write_all(b"4\r\ntail\r\n0\r\n\r\n").unwrap();
+    });
+    let mut transport = puregit::transport::http::HttpTransport::new(url, HashAlgo::Sha1);
+    let mut stream = transport.upload_pack_stream(b"0000").unwrap().unwrap();
+    let mut prefix = [0; 4];
+    stream.read_exact(&mut prefix).unwrap();
+    assert_eq!(&prefix, b"PACK");
+    tx.send(()).unwrap();
+    let mut tail = Vec::new();
+    stream.read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, b"tail");
+    server.join().unwrap();
+}

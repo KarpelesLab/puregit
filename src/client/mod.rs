@@ -414,13 +414,13 @@ fn receive_pack(
     Ok(ids.len())
 }
 
-/// Drain a single v0/v1 stream. Retain only the current packet and shallow
+/// Drain a single v0/v1 or v2 stream. Retain only the current packet and shallow
 /// boundaries. On an error after band 1 the receiver discards the staged file.
 fn stream_pack(
     input: impl std::io::Read,
     out: &mut dyn std::io::Write,
     algo: crate::oid::HashAlgo,
-    sideband: bool,
+    mut sideband: bool,
 ) -> Result<(Vec<ObjectId>, Vec<ObjectId>)> {
     use crate::transport::stream::MAX_RESPONSE_BYTES;
     use std::io::{BufReader, Read};
@@ -461,6 +461,13 @@ fn stream_pack(
                 "remote error: {}",
                 String::from_utf8_lossy(error).trim_end()
             )));
+        }
+        // A v2 fetch response is divided into named sections. Shallow
+        // updates have the same wire format as v0, but the packfile section
+        // always uses sidebands, even when none were requested.
+        if !started && payload.trim_ascii_end() == b"packfile" {
+            sideband = true;
+            continue;
         }
         match payload.first() {
             Some(1) if sideband => {
@@ -988,6 +995,16 @@ mod tests {
         out.clear();
         let (add, _) = stream_pack(&wire[..], &mut out, algo, true).unwrap();
         assert_eq!(out, b"PACKdata");
+        assert_eq!(add, [id]);
+        let mut v2 = pktline::encode_data(b"shallow-info\n").unwrap();
+        v2.extend(pktline::encode_data(format!("shallow {id}\n").as_bytes()).unwrap());
+        v2.extend_from_slice(b"0001");
+        v2.extend(pktline::encode_data(b"packfile\n").unwrap());
+        v2.extend(pktline::encode_data(b"\x01PACKv2").unwrap());
+        v2.extend_from_slice(b"0000");
+        out.clear();
+        let (add, _) = stream_pack(&v2[..], &mut out, algo, false).unwrap();
+        assert_eq!(out, b"PACKv2");
         assert_eq!(add, [id]);
     }
 
