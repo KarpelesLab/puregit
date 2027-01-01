@@ -421,7 +421,11 @@ impl Repository {
             }
             WorktreeHead::Detached(id) => Reference::Direct(*id),
         };
-        std::fs::write(git_dir.join("HEAD"), head.to_file_contents())?;
+        if self.refs().is_reftable() {
+            RefStore::init_tables(StdFs::new(git_dir), self.algo(), &head)?;
+        } else {
+            std::fs::write(git_dir.join("HEAD"), head.to_file_contents())?;
+        }
         let front = relocate::contents(&path, git_dir, b"gitdir: ", new.relative_paths)?;
         WorkDir::open(&path)?.write_atomic(b".git", &front, 0o666)?;
 

@@ -96,7 +96,11 @@ matches git's HEAD, history, and checkout exactly).
   seek through the index from newest to oldest and binary search the
   restart points in each candidate block. Writes automatically combine
   similarly sized recent tables and leave a large base table in place.
-  See [remaining storage work](ROADMAP.md#3-formats-and-storage).
+  Linked worktrees keep private refs and reflogs in their own stacks.
+  Updates lock and validate every affected stack before publishing.
+  Each stack changes atomically. A failure during publication can leave
+  some of the new lists visible.
+  See [remaining storage work](ROADMAP.md#2-formats-and-storage).
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
   Use `clone --bundle-uri=<uri>` to seed a clone from a local or HTTP(S)
   bundle or a v1 list of bundles. Lists support `all` and `any` modes,

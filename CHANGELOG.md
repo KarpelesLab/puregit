@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Create and compact linked-worktree reftables, access qualified refs
+  and reflogs, and check transactions across private and shared stacks.
+
 - Honor Git low-speed settings for HTTP responses, including streamed
   packs, bundles, LFS transfers and dumb HTTP.
 

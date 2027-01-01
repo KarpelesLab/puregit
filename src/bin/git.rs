@@ -4436,7 +4436,7 @@ fn emit_err(bytes: &[u8]) {
 /// but nothing here is after those.
 fn read_log(repo: &Repository, refname: &str) -> Option<String> {
     let log = if repo.refs().is_reftable() {
-        repo.refs().table_logs().ok()?.remove(refname)?
+        repo.refs().table_log(refname).ok()??
     } else {
         std::fs::read(repo.reflog_path(refname)).ok()?
     };

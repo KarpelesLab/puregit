@@ -398,5 +398,7 @@ impl Stack {
 
 mod lookup;
 pub(super) use lookup::lookup;
+mod worktree;
+use worktree::Root;
 mod write;
 pub(super) use write::Update;

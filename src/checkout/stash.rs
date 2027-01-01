@@ -64,7 +64,7 @@ impl Repository {
 
     fn stash_bytes(&self) -> Result<Vec<u8>> {
         if self.refs().is_reftable() {
-            return Ok(self.refs().table_logs()?.remove(REF).unwrap_or_default());
+            return Ok(self.refs().table_log(REF)?.unwrap_or_default());
         }
         Ok(WorkDir::open(self.common_dir())?
             .read_file(LOG)?

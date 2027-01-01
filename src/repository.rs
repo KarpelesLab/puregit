@@ -127,12 +127,7 @@ impl Repository {
 
         fs.create_dir_all("objects/pack")?;
         fs.create_dir_all("objects/info")?;
-        if reftable {
-            fs.create_dir_all("refs")?;
-            fs.create_new("refs/heads", b"this repository uses the reftable format\n")?;
-            fs.create_dir_all("reftable")?;
-            fs.create_new("reftable/tables.list", b"")?;
-        } else {
+        if !reftable {
             fs.create_dir_all("refs/heads")?;
             fs.create_dir_all("refs/tags")?;
         }
@@ -178,9 +173,7 @@ impl Repository {
             fs.write("config", config.serialize().as_bytes())?;
         }
         if reftable {
-            fs.write("HEAD", b"ref: refs/heads/.invalid\n")?;
-            RefStore::new(StdFs::new(&git_dir), algo)
-                .update("HEAD", &Reference::Symbolic("refs/heads/main".into()))?;
+            RefStore::init_tables(fs, algo, &Reference::Symbolic("refs/heads/main".into()))?;
         } else {
             fs.write("HEAD", b"ref: refs/heads/main\n")?;
         }
@@ -1576,7 +1569,7 @@ impl Repository {
         let path = self.reflog_path(refname);
         // As bytes: names in there need not be UTF-8.
         let content = if self.refs.is_reftable() {
-            self.refs.table_logs()?.remove(refname).unwrap_or_default()
+            self.refs.table_log(refname)?.unwrap_or_default()
         } else {
             match std::fs::read(&path) {
                 Ok(c) => c,

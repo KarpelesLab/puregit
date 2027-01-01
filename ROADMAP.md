@@ -39,8 +39,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 2. Formats and storage
 
-- [ ] Reftable **[partial]**. Support updates across linked-worktree
-      stacks and migration between formats.
+- [ ] Reftable **[partial]**. Migrate between reference formats.
 - [ ] Untracked cache and file system monitor **[new]**.
 
 ## 3. Network and server

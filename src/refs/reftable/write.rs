@@ -176,7 +176,7 @@ fn header(algo: HashAlgo) -> usize {
 }
 
 pub(in crate::refs) struct Update<'a, V: Vfs> {
-    fs: &'a V,
+    fs: Root<'a, V>,
     held: bool,
     new_file: Option<String>,
     retire: Vec<String>,
@@ -194,8 +194,8 @@ impl<V: Vfs> Drop for Update<'_, V> {
 }
 
 impl<'a, V: Vfs> Update<'a, V> {
-    fn acquire(fs: &'a V) -> Result<Self> {
-        take_lock(fs, LOCK, b"", REF_LOCK_TIMEOUT).map_err(|_| locked_by_others(LIST))?;
+    fn acquire(fs: Root<'a, V>) -> Result<Self> {
+        take_lock(&*fs, LOCK, b"", REF_LOCK_TIMEOUT).map_err(|_| locked_by_others(LIST))?;
         Ok(Self {
             fs,
             held: true,
@@ -215,7 +215,7 @@ impl<'a, V: Vfs> Update<'a, V> {
             let mut start = files.len();
             for line in files.split_inclusive('\n').rev() {
                 let path = table_path(line.trim_end_matches(['\r', '\n']))?;
-                let len = table_size(self.fs, &path)?;
+                let len = table_size(&*self.fs, &path)?;
                 if len > size.saturating_mul(2) {
                     break;
                 }
@@ -225,7 +225,7 @@ impl<'a, V: Vfs> Update<'a, V> {
             }
             if !self.retire.is_empty() {
                 let (merged, _) =
-                    merge_tables(self.fs, algo, &list[start..], Some(table), start > 0)?;
+                    merge_tables(&*self.fs, algo, &list[start..], Some(table), start > 0)?;
                 return self.publish(&merged, list[..start].to_vec());
             }
         }
@@ -275,7 +275,7 @@ impl<'a, V: Vfs> Update<'a, V> {
     }
 
     pub fn compact(fs: &'a V, algo: HashAlgo) -> Result<usize> {
-        let mut tx = Self::acquire(fs)?;
+        let mut tx = Self::acquire(Root::Here(fs))?;
         let list = fs.read(LIST)?;
         let files = core::str::from_utf8(&list).map_err(|_| invalid())?;
         if files.lines().count() < 2 {
@@ -288,9 +288,13 @@ impl<'a, V: Vfs> Update<'a, V> {
         Ok(count)
     }
 
-    pub fn prepare(fs: &'a V, algo: HashAlgo, ordered: BTreeMap<&str, &RefEdit>) -> Result<Self> {
+    pub fn prepare(
+        fs: Root<'a, V>,
+        algo: HashAlgo,
+        ordered: BTreeMap<&str, &RefEdit>,
+    ) -> Result<Self> {
         let mut tx = Self::acquire(fs)?;
-        let stack = Stack::load(fs, algo, false)?;
+        let stack = Stack::load(&*tx.fs, algo, false)?;
         let index = stack.max.checked_add(1).ok_or_else(invalid)?;
         let mut block = Section::default();
         let mut names: alloc::collections::BTreeSet<_> =
@@ -366,7 +370,7 @@ impl<'a, V: Vfs> Update<'a, V> {
         if !is_valid_ref_name(key) {
             return Err(invalid());
         }
-        let mut tx = Self::acquire(fs)?;
+        let mut tx = Self::acquire(Root::Here(fs))?;
         let index = Stack::load(fs, algo, false)?
             .max
             .checked_add(1)
@@ -395,7 +399,7 @@ impl<'a, V: Vfs> Update<'a, V> {
         if !is_valid_ref_name(key) {
             return Err(invalid());
         }
-        let mut tx = Self::acquire(fs)?;
+        let mut tx = Self::acquire(Root::Here(fs))?;
         let stack = Stack::load(fs, algo, true)?;
         let index = stack.max.checked_add(1).ok_or_else(invalid)?;
         let previous: Vec<_> = stack

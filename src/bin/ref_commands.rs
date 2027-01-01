@@ -2,6 +2,21 @@
 use super::*;
 use puregit::refs::is_valid_ref_name;
 
+fn unqualified(name: &str) -> &str {
+    name.strip_prefix("main-worktree/")
+        .or_else(|| {
+            name.strip_prefix("worktrees/")?
+                .split_once('/')
+                .map(|(_, key)| key)
+        })
+        .unwrap_or(name)
+}
+
+fn valid_update(repo: &Repository, name: &str) -> bool {
+    valid_ref(name)
+        || (repo.refs().is_reftable() && is_valid_ref_name(name) && valid_ref(unqualified(name)))
+}
+
 fn valid_ref(name: &str) -> bool {
     (name.starts_with("refs/")
         || name == "HEAD"
@@ -252,7 +267,7 @@ fn parse_edit(
         }
         _ => return Err(format!("invalid {verb} arguments").into()),
     };
-    if !valid_ref(input) {
+    if !valid_update(repo, input) {
         return Err(format!("invalid ref format: {input}").into());
     }
     let name = if deref {
@@ -260,7 +275,7 @@ fn parse_edit(
     } else {
         input.into()
     };
-    if !valid_ref(&name) {
+    if !valid_update(repo, &name) {
         return Err("invalid symbolic target".into());
     }
     let expected = match old {
@@ -286,7 +301,7 @@ fn parse_edit(
         if !repo.objects().contains(new) {
             return Err(format!("cannot update ref '{name}' to nonexistent object {new}").into());
         }
-        if (name == "HEAD" || name.starts_with("refs/heads/"))
+        if (unqualified(&name) == "HEAD" || unqualified(&name).starts_with("refs/heads/"))
             && !matches!(repo.objects().read_object(new)?, Object::Commit(_))
         {
             return Err(format!("cannot update branch '{name}' to a non-commit object").into());
@@ -318,7 +333,7 @@ fn apply_edits(
     for (edit, old) in edits.iter().zip(old) {
         let name = &edit.name;
         match edit.change {
-            RefChange::Delete => {
+            RefChange::Delete if !repo.refs().is_reftable() => {
                 let root = if puregit::refs::is_per_worktree_ref(name) {
                     repo.git_dir()
                 } else {
@@ -333,7 +348,7 @@ fn apply_edits(
                     && (create_log
                         || repo.reflog_path(name).exists()
                         || (!repo.is_bare()
-                            && (name == "HEAD"
+                            && (unqualified(name) == "HEAD"
                                 || name.starts_with("refs/heads/")
                                 || name.starts_with("refs/remotes/")))) =>
             {

@@ -360,3 +360,134 @@ fn automatic_compaction_keeps_large_base_and_hides_deleted_records() {
     assert!(c.git_ok(&d, &["reflog"]).is_empty());
     c.git_ok(&d, &["fsck", "--strict"]);
 }
+
+#[test]
+fn linked_worktrees_use_private_stacks_and_stage_shared_edits_together() {
+    let Some(c) = context("linked-table") else {
+        return;
+    };
+    for format in ["sha1", "sha256"] {
+        let d = c.dir(format);
+        c.git_ok(
+            &d,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--ref-format=reftable",
+                &format!("--object-format={format}"),
+            ],
+        );
+        c.git_ok(&d, &["commit", "--allow-empty", "-qm", "first"]);
+        let ours = c.root().join(format!("ours-{format}"));
+        let theirs = c.root().join(format!("git-{format}"));
+        c.pure_ok(
+            &d,
+            &["worktree", "add", "-b", "topic", ours.to_str().unwrap()],
+        );
+        c.git_ok(
+            &d,
+            &["worktree", "add", "--detach", theirs.to_str().unwrap()],
+        );
+        c.pure_ok(&ours, &["commit", "-qm", "second", "--allow-empty"]);
+        c.same(&ours, &ours, &["rev-parse", "HEAD"]);
+        c.same(&ours, &ours, &["symbolic-ref", "HEAD"]);
+        c.same(&theirs, &theirs, &["rev-parse", "HEAD"]);
+        let main = puregit::Repository::open(&d).unwrap();
+        let repo = puregit::Repository::open(&ours).unwrap();
+        let first = main.head_id().unwrap();
+        let second = repo.head_id().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(repo.refs().resolve("main-worktree/HEAD").unwrap(), first);
+        let other = format!("worktrees/git-{format}/HEAD");
+        assert_eq!(repo.refs().resolve(&other).unwrap(), first);
+        assert_eq!(
+            main.refs()
+                .resolve(&format!("worktrees/ours-{format}/HEAD"))
+                .unwrap(),
+            second
+        );
+        let set = |name: &str, expected| RefEdit {
+            name: name.into(),
+            expected,
+            change: RefChange::Set(Reference::Direct(second)),
+        };
+        let private = "refs/worktree/local";
+        let shared = "refs/heads/shared";
+        let mut edits = [
+            set(shared, Expected::Missing),
+            set(private, Expected::Missing),
+            set(&other, Expected::Missing),
+        ];
+        let list = |base: &std::path::Path| base.join("reftable/tables.list");
+        let paths = [
+            list(main.git_dir()),
+            list(repo.git_dir()),
+            list(puregit::Repository::open(&theirs).unwrap().git_dir()),
+        ];
+        let before = paths.each_ref().map(|p| std::fs::read(p).unwrap());
+        let unchanged = || {
+            for (path, old) in paths.iter().zip(&before) {
+                assert_eq!(&std::fs::read(path).unwrap(), old);
+                assert!(!path.with_extension("list.lock").exists());
+            }
+        };
+        assert!(repo.refs().prepare(&edits).is_err());
+        unchanged();
+        edits[2].expected = first.into();
+        let tx = repo.refs().prepare(&edits).unwrap();
+        for path in &paths {
+            assert!(path.with_extension("list.lock").is_file());
+        }
+        drop(tx);
+        unchanged();
+        let alias = format!("worktrees/ours-{format}/{private}");
+        assert!(
+            repo.refs()
+                .prepare(&[set(private, Expected::Any), set(&alias, Expected::Any)])
+                .is_err()
+        );
+        unchanged();
+        repo.refs().prepare(&edits).unwrap().commit().unwrap();
+        assert_eq!(main.refs().resolve(shared).unwrap(), second);
+        assert_eq!(main.refs().resolve(&alias).unwrap(), second);
+        let theirs_repo = puregit::Repository::open(&theirs).unwrap();
+        let log = theirs_repo.refs().table_log("HEAD").unwrap();
+        assert!(log.is_some());
+        assert_eq!(main.refs().table_log(&other).unwrap(), log);
+        c.pure_ok(
+            &d,
+            &[
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "move linked",
+                &other,
+                &first.to_hex(),
+                &second.to_hex(),
+            ],
+        );
+        assert_eq!(
+            c.git_ok(&theirs, &["rev-parse", "HEAD"]).trim(),
+            first.to_hex()
+        );
+        assert!(c.git_ok(&theirs, &["reflog"]).contains("move linked"));
+        c.git_ok(&theirs, &["update-ref", "HEAD", &second.to_hex()]);
+        assert!(main.refs().lookup(private).is_err());
+        c.pure_ok(&ours, &["pack-refs", "--all"]);
+        for dir in [&ours, &theirs, &d] {
+            c.same(dir, dir, &["rev-parse", "HEAD"]);
+            c.same(dir, dir, &["show-ref"]);
+        }
+        assert_eq!(
+            c.git_ok(&theirs, &["rev-parse", "HEAD"]).trim(),
+            second.to_hex()
+        );
+        assert_eq!(
+            c.git_ok(&ours, &["rev-parse", private]).trim(),
+            second.to_hex()
+        );
+        c.git_ok(&d, &["fsck", "--strict"]);
+    }
+}

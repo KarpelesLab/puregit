@@ -406,7 +406,7 @@ pub struct RefEdit {
 
 /// Prepared ref edits. Dropping this without calling [`Self::commit`] aborts.
 pub struct RefTransaction<'a, V: Vfs> {
-    table: Option<reftable::Update<'a, V>>,
+    tables: Vec<reftable::Update<'a, V>>,
     locks: Vec<(RefLock<'a, V>, RefChange)>,
     packed: Option<(&'a V, Option<Vec<u8>>)>,
 }
@@ -424,8 +424,8 @@ impl<V: Vfs> RefTransaction<'_, V> {
     /// renames are atomic. An I/O failure during publication can leave some
     /// edits visible and readers can observe an intermediate state.
     pub fn commit(mut self) -> Result<()> {
-        if let Some(table) = self.table.take() {
-            return table.commit();
+        for table in self.tables.drain(..) {
+            table.commit()?;
         }
         if let Some((fs, Some(data))) = &self.packed {
             fs.write("packed-refs", data)?;
@@ -446,6 +446,15 @@ impl<V: Vfs> RefStore<V> {
     /// Duplicate edits, namespace conflicts, or failed checks release every
     /// lock and leave all refs untouched. Callers validate object existence.
     pub fn prepare(&self, edits: &[RefEdit]) -> Result<RefTransaction<'_, V>> {
+        let mut tx = RefTransaction {
+            locks: Vec::new(),
+            packed: None,
+            tables: Vec::new(),
+        };
+        if self.tables {
+            tx.tables = self.prepare_tables(edits)?;
+            return Ok(tx);
+        }
         let mut ordered = BTreeMap::new();
         for edit in edits {
             if !is_valid_ref_name(&edit.name)
@@ -466,26 +475,6 @@ impl<V: Vfs> RefStore<V> {
                     edit.name
                 )));
             }
-        }
-        let mut tx = RefTransaction {
-            locks: Vec::new(),
-            packed: None,
-            table: None,
-        };
-        if self.tables {
-            if let Some(first) = edits.first() {
-                let (fs, _) = self.place(&first.name);
-                if edits
-                    .iter()
-                    .any(|edit| !core::ptr::eq(self.place(&edit.name).0, fs))
-                {
-                    return Err(Error::Unsupported(
-                        "transaction across worktree reftable stacks".into(),
-                    ));
-                }
-                tx.table = Some(reftable::Update::prepare(fs, self.algo, ordered)?);
-            }
-            return Ok(tx);
         }
         let mut deletes = alloc::collections::BTreeSet::new();
         let mut existing = None;
@@ -630,11 +619,41 @@ impl<V: Vfs> RefStore<V> {
             stack.logs.retain(|(name, _), _| !is_per_worktree_ref(name));
             if self.vfs.exists("reftable/tables.list") {
                 let local = reftable::Stack::load(&self.vfs, self.algo, logs)?;
-                stack.refs.extend(local.refs);
-                stack.logs.extend(local.logs);
+                stack.refs.extend(
+                    local
+                        .refs
+                        .into_iter()
+                        .filter(|(name, _)| is_per_worktree_ref(name)),
+                );
+                stack.logs.extend(
+                    local
+                        .logs
+                        .into_iter()
+                        .filter(|((name, _), _)| is_per_worktree_ref(name)),
+                );
             }
         }
         Ok(stack)
+    }
+
+    /// Read one reflog, including a qualified worktree name. Only the
+    /// stack that owns the log needs to be opened.
+    pub fn table_log(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        if !self.tables {
+            return Ok(None);
+        }
+        let (fs, path) = self.table_root(name)?;
+        if !fs.exists("reftable/tables.list") {
+            return Ok(None);
+        }
+        let mut result = None;
+        let stack = reftable::Stack::load(&*fs, self.algo, true)?;
+        for ((key, _), line) in stack.logs {
+            if key == path {
+                result.get_or_insert_with(Vec::new).extend(line);
+            }
+        }
+        Ok(result)
     }
 
     /// Reconstruct file-format reflog data from the table stack, oldest first.
@@ -650,8 +669,8 @@ impl<V: Vfs> RefStore<V> {
 
     #[cfg(feature = "std")]
     pub(crate) fn append_table_log(&self, name: &str, line: &[u8]) -> Result<()> {
-        let (fs, path) = self.place(name);
-        reftable::Update::log(fs, self.algo, path, line)
+        let (fs, path) = self.table_root(name)?;
+        reftable::Update::log(&*fs, self.algo, path, line)
     }
 
     #[cfg(feature = "std")]
@@ -662,8 +681,8 @@ impl<V: Vfs> RefStore<V> {
         entries: &[Option<&[u8]>],
         tip: Option<(ObjectId, Option<ObjectId>)>,
     ) -> Result<()> {
-        let (fs, path) = self.place(name);
-        reftable::Update::edit_log(fs, self.algo, path, expected, entries, tip)
+        let (fs, path) = self.table_root(name)?;
+        reftable::Update::edit_log(&*fs, self.algo, path, expected, entries, tip)
     }
 
     /// The directory with the refs all worktrees share.
@@ -699,11 +718,12 @@ impl<V: Vfs> RefStore<V> {
     pub fn lookup(&self, name: &str) -> Result<Reference> {
         let (vfs, path) = self.place(name);
         if self.tables && !matches!(path, "MERGE_HEAD" | "FETCH_HEAD") {
+            let (vfs, path) = self.table_root(name)?;
             let missing = || Error::NotFound(ObjectKindHint::Reference(name.into()));
             if !vfs.exists("reftable/tables.list") {
                 return Err(missing());
             }
-            return reftable::lookup(vfs, self.algo, path)?.ok_or_else(missing);
+            return reftable::lookup(&*vfs, self.algo, path)?.ok_or_else(missing);
         }
         // A directory is what refs `<name>/…` are in, or have left behind.
         if vfs.exists(path) && !matches!(vfs.metadata(path), Ok(crate::vfs::FileType::Dir)) {
@@ -843,7 +863,11 @@ impl<V: Vfs> RefStore<V> {
         prune: bool,
     ) -> Result<usize> {
         if self.tables {
-            return reftable::Update::compact(self.common(), self.algo);
+            let mut count = reftable::Update::compact(self.common(), self.algo)?;
+            if self.common.is_some() && self.vfs.exists("reftable/tables.list") {
+                count += reftable::Update::compact(&self.vfs, self.algo)?;
+            }
+            return Ok(count);
         }
         let fs = self.common();
         take_lock(fs, "packed-refs.lock", b"", PACKED_REFS_TIMEOUT)
