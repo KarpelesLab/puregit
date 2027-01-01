@@ -9,10 +9,8 @@
 //! malformed is collected into the [`Report`] rather than aborting the walk, so
 //! a single fsck run surfaces every problem at once.
 //!
-//! It also lists **dangling** loose objects — objects on disk that no ref, the
-//! index, or reachable history points at (candidates for `gc`). Objects that
-//! live only inside a packfile are not enumerated for dangling detection, so the
-//! dangling list covers loose objects only.
+//! Dangling objects are the tips of unreachable history in the local loose
+//! store and pack indexes. Objects borrowed from alternates are never candidates.
 
 use alloc::collections::BTreeSet;
 use alloc::collections::VecDeque;
@@ -55,7 +53,7 @@ pub struct Report {
     pub checked: usize,
     /// Missing or malformed reachable objects.
     pub problems: Vec<Problem>,
-    /// Loose objects unreachable from any ref, the index, or history.
+    /// Unreachable local objects not referenced by another object.
     pub dangling: Vec<ObjectId>,
 }
 
@@ -72,7 +70,31 @@ pub fn fsck(repo: &Repository) -> Result<Report> {
     // Of every worktree: HEAD (if born), the refs, what the reflogs remember,
     // and every staged index blob (so a staged-but-uncommitted object is not
     // flagged dangling, matching git).
-    check_from(repo, &repo.roots()?)
+    let mut report = check_from(repo, &repo.roots()?)?;
+    // check_from also serves maintenance, which needs every unreachable id.
+    // Only report the tips, including tags and trees with no incoming edges.
+    let mut referenced = BTreeSet::new();
+    for &id in &report.dangling {
+        match repo.objects().read_object(&id) {
+            Ok(crate::object::Object::Commit(c)) => {
+                referenced.insert(c.tree);
+                referenced.extend(c.parents);
+            }
+            Ok(crate::object::Object::Tree(t)) => referenced.extend(
+                t.entries
+                    .into_iter()
+                    .filter(|e| e.mode != FileMode::Gitlink)
+                    .map(|e| e.id),
+            ),
+            Ok(crate::object::Object::Tag(t)) => {
+                referenced.insert(t.object);
+            }
+            Ok(_) => {}
+            Err(e) => report.problems.push(malformed(id, None, "object", e)),
+        }
+    }
+    report.dangling.retain(|id| !referenced.contains(id));
+    Ok(report)
 }
 
 /// [`fsck`] with everything reachable from `roots` taken to be in use.
@@ -110,6 +132,13 @@ pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report
                 continue;
             }
         };
+        if crate::hash::hash_object(odb.algo(), ty, &payload) != id {
+            problems.push(Problem {
+                id,
+                referenced_by: parent,
+                message: "object hash mismatch".into(),
+            });
+        }
         checked += 1;
 
         // Parse the object and enqueue what it references. A parse failure is a
@@ -146,15 +175,9 @@ pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report
         }
     }
 
-    // Dangling loose objects: on disk but unreachable (packed objects are not
-    // enumerated here).
-    let mut dangling = Vec::new();
-    for id in repo.loose_object_ids()? {
-        if !seen.contains(&id) {
-            dangling.push(id);
-        }
-    }
-    dangling.sort();
+    let mut local = repo.objects().packed_object_ids();
+    local.extend(repo.loose_object_ids()?);
+    let dangling = local.difference(&seen).copied().collect();
 
     Ok(Report {
         checked,

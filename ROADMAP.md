@@ -25,11 +25,9 @@ Each item is marked with what there is to build on:
 - [ ] Streaming fetch and receive **[partial]**: fetch keeps packs according to
       `fetch.unpackLimit` and receive uses `receive.unpackLimit`. Stream to disk as
       data arrives and bound memory use when resolving deltas.
-- [ ] A complete `gc` **[partial]**: only loose objects are packed, and existing packs
-      are never combined, so they pile up. Add a full repack with deltas across packs,
-      respecting `.keep`, then `pack-refs`, reflog expiry, a grace period or cruft
-      packs for unreachable objects, and `gc --auto`. Objects of every worktree count
-      as reachable.
+- [ ] `gc` **[partial]**: per-ref reflog expiry patterns (logs with a
+      custom policy are preserved), incremental multi-pack-index maintenance
+      and cruft-pack generation. The default grace period uses file times.
 
 ### Everyday commands
 
@@ -175,7 +173,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
       trees, the index, diff, status, writing and remotes.
 - [ ] Configuration: `GIT_CONFIG_COUNT`, `includeIf "hasconfig:"`, `config --worktree`
       **[new]**.
-- [ ] `fsck` **[partial]**: dangling objects inside packs, and git's per-check settings.
+- [ ] `fsck` **[partial]**: git's per-check settings.
 
 ## 8. Quality
 

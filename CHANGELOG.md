@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Full repacks, `pack-refs`, reflog expiry, automatic GC and a grace period
+  for unreachable objects. Detect packed dangling tips, support `prune -n`
+  and verify pack/index offsets and checksums before retiring old packs.
+
 - Receive pushes into quarantine. Update hooks can inspect proposed objects
   without publishing them. Accepted packs are visible without reloading the store.
 

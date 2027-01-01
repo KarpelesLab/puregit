@@ -634,7 +634,7 @@ impl Repository {
     }
 
     /// The git directory of every worktree, the common one first.
-    fn git_dirs(&self) -> Result<Vec<PathBuf>> {
+    pub(crate) fn git_dirs(&self) -> Result<Vec<PathBuf>> {
         let mut dirs = alloc::vec![self.common_dir().to_path_buf()];
         dirs.extend(self.linked_git_dirs()?);
         Ok(dirs)

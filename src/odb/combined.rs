@@ -197,14 +197,21 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         })
     }
 
+    /// Ids stored in this object's own packs. No alternates are included.
+    pub fn packed_object_ids(&self) -> BTreeSet<ObjectId> {
+        let mut ids = BTreeSet::new();
+        for p in self.packs().iter() {
+            ids.extend((0..p.index.len()).filter_map(|i| p.index.id_at(i)));
+        }
+        ids
+    }
+
     /// All ids visible to revision lookup, including borrowed objects.
     /// Uses the already loaded indexes and deduplicates redundant copies.
     pub fn object_ids(&self) -> Result<Vec<ObjectId>> {
         let mut ids = BTreeSet::new();
         for db in core::iter::once(self).chain(&self.alternates) {
-            for pack in db.packs().iter() {
-                ids.extend((0..pack.index.len()).filter_map(|row| pack.index.id_at(row)));
-            }
+            ids.extend(db.packed_object_ids());
             let fs = db.loose.vfs();
             if !fs.exists("") {
                 continue;

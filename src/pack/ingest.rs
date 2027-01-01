@@ -90,7 +90,7 @@ impl Decoder {
 
 pub(super) struct Decoded {
     pub(super) objects: Vec<ExplodedObject>,
-    offsets: Vec<usize>,
+    pub(super) offsets: Vec<usize>,
     external: Vec<ExplodedObject>,
     pub(super) end: usize,
 }

@@ -568,6 +568,92 @@ impl<V: Vfs> RefStore<V> {
         lock.delete()
     }
 
+    /// Consolidate direct shared refs under packed-refs.lock. Unless `all` is
+    /// set, include tags and refs that have already been packed. Loose copies
+    /// are only removed after publication and a second check under the ref lock.
+    pub fn pack_refs(
+        &self,
+        odb: &impl crate::odb::ObjectDatabase,
+        all: bool,
+        prune: bool,
+    ) -> Result<usize> {
+        let fs = self.common();
+        take_lock(fs, "packed-refs.lock", b"", PACKED_REFS_TIMEOUT)
+            .map_err(|_| locked_by_others("packed-refs"))?;
+        let publish = || -> Result<Vec<(String, ObjectId)>> {
+            let mut refs = BTreeMap::new();
+            if fs.exists("packed-refs") {
+                let data = fs.read("packed-refs")?;
+                let entries = parse_packed_refs(self.algo, &data)?;
+                // Parsing for lookup tolerates names we don't understand.
+                // Rewriting such a file could silently discard them.
+                let lines = data
+                    .split(|b| *b == b'\n')
+                    .filter(|l| !l.is_empty() && !matches!(l[0], b'#' | b'^'))
+                    .count();
+                for entry in entries {
+                    refs.insert(entry.name, (entry.id, entry.peeled));
+                }
+                if refs.len() != lines {
+                    return Err(Error::Reference(
+                        "cannot rewrite malformed packed-refs".into(),
+                    ));
+                }
+            }
+            let mut loose = BTreeMap::new();
+            self.collect_loose("refs", &mut loose)?;
+            let mut included = Vec::new();
+            for (name, id) in loose {
+                if is_per_worktree_ref(&name)
+                    || !(all || name.starts_with("refs/tags/") || refs.contains_key(&name))
+                {
+                    continue;
+                }
+                if self.lookup(&name)? != Reference::Direct(id) {
+                    continue;
+                }
+                let mut target = id;
+                let mut seen = alloc::collections::BTreeSet::new();
+                loop {
+                    if !seen.insert(target) {
+                        return Err(Error::Reference("tag cycle".into()));
+                    }
+                    let (kind, bytes) = odb.read(&target)?;
+                    if kind != crate::object::ObjectType::Tag {
+                        break;
+                    }
+                    target = crate::object::Tag::parse(self.algo, &bytes)?.object;
+                }
+                refs.insert(name.clone(), (id, (target != id).then_some(target)));
+                included.push((name, id));
+            }
+            if !included.is_empty() {
+                let mut packed = String::from("# pack-refs with: sorted \n");
+                for (name, (id, peeled)) in refs {
+                    packed.push_str(&format!("{id} {name}\n"));
+                    if let Some(target) = peeled {
+                        packed.push_str(&format!("^{target}\n"));
+                    }
+                }
+                fs.write("packed-refs", packed.as_bytes())?;
+            }
+            if prune {
+                for (name, id) in &included {
+                    if let Ok(lock) = self.lock(name, None)
+                        && lock.check(&Expected::from(*id)).is_ok()
+                    {
+                        lock.delete_loose()?;
+                    }
+                }
+            }
+            Ok(included)
+        };
+        let result = publish();
+        let _ = fs.remove_file("packed-refs.lock");
+        let included = result?;
+        Ok(included.len())
+    }
+
     /// Reads and parses `packed-refs` (empty if the file is absent).
     pub fn packed(&self) -> Result<Vec<PackedRef>> {
         let common = self.common();

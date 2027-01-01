@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 pub(crate) mod conversion;
 mod history;
 pub mod identity;
+mod maintenance;
 pub(crate) mod submodule;
 
 pub use conversion::NoticeHandler;
@@ -566,10 +567,14 @@ impl Repository {
     /// copies (the core of `git gc` / `git repack -d`). Returns the number of
     /// objects packed.
     ///
-    /// Objects already in existing packs are left as-is; only loose objects are
-    /// consolidated. Delta compression on write is a later optimization, so the
-    /// pack is larger than git's but valid and readable by git.
+    /// Objects already in existing packs are left as-is. To combine
+    /// existing packs use [`Self::repack_all`].
     pub fn repack(&mut self) -> Result<usize> {
+        self.repack_loose(true)
+    }
+
+    /// Incremental repack, optionally deleting the redundant loose copies.
+    pub fn repack_loose(&mut self, delete: bool) -> Result<usize> {
         let ids = self.loose_object_ids()?;
         if ids.is_empty() {
             return Ok(0);
@@ -583,12 +588,12 @@ impl Repository {
         let out = writer.finish()?;
         self.write_pack(&out)?;
 
-        // The objects are now in the pack; remove the loose copies.
-        for id in &ids {
-            let _ = std::fs::remove_file(self.loose_path(id));
-        }
-
         self.reload_odb()?;
+        if delete {
+            for id in &ids {
+                let _ = std::fs::remove_file(self.loose_path(id));
+            }
+        }
         Ok(ids.len())
     }
 
@@ -742,6 +747,18 @@ impl Repository {
     /// missing or damaged: what else it refers to is then not known. (Missing
     /// objects are to be expected in a partial clone, and do not count there.)
     pub fn prune(&mut self) -> Result<usize> {
+        let dangling = self.prune_candidates()?;
+        for id in &dangling {
+            let _ = std::fs::remove_file(self.loose_path(id));
+        }
+        if !dangling.is_empty() {
+            self.reload_odb()?;
+        }
+        Ok(dangling.len())
+    }
+
+    /// Check connectivity and return the loose objects that prune would remove.
+    pub fn prune_candidates(&self) -> Result<alloc::vec::Vec<ObjectId>> {
         let mut roots = self.roots()?;
         roots.extend(self.recent_roots()?);
         let report = crate::fsck::check_from(self, &roots)?;
@@ -756,14 +773,12 @@ impl Repository {
                 p.id
             )));
         }
-        let dangling = report.dangling;
-        for id in &dangling {
-            let _ = std::fs::remove_file(self.loose_path(id));
-        }
-        if !dangling.is_empty() {
-            self.reload_odb()?;
-        }
-        Ok(dangling.len())
+        let dangling: alloc::vec::Vec<_> = report
+            .dangling
+            .into_iter()
+            .filter(|id| self.loose_path(id).is_file())
+            .collect();
+        Ok(dangling)
     }
 
     /// Install a fetch response. Keep large packs intact, adding any missing

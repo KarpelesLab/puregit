@@ -587,13 +587,22 @@ pub fn verify_pack(
     resolve_external: &ExternalResolver<'_>,
 ) -> Result<PackVerification> {
     let index = PackIndex::parse(algo, idx)?;
-    let objects = explode_pack(pack, algo, resolve_external)?;
-
+    let decoded = ingest::decode(pack, algo, resolve_external)?;
+    let objects = decoded.objects;
     let mut problems = alloc::vec::Vec::new();
-    for (id, _, _) in &objects {
-        if !index.contains(id) {
+    let n = algo.raw_len();
+    if decoded.end != pack.len()
+        || idx[idx.len() - 2 * n..idx.len() - n] != pack[decoded.end - n..decoded.end]
+    {
+        problems.push("pack and index checksum mismatch".into());
+    }
+    if crate::hash::hash_bytes(algo, &idx[..idx.len() - n]) != idx[idx.len() - n..] {
+        problems.push("index checksum mismatch".into());
+    }
+    for ((id, _, _), offset) in objects.iter().zip(decoded.offsets) {
+        if index.offset_of(id) != Some(offset) {
             problems.push(alloc::format!(
-                "object {id} decoded from the pack is absent from the index (corrupt or wrong idx)"
+                "object {id} decoded from the pack is absent or at the wrong offset in the index (corrupt or wrong idx)"
             ));
         }
     }

@@ -6,6 +6,7 @@
 //! the two side by side); unimplemented options are rejected as usage errors
 //! rather than silently ignored.
 
+mod maintenance;
 mod packs;
 mod replace;
 
@@ -184,9 +185,11 @@ fn main() -> ExitCode {
         "switch" => cmd_switch(rest),
         "reset" => cmd_reset(rest),
         "config" => cmd_config(rest),
-        "gc" | "repack" => cmd_gc(rest),
+        "gc" => maintenance::gc(rest),
+        "repack" => maintenance::repack(rest),
+        "pack-refs" => maintenance::pack_refs(rest),
         "fsck" => cmd_fsck(rest),
-        "prune" => cmd_prune(rest),
+        "prune" => maintenance::prune(rest),
         "commit-graph" => cmd_commit_graph(rest),
         "multi-pack-index" => cmd_multi_pack_index(rest),
         "worktree" => cmd_worktree(rest),
@@ -297,7 +300,9 @@ commands:
     config <key> [<value>]      get or set a repository config value
     ls-files [-s] [--full-name] [<pathspec>...]
                                 list the files in the index
-    gc                          pack loose objects and prune them
+    gc [--auto] [--prune=<date>]   collect loose objects and consolidate packs
+    repack [-ad]                write a new pack
+    pack-refs [--all]           consolidate loose refs
     fsck                        verify object connectivity and integrity
     prune                       delete unreachable loose objects
     commit-graph write|verify   write or verify the commit-graph cache
@@ -465,6 +470,7 @@ const SUBCOMMANDS: &[&str] = &[
     "config",
     "ls-files",
     "gc",
+    "pack-refs",
     "repack",
     "fsck",
     "prune",
@@ -8851,18 +8857,20 @@ fn cmd_lfs_pull(_repo: &Repository) -> CmdResult {
 // Maintenance: gc / fsck / prune / commit-graph / multi-pack-index / worktree
 // ---------------------------------------------------------------------------
 
-fn cmd_gc(_args: &[String]) -> CmdResult {
-    let mut repo = open_here()?;
-    let n = repo.repack()?;
-    println!("Packed {n} loose object(s).");
-    Ok(())
-}
-
 /// `fsck` — verify object connectivity and integrity. Prints each missing or
 /// malformed object and each dangling loose object (`dangling <type> <id>`,
 /// as git does), and exits non-zero if any integrity problem (not merely
 /// dangling) was found.
-fn cmd_fsck(_args: &[String]) -> CmdResult {
+fn cmd_fsck(args: &[String]) -> CmdResult {
+    let mut dangling = true;
+    for arg in args {
+        match arg.as_str() {
+            "--no-dangling" => dangling = false,
+            "--dangling" => dangling = true,
+            "--no-progress" | "--full" => {}
+            s => return Err(unknown_option("fsck", s, "[--no-dangling]")),
+        }
+    }
     let repo = open_here()?;
     let report = puregit::fsck::fsck(&repo)?;
 
@@ -8876,7 +8884,7 @@ fn cmd_fsck(_args: &[String]) -> CmdResult {
             None => out.push_str(&format!("{} ({})\n", p.message, p.id)),
         }
     }
-    for id in &report.dangling {
+    for id in report.dangling.iter().filter(|_| dangling) {
         let ty = repo
             .objects()
             .read(id)
@@ -9349,13 +9357,6 @@ fn worktree_prune(args: &[String]) -> CmdResult {
             eprintln!("Removing worktrees/{name}: {why}");
         }
     }
-    Ok(())
-}
-
-fn cmd_prune(_args: &[String]) -> CmdResult {
-    let mut repo = open_here()?;
-    let n = repo.prune()?;
-    println!("Pruned {n} unreachable loose object(s).");
     Ok(())
 }
 
