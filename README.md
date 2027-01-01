@@ -78,6 +78,10 @@ matches git's HEAD, history, and checkout exactly).
 - **Reachability** — object-graph closure, the fetch/push object set, and a
   commit `RevWalk`. Use `Repository::history()` for revision walks with replacement
   refs and grafts, and `Repository::objects()` to read the physical objects.
+  `commit-graph write --reachable` caches levels, parents and corrected commit
+  dates. Add `--split` for incremental layers, or `--split=replace` to rebuild
+  a chain. `commit-graph verify` compares metadata with the stored objects.
+  Revision counts and range exclusions can use this cache.
 - **References / index / config** — loose + `packed-refs` + symrefs; the `DIRC`
   v2/v3 index with `write-tree`; the `.git/config` INI format.
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.

@@ -1,23 +1,46 @@
 use super::*;
+use puregit::repository::{GraphLayout, GraphOptions};
+use std::io::BufRead;
 
-/// `commit-graph write|verify` — write the `objects/info/commit-graph` cache
-/// (covering all commits reachable from refs/HEAD) or parse-and-verify it.
 pub(super) fn cmd_commit_graph(args: &[String]) -> CmdResult {
-    let sub = args.first().map(String::as_str).unwrap_or("write");
+    const SYN: &str =
+        "write [--reachable | --stdin-commits] [--append] [--split[=<strategy>]] | verify";
     let repo = open_here()?;
+    let mut options = GraphOptions::default();
+    let mut stdin = false;
+    let mut reachable = false;
+    let sub = args.first().map(String::as_str).unwrap_or("write");
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "--progress" | "--no-progress" => (),
+            "--shallow" if sub == "verify" => (),
+            _ if sub != "write" => return Err(usage("commit-graph", SYN)),
+            "--reachable" => reachable = true,
+            "--stdin-commits" => stdin = true,
+            "--append" => options.append = true,
+            "--no-append" => options.append = false,
+            "--split" | "--split=no-merge" => options.layout = GraphLayout::Split,
+            "--split=replace" => options.layout = GraphLayout::Replace,
+            "--no-split" => options.layout = GraphLayout::Single,
+            _ => return Err(usage("commit-graph", SYN)),
+        }
+    }
+    if stdin && reachable {
+        return Err(usage("commit-graph", SYN));
+    }
+    if stdin {
+        let mut tips = Vec::new();
+        for line in std::io::stdin().lock().lines() {
+            tips.push(ObjectId::from_hex(repo.algo(), &line?)?);
+        }
+        options.tips = Some(tips);
+    }
     match sub {
         "write" => {
-            let n = repo.write_commit_graph()?;
-            eprintln!("commit-graph: wrote {n} commit(s)");
-            Ok(())
+            repo.write_commit_graph_with(&options)?;
         }
-        "verify" => {
-            let path = repo.git_path("objects/info/commit-graph");
-            let data = std::fs::read(&path).map_err(|e| format!("reading commit-graph: {e}"))?;
-            let g = puregit::commit_graph::CommitGraph::parse(repo.algo(), &data)?;
-            eprintln!("commit-graph: OK, {} commit(s)", g.len());
-            Ok(())
-        }
-        other => Err(format!("commit-graph: unknown subcommand '{other}'").into()),
+        "verify" => repo.verify_commit_graph()?,
+        _ => return Err(usage("commit-graph", SYN)),
     }
+    Ok(())
 }

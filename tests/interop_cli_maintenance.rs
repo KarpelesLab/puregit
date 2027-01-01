@@ -429,3 +429,130 @@ fn incremental_multi_pack_index_and_gc() {
     c.git_ok(&p, &["multi-pack-index", "verify"]);
     c.fsck_clean(&p);
 }
+
+#[test]
+fn split_commit_graph_interchange() {
+    let Some(c) = Ctx::new("split-commit-graph") else {
+        return;
+    };
+    for algo in ["sha1", "sha256"] {
+        let p = &c.dir(algo);
+        c.git_ok(p, &["init", "-q", &format!("--object-format={algo}")]);
+        let commit = |msg: &str, date: &str| {
+            write(p, "f", msg);
+            c.git_ok(p, &["add", "f"]);
+            c.git_ok_env(p, &["commit", "-m", msg], &[("GIT_COMMITTER_DATE", date)]);
+        };
+        commit("first", "@4000000000 +0000");
+        commit("clock skew", "@1200000000 +0000");
+        c.pure_ok(p, &["commit-graph", "write", "--reachable"]);
+        c.same(p, p, &["commit-graph", "verify", "--no-progress"]);
+        c.git_ok(p, &["commit-graph", "verify", "--no-progress"]);
+        let graph = || {
+            puregit::repository::Repository::open(p)
+                .unwrap()
+                .commit_graph()
+                .unwrap()
+                .unwrap()
+        };
+        let first = graph();
+        assert_eq!(first.len(), 2);
+        let pos = first
+            .position_of(
+                &puregit::repository::Repository::open(p)
+                    .unwrap()
+                    .head_id()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(first.corrected_date_at(pos), Some(4_000_000_001));
+        let split = &[
+            "commit-graph",
+            "write",
+            "--split=no-merge",
+            "--reachable",
+            "--no-progress",
+        ];
+        commit("third", "@1700000000 +0000");
+        c.pure_ok(p, split);
+        assert_eq!(graph().checksums().len(), 2);
+        c.git_ok(p, &["commit-graph", "verify", "--no-progress"]);
+        commit("fourth", "@1700000001 +0000");
+        c.git_ok(p, split);
+        c.pure_ok(p, &["commit-graph", "verify"]);
+        assert_eq!(graph().checksums().len(), 3);
+        commit("fifth", "@1700000002 +0000");
+        c.pure_ok(p, split);
+        assert_eq!(graph().checksums().len(), 4);
+        c.git_ok(p, &["commit-graph", "verify", "--no-progress"]);
+        c.same(p, p, &["log", "--oneline", "HEAD~2..HEAD"]);
+        c.pure_ok(
+            p,
+            &["commit-graph", "write", "--split=replace", "--reachable"],
+        );
+        assert_eq!(graph().checksums().len(), 1);
+        c.git_ok(p, &["commit-graph", "verify", "--no-progress"]);
+        c.pure_ok(p, &["commit-graph", "write", "--append", "--reachable"]);
+        assert!(
+            !p.join(".git/objects/info/commit-graphs/commit-graph-chain")
+                .exists()
+        );
+        c.git_ok(p, &["commit-graph", "verify", "--no-progress"]);
+    }
+}
+
+#[test]
+fn graph_append_and_invalid_cache() {
+    let Some(c) = Ctx::new("commit-graph-input") else {
+        return;
+    };
+    let p = &c.copy("data");
+    let id = c.git_ok(p, &["rev-parse", "HEAD~2"]);
+    let args = &["commit-graph", "write", "--stdin-commits"];
+    assert!(
+        c.run_full(Tool::Pure, p, args, Some(id.as_bytes()), &[])
+            .ok()
+    );
+    c.git_ok(p, &["commit-graph", "verify", "--no-progress"]);
+    let path = p.join(".git/objects/info/commit-graph");
+    let bytes = fs::read(&path).unwrap();
+    let graph =
+        puregit::commit_graph::CommitGraph::parse(puregit::oid::HashAlgo::Sha1, &bytes).unwrap();
+    assert_eq!(graph.len(), 2);
+    c.pure_ok(p, &["commit-graph", "write", "--append"]);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[10] ^= 1;
+    fs::write(path, bytes).unwrap();
+    assert!(!c.pure(p, &["commit-graph", "verify"]).ok());
+    c.same(p, p, &["log", "--oneline", "HEAD~2..HEAD"]);
+}
+
+#[test]
+fn revision_counts_from_graph_and_newer_tips() {
+    let Some(c) = Ctx::new("graph-counts") else {
+        return;
+    };
+    let p = &c.copy("counts");
+    c.git_ok(p, &["commit-graph", "write", "--reachable", "--split"]);
+    for _ in 0..2 {
+        for args in [
+            &["rev-list", "--count", "HEAD"][..],
+            &["rev-list", "--count", "--merges", "--all"],
+            &["rev-list", "--count", "--first-parent", "HEAD"],
+            &["rev-list", "--count", "--left-right", "feature...v2"],
+            &["rev-list", "--count", "--right-only", "feature...v2"],
+            &["rev-list", "--count", "--since=@1700000300", "main"],
+            &[
+                "rev-list",
+                "--count",
+                "--since-as-filter=@1700000300",
+                "main",
+            ],
+            &["rev-list", "--count", "feature..main"],
+            &["log", "--oneline", "v1..HEAD"],
+        ] {
+            c.same(p, p, args);
+        }
+        c.git_ok(p, &["commit", "--allow-empty", "-m", "after graph"]);
+    }
+}

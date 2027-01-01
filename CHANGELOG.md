@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Build generation v2 commit graphs in one traversal of parent links.
+  Read and write split chains, verify against commit objects, and accelerate
+  revision counts and range exclusions. Distinguish `--since` from
+  `--since-as-filter` on histories with skewed clocks.
+
 - Compare equivalent patches with `cherry`, `log` and `rev-list`, including
   side markers, counts and the `%m` format. Skip upstream changes during
   rebase and preserve originally empty commits in the rebase plan.

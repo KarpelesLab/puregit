@@ -15,6 +15,8 @@ use alloc::string::{String, ToString};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod conversion;
+mod graph;
+pub use graph::{GraphLayout, GraphOptions};
 mod history;
 pub mod identity;
 pub(crate) mod incoming;
@@ -664,52 +666,6 @@ impl Repository {
 
         self.reload_odb()?;
         Ok(reachable.len())
-    }
-
-    /// Writes a commit-graph (`objects/info/commit-graph`) covering every commit
-    /// reachable from the refs and `HEAD`, returning the number of commits
-    /// indexed. Annotated tags are peeled to their commit; the graph is a
-    /// parent-closed set (BFS follows parents), so it is a valid full graph.
-    pub fn write_commit_graph(&self) -> Result<usize> {
-        if self.odb.modified() {
-            return Ok(0);
-        }
-        use alloc::collections::{BTreeSet, VecDeque};
-
-        let mut roots: alloc::vec::Vec<ObjectId> = alloc::vec::Vec::new();
-        roots.extend(self.head_id().ok());
-        roots.extend(self.worktree_list()?.into_iter().filter_map(|w| w.head));
-        for (_name, id) in self.refs.list()? {
-            roots.push(id);
-        }
-
-        let mut commits = BTreeSet::new();
-        let mut visited = BTreeSet::new();
-        let mut queue: VecDeque<ObjectId> = roots.into_iter().collect();
-        while let Some(id) = queue.pop_front() {
-            if !visited.insert(id) {
-                continue;
-            }
-            match self.read_object(&id) {
-                Ok(Object::Commit(c)) => {
-                    commits.insert(id);
-                    for p in c.parents {
-                        queue.push_back(p);
-                    }
-                }
-                Ok(Object::Tag(t)) => queue.push_back(t.object),
-                _ => {} // a tree/blob tip is not a commit
-            }
-        }
-        if commits.is_empty() {
-            return Ok(0);
-        }
-        let commits: alloc::vec::Vec<ObjectId> = commits.into_iter().collect();
-        let bytes = crate::commit_graph::write_commit_graph(&self.odb, &commits)?;
-        let fs = StdFs::new(self.git_path("objects"));
-        fs.create_dir_all("info")?;
-        fs.write("info/commit-graph", &bytes)?;
-        Ok(commits.len())
     }
 
     /// The on-disk path of a loose object (`objects/ab/cdef…`).

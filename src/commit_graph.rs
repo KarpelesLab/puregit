@@ -10,8 +10,9 @@
 //! Layout: an 8-byte header, a chunk lookup table, then the `OIDF` (256-entry
 //! fanout), `OIDL` (sorted ids), `CDAT` (per-commit data) and — when an octopus
 //! merge (more than two parents) is present — `EDGE` (the extra parents)
-//! chunks, closed by a hash-checksum trailer. Other chunks git may add
-//! (generation data `GDA2`/`GDO2`, Bloom filters) are ignored on read.
+//! chunks, closed by a hash-checksum trailer. The optional generation data
+//! chunks store corrected committer dates, including 64-bit overflow offsets.
+//! Split graphs address parents in the concatenation of all layers.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -25,6 +26,9 @@ const SIGNATURE: &[u8; 4] = b"CGPH";
 const CHUNK_OIDF: u32 = 0x4f49_4446; // "OIDF"
 const CHUNK_OIDL: u32 = 0x4f49_444c; // "OIDL"
 const CHUNK_CDAT: u32 = 0x4344_4154; // "CDAT"
+const CHUNK_GDA2: u32 = u32::from_be_bytes(*b"GDA2");
+const CHUNK_GDO2: u32 = u32::from_be_bytes(*b"GDO2");
+const CHUNK_BASE: u32 = u32::from_be_bytes(*b"BASE");
 const CHUNK_EDGE: u32 = 0x4544_4745; // "EDGE"
 
 /// A parent slot with no parent (`GRAPH_PARENT_NONE`).
@@ -39,62 +43,160 @@ const EDGE_LAST: u32 = 0x8000_0000;
 /// included). Returns the file bytes, ready to write to
 /// `objects/info/commit-graph`.
 pub fn write_commit_graph<D: ObjectDatabase>(odb: &D, commits: &[ObjectId]) -> Result<Vec<u8>> {
-    let algo = odb.algo();
-    let hlen = algo.raw_len();
-
-    // Sorted, de-duplicated ids define each commit's position.
-    let mut ids: Vec<ObjectId> = commits.to_vec();
-    ids.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    ids.dedup();
-    let pos_of: BTreeMap<&[u8], u32> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (id.as_bytes(), i as u32))
-        .collect();
-
-    // Read every commit once.
-    let mut parsed: Vec<Commit> = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let (ty, payload) = odb.read(id)?;
+    let mut records = BTreeMap::new();
+    for &id in commits {
+        let (ty, payload) = odb.read(&id)?;
         if ty != ObjectType::Commit {
             return Err(Error::Pack("commit-graph: non-commit id supplied".into()));
         }
-        parsed.push(Commit::parse(algo, &payload)?);
+        records.insert(id, Record::from(Commit::parse(odb.algo(), &payload)?));
     }
+    write_layer(odb, records, None, true)
+}
 
-    // Generation numbers: gen = 1 + max(parent gens), 1 for a root. Computed by
-    // repeated relaxation over positions (the set is a DAG, so this converges).
-    let n = ids.len();
-    let mut gens = alloc::vec![0u32; n];
-    let mut changed = true;
-    let mut guard = 0usize;
-    while changed {
-        changed = false;
-        guard += 1;
-        if guard > n + 1 {
-            return Err(Error::Pack("commit-graph: parent cycle".into()));
-        }
-        for (i, c) in parsed.iter().enumerate() {
-            let mut g = 1u32;
-            for p in &c.parents {
-                let pp = *pos_of
-                    .get(p.as_bytes())
-                    .ok_or_else(|| Error::Pack("commit-graph: parent not in the set".into()))?;
-                g = g.max(gens[pp as usize] + 1);
-            }
-            if g != gens[i] {
-                gens[i] = g;
-                changed = true;
-            }
+/// Only keep graph metadata during construction, even for large messages.
+pub(crate) struct Record {
+    tree: ObjectId,
+    parents: Vec<ObjectId>,
+    time: u64,
+}
+
+impl From<Commit> for Record {
+    fn from(c: Commit) -> Self {
+        Self {
+            tree: c.tree,
+            parents: c.parents,
+            time: c.committer.time.max(0) as u64,
         }
     }
+}
 
-    // --- chunks ---
-    // OIDF: cumulative count of ids whose first byte is <= b.
-    let mut oidf = Vec::with_capacity(256 * 4);
+#[derive(Default, Clone, Copy)]
+struct Generation {
+    level: u32,
+    corrected: u64,
+}
+
+// An explicit DFS avoids both recursion on long chains and repeated scans
+// over object-id order. Each edge is visited at most twice.
+fn generations(
+    rows: &[Record],
+    parents: &[Vec<u32>],
+    base: Option<&CommitGraph>,
+) -> Result<Vec<Generation>> {
+    let offset = base.map_or(0, CommitGraph::len);
+    let mut out = alloc::vec![Generation::default();rows.len()];
+    let mut stack = Vec::new();
+    for start in 0..rows.len() {
+        stack.push((start, false));
+        while let Some((i, finish)) = stack.pop() {
+            if finish {
+                let mut g = Generation {
+                    level: 1,
+                    corrected: rows[i].time,
+                };
+                for &pos in &parents[i] {
+                    let p = pos as usize;
+                    let parent = if p < offset {
+                        let graph = base.unwrap();
+                        Generation {
+                            level: graph.generation_at(p),
+                            corrected: graph
+                                .corrected_date_at(p)
+                                .unwrap_or_else(|| graph.commit_time_at(p)),
+                        }
+                    } else {
+                        out[p - offset]
+                    };
+                    g.level = g.level.max((parent.level + 1).min(0x3fff_ffff));
+                    g.corrected = g.corrected.max(
+                        parent
+                            .corrected
+                            .checked_add(1)
+                            .ok_or_else(|| Error::Pack("commit-graph: date overflow".into()))?,
+                    );
+                }
+                out[i] = g;
+            } else if out[i].level == u32::MAX {
+                return Err(Error::Pack("commit-graph: parent cycle".into()));
+            } else if out[i].level == 0 {
+                out[i].level = u32::MAX;
+                stack.push((i, true));
+                for &p in &parents[i] {
+                    if p as usize >= offset {
+                        stack.push((p as usize - offset, false));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn write_layer<D: ObjectDatabase>(
+    odb: &D,
+    records: BTreeMap<ObjectId, Record>,
+    base: Option<&CommitGraph>,
+    generation_v2: bool,
+) -> Result<Vec<u8>> {
+    let algo = odb.algo();
+    let hlen = algo.raw_len();
+    let offset = base.map_or(0, CommitGraph::len);
+    let n = records.len();
+    if n + offset >= PARENT_NONE as usize
+        || base.is_some_and(|g| g.layers.len() >= 255 || g.algo != algo)
+    {
+        return Err(Error::Pack(
+            "commit-graph: incompatible base or too many commits".into(),
+        ));
+    }
+    let (ids, parsed): (Vec<_>, Vec<_>) = records.into_iter().unzip();
+    let parents: Vec<Vec<u32>> = parsed
+        .iter()
+        .map(|c| {
+            c.parents
+                .iter()
+                .map(|p| {
+                    ids.binary_search(p)
+                        .ok()
+                        .map(|i| i + offset)
+                        .or_else(|| base?.position_of(p))
+                        .map(|i| i as u32)
+                        .ok_or_else(|| Error::Pack("commit-graph: parent not in the set".into()))
+                })
+                .collect()
+        })
+        .collect::<Result<_>>()?;
+    let gens = generations(&parsed, &parents, base)?;
+    let mut gda = Vec::new();
+    let mut gdo = Vec::new();
+    if generation_v2 && base.is_none_or(|g| g.layers.iter().all(|l| !l.gda.is_empty())) {
+        for (row, g) in parsed.iter().zip(&gens) {
+            let diff = g.corrected - row.time;
+            let value = if diff >= u64::from(EDGE_LAST) {
+                let index = (gdo.len() / 8) as u32;
+                gdo.extend_from_slice(&diff.to_be_bytes());
+                EDGE_LAST | index
+            } else {
+                diff as u32
+            };
+            gda.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+    let mut bases = Vec::new();
+    if let Some(base) = base {
+        for layer in &base.layers {
+            bases.extend_from_slice(layer.hash.as_bytes());
+        }
+    }
+    let mut counts = [0u32; 256];
+    for id in &ids {
+        counts[id.as_bytes()[0] as usize] += 1;
+    }
+    let mut oidf = Vec::with_capacity(1024);
     let mut acc = 0u32;
-    for b in 0..=255u8 {
-        acc += ids.iter().filter(|id| id.as_bytes()[0] == b).count() as u32;
+    for count in counts {
+        acc += count;
         oidf.extend_from_slice(&acc.to_be_bytes());
     }
 
@@ -109,14 +211,7 @@ pub fn write_commit_graph<D: ObjectDatabase>(odb: &D, commits: &[ObjectId]) -> R
     let mut edge: Vec<u8> = Vec::new();
     for (i, c) in parsed.iter().enumerate() {
         cdat.extend_from_slice(&c.tree.as_bytes()[..hlen]);
-        let mut positions = Vec::with_capacity(c.parents.len());
-        for p in &c.parents {
-            positions.push(
-                *pos_of
-                    .get(p.as_bytes())
-                    .ok_or_else(|| Error::Pack("commit-graph: parent not in the set".into()))?,
-            );
-        }
+        let positions = &parents[i];
         let first = positions.first().copied().unwrap_or(PARENT_NONE);
         let second = match positions.len() {
             0 | 1 => PARENT_NONE,
@@ -142,9 +237,9 @@ pub fn write_commit_graph<D: ObjectDatabase>(odb: &D, commits: &[ObjectId]) -> R
         // 8 bytes: the 30-bit generation (topological level) in the *high*
         // bits of the first word, with bits 33–34 of the 34-bit date in its
         // two low bits; then the low 32 bits of the date.
-        let date = c.committer.time.max(0) as u64;
+        let date = c.time;
         let hi2 = ((date >> 32) & 0x3) as u32;
-        let word0 = ((gens[i] & 0x3fff_ffff) << 2) | hi2;
+        let word0 = (gens[i].level << 2) | hi2;
         cdat.extend_from_slice(&word0.to_be_bytes());
         cdat.extend_from_slice(&((date & 0xffff_ffff) as u32).to_be_bytes());
     }
@@ -155,6 +250,15 @@ pub fn write_commit_graph<D: ObjectDatabase>(odb: &D, commits: &[ObjectId]) -> R
         (CHUNK_OIDL, oidl.as_slice()),
         (CHUNK_CDAT, cdat.as_slice()),
     ];
+    if !gda.is_empty() {
+        chunks.push((CHUNK_GDA2, &gda));
+    }
+    if !gdo.is_empty() {
+        chunks.push((CHUNK_GDO2, &gdo));
+    }
+    if !bases.is_empty() {
+        chunks.push((CHUNK_BASE, &bases));
+    }
     if !edge.is_empty() {
         chunks.push((CHUNK_EDGE, edge.as_slice()));
     }
@@ -168,7 +272,7 @@ pub fn write_commit_graph<D: ObjectDatabase>(odb: &D, commits: &[ObjectId]) -> R
     out.push(1); // version
     out.push(if algo == HashAlgo::Sha256 { 2 } else { 1 });
     out.push(num_chunks);
-    out.push(0); // base graphs
+    out.push((bases.len() / hlen) as u8);
     for (id, data) in &chunks {
         out.extend_from_slice(&id.to_be_bytes());
         out.extend_from_slice(&offset.to_be_bytes());
@@ -189,6 +293,15 @@ pub fn write_commit_graph<D: ObjectDatabase>(odb: &D, commits: &[ObjectId]) -> R
 /// A parsed commit-graph, offering position/parent/generation lookups.
 pub struct CommitGraph {
     algo: HashAlgo,
+    layers: Vec<Layer>,
+    count: usize,
+}
+
+struct Layer {
+    start: usize,
+    hash: ObjectId,
+    gda: Vec<u8>,
+    gdo: Vec<u8>,
     /// Sorted object ids (raw), `count * hlen` bytes.
     oids: Vec<u8>,
     /// The `CDAT` chunk bytes.
@@ -201,6 +314,19 @@ pub struct CommitGraph {
 impl CommitGraph {
     /// Parses a commit-graph file, validating its trailer checksum.
     pub fn parse(algo: HashAlgo, data: &[u8]) -> Result<Self> {
+        let mut graph = Self {
+            algo,
+            layers: Vec::new(),
+            count: 0,
+        };
+        graph.append(data)?;
+        Ok(graph)
+    }
+
+    /// Append a validated layer to this graph. The file must name all
+    /// existing layer checksums, in order, as its bases.
+    pub fn append(&mut self, data: &[u8]) -> Result<()> {
+        let algo = self.algo;
         let hlen = algo.raw_len();
         if data.len() < 8 + hlen || &data[..4] != SIGNATURE {
             return Err(Error::Pack("commit-graph: bad header".into()));
@@ -209,6 +335,11 @@ impl CommitGraph {
             return Err(Error::Unsupported(
                 "commit-graph: unsupported version".into(),
             ));
+        }
+        if data[5] != if algo == HashAlgo::Sha1 { 1 } else { 2 }
+            || data[7] as usize != self.layers.len()
+        {
+            return Err(Error::Pack("commit-graph: wrong hash or base count".into()));
         }
         let body = &data[..data.len() - hlen];
         if crate::hash::hash_bytes(algo, body) != data[data.len() - hlen..] {
@@ -230,10 +361,18 @@ impl CommitGraph {
             let off = u64::from_be_bytes(data[base + 4..base + 12].try_into().expect("8 bytes"));
             entries.push((id, off));
         }
+        if entries.last() != Some(&(0, body.len() as u64)) {
+            return Err(Error::Pack("commit-graph: bad table terminator".into()));
+        }
         for w in entries.windows(2) {
             let (id, start) = w[0];
             let (_, end) = w[1];
-            if (start as usize) > body.len() || (end as usize) > body.len() || end < start {
+            if id == 0
+                || chunks.contains_key(&id)
+                || start < (8 + 12 * (num_chunks + 1)) as u64
+                || end > body.len() as u64
+                || end < start
+            {
                 return Err(Error::Pack("commit-graph: bad chunk offsets".into()));
             }
             chunks.insert(id, (start as usize, end as usize));
@@ -253,16 +392,100 @@ impl CommitGraph {
             .map(|&(s, e)| data[s..e].to_vec())
             .unwrap_or_default();
         let count = oids.len() / hlen;
-        if count * (hlen + 16) != cdat.len() {
-            return Err(Error::Pack("commit-graph: OIDL/CDAT size mismatch".into()));
+        let chunk = |id| chunks.get(&id).map_or(&[][..], |&(s, e)| &data[s..e]);
+        let base_ids = chunk(CHUNK_BASE);
+        if base_ids.len() != self.layers.len() * hlen
+            || base_ids
+                .chunks_exact(hlen)
+                .zip(&self.layers)
+                .any(|(id, layer)| id != layer.hash.as_bytes())
+        {
+            return Err(Error::Pack("commit-graph: incorrect base list".into()));
         }
-        Ok(CommitGraph {
-            algo,
+        let gda = chunk(CHUNK_GDA2);
+        let gdo = chunk(CHUNK_GDO2);
+        let fanout = chunk(CHUNK_OIDF);
+        if !oids.len().is_multiple_of(hlen)
+            || count.checked_mul(hlen + 16) != Some(cdat.len())
+            || !edge.len().is_multiple_of(4)
+            || fanout.len() != 1024
+            || (!gda.is_empty() && gda.len() != 4 * count)
+            || !gdo.len().is_multiple_of(8)
+            || self.count + count >= PARENT_NONE as usize
+        {
+            return Err(Error::Pack("commit-graph: invalid chunk sizes".into()));
+        }
+        let mut i = 0;
+        for b in 0..256 {
+            while i < count && oids[i * hlen] as usize == b {
+                if i > 0 && oids[(i - 1) * hlen..i * hlen] >= oids[i * hlen..(i + 1) * hlen] {
+                    return Err(Error::Pack("commit-graph: unordered ids".into()));
+                }
+                i += 1;
+            }
+            if word(fanout, b * 4) != i as u32 {
+                return Err(Error::Pack("commit-graph: bad fanout".into()));
+            }
+        }
+        if i != count {
+            return Err(Error::Pack("commit-graph: unordered ids".into()));
+        }
+        let layer = Layer {
+            start: self.count,
+            hash: ObjectId::from_bytes(algo, &data[body.len()..])?,
             oids,
             cdat,
             edge,
             count,
-        })
+            gda: gda.to_vec(),
+            gdo: gdo.to_vec(),
+        };
+        for row in 0..count {
+            let record = &layer.cdat[row * (hlen + 16)..][hlen..];
+            let first = word(record, 0);
+            let second = word(record, 4);
+            let valid = |p: u32| (p as usize) < self.count + count;
+            if (first == PARENT_NONE && second != PARENT_NONE)
+                || (first != PARENT_NONE && !valid(first))
+                || (second != PARENT_NONE && second & EDGE_LAST == 0 && !valid(second))
+            {
+                return Err(Error::Pack("commit-graph: invalid parent".into()));
+            }
+            if second & EDGE_LAST != 0 {
+                let index = (second & !EDGE_LAST) as usize;
+                if index >= layer.edge.len() / 4
+                    || (index > 0 && word(&layer.edge, (index - 1) * 4) & EDGE_LAST == 0)
+                {
+                    return Err(Error::Pack("commit-graph: invalid extra edges".into()));
+                }
+            }
+            if !gda.is_empty() && layer.date_offset(row).is_none() {
+                return Err(Error::Pack("commit-graph: bad date overflow offset".into()));
+            }
+        }
+        if !layer.edge.is_empty()
+            && (word(&layer.edge, layer.edge.len() - 4) & EDGE_LAST == 0
+                || layer
+                    .edge
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|v| (word(v, 0) & !EDGE_LAST) as usize >= self.count + count))
+        {
+            return Err(Error::Pack("commit-graph: invalid extra parent".into()));
+        }
+        self.count += count;
+        self.layers.push(layer);
+        Ok(())
+    }
+
+    /// Checksums of the files making up this graph, oldest first.
+    pub fn checksums(&self) -> impl ExactSizeIterator<Item = ObjectId> + '_ {
+        self.layers.iter().map(|layer| layer.hash)
+    }
+
+    fn layer(&self, pos: usize) -> &Layer {
+        &self.layers[self.layers.partition_point(|l| l.start <= pos) - 1]
     }
 
     /// The number of commits in the graph.
@@ -282,13 +505,15 @@ impl CommitGraph {
         }
         let hlen = self.algo.raw_len();
         let needle = &id.as_bytes()[..hlen];
-        let (mut lo, mut hi) = (0usize, self.count);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            match self.oids[mid * hlen..mid * hlen + hlen].cmp(needle) {
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
-                core::cmp::Ordering::Equal => return Some(mid),
+        for layer in self.layers.iter().rev() {
+            let (mut lo, mut hi) = (0, layer.count);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                match layer.oids[mid * hlen..mid * hlen + hlen].cmp(needle) {
+                    core::cmp::Ordering::Less => lo = mid + 1,
+                    core::cmp::Ordering::Greater => hi = mid,
+                    core::cmp::Ordering::Equal => return Some(layer.start + mid),
+                }
             }
         }
         None
@@ -296,55 +521,94 @@ impl CommitGraph {
 
     /// The id at a row position.
     pub fn id_at(&self, pos: usize) -> Option<ObjectId> {
+        if pos >= self.count {
+            return None;
+        }
+        let layer = self.layer(pos);
         let hlen = self.algo.raw_len();
-        let row = self.oids.get(pos * hlen..pos * hlen + hlen)?;
-        ObjectId::from_bytes(self.algo, row).ok()
+        let start = (pos - layer.start) * hlen;
+        ObjectId::from_bytes(self.algo, &layer.oids[start..start + hlen]).ok()
     }
 
     fn record(&self, pos: usize) -> &[u8] {
-        let hlen = self.algo.raw_len();
-        let sz = hlen + 16;
-        &self.cdat[pos * sz..pos * sz + sz]
+        let layer = self.layer(pos);
+        let size = self.algo.raw_len() + 16;
+        let start = (pos - layer.start) * size;
+        &layer.cdat[start..start + size]
+    }
+
+    /// Generation v2, the committer date raised to be strictly newer
+    /// than every parent. Absent in graphs that only store levels.
+    pub fn corrected_date_at(&self, pos: usize) -> Option<u64> {
+        if pos >= self.count {
+            return None;
+        }
+        let layer = self.layer(pos);
+        self.commit_time_at(pos)
+            .checked_add(layer.date_offset(pos - layer.start)?)
     }
 
     /// The root tree id of the commit at `pos`.
     pub fn tree_at(&self, pos: usize) -> Option<ObjectId> {
         let hlen = self.algo.raw_len();
+        if pos >= self.count {
+            return None;
+        }
         ObjectId::from_bytes(self.algo, &self.record(pos)[..hlen]).ok()
     }
 
-    /// The parent ids of the commit at `pos`, in order — including every parent
-    /// of an octopus merge (read from the `EDGE` chunk).
-    pub fn parents_at(&self, pos: usize) -> Vec<ObjectId> {
+    /// Parent rows, in order, without allocating or searching by object id.
+    pub fn parent_positions(&self, pos: usize) -> impl Iterator<Item = usize> + '_ {
         let hlen = self.algo.raw_len();
         let rec = self.record(pos);
-        let word = |b: &[u8], off: usize| -> Option<u32> {
-            Some(u32::from_be_bytes(b.get(off..off + 4)?.try_into().ok()?))
+        let first = word(rec, hlen);
+        let second = word(rec, hlen + 4);
+        let extra = if second & EDGE_LAST != 0 {
+            let start = (second & !EDGE_LAST) as usize * 4;
+            &self.layer(pos).edge[start..]
+        } else {
+            &[][..]
         };
-        let mut out = Vec::new();
-        let first = word(rec, hlen).unwrap_or(PARENT_NONE);
-        if first == PARENT_NONE {
-            return out;
-        }
-        out.extend(self.id_at(first as usize));
-        let second = word(rec, hlen + 4).unwrap_or(PARENT_NONE);
-        if second == PARENT_NONE {
-            return out;
-        }
-        if second & EDGE_LAST == 0 {
-            out.extend(self.id_at(second as usize));
-            return out;
-        }
-        // Octopus: walk EDGE from the given index until the flagged last word.
-        let mut i = (second & !EDGE_LAST) as usize;
-        while let Some(v) = word(&self.edge, i * 4) {
-            out.extend(self.id_at((v & !EDGE_LAST) as usize));
-            if v & EDGE_LAST != 0 {
-                break;
+        [first, second]
+            .into_iter()
+            .filter(|&p| p < PARENT_NONE)
+            .chain(extra.as_chunks::<4>().0.iter().scan(false, |done, b| {
+                if *done {
+                    return None;
+                }
+                let p = u32::from_be_bytes(*b);
+                *done = p & EDGE_LAST != 0;
+                Some(p & !EDGE_LAST)
+            }))
+            .map(|p| p as usize)
+    }
+
+    /// The parent ids of the commit at this position, including octopus merges.
+    pub fn parents_at(&self, pos: usize) -> Vec<ObjectId> {
+        self.parent_positions(pos)
+            .filter_map(|p| self.id_at(p))
+            .collect()
+    }
+
+    /// Mark every row reachable from these tips. Return None when a tip is
+    /// newer than the cache, so callers can fall back to walking objects.
+    pub fn reachable(&self, tips: &[ObjectId], first_parent: bool) -> Option<Vec<bool>> {
+        let mut stack = tips
+            .iter()
+            .map(|id| self.position_of(id))
+            .collect::<Option<Vec<_>>>()?;
+        let mut seen = alloc::vec![false; self.count];
+        while let Some(pos) = stack.pop() {
+            if core::mem::replace(&mut seen[pos], true) {
+                continue;
             }
-            i += 1;
+            stack.extend(self.parent_positions(pos).take(if first_parent {
+                1
+            } else {
+                usize::MAX
+            }));
         }
-        out
+        Some(seen)
     }
 
     /// The generation number (topological level) of the commit at `pos`.
@@ -366,6 +630,29 @@ impl CommitGraph {
         let off = hlen + 8;
         let w = |o: usize| u32::from_be_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]);
         (w(off), w(off + 4))
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(bytes[at..at + 4].try_into().expect("validated chunk size"))
+}
+
+impl Layer {
+    fn date_offset(&self, row: usize) -> Option<u64> {
+        if self.gda.is_empty() {
+            return None;
+        }
+        let value = word(&self.gda, row * 4);
+        if value & EDGE_LAST == 0 {
+            return Some(value as u64);
+        }
+        let index = (value & !EDGE_LAST) as usize;
+        if index >= self.gdo.len() / 8 {
+            return None;
+        }
+        Some(u64::from_be_bytes(
+            self.gdo[index * 8..index * 8 + 8].try_into().ok()?,
+        ))
     }
 }
 

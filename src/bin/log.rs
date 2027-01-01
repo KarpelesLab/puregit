@@ -134,6 +134,7 @@ struct Filter {
     min_parents: usize,
     max_parents: Option<usize>,
     since: Option<i64>,
+    since_filter: bool,
     until: Option<i64>,
 }
 
@@ -295,7 +296,10 @@ pub(super) fn run(
             "-F" | "--fixed-strings" => syntax = Syntax::Fixed,
             "-E" | "--extended-regexp" => syntax = Syntax::Extended,
             "--basic-regexp" => syntax = Syntax::Basic,
-            "--since" | "--since-as-filter" | "--after" => filter.since = Some(date(value()?)?),
+            "--since" | "--since-as-filter" | "--after" => {
+                filter.since = Some(date(value()?)?);
+                filter.since_filter = key == "--since-as-filter";
+            }
             "--until" | "--before" => filter.until = Some(date(value()?)?),
             "--decorate" => {
                 decoration = match attached {
@@ -436,12 +440,59 @@ pub(super) fn run(
     if let Some(full) = decoration {
         printer.decor = Decorations::load(&repo, full);
     }
+    let count_from_graph = listing.count
+        && (filter.since.is_none() || filter.since_filter)
+        && !listing.objects
+        && !listing.cherry_mark
+        && !listing.cherry_pick
+        && spec.is_empty()
+        && files.is_none()
+        && !graph
+        && filter.authors.is_empty()
+        && filter.committers.is_empty()
+        && filter.messages.is_empty()
+        && skip == 0
+        && max == usize::MAX;
+    // A cache may be missing, corrupt, or behind the newest tip.
+    let cache = if count_from_graph || !revisions.exclude.is_empty() || !revisions.left.is_empty() {
+        repo.commit_graph().ok().flatten()
+    } else {
+        None
+    };
+    if count_from_graph
+        && let Some(cache) = &cache
+        && let Some((l, r)) = cached_counts(cache, &revisions, &listing, &filter, first_parent)
+    {
+        if listing.left_right {
+            println!("{l}\t{r}");
+        } else {
+            println!("{}", l + r);
+        }
+        return Ok(());
+    }
+    let history = |tips: &[ObjectId]| -> Result<BTreeSet<ObjectId>, Fail> {
+        if !tips.is_empty()
+            && let Some(cache) = &cache
+            && let Some(rows) = cache.reachable(tips, false)
+        {
+            return Ok(rows
+                .into_iter()
+                .enumerate()
+                .filter(|(_, seen)| *seen)
+                .filter_map(|(i, _)| cache.id_at(i))
+                .collect());
+        }
+        ancestors(&repo, tips)
+    };
     let mut walk = LogWalk::new(&repo, &revisions.tips, &spec)?;
     walk.first_parent = first_parent;
-    let excluded = ancestors(&repo, &revisions.exclude)?;
+    if !filter.since_filter {
+        walk.cutoff = filter.since;
+    }
+    let excluded = history(&revisions.exclude)?;
     walk.seen.extend(&excluded);
     walk.pending.retain(|id, _| !excluded.contains(id));
-    let left = ancestors(&repo, &revisions.left)?;
+    let left = history(&revisions.left)?;
     let compare = (listing.cherry_pick || listing.cherry_mark) && !left.is_empty();
     if graph && reverse {
         return Err("options '--reverse' and '--graph' cannot be used together".into());
@@ -641,6 +692,39 @@ pub(super) fn run(
     }
     out.flush()?;
     Ok(())
+}
+
+fn cached_counts(
+    graph: &puregit::commit_graph::CommitGraph,
+    revs: &Revisions,
+    listing: &Listing,
+    filter: &Filter,
+    first_parent: bool,
+) -> Option<(usize, usize)> {
+    let included = graph.reachable(&revs.tips, first_parent)?;
+    let excluded = graph.reachable(&revs.exclude, false)?;
+    let left = graph.reachable(&revs.left, false)?;
+    let mut counts = [0usize; 2];
+    for i in 0..graph.len() {
+        if !included[i]
+            || excluded[i]
+            || (listing.left_only && !left[i])
+            || (listing.right_only && left[i])
+        {
+            continue;
+        }
+        let time = graph.commit_time_at(i) as i64;
+        let n = graph.parent_positions(i).count();
+        if n < filter.min_parents
+            || filter.max_parents.is_some_and(|m| n > m)
+            || filter.since.is_some_and(|t| time < t)
+            || filter.until.is_some_and(|t| time > t)
+        {
+            continue;
+        }
+        counts[usize::from(!left[i])] += 1;
+    }
+    Some((counts[0], counts[1]))
 }
 
 pub(super) fn ancestors(repo: &Repository, tips: &[ObjectId]) -> Result<BTreeSet<ObjectId>, Fail> {

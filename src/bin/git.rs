@@ -1955,6 +1955,7 @@ struct LogWalk<'r> {
     spec: Pathspec,
     first_parent: bool,
     shallow: BTreeSet<ObjectId>,
+    cutoff: Option<i64>,
     queue: std::collections::BinaryHeap<(i64, std::cmp::Reverse<u64>, ObjectId)>,
     /// The commits in `queue`.
     pending: BTreeMap<ObjectId, Commit>,
@@ -1967,6 +1968,7 @@ impl<'r> LogWalk<'r> {
             repo,
             spec: spec.clone(),
             shallow: repo.shallow()?.into_iter().collect(),
+            cutoff: None,
             first_parent: false,
             queue: Default::default(),
             pending: BTreeMap::new(),
@@ -1995,6 +1997,9 @@ impl<'r> LogWalk<'r> {
             let Some(c) = self.pending.remove(&id) else {
                 continue;
             };
+            if self.cutoff.is_some_and(|t| c.committer.time < t) {
+                continue;
+            }
             // A missing parent (at the boundary of a shallow clone) ends that
             // line of history.
             let mut parents = Vec::new();
