@@ -22,6 +22,7 @@ mod checkout;
 mod cherry;
 mod clean;
 mod clone;
+mod color;
 mod commit;
 mod commit_graph;
 mod commit_tree;
@@ -1853,6 +1854,15 @@ struct Decorations {
 
 impl Decorations {
     fn load(repo: &Repository, full: bool) -> Decorations {
+        Self::render(repo, full, &Default::default(), &Default::default())
+    }
+
+    fn render(
+        repo: &Repository,
+        full: bool,
+        colors: &color::Palette,
+        refs_color: &color::Palette,
+    ) -> Decorations {
         let mut by_id: BTreeMap<ObjectId, Vec<String>> = BTreeMap::new();
         let head = repo.refs().lookup("HEAD").ok();
         let head_branch = match &head {
@@ -1882,6 +1892,22 @@ impl Decorations {
             } else {
                 label
             };
+            let slot = if is_tag {
+                "tag"
+            } else if name.starts_with("refs/heads/") {
+                "branch"
+            } else if name.starts_with("refs/remotes/") {
+                "remoteBranch"
+            } else if name == "refs/stash" {
+                "stash"
+            } else {
+                ""
+            };
+            let label = if is_tag {
+                refs_color.paint(slot, "tag: ") + &refs_color.paint(slot, &label[5..])
+            } else {
+                refs_color.paint(slot, &label)
+            };
             by_id.entry(*id).or_default().push(label.clone());
             if is_tag {
                 let mut cur = *id;
@@ -1895,11 +1921,12 @@ impl Decorations {
             }
         }
         if let Ok(head_id) = repo.head_id() {
-            let label = match &head_branch {
-                Some(b) if full => format!("HEAD -> {b}"),
-                Some(b) => format!("HEAD -> {}", shorten_ref(b)),
-                None => "HEAD".to_string(),
-            };
+            let mut label = refs_color.paint("HEAD", "HEAD");
+            if let Some(b) = head_branch {
+                label.push_str(&colors.paint("commit", " -> "));
+                label
+                    .push_str(&refs_color.paint("branch", &if full { b } else { shorten_ref(&b) }));
+            }
             by_id.entry(head_id).or_default().insert(0, label);
         }
         Decorations { by_id }
@@ -1934,7 +1961,7 @@ fn expand_format(
     template: &str,
     decor: &Decorations,
     map: &puregit::mailmap::Mailmap,
-    (side, note): (u8, Option<&[u8]>),
+    (side, note, use_color): (u8, Option<&[u8]>, bool),
 ) -> Vec<u8> {
     let mut out = Vec::new();
     let ids = |ids: &[ObjectId], show: &dyn Fn(&ObjectId) -> String| {
@@ -1950,6 +1977,32 @@ fn expand_format(
             out.push(byte);
             rest = &rest[3..];
             continue;
+        }
+        if let Some(color_spec) = rest.strip_prefix('C') {
+            let parsed = if let Some((spec, tail)) =
+                color_spec.strip_prefix('(').and_then(|s| s.split_once(')'))
+            {
+                Some((spec, tail))
+            } else {
+                ["red", "green", "blue", "reset"]
+                    .into_iter()
+                    .find_map(|c| color_spec.strip_prefix(c).map(|tail| (c, tail)))
+            };
+            if let Some((spec, tail)) = parsed {
+                let (show, code) = if let Some(code) = spec.strip_prefix("always,") {
+                    (true, code)
+                } else {
+                    (use_color, spec.strip_prefix("auto,").unwrap_or(spec))
+                };
+                if show
+                    && code != "auto"
+                    && let Ok(esc) = color::parse(code)
+                {
+                    out.extend(esc.as_bytes());
+                }
+                rest = tail;
+                continue;
+            }
         }
         let who = match rest.as_bytes().first() {
             Some(b'a') => Some(&c.author),
@@ -2243,6 +2296,7 @@ enum MergeDiff {
 /// Prints commits, for `log` and `show`.
 struct CommitPrinter<'r> {
     differ: Differ<'r>,
+    colors: color::Palette,
     notes: Option<Vec<puregit::notes::Notes<'r>>>,
     pretty: Pretty,
     merges: MergeDiff,
@@ -2295,7 +2349,18 @@ impl<'r> CommitPrinter<'r> {
         spec: Pathspec,
         identities: &'r mailmap::Identities,
     ) -> Result<Self, Fail> {
+        let colors = if opts.presentation.color_enabled() {
+            color::Palette::new(
+                &repo.effective_config()?,
+                "diff",
+                true,
+                &[("commit", "yellow")],
+            )?
+        } else {
+            color::Palette::default()
+        };
         Ok(CommitPrinter {
+            colors,
             notes: None,
             identities,
             side: b'>',
@@ -2333,7 +2398,7 @@ impl<'r> CommitPrinter<'r> {
                 template,
                 &self.decor,
                 &self.identities.map,
-                (self.side, note),
+                (self.side, note, self.colors.active()),
             );
         }
         let mut title = self
@@ -2352,8 +2417,14 @@ impl<'r> CommitPrinter<'r> {
                 );
             }
         }
-        if let Some(names) = self.decor.get(id) {
-            title.push_str(&format!(" ({names})"));
+        if !matches!(self.pretty, Pretty::Oneline | Pretty::FullOneline) {
+            title.insert_str(0, "commit ");
+        }
+        title = self.colors.paint("commit", &title);
+        if let Some(names) = self.decor.by_id.get(id) {
+            title.push_str(&self.colors.paint("commit", " ("));
+            title.push_str(&names.join(&self.colors.paint("commit", ", ")));
+            title.push_str(&self.colors.paint("commit", ")"));
         }
         match &self.pretty {
             Pretty::Oneline | Pretty::FullOneline => {
@@ -2364,7 +2435,7 @@ impl<'r> CommitPrinter<'r> {
             }
             Pretty::Format { .. } => unreachable!(),
             Pretty::Medium | Pretty::Full | Pretty::Fuller | Pretty::Short => {
-                let mut s = format!("commit {title}\n").into_bytes();
+                let mut s = format!("{title}\n").into_bytes();
                 if c.parents.len() > 1 {
                     let ps: Vec<String> = c.parents.iter().map(|p| abbrev(repo, p)).collect();
                     s.extend(format!("Merge: {}\n", ps.join(" ")).bytes());

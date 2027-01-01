@@ -29,7 +29,6 @@ being checked out, and always something a library user has to ask for.
 - [ ] `textconv`, external diff and merge drivers, `difftool` and `mergetool`.
 - [ ] Credential helpers: `credential.helper` and the `credential` protocol. Library
       users can supply a callback.
-- [ ] Colour outside diff output.
 
 ## 2. Windows
 

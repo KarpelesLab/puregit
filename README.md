@@ -113,6 +113,10 @@ matches git's HEAD, history, and checkout exactly).
   accept quoted arguments without shell expansion. Select the checkout with `-C`, `--git-dir` and
   `--work-tree`. Use `config --show-origin`
   to inspect their sources or `config --file <path> --edit` to open a file.
+- **Terminal colors** follow `color.ui` and command-specific settings for
+  status, branches, grep, log, show and diff. Configure individual slots
+  with named colors, palette numbers or RGB values. Use `config --get-color`
+  and `--get-colorbool` in scripts. Porcelain status stays uncolored.
 - **Tree walks** use `walk::visit_tree` for ordered traversal with optional
   subtree skipping and detection of cyclic replacement trees.
 - **Worktree diffs** read the index once and skip regular file contents

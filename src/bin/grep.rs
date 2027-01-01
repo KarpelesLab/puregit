@@ -30,6 +30,7 @@ struct Options {
 struct Search {
     opts: Options,
     patterns: Vec<Regex>,
+    colors: color::Palette,
     found: bool,
     printed: bool,
 }
@@ -43,8 +44,28 @@ impl Search {
             .map(|m| (m.start(), m.end()))
     }
 
+    fn ranges(&self, line: &[u8]) -> Vec<(usize, usize)> {
+        let mut ranges: Vec<_> = self
+            .patterns
+            .iter()
+            .flat_map(|p| p.find_iter(line))
+            .filter(|m| !m.is_empty())
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        ranges.sort_by_key(|&(a, b)| (a, std::cmp::Reverse(b)));
+        ranges
+    }
+
     fn file(&mut self, name: &[u8], data: &[u8], out: &mut impl Write) -> CmdResult {
         let opts = &self.opts;
+        let colors = &self.colors;
+        let delim = |out: &mut dyn Write, byte: u8| -> std::io::Result<()> {
+            if byte == 0 {
+                out.write_all(&[0])
+            } else {
+                colors.write(out, "separator", &[byte])
+            }
+        };
         let binary = !opts.text && puregit::diff::is_binary(data);
         if (binary && opts.ignore_binary) || opts.limit == Some(0) {
             return Ok(());
@@ -104,11 +125,12 @@ impl Search {
                     if opts.separate {
                         writeln!(out)?;
                     } else if opts.before != 0 || opts.after != 0 {
-                        writeln!(out, "--")?;
+                        colors.write(out, "separator", b"--")?;
+                        writeln!(out)?;
                     }
                 }
                 if opts.heading && !opts.hide {
-                    out.write_all(&name)?;
+                    colors.write(out, "filename", &name)?;
                     out.write_all(&[end])?;
                 }
                 started = true;
@@ -118,7 +140,8 @@ impl Search {
                 && (opts.before != 0 || opts.after != 0)
                 && last.is_some_and(|prev| prev + 1 < i - recent.len())
             {
-                writeln!(out, "--")?;
+                colors.write(out, "separator", b"--")?;
+                writeln!(out)?;
             }
             let mut print = |at: usize, column: Option<usize>, text: &[u8]| -> CmdResult {
                 let separator = if column.is_some() || opts.nul {
@@ -127,20 +150,47 @@ impl Search {
                     b'-'
                 };
                 if !opts.hide && !opts.heading {
-                    out.write_all(&name)?;
-                    out.write_all(&[separator])?;
+                    colors.write(out, "filename", &name)?;
+                    delim(out, separator)?;
                 }
                 if opts.numbers {
-                    write!(out, "{}", at + 1)?;
-                    out.write_all(&[separator])?;
+                    if colors.active() {
+                        colors.write(out, "linenumber", (at + 1).to_string().as_bytes())?;
+                    } else {
+                        write!(out, "{}", at + 1)?;
+                    }
+                    delim(out, separator)?;
                 }
                 if opts.column
                     && let Some(column) = column
                 {
-                    write!(out, "{}", column + 1)?;
-                    out.write_all(&[separator])?;
+                    if colors.active() {
+                        colors.write(out, "column", (column + 1).to_string().as_bytes())?;
+                    } else {
+                        write!(out, "{}", column + 1)?;
+                    }
+                    delim(out, separator)?;
                 }
-                out.write_all(text)?;
+                if !colors.active() {
+                    out.write_all(text)?;
+                } else if opts.only && column.is_some() {
+                    colors.write(out, "matchSelected", text)?;
+                } else {
+                    let (normal, hit) = if column.is_some() {
+                        ("selected", "matchSelected")
+                    } else {
+                        ("context", "matchContext")
+                    };
+                    let mut offset = 0;
+                    for (a, b) in self.ranges(text) {
+                        if a >= offset {
+                            colors.write(out, normal, &text[offset..a])?;
+                            colors.write(out, hit, &text[a..b])?;
+                            offset = b;
+                        }
+                    }
+                    colors.write(out, normal, &text[offset..])?;
+                }
                 writeln!(out)?;
                 Ok(())
             };
@@ -150,16 +200,8 @@ impl Search {
             if hit {
                 trailing = opts.after;
                 if opts.only {
-                    let mut ranges: Vec<_> = self
-                        .patterns
-                        .iter()
-                        .flat_map(|p| p.find_iter(line))
-                        .filter(|m| !m.is_empty())
-                        .map(|m| (m.start(), m.end()))
-                        .collect();
-                    ranges.sort_by_key(|&(a, b)| (a, std::cmp::Reverse(b)));
                     let mut offset = 0;
-                    for (a, b) in ranges {
+                    for (a, b) in self.ranges(line) {
                         if a >= offset {
                             print(i, Some(a), &line[a..b])?;
                             offset = b;
@@ -180,7 +222,7 @@ impl Search {
             }
             self.found = true;
             if !opts.quiet {
-                out.write_all(&name)?;
+                colors.write(out, "filename", &name)?;
                 out.write_all(&[end])?;
             }
         } else if hits != 0 {
@@ -190,13 +232,13 @@ impl Search {
             }
             if opts.count {
                 if !opts.hide {
-                    out.write_all(&name)?;
-                    out.write_all(&[colon])?;
+                    colors.write(out, "filename", &name)?;
+                    delim(out, colon)?;
                 }
                 writeln!(out, "{hits}")?;
             } else if binary {
                 out.write_all(b"Binary file ")?;
-                out.write_all(&name)?;
+                colors.write(out, "filename", &name)?;
                 writeln!(out, " matches")?;
             }
         }
@@ -214,6 +256,7 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
     let (mut cached, mut untracked, mut ignored) = (false, false, false);
     let (mut syntax, mut insensitive) = (Syntax::Basic, false);
     let cfg = repo.effective_config()?;
+    let mut use_color = color::use_color(&cfg, "grep")?;
     let mut opts = Options {
         numbers: cfg.get_bool("grep", None, "lineNumber") == Some(true),
         column: cfg.get_bool("grep", None, "column") == Some(true),
@@ -300,7 +343,10 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
             "--heading" => opts.heading = true,
             "--break" => opts.separate = true,
             "--all-match" => opts.all = true,
-            "--no-color" | "--color" if attached.is_none_or(|v| v == "never" || v == "auto") => (),
+            "--no-color" => use_color = false,
+            "--color" => {
+                use_color = color::enabled(attached.unwrap_or("always"), color::terminal())?
+            }
             "-F" | "--fixed-strings" => syntax = Syntax::Fixed,
             "-E" | "--extended-regexp" => syntax = Syntax::Extended,
             "-G" | "--basic-regexp" => syntax = Syntax::Basic,
@@ -338,6 +384,21 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
         .map(|p| syntax.compile_word(p, insensitive, opts.word))
         .collect::<Result<Vec<_>, _>>()?;
     let mut search = Search {
+        colors: color::Palette::new(
+            &cfg,
+            "grep",
+            use_color,
+            &[
+                ("filename", "magenta"),
+                ("linenumber", "green"),
+                ("column", "green"),
+                ("separator", "cyan"),
+                ("matchSelected", "bold red"),
+                ("matchContext", "bold red"),
+                ("selected", "normal"),
+                ("context", "normal"),
+            ],
+        )?,
         opts,
         patterns,
         found: false,

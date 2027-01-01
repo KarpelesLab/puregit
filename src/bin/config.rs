@@ -98,6 +98,8 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
         let s = arg.as_str();
         match s {
             "--get" => action = "get",
+            "--get-color" => action = "color",
+            "--get-colorbool" => action = "colorbool",
             "--get-all" => action = "get-all",
             "--get-regexp" => {
                 action = "get-all";
@@ -161,7 +163,7 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
     if all {
         action = "get-all";
     }
-    let reading = matches!(action, "get" | "get-all" | "list");
+    let reading = matches!(action, "get" | "get-all" | "list" | "color" | "colorbool");
     if (fixed || default.is_some()) && !reading {
         return Err(bad());
     }
@@ -218,6 +220,31 @@ pub(super) fn cmd_config(args: &[String]) -> CmdResult {
     if reading {
         if positional.len() > 2 {
             return Err(bad());
+        }
+        if action == "color" {
+            let value = cfg
+                .get(section, sub, name)
+                .or_else(|| positional.get(1).copied())
+                .unwrap_or("");
+            emit(color::parse(value)?.as_bytes());
+            return Ok(());
+        }
+        if action == "colorbool" {
+            let tty = positional
+                .get(1)
+                .and_then(|s| status_bool(s))
+                .unwrap_or_else(color::terminal);
+            let value = cfg
+                .get(section, sub, name)
+                .or_else(|| cfg.get("color", None, "ui"))
+                .unwrap_or("auto");
+            let enabled = color::enabled(value, tty)?;
+            if positional.len() == 2 {
+                println!("{enabled}");
+            } else if !enabled {
+                return Err(Fail::Code(1, String::new()));
+            }
+            return Ok(());
         }
         let key_match =
             if regexp {

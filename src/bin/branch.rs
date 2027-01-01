@@ -13,6 +13,7 @@ pub(super) fn cmd_branch(args: &[String]) -> CmdResult {
     let mut show_current = false;
     let mut positional = Vec::new();
     let repo = open_here()?;
+    let mut color_setting = None;
     let mut filter = ref_commands::Filter::default();
     let (mut verbose, mut rename, mut remote, mut all) = (0, false, false, false);
     let mut format = None;
@@ -24,6 +25,11 @@ pub(super) fn cmd_branch(args: &[String]) -> CmdResult {
             continue;
         }
         match args[i].as_str() {
+            "--color" => color_setting = Some(true),
+            "--no-color" => color_setting = Some(false),
+            s if s.starts_with("--color=") => {
+                color_setting = Some(color::enabled(&s[8..], color::terminal())?)
+            }
             "-m" | "--move" => rename = true,
             "-M" => {
                 rename = true;
@@ -129,6 +135,19 @@ pub(super) fn cmd_branch(args: &[String]) -> CmdResult {
         return rename_branch(&repo, &positional, force);
     }
     if positional.is_empty() || list {
+        let cfg = repo.effective_config()?;
+        let colors = color::Palette::new(
+            &cfg,
+            "branch",
+            color_setting.unwrap_or(color::use_color(&cfg, "branch")?),
+            &[
+                ("current", "green"),
+                ("local", "normal"),
+                ("remote", "red"),
+                ("worktree", "cyan"),
+                ("upstream", "blue"),
+            ],
+        )?;
         let mut out = Vec::new();
         let current = head_branch(&repo);
         if current.is_none()
@@ -183,20 +202,32 @@ pub(super) fn cmd_branch(args: &[String]) -> CmdResult {
             } else {
                 ' '
             };
-            let short = display(&name);
+            let mut short = display(&name);
+            if verbose > 0 {
+                short = format!("{short:width$}");
+            }
+            if colors.active() {
+                let slot = match mark {
+                    '*' => "current",
+                    '+' => "worktree",
+                    _ if name.starts_with("refs/remotes/") => "remote",
+                    _ => "local",
+                };
+                short = format!("{}{short}{}", colors.code(slot), color::RESET);
+            }
             let text = if let Reference::Symbolic(target) = repo.refs().lookup(&name)? {
                 format!("{short} -> {}", shorten_ref(&target))
             } else if verbose > 0 {
                 let upstream = if verbose > 1 {
                     upstream_ref(&repo, &name)
-                        .map(|s| format!("[{}] ", shorten_ref(&s)))
+                        .map(|s| format!("[{}] ", colors.paint("upstream", &shorten_ref(&s))))
                         .unwrap_or_default()
                 } else {
                     String::new()
                 };
                 let commit = read_commit(&repo, &id)?;
                 format!(
-                    "{short:width$} {} {upstream}{}",
+                    "{short} {} {upstream}{}",
                     abbrev(&repo, &id),
                     subject_of(&commit.message)
                 )

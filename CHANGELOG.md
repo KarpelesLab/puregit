@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Color status, branches, grep matches and decorated commit headers.
+  Support pretty format color directives and Git config color queries.
+
 - Expand quoted and nested Git aliases, detect cycles and pass shell
   aliases their original arguments and directory prefix. Page terminal
   output using global flags, environment and per-command configuration.

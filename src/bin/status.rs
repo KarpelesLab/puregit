@@ -18,6 +18,7 @@ pub(super) struct StatusView {
     /// Whether this is for scripts, for which nothing new was added to the
     /// format: whatever changed about a submodule is an `M`.
     porcelain: bool,
+    colors: color::Palette,
 }
 
 /// The configuration `status` reads: the system's, the user's and the
@@ -98,6 +99,21 @@ impl StatusConfig {
             ahead_behind: self.bool("status", "aheadBehind")? != Some(false),
             commit: false,
             porcelain: false,
+            colors: color::Palette::new(
+                &self.0,
+                "status",
+                color::use_color(&self.0, "status")?,
+                &[
+                    ("added", "green"),
+                    ("changed", "red"),
+                    ("unmerged", "red"),
+                    ("untracked", "red"),
+                    ("localBranch", "green"),
+                    ("remoteBranch", "red"),
+                    ("branch", "normal"),
+                    ("nobranch", "red"),
+                ],
+            )?,
         })
     }
 }
@@ -186,6 +202,7 @@ impl StatusView {
             out.extend_from_slice(s.as_bytes());
             out.push(end);
         };
+        let name = name.map(|s| self.colors.paint("localBranch", &s));
         let mut short = if head.is_none() {
             format!("## No commits yet on {}", name.as_deref().unwrap_or("HEAD"))
         } else {
@@ -206,7 +223,10 @@ impl StatusView {
             if v2 {
                 line(&format!("# branch.upstream {target}"));
             } else {
-                short.push_str(&format!("...{target}"));
+                short.push_str(&format!(
+                    "...{}",
+                    self.colors.paint("remoteBranch", &target)
+                ));
             }
             if let (Some(head), Ok(tip)) = (head, repo.refs().resolve(&upstream)) {
                 if !self.ahead_behind && head != tip {
@@ -391,8 +411,16 @@ impl StatusView {
                         write!(out, " R{}", score.percent())?;
                     }
                 }
+            } else if row.unmerged.is_some() {
+                self.colors.write(&mut out, "unmerged", &xy)?;
             } else {
-                out.extend(xy);
+                for (status, slot) in xy.into_iter().zip(["added", "changed"]) {
+                    if status == b' ' {
+                        out.push(status);
+                    } else {
+                        self.colors.write(&mut out, slot, &[status])?;
+                    }
+                }
             }
             out.push(b' ');
             if !nul
@@ -412,7 +440,9 @@ impl StatusView {
             out.push(end);
         }
         for path in &report.untracked {
-            out.extend_from_slice(if v2 { b"? " } else { b"?? " });
+            self.colors
+                .write(&mut out, "untracked", if v2 { b"?" } else { b"??" })?;
+            out.push(b' ');
             out.extend(path_name(path));
             out.push(end);
         }
@@ -439,7 +469,7 @@ impl StatusView {
         match (head_branch(repo), &head) {
             (Some(branch), _) => {
                 let name = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
-                say(&format!("On branch {name}"));
+                say(&format!("On branch {}", self.colors.paint("branch", name)));
             }
             (None, Some(_))
                 if repo.git_dir().join("rebase-merge").is_dir()
@@ -491,21 +521,24 @@ impl StatusView {
 
         // The sections. Each is a title, hints, tab-indented entries and an
         // empty line.
-        let section = |out: &mut Vec<u8>, title: &str, hints: &[&str], entries: Vec<Vec<u8>>| {
-            if entries.is_empty() {
-                return;
-            }
-            out.extend_from_slice(format!("{title}:\n").as_bytes());
-            for hint in hints.iter().filter(|_| self.hints) {
-                out.extend_from_slice(format!("  ({hint})\n").as_bytes());
-            }
-            for entry in entries {
-                out.push(b'\t');
-                out.extend_from_slice(&entry);
+        let section =
+            |out: &mut Vec<u8>, slot: &str, title: &str, hints: &[&str], entries: Vec<Vec<u8>>| {
+                if entries.is_empty() {
+                    return;
+                }
+                out.extend_from_slice(format!("{title}:\n").as_bytes());
+                for hint in hints.iter().filter(|_| self.hints) {
+                    out.extend_from_slice(format!("  ({hint})\n").as_bytes());
+                }
+                for entry in entries {
+                    out.push(b'\t');
+                    self.colors
+                        .write(out, slot, &entry)
+                        .expect("writing to memory");
+                    out.push(b'\n');
+                }
                 out.push(b'\n');
-            }
-            out.push(b'\n');
-        };
+            };
         let changed = |changes: &[FileChange]| -> Vec<Vec<u8>> {
             changes
                 .iter()
@@ -550,6 +583,7 @@ impl StatusView {
         };
         section(
             &mut out,
+            "added",
             "Changes to be committed",
             unstage,
             changed(&report.staged),
@@ -585,7 +619,13 @@ impl StatusView {
             };
             [label.as_bytes(), &self.path(&u.path)].concat()
         });
-        section(&mut out, "Unmerged paths", &hints, unmerged.collect());
+        section(
+            &mut out,
+            "unmerged",
+            "Unmerged paths",
+            &hints,
+            unmerged.collect(),
+        );
 
         let update = if report
             .unstaged
@@ -606,12 +646,14 @@ impl StatusView {
         }
         section(
             &mut out,
+            "changed",
             "Changes not staged for commit",
             &hints,
             changed(&report.unstaged),
         );
         section(
             &mut out,
+            "untracked",
             "Untracked files",
             &[r#"use "git add <file>..." to include in what will be committed"#],
             report.untracked.iter().map(|p| self.path(p)).collect(),
@@ -1172,6 +1214,9 @@ pub(super) fn cmd_status(args: &[Vec<u8>]) -> CmdResult {
     let mut view = config.view(&repo)?;
     if let Some(on) = ahead_behind {
         view.ahead_behind = on;
+    }
+    if nul || matches!(format, Format::Porcelain | Format::V2) {
+        view.colors = color::Palette::default();
     }
     let out = match format {
         Format::Long => view.long(&repo, &report, options.untracked)?,

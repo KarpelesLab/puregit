@@ -3,7 +3,7 @@
 //! is anchored at the end of the preceding common word.
 use super::*;
 use regex::bytes::Regex;
-use std::io::IsTerminal;
+
 use std::ops::Range;
 const RESET: &[u8] = b"\x1b[m";
 const RED: &[u8] = b"\x1b[31m";
@@ -29,18 +29,7 @@ pub(super) struct Presentation {
 }
 
 fn enabled(value: &str) -> Result<bool, Fail> {
-    Ok(match value {
-        "auto" => {
-            std::io::stdout().is_terminal() && std::env::var("TERM").is_ok_and(|v| v != "dumb")
-        }
-        "always" => true,
-        "never" => false,
-        _ => {
-            status_bool(value)
-                .ok_or_else(|| Fail::Usage(format!("error: invalid color value: {value}")))?
-                && std::io::stdout().is_terminal()
-        }
-    })
+    color::enabled(value, color::terminal())
 }
 
 impl Presentation {

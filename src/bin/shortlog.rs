@@ -147,7 +147,7 @@ impl Shortlog {
                 template,
                 &printer.decor,
                 map,
-                (printer.side, None),
+                (printer.side, None, printer.colors.active()),
             )
         };
         let mut keys = BTreeSet::new();

@@ -69,7 +69,7 @@ impl Archive<'_> {
                 &lossy(&rest[..end]),
                 decor,
                 aliases,
-                (b'>', None),
+                (b'>', None, false),
             ));
             data = &rest[end + 1..];
         }
