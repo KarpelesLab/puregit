@@ -938,6 +938,8 @@ impl<'a> LocalTransport<'a> {
             capabilities: alloc::vec![
                 "ofs-delta",
                 "report-status",
+                "delete-refs",
+                "atomic",
                 "thin-pack",
                 "side-band-64k",
                 "shallow",

@@ -20,6 +20,7 @@ mod config;
 mod diff;
 mod diff_tree;
 mod editor;
+mod fetch;
 mod fsck;
 mod hash_object;
 mod help;
@@ -36,6 +37,7 @@ mod multi_pack_index;
 mod mv;
 mod network;
 mod packs;
+mod push;
 mod read_tree;
 mod reflog;
 mod remote;
@@ -271,6 +273,9 @@ fn main() -> ExitCode {
         "show" => cmd_show(rest),
         "branch" => cmd_branch(rest),
         "remote" => remote::run(rest),
+        "push" => push::run(rest),
+        "fetch" => fetch::run(rest, false),
+        "pull" => fetch::run(rest, true),
         "ls-remote" => network::ls_remote(rest),
         "checkout" => cmd_checkout(rest),
         "switch" => cmd_switch(rest),
@@ -382,6 +387,9 @@ commands:
     status [--porcelain] [--] [<pathspec>...]
                                 show working-tree status
     check-ignore <path>...      print the paths the ignore rules exclude
+    fetch [--prune] [--tags] [<remote> [<refspec>...]]
+    pull [--ff-only] [<remote> [<branch>]]
+    push [-u] [--force-with-lease] [<remote> [<refspec>...]]
     remote [-v] [add|remove|rename|set-url|get-url|show]
     ls-remote [--heads|--tags] [<remote>] [<patterns>...]
     branch [-d] [<name> [<start>]]  list, create, or delete branches
@@ -451,6 +459,9 @@ const SUBCOMMANDS: &[&str] = &[
     "check-ignore",
     "branch",
     "remote",
+    "push",
+    "fetch",
+    "pull",
     "ls-remote",
     "restore",
     "checkout-index",
@@ -843,6 +854,32 @@ fn dwim_ref_name(repo: &Repository, name: &str) -> Option<String> {
 /// Resolves the base of a revision (before any `~`/`^` suffix).
 fn resolve_base(repo: &Repository, base: &str) -> Result<ObjectId, RevErr> {
     let algo = repo.algo();
+    if base == "FETCH_HEAD" {
+        let data = WorkDir::open(repo.git_dir())
+            .and_then(|d| d.read_file(b"FETCH_HEAD"))
+            .ok()
+            .flatten()
+            .ok_or(RevErr::Unknown)?;
+        let hex = data
+            .split(|&b| b == b'\t' || b == b'\n')
+            .next()
+            .ok_or(RevErr::Unknown)?;
+        return ObjectId::from_hex(algo, std::str::from_utf8(hex).map_err(|_| RevErr::Unknown)?)
+            .map_err(|_| RevErr::Unknown);
+    }
+    if let Some(name) = base
+        .strip_suffix("@{upstream}")
+        .or_else(|| base.strip_suffix("@{u}"))
+    {
+        let branch = if name.is_empty() || name == "HEAD" {
+            head_branch(repo)
+        } else {
+            dwim_ref_name(repo, name)
+        }
+        .ok_or(RevErr::Unknown)?;
+        let upstream = upstream_ref(repo, &branch).ok_or(RevErr::Unknown)?;
+        return repo.refs().resolve(&upstream).map_err(|_| RevErr::Unknown);
+    }
     // `<ref>@{<n>}`: the n-th prior value from the ref's reflog.
     if let Some(at) = base.find("@{")
         && base.ends_with('}')

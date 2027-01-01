@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Fetch selected refs, prune stale tracking refs, merge via `pull`, resolve
+  upstream expressions, and push multiple updates with atomic and lease
+  checks. Reuse a single traversal of remote history during pack creation.
+
 - `remote`, `branch --set-upstream-to` and `ls-remote` with URL rewriting,
   shared local transport and refspec mapping in both directions.
 

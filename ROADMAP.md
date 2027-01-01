@@ -31,9 +31,9 @@ Each item is marked with what there is to build on:
 
 ### Everyday commands
 
-- [ ] `fetch`, `pull` and `push` **[cli]**: refspecs, upstreams,
-      `--prune`, `--tags`, `--force-with-lease`, progress, `FETCH_HEAD`. `pull`
-      needs only fetch and merge at first, `--rebase` later.
+- [ ] `fetch`, `pull`, `push` and `ls-remote` **[partial]**: improve progress
+      and rejection messages, follow annotated tags over network transports,
+      support `pull --rebase` and match Git's divergent-branch policy.
 
 ## 2. Commands
 

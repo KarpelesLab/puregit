@@ -86,18 +86,36 @@ fn do_fetch(
 ) -> Result<FetchOutcome> {
     let advert = transport.discover(Service::UploadPack)?;
 
+    fetch_advertised(repo, transport, advert, depth, filter)
+}
+
+/// Fetch a selection from an advertisement already read on this connection.
+/// Retain just the wanted refs before calling. This keeps fetch refspecs and
+/// single-branch clones from downloading unrelated history.
+pub fn fetch_advertised(
+    repo: &mut Repository,
+    transport: &mut dyn Transport,
+    advert: crate::protocol::RefAdvertisement,
+    depth: Option<u32>,
+    filter: Option<String>,
+) -> Result<FetchOutcome> {
+    if advert.object_format != repo.algo() {
+        return Err(Error::Protocol("mismatched object format".into()));
+    }
     // Deepening an existing shallow repository re-requests the same tips it
     // already holds (to receive their now-missing ancestors), so a shallow
     // deepen wants every advertised ref even when present; an ordinary fetch
     // wants only the refs it lacks.
     let deepening = depth.is_some() && !repo.shallow()?.is_empty();
-    let wants: Vec<ObjectId> = advert
+    let mut wants: Vec<ObjectId> = advert
         .refs
         .iter()
         .filter(|r| !r.id.is_zero() && (deepening || !repo.objects().contains(&r.id)))
         .map(|r| r.id)
         .collect();
 
+    wants.sort_unstable();
+    wants.dedup();
     if wants.is_empty() {
         return Ok(FetchOutcome {
             refs: advert.refs,
@@ -143,6 +161,16 @@ fn do_fetch(
     let request = req.encode()?;
     let response = transport.exchange(Service::UploadPack, &request)?;
 
+    // When we negotiated `side-band-64k`, the pack arrives multiplexed on
+    // channel 1 and must be demuxed; otherwise it follows the `NAK` line raw.
+    let pack = if sideband {
+        demux_sideband_pack(&response)?
+    } else {
+        strip_to_pack(&response)?.to_vec()
+    };
+
+    let ids = repo.ingest_fetch(&pack)?;
+
     // A shallow fetch's response carries `shallow`/`unshallow` updates before the
     // pack (raw pkt-lines, independent of sideband); apply them to the boundary.
     if depth.is_some() {
@@ -155,16 +183,6 @@ fn do_fetch(
         }
         repo.write_shallow(&boundary.into_iter().collect::<Vec<_>>())?;
     }
-
-    // When we negotiated `side-band-64k`, the pack arrives multiplexed on
-    // channel 1 and must be demuxed; otherwise it follows the `NAK` line raw.
-    let pack = if sideband {
-        demux_sideband_pack(&response)?
-    } else {
-        strip_to_pack(&response)?.to_vec()
-    };
-
-    let ids = repo.ingest_fetch(&pack)?;
 
     Ok(FetchOutcome {
         refs: advert.refs,
@@ -599,9 +617,6 @@ pub fn push(
     local_ref: &str,
     remote_ref: &str,
 ) -> Result<crate::protocol::ReportStatus> {
-    use crate::pack::PackWriter;
-    use crate::protocol::{PushRequest, RefUpdateCommand};
-
     let new = repo.refs().resolve(local_ref)?;
 
     // The remote's current value for the target ref (zero ⇒ it doesn't exist).
@@ -621,40 +636,62 @@ pub fn push(
         });
     }
 
-    // Objects the remote needs: reachable from `new`, minus what it already has.
-    let remote_haves: Vec<ObjectId> = advert
-        .refs
-        .iter()
-        .filter(|r| !r.id.is_zero())
-        .map(|r| r.id)
-        .collect();
-    let to_send = crate::walk::objects_to_send(repo.objects(), &[new], &remote_haves)?;
+    let commands = alloc::vec![crate::protocol::RefUpdateCommand {
+        old,
+        new,
+        name: remote_ref.into()
+    }];
+    push_updates(repo, transport, &advert, commands, false)
+}
 
-    let mut writer = PackWriter::new(repo.algo());
-    for id in &to_send {
-        let (ty, payload) = repo.objects().read(id)?;
-        writer.add_owned(ty, payload);
+/// Send updates in one exchange, using the advertised old tips as leases.
+/// The caller selects the updates and applies its fast-forward policy. Missing
+/// acknowledgements are reported as failures, even on a partial success.
+pub fn push_updates(
+    repo: &Repository,
+    transport: &mut dyn Transport,
+    advert: &crate::protocol::RefAdvertisement,
+    commands: Vec<crate::protocol::RefUpdateCommand>,
+    atomic: bool,
+) -> Result<crate::protocol::ReportStatus> {
+    use crate::pack::PackWriter;
+    use crate::protocol::{PushRequest, RefStatus};
+    if commands.is_empty() || advert.object_format != repo.algo() {
+        return Err(Error::Protocol(
+            "invalid push or mismatched object format".into(),
+        ));
     }
-    // Thin pack: offer the objects the remote already has (reachable from its
-    // advertised refs) as REF_DELTA bases, so a modified blob/tree can be sent
-    // as a delta against the version the remote holds. Bounded so pack building
-    // stays cheap; the receiver resolves these bases from its own store.
-    if !remote_haves.is_empty() {
-        let have_closure = crate::walk::reachable_objects(repo.objects(), &remote_haves)?;
-        for id in have_closure.iter().take(MAX_THIN_PACK_BASES) {
-            if let Ok((ty, payload)) = repo.objects().read(id) {
-                writer.add_external_base(ty, &payload);
-            }
+    if atomic && !advert.capabilities.has("atomic") {
+        return Err(Error::Protocol(
+            "the receiving end does not support --atomic push".into(),
+        ));
+    }
+    let remote: alloc::collections::BTreeMap<_, _> =
+        advert.refs.iter().map(|r| (&r.name, r.id)).collect();
+    let mut seen = alloc::collections::BTreeSet::new();
+    for update in &commands {
+        if !crate::refs::is_valid_ref_name(&update.name)
+            || !update.name.starts_with("refs/")
+            || !seen.insert(&update.name)
+            || remote
+                .get(&update.name)
+                .copied()
+                .unwrap_or_else(|| ObjectId::zero(repo.algo()))
+                != update.old
+        {
+            return Err(Error::Protocol(alloc::format!(
+                "invalid or stale update for {}",
+                update.name
+            )));
         }
     }
-    let pack = writer.finish()?;
-
+    let wants: Vec<_> = commands
+        .iter()
+        .map(|u| u.new)
+        .filter(|id| !id.is_zero())
+        .collect();
     let mut request = PushRequest {
-        commands: alloc::vec![RefUpdateCommand {
-            old,
-            new,
-            name: remote_ref.into(),
-        }],
+        commands,
         ..Default::default()
     };
     // Ask for report-status only if the server offered it, and prefer
@@ -667,14 +704,44 @@ pub fn push(
         .capabilities
         .add_value("object-format", repo.algo().name());
 
+    if atomic {
+        request.capabilities.add_flag("atomic");
+    }
     let mut bytes = request.encode()?;
-    bytes.extend_from_slice(&pack.pack);
+    if !wants.is_empty() {
+        // Traverse the remote history once for both exclusion and thin bases.
+        let haves: Vec<_> = remote.into_values().filter(|id| !id.is_zero()).collect();
+        let have = crate::walk::reachable_objects(repo.objects(), &haves)?;
+        let to_send = crate::walk::reachable_objects_excluding(repo.objects(), &wants, &have)?;
+        let mut writer = PackWriter::new(repo.algo());
+        for id in &to_send {
+            let (ty, payload) = repo.objects().read(id)?;
+            writer.add_owned(ty, payload);
+        }
+        if !to_send.is_empty() {
+            for id in have.iter().take(MAX_THIN_PACK_BASES) {
+                if let Ok((ty, payload)) = repo.objects().read(id) {
+                    writer.add_external_base(ty, &payload);
+                }
+            }
+        }
+        bytes.extend_from_slice(&writer.finish()?.pack);
+    }
 
     let response = transport.exchange(Service::ReceivePack, &bytes)?;
     // The report-status comes from an untrusted server; cap the packet count so
     // a flood of tiny pkt-lines cannot force an unbounded allocation (B2).
     let packets = pktline::decode_all_bounded(&response, pktline::MAX_PACKETS)?;
-    parse_push_report(&packets, remote_ref)
+    let mut report = parse_push_report(&packets, &request.commands[0].name)?;
+    for update in &request.commands[1..] {
+        if !report.refs.iter().any(|r| r.name == update.name) {
+            report.refs.push(RefStatus::new(
+                update.name.clone(),
+                Err("remote failed to report status".into()),
+            ));
+        }
+    }
+    Ok(report)
 }
 
 /// Fails with the message of an `ERR` line, by which a server says that it will

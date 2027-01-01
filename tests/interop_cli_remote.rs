@@ -105,3 +105,173 @@ fn remote_rename_cannot_clobber_an_existing_ref() {
     assert_eq!(before, c.state(&p));
     assert_eq!(c.pure_ok(&p, &["remote"]).trim(), "old");
 }
+
+#[test]
+fn fetch_prune_tags_explicit_refspec_and_pull() {
+    use support::write;
+    let Some(c) = Ctx::new("fetch") else { return };
+    let src = c.copy("source");
+    let url = src.to_str().unwrap();
+    let (g, p) = (c.dir("git"), c.dir("pure"));
+    for d in [&g, &p] {
+        c.git_ok(d, &["clone", "-q", url, "."]);
+    }
+    write(&src, "added", "fresh\n");
+    c.git_ok(&src, &["add", "added"]);
+    c.git_ok(&src, &["commit", "-qm", "new tip"]);
+    c.git_ok(&src, &["tag", "newtag"]);
+    c.git_ok(&src, &["branch", "second"]);
+    c.git_ok(&src, &["branch", "-D", "feature"]);
+    for args in [
+        &["fetch", "-q", "--prune", "--tags"][..],
+        &["rev-parse", "FETCH_HEAD"],
+        &["rev-parse", "@{u}"],
+        &["fetch", "-q", "origin", "second:saved"],
+        &["fetch", "-q", "--append", "origin", "main"],
+        &["fetch", "-q", "--no-tags", "origin", "main:main"],
+        &["fetch", "-q", "origin", "missing"],
+        &["pull", "--ff-only", "-q"],
+    ] {
+        c.same(&g, &p, args);
+        assert_eq!(c.state(&g), c.state(&p), "{args:?}");
+        if !args.contains(&"missing") {
+            assert_eq!(
+                std::fs::read_to_string(g.join(".git/FETCH_HEAD")).ok(),
+                std::fs::read_to_string(p.join(".git/FETCH_HEAD")).ok(),
+                "{args:?}"
+            );
+        }
+    }
+    assert_eq!(std::fs::read(p.join("added")).unwrap(), b"fresh\n");
+    c.fsck_clean(&p);
+}
+
+#[test]
+fn selective_fetch_leaves_unrelated_branches_and_worktrees_alone() {
+    let Some(c) = Ctx::new("fetch-selective") else {
+        return;
+    };
+    let src = c.fixture();
+    let (g, p) = (c.dir("git"), c.dir("pure"));
+    for d in [&g, &p] {
+        c.git_init(d, &[]);
+        c.git_ok(d, &["remote", "add", "origin", src.to_str().unwrap()]);
+    }
+    c.same(
+        &g,
+        &p,
+        &["fetch", "-q", "--no-tags", "origin", "feature:side"],
+    );
+    let other = c.git_ok(src, &["rev-parse", "refs/heads/main"]);
+    for (repo, tree) in [(&g, "wg"), (&p, "wp")] {
+        assert!(!c.git(repo, &["cat-file", "-e", other.trim()]).ok());
+        c.git_ok(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                c.root().join(tree).to_str().unwrap(),
+                "side",
+            ],
+        );
+    }
+    c.same(&g, &p, &["fetch", "-q", "origin", "+main:side"]);
+    assert_eq!(c.git_ok(&g, &["show-ref"]), c.git_ok(&p, &["show-ref"]));
+}
+
+#[test]
+fn push_branches_tags_deletes_and_leases() {
+    use support::write;
+    let Some(c) = Ctx::new("push") else { return };
+    let (g, p) = c.pair("push");
+    let (remote_g, remote_p) = (c.dir("git.git"), c.dir("pure.git"));
+    for (d, remote) in [(&g, &remote_g), (&p, &remote_p)] {
+        c.git_ok(remote, &["init", "--bare", "-q", "-b", "main"]);
+        c.git_ok(remote, &["config", "receive.denyNonFastForwards", "false"]);
+        c.git_ok(d, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    }
+    let compare = |args: &[&str]| {
+        c.same(&g, &p, args);
+        assert_eq!(
+            c.git_ok(&remote_g, &["show-ref"]),
+            c.git_ok(&remote_p, &["show-ref"]),
+            "{args:?}"
+        );
+        assert_eq!(
+            c.git_ok(
+                &g,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname) %(upstream)"
+                ]
+            ),
+            c.git_ok(
+                &p,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname) %(upstream)"
+                ]
+            ),
+            "{args:?}"
+        );
+    };
+    compare(&["push", "-qu", "origin", "main"]);
+    compare(&[
+        "push",
+        "-q",
+        "--atomic",
+        "origin",
+        "feature",
+        "refs/tags/v1",
+    ]);
+    compare(&["push", "-q", "--tags", "origin"]);
+    compare(&["push", "-q", "--delete", "origin", "feature"]);
+    for d in [&g, &p] {
+        write(d, "added", "new\n");
+        c.git_ok(d, &["add", "added"]);
+        c.git_ok(d, &["commit", "-qm", "another"]);
+    }
+    compare(&["push", "-q"]);
+    compare(&["push", "-q", "origin", "HEAD~1:refs/heads/main"]);
+    compare(&[
+        "push",
+        "-q",
+        "--force-with-lease=main:HEAD~1",
+        "origin",
+        "HEAD~1:refs/heads/main",
+    ]);
+    compare(&[
+        "push",
+        "-q",
+        "--force-with-lease",
+        "origin",
+        "HEAD~1:refs/heads/main",
+    ]);
+    compare(&[
+        "push",
+        "-q",
+        "--force-with-lease=main:HEAD~1",
+        "origin",
+        "main",
+    ]);
+    compare(&["push", "-q", "--dry-run", "origin", "feature"]);
+    c.git_ok(&remote_p, &["fsck", "--strict"]);
+}
+
+#[test]
+fn rejecting_a_stale_lease_preserves_the_other_writers_tip() {
+    let Some(c) = Ctx::new("lease") else { return };
+    let d = c.copy("local");
+    let bare = c.dir("bare");
+    c.git_ok(&bare, &["init", "--bare", "-q", "-b", "main"]);
+    c.git_ok(&bare, &["config", "receive.denyNonFastForwards", "false"]);
+    c.git_ok(&d, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    c.git_ok(&d, &["push", "-q", "origin", "main"]);
+    c.git_ok(&bare, &["update-ref", "refs/heads/main", "HEAD~1"]);
+    let before = c.git_ok(&bare, &["show-ref"]);
+    let result = c.pure(&d, &["push", "--force-with-lease", "origin", "main"]);
+    assert_eq!(result.code, 1);
+    assert!(result.err().contains("stale info"));
+    assert_eq!(before, c.git_ok(&bare, &["show-ref"]));
+}
