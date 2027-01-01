@@ -238,3 +238,51 @@ fn stash_relinks_and_expires_table_records() {
     assert!(c.git_ok(&d, &["reflog"]).is_empty());
     c.git_ok(&d, &["fsck", "--strict"]);
 }
+
+#[test]
+fn seek_through_multiple_levels_of_unaligned_blocks() {
+    let Some(c) = context("table-index") else {
+        return;
+    };
+    let d = c.dir("large");
+    c.git_ok(&d, &["init", "-q", "-b", "main", "--ref-format=reftable"]);
+    c.git_ok(&d, &["commit", "-qm", "base", "--allow-empty"]);
+    let repo = puregit::Repository::open(&d).unwrap();
+    let id = repo.head_id().unwrap();
+    let edits: Vec<_> = (0..2400)
+        .map(|n| RefEdit {
+            name: format!("refs/heads/b{n:05}-{}", "w".repeat(180)),
+            expected: Expected::Missing,
+            change: RefChange::Set(Reference::Direct(id)),
+        })
+        .collect();
+    repo.refs().prepare(&edits).unwrap().commit().unwrap();
+    let stack = d.join(".git/reftable");
+    let list = std::fs::read_to_string(stack.join("tables.list")).unwrap();
+    let table = std::fs::read(stack.join(list.lines().last().unwrap())).unwrap();
+    let footer = &table[table.len() - 68..];
+    let root = u64::from_be_bytes(footer[24..32].try_into().unwrap()) as usize;
+    assert_eq!(table[root], b'i');
+    // The first index is followed by at least one higher level.
+    let mut pos = 0;
+    while table[pos + if pos == 0 { 24 } else { 0 }] == b'r' {
+        let at = if pos == 0 { 24 } else { pos };
+        pos += u32::from_be_bytes([0, table[at + 1], table[at + 2], table[at + 3]]) as usize;
+    }
+    assert_eq!(table[pos], b'i');
+    assert!(pos < root);
+    for n in [0, 16, 19, 361, 1007, 2198, 2399] {
+        let key = &edits[n].name;
+        assert_eq!(repo.refs().resolve(key).unwrap(), id);
+        assert_eq!(
+            c.git_ok(&d, &["rev-parse", "--verify", key]),
+            format!("{id}\n")
+        );
+        assert!(repo.refs().lookup(&format!("{key}z")).is_err());
+    }
+    c.git_ok(&d, &["fsck", "--strict"]);
+    c.git_ok(&d, &["pack-refs", "--all"]);
+    for n in (0..2400).step_by(37) {
+        assert_eq!(repo.refs().resolve(&edits[n].name).unwrap(), id);
+    }
+}

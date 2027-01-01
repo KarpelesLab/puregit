@@ -59,16 +59,16 @@ impl Block {
         Ok(())
     }
 
-    fn append(mut self, out: &mut Vec<u8>, prefix: usize, log: bool) -> Result<()> {
+    fn append(mut self, out: &mut Vec<u8>, prefix: usize, kind: u8) -> Result<()> {
         for restart in &self.restarts {
             self.records.extend_from_slice(restart)
         }
         let n = u16::try_from(self.restarts.len()).map_err(|_| invalid())?;
         self.records.extend_from_slice(&n.to_be_bytes());
         let len = u24(prefix + 4 + self.records.len())?;
-        out.push(if log { b'g' } else { b'r' });
+        out.push(kind);
         out.extend_from_slice(&len);
-        if log {
+        if kind == b'g' {
             out.extend_from_slice(&crate::compress::deflate(&self.records)?)
         } else {
             out.append(&mut self.records)
@@ -77,7 +77,73 @@ impl Block {
     }
 }
 
-fn encode(algo: HashAlgo, min: u64, max: u64, refs: Block, logs: Block) -> Result<Vec<u8>> {
+// Unaligned sections have no padding. Put an index after each section
+// with multiple blocks. Index entries contain the final key and the
+// absolute offset of a block, including the file header for block zero.
+const TARGET: usize = 4096;
+
+#[derive(Default)]
+struct Section {
+    blocks: Vec<Block>,
+}
+
+impl Section {
+    fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    fn add(
+        &mut self,
+        key: &[u8],
+        kind: u8,
+        value: &[u8],
+        prefix: usize,
+        index: bool,
+    ) -> Result<()> {
+        // Reserve worst-case varints and an unshared key. An individual
+        // long record may exceed TARGET. Group at least two index entries
+        // so that even very long names make progress toward a single root.
+        if self.blocks.last().is_none_or(|b| {
+            (!index || b.count >= 2)
+                && b.records.len() + b.restarts.len() * 3 + key.len() + value.len() + 29 + prefix
+                    > TARGET
+        }) {
+            self.blocks.push(Block::default());
+        }
+        let h = if self.blocks.len() == 1 { prefix } else { 0 };
+        let block = self.blocks.last_mut().ok_or_else(invalid)?;
+        block.key(key, kind, h)?;
+        block.records.extend_from_slice(value);
+        Ok(())
+    }
+
+    fn write(mut self, out: &mut Vec<u8>, mut prefix: usize, mut kind: u8) -> Result<u64> {
+        let mut root = 0;
+        while !self.is_empty() {
+            let multiple = self.blocks.len() > 1;
+            let mut index = Section::default();
+            let mut position = Vec::new();
+            for block in self.blocks {
+                if multiple {
+                    position.clear();
+                    number(&mut position, (out.len() - prefix) as u64);
+                    index.add(&block.previous, 0, &position, 0, true)?;
+                }
+                block.append(out, prefix, kind)?;
+                prefix = 0;
+            }
+            if !multiple {
+                break;
+            }
+            root = out.len() as u64;
+            self = index;
+            kind = b'i';
+        }
+        Ok(root)
+    }
+}
+
+fn encode(algo: HashAlgo, min: u64, max: u64, refs: Section, logs: Section) -> Result<Vec<u8>> {
     let mut out = b"REFT".to_vec();
     out.push(if algo == HashAlgo::Sha1 { 1 } else { 2 });
     out.extend_from_slice(&[0; 3]);
@@ -88,22 +154,18 @@ fn encode(algo: HashAlgo, min: u64, max: u64, refs: Block, logs: Block) -> Resul
     }
     let mut footer = out.clone();
     let h = out.len();
-    if refs.count > 0 {
-        refs.append(&mut out, h, false)?
-    }
-    let mut pos = 0;
-    if logs.count > 0 {
-        let prefix = if h == out.len() {
-            h
-        } else {
-            pos = out.len() as u64;
-            0
-        };
-        logs.append(&mut out, prefix, true)?;
-    }
-    footer.extend_from_slice(&[0; 24]);
+    let ref_index = refs.write(&mut out, h, b'r')?;
+    let prefix = if h == out.len() { h } else { 0 };
+    let pos = if prefix == 0 && !logs.is_empty() {
+        out.len() as u64
+    } else {
+        0
+    };
+    let log_index = logs.write(&mut out, prefix, b'g')?;
+    footer.extend_from_slice(&ref_index.to_be_bytes());
+    footer.extend_from_slice(&[0; 16]);
     footer.extend_from_slice(&pos.to_be_bytes());
-    footer.extend_from_slice(&[0; 8]);
+    footer.extend_from_slice(&log_index.to_be_bytes());
     footer.extend_from_slice(&crc32(&footer).to_be_bytes());
     out.extend(footer);
     Ok(out)
@@ -196,17 +258,18 @@ impl<'a, V: Vfs> Update<'a, V> {
         stack.apply(fs, algo, true, &list)?;
         let raw = stack.raw.take().ok_or_else(invalid)?;
         let min = raw.min.ok_or_else(invalid)?;
-        let mut refs = Block::default();
+        let mut refs = Section::default();
+        let mut value = Vec::new();
         for (key, (index, kind, data)) in &raw.refs {
-            refs.key(key.as_bytes(), *kind, header(algo))?;
-            number(&mut refs.records, index - min);
-            refs.records.extend_from_slice(data);
+            value.clear();
+            number(&mut value, index - min);
+            value.extend_from_slice(data);
+            refs.add(key.as_bytes(), *kind, &value, header(algo), false)?;
         }
-        let mut logs = Block::default();
-        let h = if refs.count == 0 { header(algo) } else { 0 };
+        let mut logs = Section::default();
+        let h = if refs.is_empty() { header(algo) } else { 0 };
         for (key, data) in &raw.logs {
-            logs.key(key, 1, h)?;
-            logs.records.extend_from_slice(data);
+            logs.add(key, 1, data, h, false)?;
         }
         let table = encode(algo, min, stack.max, refs, logs)?;
         let mut check = Stack {
@@ -233,7 +296,7 @@ impl<'a, V: Vfs> Update<'a, V> {
         let mut tx = Self::acquire(fs)?;
         let stack = Stack::load(fs, algo, false)?;
         let index = stack.max.checked_add(1).ok_or_else(invalid)?;
-        let mut block = Block::default();
+        let mut block = Section::default();
         let mut names: alloc::collections::BTreeSet<_> =
             stack.refs.keys().map(String::as_str).collect();
         for (key, edit) in &ordered {
@@ -258,6 +321,7 @@ impl<'a, V: Vfs> Update<'a, V> {
                 RefChange::Verify => (),
             }
         }
+        let mut value = Vec::new();
         for (key, edit) in ordered {
             let ty = match &edit.change {
                 RefChange::Set(Reference::Direct(id)) if id.algo() == algo && !id.is_zero() => 1,
@@ -283,20 +347,20 @@ impl<'a, V: Vfs> Update<'a, V> {
                     return Err(Error::Reference(format!("conflicting ref name {key:?}")));
                 }
             }
-            block.key(key.as_bytes(), ty, header(algo))?;
-            number(&mut block.records, 0);
+            value.clear();
+            number(&mut value, 0);
             match &edit.change {
-                RefChange::Set(Reference::Direct(id)) => {
-                    block.records.extend_from_slice(id.as_bytes())
-                }
-                RefChange::Set(Reference::Symbolic(name)) => {
-                    string(&mut block.records, name.as_bytes())
-                }
+                RefChange::Set(Reference::Direct(id)) => value.extend_from_slice(id.as_bytes()),
+                RefChange::Set(Reference::Symbolic(name)) => string(&mut value, name.as_bytes()),
                 _ => (),
             }
+            block.add(key.as_bytes(), ty, &value, header(algo), false)?;
         }
-        if block.count > 0 {
-            tx.stage(&encode(algo, index, index, block, Block::default())?, false)?;
+        if !block.is_empty() {
+            tx.stage(
+                &encode(algo, index, index, block, Section::default())?,
+                false,
+            )?;
         }
         Ok(tx)
     }
@@ -311,9 +375,12 @@ impl<'a, V: Vfs> Update<'a, V> {
             .max
             .checked_add(1)
             .ok_or_else(invalid)?;
-        let mut block = Block::default();
+        let mut block = Section::default();
         block.log_entry(algo, key, index, Some(line), header(algo))?;
-        tx.stage(&encode(algo, index, index, Block::default(), block)?, false)?;
+        tx.stage(
+            &encode(algo, index, index, Section::default(), block)?,
+            false,
+        )?;
         tx.commit()
     }
 
@@ -348,22 +415,29 @@ impl<'a, V: Vfs> Update<'a, V> {
         {
             return Err(Error::Reference("reflog changed during update".into()));
         }
-        let mut refs = Block::default();
+        let mut refs = Section::default();
         if let Some((old, new)) = tip {
             let current = stack.refs.get(key);
             if !(old.is_zero() && current.is_none() || current == Some(&Reference::Direct(old))) {
                 return Err(Error::Reference("ref changed during reflog update".into()));
             }
-            refs.key(key.as_bytes(), u8::from(new.is_some()), header(algo))?;
-            number(&mut refs.records, 0);
+            let mut value = Vec::new();
+            number(&mut value, 0);
             if let Some(next) = new {
                 if next.algo() != algo || next.is_zero() {
                     return Err(invalid());
                 }
-                refs.records.extend_from_slice(next.as_bytes());
+                value.extend_from_slice(next.as_bytes());
             }
+            refs.add(
+                key.as_bytes(),
+                u8::from(new.is_some()),
+                &value,
+                header(algo),
+                false,
+            )?;
         }
-        let mut logs = Block::default();
+        let mut logs = Section::default();
         let h = if tip.is_some() { 0 } else { header(algo) };
         for (i, line) in entries.iter().enumerate().rev() {
             let sequence = if let Some(((_, sequence), before)) = previous.get(i) {
@@ -376,7 +450,7 @@ impl<'a, V: Vfs> Update<'a, V> {
             };
             logs.log_entry(algo, key, sequence, *line, h)?;
         }
-        if refs.count > 0 || logs.count > 0 {
+        if !refs.is_empty() || !logs.is_empty() {
             tx.stage(&encode(algo, index, index, refs, logs)?, false)?;
         }
         tx.commit()
@@ -384,7 +458,7 @@ impl<'a, V: Vfs> Update<'a, V> {
 }
 
 #[cfg(feature = "std")]
-impl Block {
+impl Section {
     fn log_entry(
         &mut self,
         algo: HashAlgo,
@@ -396,10 +470,11 @@ impl Block {
         let mut log_key = key.as_bytes().to_vec();
         log_key.push(0);
         log_key.extend_from_slice(&(!index).to_be_bytes());
-        self.key(&log_key, u8::from(line.is_some()), prefix)?;
-        let Some(line) = line else { return Ok(()) };
+        let Some(line) = line else {
+            return self.add(&log_key, 0, &[], prefix, false);
+        };
         let mut parts = line.splitn(3, |&b| b == b' ');
-        let out = &mut self.records;
+        let out = &mut Vec::new();
         for _ in 0..2 {
             let hex =
                 core::str::from_utf8(parts.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
@@ -419,6 +494,6 @@ impl Block {
         let minutes = (zone / 100) * 60 + zone % 100;
         out.extend_from_slice(&minutes.to_be_bytes());
         string(out, fields.next().unwrap_or_default());
-        Ok(())
+        self.add(&log_key, 1, out, prefix, false)
     }
 }

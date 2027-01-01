@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Split large reftable transactions across unaligned blocks and write
+  multi-level indexes for refs and compressed reflogs.
+
 - Resolve ordered SSH config includes, host and user conditions, quoted
   paths and common percent substitutions. Support bracketed IPv6 in SSH
   URLs and connect through independently verified `ProxyJump` hosts.

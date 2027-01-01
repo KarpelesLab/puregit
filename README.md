@@ -91,8 +91,8 @@ matches git's HEAD, history, and checkout exactly).
   Read Git's compacted stacks and compressed reflogs. Write checked ref
   batches, including atomic pushes, under `tables.list.lock`.
   `pack-refs` compacts the stack and verifies the reconstructed records
-  before publication. Writes currently use one block per section and
-  reject oversized batches.
+  before publication. Large transactions use multiple blocks, with
+  separate indexes for refs and compressed logs.
   See [remaining storage work](ROADMAP.md#3-formats-and-storage).
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
   Use `clone --bundle-uri=<uri>` to seed a clone from a local or HTTP(S)
