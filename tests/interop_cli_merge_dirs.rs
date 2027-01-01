@@ -546,10 +546,10 @@ fn read_outcome<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Outcome {
             n => n.parse::<usize>().unwrap(),
         };
         // The paths, and what kind of message it is.
-        for _ in 0..=paths {
-            next();
-        }
-        messages.push(next().trim_end().to_string());
+        let names: Vec<_> = (0..paths).map(|_| next()).collect();
+        let kind = next();
+        let line = next().trim_end();
+        messages.push(format!("{kind}|{names:?}|{line}"));
     }
     (clean, tree, entries, messages)
 }
@@ -663,8 +663,18 @@ fn random_directory_renames_match() {
                     ConflictKind::FileLocation | ConflictKind::DirectoryRename
                 ));
             }
-            let messages = merged.messages.iter();
-            let messages = messages.map(|m| String::from_utf8_lossy(m).into_owned());
+            let messages = merged
+                .messages
+                .iter()
+                .zip(&merged.message_paths)
+                .zip(&merged.message_details)
+                .map(|((m, path), detail)| {
+                    let names: Vec<_> = std::iter::once(path)
+                        .chain(&detail.related)
+                        .map(|p| String::from_utf8_lossy(p))
+                        .collect();
+                    format!("{}|{names:?}|{}", detail.kind, String::from_utf8_lossy(m))
+                });
             let mut pure: Outcome = (
                 merged.conflicts.is_empty(),
                 merged.tree.to_string(),
@@ -679,5 +689,37 @@ fn random_directory_renames_match() {
         // The cases are about something.
         let expected = if setting == "conflict" { count / 20 } else { 0 };
         assert!(stopped as u64 >= expected, "{setting}: {stopped}");
+    }
+}
+
+#[test]
+fn merge_tree_zero_reports_all_related_paths() {
+    let ctx = ctx!("merge-dirs-zero");
+    let extra = [
+        ["a", "b=a", "c=a"],
+        ["a", "b=a", ""],
+        ["", "name", "name/sub"],
+        ["a", "b=a+foo", "a=a+bar b"],
+    ];
+    for sides in CASES.iter().map(|(_, s)| *s).chain(extra) {
+        let d = repo(&ctx, sides);
+        if ctx
+            .git(&d, &["merge-tree", "--write-tree", "main", "side"])
+            .code
+            == 129
+        {
+            return;
+        }
+        for setting in ["conflict", "true"] {
+            ctx.git_ok(&d, &["config", "merge.directoryRenames", setting]);
+            for (a, b) in [("main", "side"), ("side", "main")] {
+                let args = ["merge-tree", "--messages", "-z", a, b];
+                if verified_git(&ctx) {
+                    ctx.same(&d, &d, &args);
+                } else {
+                    assert_eq!(ctx.git(&d, &args).code, ctx.pure(&d, &args).code);
+                }
+            }
+        }
     }
 }

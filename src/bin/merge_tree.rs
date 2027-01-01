@@ -164,23 +164,19 @@ fn merge(
     }
     if opts.messages.unwrap_or(!clean) {
         out.push(end);
-        for (line, path) in merged.messages.iter().zip(&merged.message_paths) {
+        for ((line, path), detail) in merged
+            .messages
+            .iter()
+            .zip(&merged.message_paths)
+            .zip(&merged.message_details)
+        {
             if opts.zero {
-                out.extend_from_slice(b"1\0");
-                out.extend_from_slice(path);
-                out.push(0);
-                let kind: &[u8] = if line.starts_with(b"Auto-merging ") {
-                    b"Auto-merging"
-                } else if line.starts_with(b"CONFLICT (content)")
-                    || line.starts_with(b"CONFLICT (add/add)")
-                {
-                    b"CONFLICT (contents)"
-                } else if line.starts_with(b"warning: Cannot merge binary files") {
-                    b"CONFLICT (binary)"
-                } else {
-                    line.split(|&b| b == b':').next().unwrap_or_default()
-                };
-                out.extend_from_slice(kind);
+                write!(out, "{}\0", detail.related.len() + 1)?;
+                for name in std::iter::once(path).chain(&detail.related) {
+                    out.extend_from_slice(name);
+                    out.push(0);
+                }
+                out.extend_from_slice(detail.kind.as_bytes());
                 out.push(0);
             }
             out.extend_from_slice(line);

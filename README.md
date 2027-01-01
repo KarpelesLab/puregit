@@ -308,6 +308,7 @@ matches git's HEAD, history, and checkout exactly).
   unresolved regions, capped at 127.
   `merge-tree` previews a merge without touching files or the index. It
   supports explicit bases, batch input and the older three-tree form.
+  With `-z`, each message includes its type and all related paths.
   Choose Myers, minimal, patience or histogram diff with `--diff-algorithm`
   or `diff.algorithm`. Ignore whitespace changes, CRLF differences and blank
   lines, or join nearby hunks with `--inter-hunk-context`. Select function

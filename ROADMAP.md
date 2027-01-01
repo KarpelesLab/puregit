@@ -47,9 +47,6 @@ Each item is marked with what there is to build on:
 
 ### Plumbing for scripts
 
-- [ ] `merge-tree -z` **[partial]**: report all associated paths for complex
-      rename and directory messages. Only the primary path is included.
-
 - [ ] `fast-export` and `fast-import` **[new]**.
 
 ## 3. Hooks and external programs

@@ -269,6 +269,21 @@ pub fn default_merge_renames() -> RenameOptions {
     RenameOptions::new().with_limit(MERGE_RENAME_LIMIT)
 }
 
+/// Machine-readable information for a line of merge output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MergeMessage {
+    /// Stable message type as used by `git merge-tree -z`.
+    pub kind: &'static str,
+    /// Paths after the primary path, in Git's order.
+    pub related: Vec<Vec<u8>>,
+}
+
+struct ReportLine {
+    text: Vec<u8>,
+    detail: MergeMessage,
+}
+
 /// The outcome of [`merge_trees_with`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -283,6 +298,8 @@ pub struct TreeMerge {
     pub messages: Vec<Vec<u8>>,
     /// Primary path for each message, in the same order.
     pub message_paths: Vec<Vec<u8>>,
+    /// Message types and any additional paths, aligned with [`Self::messages`].
+    pub message_details: Vec<MergeMessage>,
     /// Set when not all files were compared to find renames, because of
     /// [`RenameOptions::limit`]: the limit that would have allowed it.
     pub rename_limit_needed: Option<usize>,
@@ -453,6 +470,7 @@ pub(super) fn independent<D: ObjectDatabase>(
             conflicts: Vec::new(),
             messages: Vec::new(),
             message_paths: Vec::new(),
+            message_details: Vec::new(),
             rename_limit_needed: None,
         }),
     )
@@ -569,7 +587,7 @@ struct Merger<'a, D: ObjectDatabase> {
     depth: usize,
     slots: BTreeMap<Vec<u8>, Slot>,
     /// What to print, by the path it is about.
-    messages: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+    messages: BTreeMap<Vec<u8>, Vec<ReportLine>>,
     /// Paths with a [`ConflictKind::DirectoryRename`].
     unclear: BTreeSet<Vec<u8>>,
     /// Whether our and their side miss files that may have been renamed.
@@ -600,11 +618,17 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
     }
 
     /// Records a line of output about `path`, made of `parts`.
-    fn say(&mut self, path: &[u8], parts: &[&[u8]]) {
+    fn say(&mut self, path: &[u8], kind: &'static str, related: &[&[u8]], parts: &[&[u8]]) {
         self.messages
             .entry(path.to_vec())
             .or_default()
-            .push(parts.concat());
+            .push(ReportLine {
+                text: parts.concat(),
+                detail: MergeMessage {
+                    kind,
+                    related: related.iter().map(|p| p.to_vec()).collect(),
+                },
+            });
     }
 
     /// Our (1) or their (2) side's name.
@@ -664,6 +688,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         for dir in directories.iter().flat_map(|d| &d.split) {
             self.unclear(
                 dir,
+                "CONFLICT(directory rename unclear split)",
+                &[],
                 &[
                     b"CONFLICT (directory rename split): Unclear where to rename ",
                     dir,
@@ -793,6 +819,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             if own.contains(new) {
                 self.say(
                     old,
+                    "Directory rename skipped since directory was renamed on both sides",
+                    &[path, new],
                     &[
                         b"WARNING: Avoiding applying ",
                         old,
@@ -840,6 +868,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             if stages[side].is_some() || stages[0].is_some() && !back || there.contains(&to[..]) {
                 self.unclear(
                     &to,
+                    "CONFLICT (file in way of directory rename)",
+                    from,
                     &[
                         b"CONFLICT (implicit dir rename): Existing file/dir at ",
                         &to,
@@ -853,6 +883,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             } else if from.len() > 1 {
                 self.unclear(
                     &to,
+                    "CONFLICT(directory rename collision)",
+                    from,
                     &[
                         b"CONFLICT (implicit dir rename): Cannot map more than one path to ",
                         &to,
@@ -887,8 +919,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
     }
 
     /// Records that a renamed directory leaves a question open about `path`.
-    fn unclear(&mut self, path: &[u8], parts: &[&[u8]]) {
-        self.say(path, parts);
+    fn unclear(&mut self, path: &[u8], kind: &'static str, related: &[&[u8]], parts: &[&[u8]]) {
+        self.say(path, kind, related, parts);
         self.unclear.insert(path.to_vec());
     }
 
@@ -914,6 +946,12 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         };
         self.say(
             to,
+            if conflict {
+                "CONFLICT (directory rename suggested)"
+            } else {
+                "Path updated due to directory rename"
+            },
+            &[path],
             &[
                 before,
                 &what,
@@ -958,6 +996,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                 let sides = [self.side(side), self.side(other)];
                 self.say(
                     new,
+                    "CONFLICT (rename/delete)",
+                    &[old],
                     &[
                         b"CONFLICT (rename/delete): ",
                         old,
@@ -996,6 +1036,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                 if !merged.clean {
                     self.say(
                         new,
+                        "CONFLICT (rename involved in collision)",
+                        &[old],
                         &[
                             b"CONFLICT (rename involved in collision): rename of ",
                             old,
@@ -1021,6 +1063,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         let sides = [self.side(1), self.side(2)];
         self.say(
             old,
+            "CONFLICT (rename/rename)",
+            &[a, b],
             &[
                 b"CONFLICT (rename/rename): ",
                 old,
@@ -1120,6 +1164,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             let names = [self.side(kept), self.side(gone)];
             self.say(
                 path,
+                "CONFLICT (modify/delete)",
+                &[],
                 &[
                     b"CONFLICT (modify/delete): ",
                     path,
@@ -1163,15 +1209,22 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             }
         }
         conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut message_paths = Vec::new();
+        let mut messages = Vec::new();
+        let mut message_details = Vec::new();
+        for (path, reports) in self.messages {
+            for report in reports {
+                message_paths.push(path.clone());
+                messages.push(report.text);
+                message_details.push(report.detail);
+            }
+        }
         Ok(TreeMerge {
             tree: write_tree_from_entries(self.odb, entries)?,
             conflicts,
-            message_paths: self
-                .messages
-                .iter()
-                .flat_map(|(path, msgs)| core::iter::repeat_n(path.clone(), msgs.len()))
-                .collect(),
-            messages: self.messages.into_values().flatten().collect(),
+            message_paths,
+            messages,
+            message_details,
             rename_limit_needed: self.limit_needed,
         })
     }
@@ -1181,6 +1234,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
     fn say_in_the_way(&mut self, path: &[u8], side: usize, to: &[u8]) {
         self.say(
             to,
+            "CONFLICT (file/directory)",
+            &[path],
             &[
                 b"CONFLICT (file/directory): directory in the way of ",
                 path,
@@ -1244,7 +1299,12 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                         ConflictKind::Content => b"content",
                         _ => b"add/add",
                     };
-                    self.say(path, &[b"CONFLICT (", what, b"): Merge conflict in ", path]);
+                    self.say(
+                        path,
+                        "CONFLICT (contents)",
+                        &[],
+                        &[b"CONFLICT (", what, b"): Merge conflict in ", path],
+                    );
                 }
                 let kind = if merged.clean {
                     slot.conflict
@@ -1259,16 +1319,6 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                 // The regular file makes way; between others, both do.
                 let both = !regular[0] && !regular[1];
                 let how: &[u8] = if both { b"both" } else { b"one" };
-                self.say(
-                    path,
-                    &[
-                        b"CONFLICT (distinct types): ",
-                        path,
-                        b" had different types on each side; renamed ",
-                        how,
-                        b" of them so each can be recorded somewhere.",
-                    ],
-                );
                 let mut out = Vec::new();
                 for (side, v) in [(1, a), (2, b)] {
                     let moves = both || regular[side - 1];
@@ -1288,6 +1338,23 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                         },
                     ));
                 }
+                let related: Vec<_> = out
+                    .iter()
+                    .map(|(to, _)| to.as_slice())
+                    .filter(|to| *to != path)
+                    .collect();
+                self.say(
+                    path,
+                    "CONFLICT (distinct modes)",
+                    &related,
+                    &[
+                        b"CONFLICT (distinct types): ",
+                        path,
+                        b" had different types on each side; renamed ",
+                        how,
+                        b" of them so each can be recorded somewhere.",
+                    ],
+                );
                 Ok(out)
             }
             (None, None) => Ok(done(None, slot.conflict)),
@@ -1387,6 +1454,8 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                         let hex = id.to_hex();
                         self.say(
                             path,
+                            "Fast-forwarding submodule",
+                            &[],
                             &[
                                 b"Note: Fast-forwarding submodule ",
                                 path,
@@ -1398,7 +1467,18 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
                     }
                     SubmoduleMerge::Conflict(why) => {
                         if !why.is_empty() {
-                            self.say(path, &[why.as_bytes()]);
+                            let kind = if why.ends_with("(not checked out)") {
+                                "CONFLICT (submodule not initialized)"
+                            } else if why.ends_with("(commits not present)") {
+                                "CONFLICT (submodule history not available)"
+                            } else if why.ends_with("(no merge base)") {
+                                "CONFLICT (submodule lacks merge base)"
+                            } else if why.ends_with("(commits don't follow merge-base)") {
+                                "CONFLICT (submodule may have rewinds)"
+                            } else {
+                                "CONFLICT (submodule)"
+                            };
+                            self.say(path, kind, &[], &[why.as_bytes()]);
                         }
                         done(fallback, false)
                     }
@@ -1448,11 +1528,13 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
         let id;
         if binary || pointers || [&old, &ours, &theirs].iter().any(|c| is_binary(c)) {
             if let Some(id) = preferred {
-                self.say(path, &[b"Auto-merging ", path]);
+                self.say(path, "Auto-merging", &[], &[b"Auto-merging ", path]);
                 return done(id, true);
             }
             self.say(
                 path,
+                "CONFLICT (binary)",
+                &[],
                 &[
                     b"warning: Cannot merge binary files: ",
                     path,
@@ -1482,7 +1564,7 @@ impl<'a, D: ObjectDatabase> Merger<'a, D> {
             id = self.odb.write(ObjectType::Blob, &merged.merged)?;
             clean = !merged.conflicted;
         }
-        self.say(path, &[b"Auto-merging ", path]);
+        self.say(path, "Auto-merging", &[], &[b"Auto-merging ", path]);
         done(id, clean)
     }
 }

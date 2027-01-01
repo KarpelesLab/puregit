@@ -45,9 +45,9 @@ pub use replay::{ReplayKind, ReplayOptions, ReplayStep};
 mod tree;
 
 pub use tree::{
-    Conflict, ConflictKind, DirectoryRenames, Renormalizer, SubmoduleDecider, SubmoduleMerge,
-    TreeMerge, TreeMergeOptions, TreeMergeResult, default_merge_renames, merge_trees,
-    merge_trees_with,
+    Conflict, ConflictKind, DirectoryRenames, MergeMessage, Renormalizer, SubmoduleDecider,
+    SubmoduleMerge, TreeMerge, TreeMergeOptions, TreeMergeResult, default_merge_renames,
+    merge_trees, merge_trees_with,
 };
 
 /// The outcome of [`Repository::merge`].
@@ -449,6 +449,7 @@ impl Repository {
         let mut merged = TreeMerge {
             tree: ours_tree,
             message_paths: Vec::new(),
+            message_details: Vec::new(),
             conflicts: Vec::new(),
             messages: Vec::new(),
             rename_limit_needed: None,

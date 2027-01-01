@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Report related paths and machine-readable types for rename and
+  directory conflicts in `merge-tree -z` and `TreeMerge::message_details`.
+
 - Preserve branch structure with `rebase -r` and `pull --rebase=merges`.
   Support both cousin modes, interactive merge instructions, three-parent
   merges and resuming a conflicted merge in either tool.

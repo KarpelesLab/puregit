@@ -156,6 +156,7 @@ impl Repository {
                     conflicts: Vec::new(),
                     messages: Vec::new(),
                     message_paths: Vec::new(),
+                    message_details: Vec::new(),
                     rename_limit_needed: None,
                 },
             });
