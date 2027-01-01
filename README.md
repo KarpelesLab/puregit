@@ -284,6 +284,9 @@ matches git's HEAD, history, and checkout exactly).
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP
   handler and a `git://` daemon. Smart HTTP fetches stream a single
   pack to disk, including shallow and filtered protocol v2 responses.
+  Push requests use a replayable body and spill to an anonymous file above
+  `http.postBuffer` (1 MiB by default). This keeps the content length known
+  and allows authentication retries without rebuilding a pack.
   The multi-pack `packfile-uris` path still buffers the response.
   The CLI and `HttpTransport::with_config` read URL-specific `http.proxy`,
   `http.extraHeader`, `http.userAgent`, `http.followRedirects`, `http.version`,

@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Bound smart HTTP push buffering with `http.postBuffer`. Send large packs
+  from anonymous temporary storage and reuse them for authentication
+  challenges and interrupted push recovery.
+
 - Support additional working-tree encodings and `core.checkRoundtripEncoding`.
   Decode non-UTF-8 commit metadata and mail headers. Preserve the original
   buffer for unchanged ASCII and avoid duplicate diagnostics during staging.

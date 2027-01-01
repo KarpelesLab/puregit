@@ -799,3 +799,66 @@ fn http_stream_starts_before_last_chunk() {
     assert_eq!(tail, b"tail");
     server.join().unwrap();
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn replay_large_http_push_after_challenge() {
+    use puregit::transport::http::HttpTransport;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/repo", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for attempt in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+            }
+            assert!(head.starts_with("POST /repo/git-receive-pack HTTP/1.1"));
+            let lower = head.to_ascii_lowercase();
+            assert!(lower.contains("content-length: 2097156\r\n"));
+            assert_eq!(lower.contains("authorization: basic "), attempt == 1);
+            let mut buf = [0; 8192];
+            reader.read_exact(&mut buf[..4]).unwrap();
+            assert_eq!(&buf[..4], b"0000");
+            for n in 0..=255u8 {
+                reader.read_exact(&mut buf).unwrap();
+                assert!(buf.iter().all(|&b| b == n));
+            }
+            if attempt == 0 {
+                socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"push\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            } else {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0000",
+                    )
+                    .unwrap();
+            }
+        }
+    });
+    let mut config = puregit::config::Config::default();
+    config.set("http", None, "postBuffer", "64k");
+    let mut transport = HttpTransport::new(url, HashAlgo::Sha1)
+        .with_config(&config, None)
+        .unwrap()
+        .with_credential_callback(|_| Some(("test".into(), "example".into())));
+    let mut builds = 0;
+    let response = transport
+        .push_pack(b"0000".to_vec(), &mut |out| {
+            builds += 1;
+            for n in 0..=255u8 {
+                out.write_all(&[n; 8192])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(response, b"0000");
+    assert_eq!(builds, 1);
+    server.join().unwrap();
+}

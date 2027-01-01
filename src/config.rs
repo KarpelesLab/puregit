@@ -32,6 +32,18 @@ use crate::error::{Error, Result};
 #[cfg(feature = "std")]
 pub(crate) mod layered;
 
+/// Parses a byte count with an optional `k`/`m`/`g` (1024-based) suffix.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (digits, mult) = match text.chars().last() {
+        Some('k') | Some('K') => (&text[..text.len() - 1], 1024),
+        Some('m') | Some('M') => (&text[..text.len() - 1], 1024 * 1024),
+        Some('g') | Some('G') => (&text[..text.len() - 1], 1024 * 1024 * 1024),
+        _ => (text, 1),
+    };
+    digits.parse::<u64>().ok().and_then(|n| n.checked_mul(mult))
+}
+
 /// A fully-qualified config key: `section`, optional `subsection`, and `name`.
 /// Canonicalized for lookups (section/name lowercased; subsection verbatim).
 #[derive(Debug, Clone, PartialEq, Eq)]

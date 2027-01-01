@@ -26,6 +26,17 @@ use crate::protocol::pktline::{self, Packet};
 use super::dumb_http::{self, DumbConfig, DumbHttpOdb};
 use super::{Service, Transport};
 
+/// Retain only the command section for recovery. Cloning a request backed
+/// by a TempBlob shares the storage and starts an independent reader.
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    Bytes(&'a [u8]),
+    Push {
+        commands: &'a [u8],
+        template: &'a rsurl::Request,
+    },
+}
+
 /// A server's `401` authentication demand, handed to a credential callback.
 ///
 /// The callback inspects it (the failing URL and, if the server sent a
@@ -188,7 +199,7 @@ impl HttpTransport {
         method: &str,
         url: &str,
         headers: &[(&str, &str)],
-        body: Option<&[u8]>,
+        body: Option<Body<'_>>,
         send: fn(rsurl::Request) -> rsurl::Result<T>,
     ) -> Result<T> {
         // A blocking socket call can fail with `EINTR` when a signal lands on
@@ -201,9 +212,11 @@ impl HttpTransport {
             method.eq_ignore_ascii_case("GET") || url.ends_with(Service::UploadPack.name());
         let mut attempts = 0;
         loop {
-            let mut req = rsurl::Request::new(method, url)
-                .map_err(map_rsurl_err)?
-                .max_redirs(self.max_redirects);
+            let mut req = match body {
+                Some(Body::Push { template, .. }) => template.clone(),
+                _ => rsurl::Request::new(method, url).map_err(map_rsurl_err)?,
+            }
+            .max_redirs(self.max_redirects);
             let origin = config::same_origin(&self.base_url, url);
             req = self.settings.apply(
                 req,
@@ -216,7 +229,7 @@ impl HttpTransport {
             if origin && let Some(auth) = &self.auth {
                 req = req.header("Authorization", auth);
             }
-            if let Some(body) = body {
+            if let Some(Body::Bytes(body)) = body {
                 req = req.body(body.to_vec());
             }
             match send(req) {
@@ -243,7 +256,7 @@ impl HttpTransport {
         method: &str,
         url: &str,
         headers: &[(&str, &str)],
-        body: Option<&[u8]>,
+        body: Option<Body<'_>>,
     ) -> Result<rsurl::Response> {
         let mut target = url.to_string();
         let mut retried = false;
@@ -433,7 +446,7 @@ impl Transport for HttpTransport {
                 "POST",
                 &url,
                 &headers,
-                Some(request),
+                Some(Body::Bytes(request)),
                 rsurl::Request::send_reader,
             )
         };
@@ -459,6 +472,38 @@ impl Transport for HttpTransport {
         Ok(Some(Box::new(response)))
     }
 
+    fn push_pack(
+        &mut self,
+        commands: Vec<u8>,
+        send: &mut super::PackSender<'_>,
+    ) -> Result<Vec<u8>> {
+        use std::io::{BufWriter, Write};
+        validate_base_url(&self.base_url)?;
+        if self.dumb {
+            return Err(Error::Protocol("dumb HTTP does not support push".into()));
+        }
+        let url = self.service_url(Service::ReceivePack);
+        let mut blob =
+            rsurl::TempBlob::with_threshold(self.settings.post_buffer.unwrap_or(1 << 20));
+        {
+            let mut out = BufWriter::with_capacity(64 << 10, &mut blob);
+            out.write_all(&commands)?;
+            send(&mut out)?;
+            out.flush()?;
+        }
+        let template = rsurl::Request::new("POST", &url)
+            .map_err(map_rsurl_err)?
+            .body_blob(blob);
+        self.post(
+            Service::ReceivePack,
+            &url,
+            Body::Push {
+                commands: &commands,
+                template: &template,
+            },
+        )
+    }
+
     fn exchange(&mut self, service: Service, request: &[u8]) -> Result<Vec<u8>> {
         validate_base_url(&self.base_url)?;
         if self.dumb {
@@ -467,7 +512,12 @@ impl Transport for HttpTransport {
         if self.v2 && service == Service::UploadPack {
             return self.v2_fetch(request);
         }
-        let url = self.service_url(service);
+        self.post(service, &self.service_url(service), Body::Bytes(request))
+    }
+}
+
+impl HttpTransport {
+    fn post(&mut self, service: Service, url: &str, body: Body<'_>) -> Result<Vec<u8>> {
         let content_type = alloc::format!("application/x-{}-request", service.name());
         let accept = alloc::format!("application/x-{}-result", service.name());
 
@@ -475,9 +525,9 @@ impl Transport for HttpTransport {
             ("Content-Type", content_type.as_str()),
             ("Accept", accept.as_str()),
         ];
-        let response = match self.request("POST", &url, &headers, Some(request)) {
+        let response = match self.request("POST", url, &headers, Some(body)) {
             Err(e) if service == Service::ReceivePack && self.interrupted.get() => {
-                return self.recover_interrupted_push(request, &url, &headers, e);
+                return self.recover_interrupted_push(body, url, &headers, e);
             }
             other => other?,
         };
@@ -501,13 +551,17 @@ impl HttpTransport {
     /// surfaces the original error.
     fn recover_interrupted_push(
         &mut self,
-        request: &[u8],
+        body: Body<'_>,
         url: &str,
         headers: &[(&str, &str)],
         original: Error,
     ) -> Result<Vec<u8>> {
         use crate::protocol::{PushRequest, RefStatus, ReportStatus};
 
+        let request = match body {
+            Body::Bytes(bytes) => bytes,
+            Body::Push { commands, .. } => commands,
+        };
         // The command section ends at the first flush; the pack follows.
         let mut off = 0;
         let mut commands = Vec::new();
@@ -543,7 +597,7 @@ impl HttpTransport {
             .iter()
             .all(|c| current(&c.name) == state(&c.old))
         {
-            let response = self.request("POST", url, headers, Some(request))?;
+            let response = self.request("POST", url, headers, Some(body))?;
             if response.status != 200 {
                 return Err(Error::Protocol(alloc::format!(
                     "git-receive-pack returned HTTP {}",
@@ -628,7 +682,7 @@ impl HttpTransport {
                 ("Accept", "application/x-git-upload-pack-result"),
                 ("Git-Protocol", "version=2"),
             ],
-            Some(&body),
+            Some(Body::Bytes(&body)),
         )?;
         if response.status != 200 {
             return Err(Error::Protocol(alloc::format!(
@@ -727,7 +781,7 @@ impl HttpTransport {
                 ("Accept", "application/x-git-upload-pack-result"),
                 ("Git-Protocol", "version=2"),
             ],
-            Some(&body),
+            Some(Body::Bytes(&body)),
         )?;
         if response.status != 200 {
             return Err(Error::Protocol(alloc::format!(

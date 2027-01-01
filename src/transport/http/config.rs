@@ -13,6 +13,7 @@ pub(crate) struct Settings {
     version: HttpVersionPref,
     headers: Vec<(String, String)>,
     pub(super) initial_only: bool,
+    pub(super) post_buffer: Option<u64>,
 }
 
 fn matches(scope: &Url, target: &Url) -> bool {
@@ -76,6 +77,11 @@ impl HttpTransport {
         entries.sort_by_key(|e| e.0);
         for (_, key, value) in entries {
             match key {
+                "postbuffer" => {
+                    let size = crate::config::parse_size(value)
+                        .ok_or_else(|| Error::Config("invalid http.postBuffer".into()))?;
+                    settings.post_buffer = Some(size.max(pktline::MAX_PKTLINE_LEN as u64));
+                }
                 "proxy" => settings.proxy = Some(value.into()),
                 "useragent" => settings.agent = Some(value.into()),
                 "sslcainfo" => settings.ca_info = Some(value.into()),

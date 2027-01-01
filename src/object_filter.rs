@@ -38,7 +38,7 @@ impl ObjectFilter {
             return ObjectFilter::TreeNone;
         }
         if let Some(limit) = spec.strip_prefix("blob:limit=")
-            && let Some(bytes) = parse_size(limit)
+            && let Some(bytes) = crate::config::parse_size(limit)
         {
             return ObjectFilter::BlobLimit(bytes);
         }
@@ -69,18 +69,6 @@ impl ObjectFilter {
     pub fn is_active(&self) -> bool {
         !matches!(self, ObjectFilter::None)
     }
-}
-
-/// Parses a byte count with an optional `k`/`m`/`g` (1024-based) suffix.
-fn parse_size(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let (digits, mult) = match text.chars().last() {
-        Some('k') | Some('K') => (&text[..text.len() - 1], 1024),
-        Some('m') | Some('M') => (&text[..text.len() - 1], 1024 * 1024),
-        Some('g') | Some('G') => (&text[..text.len() - 1], 1024 * 1024 * 1024),
-        _ => (text, 1),
-    };
-    digits.parse::<u64>().ok().and_then(|n| n.checked_mul(mult))
 }
 
 /// Turns an optional filter spec string into an [`ObjectFilter`].

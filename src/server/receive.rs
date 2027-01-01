@@ -138,7 +138,8 @@ impl Policy {
         };
         let max_input = match receive("maxInputSize") {
             Some(v) => {
-                let size = parse_size(v).ok_or_else(|| bad_setting("receive", "maxInputSize", v));
+                let size = crate::config::parse_size(v)
+                    .ok_or_else(|| bad_setting("receive", "maxInputSize", v));
                 Some(size?).filter(|&n| n != 0)
             }
             None => None,
@@ -185,18 +186,6 @@ pub(super) fn parse_bool(v: &str) -> Option<bool> {
         "false" | "no" | "off" | "" => Some(false),
         v => v.parse::<i64>().ok().map(|n| n != 0),
     }
-}
-
-/// A size with an optional `k`, `m` or `g`.
-fn parse_size(v: &str) -> Option<u64> {
-    let v = v.trim();
-    let (digits, unit) = match v.chars().last()?.to_ascii_lowercase() {
-        'k' => (&v[..v.len() - 1], 1 << 10),
-        'm' => (&v[..v.len() - 1], 1 << 20),
-        'g' => (&v[..v.len() - 1], 1 << 30),
-        _ => (v, 1),
-    };
-    digits.parse::<u64>().ok()?.checked_mul(unit)
 }
 
 // ---- the received objects --------------------------------------------------
