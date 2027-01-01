@@ -447,3 +447,85 @@ fn mergetool_resolves_deletes_links_and_gitlinks_without_invoking_a_driver() {
         }
     }
 }
+
+#[test]
+fn configured_shell_tools_receive_paths_and_snapshots_as_data() {
+    let Some(c) = Ctx::new("shell-diff") else {
+        return;
+    };
+    let d = c.copy("repo with spaces");
+    let file = "it's a $file.txt";
+    write(&d, file, "before\n");
+    write(&d, ".gitattributes", "*.txt diff=custom\n");
+    c.git_ok(&d, &["add", "."]);
+    c.git_ok(&d, &["commit", "-qm", "tracked"]);
+    write(&d, file, "after\n");
+    for (key, command, args) in [
+        (
+            "difftool.demo.cmd",
+            r#"test -f "$REMOTE" && { cat "$LOCAL" "$REMOTE" | tr a-z A-Z; }"#,
+            &["difftool", "-y", "-t", "demo", "--", file][..],
+        ),
+        (
+            "diff.custom.textconv",
+            r#"f () { tr a-z A-Z < "$1"; }; f"#,
+            &["diff", "--", file],
+        ),
+        (
+            "diff.custom.command",
+            r#"f () { printf '%s\n' "$1"; cat "$2" "$5"; }; f"#,
+            &["diff", "--", file],
+        ),
+    ] {
+        c.git_ok(&d, &["config", key, command]);
+        let (git, _) = c.same(&d, &d, args);
+        assert!(git.ok() && !git.stdout.is_empty(), "{key}: {}", git.err());
+        c.git_ok(&d, &["config", "--unset", key]);
+    }
+    assert_eq!(std::fs::read(d.join(file)).unwrap(), b"after\n");
+}
+
+#[test]
+fn merge_command_pipelines_use_private_snapshots() {
+    let Some(c) = Ctx::new("shell-merge") else {
+        return;
+    };
+    for stage in ["driver", "tool"] {
+        let (g, p) = (c.dir("g"), c.dir("p"));
+        for d in [&g, &p] {
+            divergent(&c, d);
+            if stage == "driver" {
+                c.git_ok(
+                    d,
+                    &[
+                        "config",
+                        "merge.custom.driver",
+                        r#"printf '%s\n' %P >%A && cat %B | tr a-z A-Z >>%A"#,
+                    ],
+                );
+            } else {
+                assert!(!c.git(d, &["merge", "topic"]).ok());
+                c.git_ok(
+                    d,
+                    &[
+                        "config",
+                        "mergetool.demo.cmd",
+                        r#"test -s "$BASE" && cat "$LOCAL" "$REMOTE" | tr a-z A-Z > "$MERGED""#,
+                    ],
+                );
+                c.git_ok(d, &["config", "mergetool.demo.trustExitCode", "true"]);
+            }
+        }
+        let args = if stage == "driver" {
+            &["merge", "--no-commit", "topic"][..]
+        } else {
+            &["mergetool", "-y", "-t", "demo"][..]
+        };
+        let (a, b) = c.both(&g, &p, args);
+        assert!(a.ok() && b.ok(), "{} {}", a.err(), b.err());
+        assert_eq!(c.state(&g), c.state(&p));
+        let data = std::fs::read(p.join("data file.txt")).unwrap();
+        assert_eq!(data, std::fs::read(g.join("data file.txt")).unwrap());
+        assert!(data.ends_with(b"THEIRS\n"));
+    }
+}

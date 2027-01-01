@@ -14,45 +14,21 @@ pub(super) fn enable(repo: &mut Repository) {
 }
 
 fn run(repo: &Repository, command: &str, input: DriverInput<'_>) -> Result<Merge3, Fail> {
-    let words = editor::words(command)?;
-    let (program, args) = words.split_first().ok_or("empty merge driver")?;
     let [base, ours, theirs] = input.versions;
     let base = Scratch::new(repo, base)?;
     let ours = Scratch::new(repo, ours)?;
     let theirs = Scratch::new(repo, theirs)?;
-    let size = input.marker_size.to_string();
-    let replacements = [
-        (b'O', path_bytes(&base.path)),
-        (b'A', path_bytes(&ours.path)),
-        (b'B', path_bytes(&theirs.path)),
-        (b'L', size.into_bytes()),
-        (b'P', input.path.to_vec()),
-        (b'S', input.labels[0].to_vec()),
-        (b'X', input.labels[1].to_vec()),
-        (b'Y', input.labels[2].to_vec()),
-        (b'%', vec![b'%']),
+    let vars: [(&str, OsString); 8] = [
+        ("GIT_MERGE_O", base.path.clone().into()),
+        ("GIT_MERGE_A", ours.path.clone().into()),
+        ("GIT_MERGE_B", theirs.path.clone().into()),
+        ("GIT_MERGE_L", input.marker_size.to_string().into()),
+        ("GIT_MERGE_P", os_path(input.path).into()),
+        ("GIT_MERGE_S", os_path(input.labels[0]).into()),
+        ("GIT_MERGE_X", os_path(input.labels[1]).into()),
+        ("GIT_MERGE_Y", os_path(input.labels[2]).into()),
     ];
-    let args: Vec<OsString> = args
-        .iter()
-        .map(|arg| {
-            let mut out = Vec::new();
-            let mut bytes = arg.bytes().peekable();
-            while let Some(b) = bytes.next() {
-                if b == b'%'
-                    && let Some((_, value)) = replacements
-                        .iter()
-                        .find(|(key, _)| Some(key) == bytes.peek())
-                {
-                    bytes.next();
-                    out.extend_from_slice(value);
-                } else {
-                    out.push(b);
-                }
-            }
-            os_path(&out).into()
-        })
-        .collect();
-    let (status, output) = external::run_env(repo, program, &args, &[], false, &[])?;
+    let (status, output) = external::configured(repo, &expand(command), &[], &vars)?;
     emit_err(&output);
     if !(0..126).contains(&status) {
         return Err(format!("merge driver '{}' failed", input.name).into());
@@ -62,4 +38,40 @@ fn run(repo: &Repository, command: &str, input: DriverInput<'_>) -> Result<Merge
         conflicted: status != 0,
         conflicts: status as usize,
     })
+}
+
+/// A placeholder stands for one value even when it contains spaces or
+/// shell punctuation. Keep labels and paths out of the script itself.
+fn expand(command: &str) -> String {
+    let mut script = String::new();
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if quote != Some('\'') => {
+                script.push(ch);
+                if let Some(c) = chars.next() {
+                    script.push(c);
+                }
+            }
+            '\'' | '"' if quote.is_none() || quote == Some(ch) => {
+                quote = if quote.is_some() { None } else { Some(ch) };
+                script.push(ch);
+            }
+            '%' if chars.next_if_eq(&'%').is_some() => script.push('%'),
+            '%' if chars.peek().is_some_and(|&c| "OABLPSXY".contains(c)) => {
+                let key = chars.next().unwrap();
+                let wrap = match quote {
+                    Some('\'') => "'\"",
+                    Some('"') => "",
+                    _ => "\"",
+                };
+                script.push_str(wrap);
+                script.push_str(&format!("${{GIT_MERGE_{key}}}"));
+                script.extend(wrap.chars().rev());
+            }
+            _ => script.push(ch),
+        }
+    }
+    script
 }

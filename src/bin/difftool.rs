@@ -6,8 +6,8 @@ use std::ffi::OsString;
 
 #[derive(Clone)]
 pub(super) struct Tool {
-    program: String,
-    args: Vec<String>,
+    command: String,
+    literal: bool,
     append_paths: bool,
     trust: bool,
     prompt: bool,
@@ -59,8 +59,8 @@ impl Tool {
         if ext.is_some() && tool.is_some() {
             return Err(usage("difftool", SYN));
         }
-        let (command, append_paths) = if let Some(cmd) = ext {
-            (cmd, true)
+        let (command, append_paths, literal) = if let Some(cmd) = ext {
+            (cmd, true, false)
         } else {
             let name = tool
                 .or_else(|| {
@@ -77,23 +77,22 @@ impl Tool {
                 .get("difftool", Some(name), "cmd")
                 .or_else(|| cfg.get("mergetool", Some(name), "cmd"))
             {
-                (cmd, false)
+                (cmd, false, false)
             } else {
                 (
                     cfg.get("difftool", Some(name), "path").unwrap_or(name),
                     true,
+                    true,
                 )
             }
         };
-        let mut words = editor::words(command)?;
-        if words.is_empty() {
+        if command.trim().is_empty() {
             return Err("empty diff tool command".into());
         }
-        let program = words.remove(0);
         Ok((
             Self {
-                program,
-                args: words,
+                command: command.into(),
+                literal,
                 append_paths,
                 trust,
                 prompt: prompt && !directory,
@@ -117,7 +116,7 @@ impl Tool {
                 vars[0].1.to_string_lossy(),
                 vars[1].1.to_string_lossy(),
                 lossy(path),
-                self.program
+                self.command
             );
             std::io::stderr().flush()?;
             let mut answer = String::new();
@@ -133,11 +132,15 @@ impl Tool {
             ("MERGED", os_path(path).into()),
             ("BASE", os_path(path).into()),
         ]);
-        let mut args = external::expand_args(&self.args, &env);
+        let mut args = Vec::new();
         if self.append_paths {
             args.extend([local.clone(), remote.clone()]);
         }
-        let (status, out) = external::run_env(repo, &self.program, &args, &[], false, &env)?;
+        let (status, out) = if self.literal {
+            external::run_env(repo, &self.command, &args, &[], false, &env)?
+        } else {
+            external::configured(repo, &self.command, &args, &env)?
+        };
         if self.directory && status != 0 {
             return Err(Fail::Code(
                 status.try_into().unwrap_or(1),

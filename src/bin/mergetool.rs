@@ -259,8 +259,6 @@ fn content(
     trust: bool,
 ) -> Result<Vec<u8>, Fail> {
     let name = lossy(path);
-    let words = editor::words(command)?;
-    let (program, args) = words.split_first().ok_or("empty merge tool command")?;
     let mut files = Vec::new();
     let mut vars: Vec<(&str, OsString)> = Vec::new();
     for (label, stage) in ["BASE", "LOCAL", "REMOTE"].into_iter().zip(stages) {
@@ -276,8 +274,7 @@ fn content(
     }
     let merged = Scratch::new(repo, &file.data)?;
     vars.push(("MERGED", merged.path.clone().into()));
-    let args = external::expand_args(args, &vars);
-    let (status, out) = external::run_env(repo, program, &args, &[], false, &vars)?;
+    let (status, out) = external::configured(repo, command, &[], &vars)?;
     emit(&out);
     if status != 0 {
         return Err(Fail::Code(1, format!("merge of {name} failed")));

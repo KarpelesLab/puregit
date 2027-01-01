@@ -146,20 +146,54 @@ impl Drop for Scratch {
     }
 }
 
-/// Expand only explicit tool variables, after argument splitting.
-pub(super) fn expand_args(args: &[String], vars: &[(&str, OsString)]) -> Vec<OsString> {
-    args.iter()
-        .map(|arg| {
-            if let Some(name) = arg.strip_prefix('$') {
-                let name = name
-                    .strip_prefix('{')
-                    .and_then(|n| n.strip_suffix('}'))
-                    .unwrap_or(name);
-                if let Some((_, value)) = vars.iter().find(|(k, _)| *k == name) {
-                    return value.clone();
-                }
-            }
-            arg.into()
-        })
-        .collect()
+/// Run a user-configured tool in a repository whose ownership has been
+/// checked. Only configuration or explicit command text belongs in
+/// `command`. Pass every worktree-derived value via argv or the environment.
+pub(super) fn configured(
+    repo: &Repository,
+    command: &str,
+    args: &[OsString],
+    vars: &[(&str, OsString)],
+) -> Result<(i32, Vec<u8>), Fail> {
+    if command.trim().is_empty() {
+        return Err("empty tool command".into());
+    }
+    if !needs_shell(command) {
+        let mut words = command.split_ascii_whitespace();
+        let program = words.next().ok_or("empty tool command")?;
+        let mut all: Vec<_> = words.map(OsString::from).collect();
+        all.extend_from_slice(args);
+        return run_env(repo, program, &all, &[], false, vars);
+    }
+    let script = if args.is_empty() {
+        command.to_owned()
+    } else {
+        format!(r#"{command} "$@""#)
+    };
+    let mut shell = vec!["-c".into(), script.into(), command.into()];
+    shell.extend_from_slice(args);
+    let mut env = vars.to_vec();
+    if let Some(root) = repo.work_tree()
+        && let Some(path) = std::env::var_os("PATH")
+    {
+        // Do not add executables from the checkout to a shell's search path.
+        let root = discovery::real_path(root)?;
+        let dirs = std::env::split_paths(&path)
+            .filter(|p| p.is_absolute())
+            .filter_map(|p| discovery::real_path(p).ok())
+            .filter(|p| !p.starts_with(&root));
+        let safe_path = std::env::join_paths(dirs).map_err(|e| e.to_string())?;
+        if safe_path.is_empty() {
+            return Err("no program search path outside work tree".into());
+        }
+        env.push(("PATH", safe_path));
+    }
+    run_env(repo, "sh", &shell, &[], false, &env)
+}
+
+pub(super) fn needs_shell(command: &str) -> bool {
+    command.contains([
+        '|', '&', ';', '<', '>', '(', ')', '$', '`', '\\', '\n', '"', '\'', '*', '?', '[', ']',
+        '#', '~', '=', '{', '}',
+    ])
 }

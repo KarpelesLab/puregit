@@ -417,13 +417,14 @@ matches git's HEAD, history, and checkout exactly).
   copy of our side (`%A`). A conflict retains the original index stages.
   For regular file conflicts run `mergetool -t <name>` with a configured
   `mergetool.<name>.cmd`. Pass `$LOCAL`, `$BASE`, `$REMOTE` and `$MERGED`
-  as individual arguments. The tool edits a temporary result. Successful
+  as quoted shell variables. The tool edits a temporary result. Successful
   resolutions are staged together and keep `.orig` backups by default.
   For modify/delete conflicts, choose the working file or deletion.
   For symbolic links and submodules, choose the local or remote version.
   A gitlink choice stages a commit without modifying a nested checkout.
   Replacing a submodule directory with a file requires manual resolution.
-  Both commands accept quoted arguments without shell expansion.
+  Configured commands can use shell pipelines and redirection. The
+  driver receives placeholders such as `%P` as a single value.
 - **Diff programs** — configure `diff.<driver>.textconv` for readable
   patches of binary files, including combined diffs. Set
   `diff.<driver>.cachetextconv=true` to reuse conversions of stored blobs
@@ -433,7 +434,8 @@ matches git's HEAD, history, and checkout exactly).
   `show` for individual blobs. Set `diff.<driver>.command`,
   `diff.external` or `GIT_EXTERNAL_DIFF` for external diffs. Launch
   a two-file viewer with `difftool -x <command>` or configure
-  `difftool.<tool>.cmd` with separate `$LOCAL` and `$REMOTE` arguments.
+  `difftool.<tool>.cmd` with `"$LOCAL"` and `"$REMOTE"`. Commands with
+  shell syntax run through `sh`. File arguments are passed separately.
   Use `difftool -d` for a single comparison of two directories containing
   only changed paths. Tools receive temporary snapshots, including for
   worktree edits. Directory comparisons always use copies, and edits to

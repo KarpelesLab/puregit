@@ -101,13 +101,9 @@ use external::Scratch;
 use std::ffi::OsString;
 
 fn convert(repo: &Repository, command: &str, bytes: &[u8]) -> Result<Vec<u8>, Fail> {
-    let words = editor::words(command)?;
-    let (program, args) = words.split_first().ok_or("empty textconv command")?;
     let file = Scratch::new(repo, bytes)?;
-    let mut args: Vec<OsString> = args.iter().map(Into::into).collect();
-    args.push(file.path.clone().into());
-    let (ok, text) = external::run(repo, program, &args, &[])?;
-    if !ok {
+    let (code, text) = external::configured(repo, command, &[file.path.clone().into()], &[])?;
+    if code != 0 {
         return Err(format!("unable to read files through textconv '{command}'").into());
     }
     Ok(text)
@@ -311,10 +307,7 @@ impl Differ<'_> {
                 .show(self.repo, &c.path, &args[1], &args[4], &vars)
                 .map(Some);
         }
-        let words = editor::words(command)?;
-        let (program, options) = words.split_first().ok_or("empty external diff command")?;
-        args.splice(..0, options.iter().map(OsString::from));
-        let (code, out) = external::run_env(self.repo, program, &args, &[], false, &vars)?;
+        let (code, out) = external::configured(self.repo, command, &args, &vars)?;
         if code != 0 && !(trust && code == 1) {
             return Err(format!("external diff died, stopping at {}", lossy(&c.path)).into());
         }

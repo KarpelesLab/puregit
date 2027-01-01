@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Support shell snippets in configured diff and merge tools, textconv
+  commands and external drivers. Pass paths and labels separately from
+  command text. Preserve temporary snapshots and exit status handling.
+
 - Verify SSH user certificate signatures and check CA trust, principals,
   validity and namespaces with `signing` and `ssh`. Check OpenSSH binary
   revocation lists and plain key files with `SshRevocationList`.
