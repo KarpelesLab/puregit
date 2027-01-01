@@ -4,7 +4,7 @@ use crate::client::{self, LocalTransport};
 use crate::refs::{Expected, RefChange, RefEdit, Reference, is_valid_ref_name};
 use crate::transport::{Service, Transport};
 
-/// Fetch branches from `remote` to refs/remotes/<name>/* in `repo`.
+/// Fetch branches from `remote` to `refs/remotes/<name>/*` in `repo`.
 /// No pruning, tags or local branches are updated.
 ///
 /// # Safety
