@@ -1,84 +1,377 @@
 use super::*;
+use puregit::index::{EXT_SKIP_WORKTREE, Index};
+use puregit::repository::Stage;
 
-pub(super) fn cmd_commit(args: &[String]) -> CmdResult {
-    const SYN: &str = "commit [-q] [--allow-empty] [-a] [--no-edit] [-m <msg>...]";
-    let mut messages = Vec::new();
-    let mut quiet = false;
-    let mut allow_empty = false;
-    let mut all = false;
-    let mut no_edit = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-m" | "--message" => {
-                messages.push(args.get(i + 1).ok_or_else(|| usage("commit", SYN))?.clone());
-                i += 1;
+#[derive(Default)]
+struct Options {
+    messages: Vec<String>,
+    file: Option<String>,
+    author: Option<String>,
+    date: Option<String>,
+    edit: Option<bool>,
+    quiet: bool,
+    allow_empty: bool,
+    empty_message: bool,
+    all: bool,
+    amend: bool,
+    reset_author: bool,
+    signoff: bool,
+    include: bool,
+    only: bool,
+    paths: Vec<Vec<u8>>,
+}
+
+fn parse(args: &[Vec<u8>]) -> Result<Options, Fail> {
+    const SYN: &str = "[-q] [--amend] [-a] [-s] [-m <msg> | -F <file>] [--] [<pathspec>...]";
+    let mut opt = Options::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == b"--" {
+            opt.paths.extend(args.cloned());
+            break;
+        }
+        if !arg.starts_with(b"-") {
+            opt.paths.push(arg.clone());
+            continue;
+        }
+        let mut next = || {
+            let arg = args.next().ok_or_else(|| usage("commit", SYN))?;
+            String::from_utf8(arg.clone())
+                .map_err(|_| Fail::Fatal("invalid UTF-8 option value".into()))
+        };
+        let text = std::str::from_utf8(arg).map_err(|_| "invalid commit option")?;
+        match text {
+            "--message" => opt.messages.push(next()?),
+            "--file" => opt.file = Some(next()?),
+            "--author" => opt.author = Some(next()?),
+            "--date" => opt.date = Some(next()?),
+            s if s.starts_with("--message=") => opt.messages.push(s[10..].into()),
+            s if s.starts_with("--file=") => opt.file = Some(s[7..].into()),
+            s if s.starts_with("--author=") => opt.author = Some(s[9..].into()),
+            s if s.starts_with("--date=") => opt.date = Some(s[7..].into()),
+            "--quiet" => opt.quiet = true,
+            "--allow-empty" => opt.allow_empty = true,
+            "--allow-empty-message" => opt.empty_message = true,
+            "--no-edit" => opt.edit = Some(false),
+            "--edit" => opt.edit = Some(true),
+            "--amend" => opt.amend = true,
+            "--signoff" => opt.signoff = true,
+            "--no-signoff" => opt.signoff = false,
+            "--reset-author" => opt.reset_author = true,
+            "--all" => opt.all = true,
+            "--include" => opt.include = true,
+            "--only" => opt.only = true,
+            s if !s.starts_with("--") && s.len() > 1 => {
+                for (pos, ch) in s.char_indices().skip(1) {
+                    match ch {
+                        'a' => opt.all = true,
+                        'q' => opt.quiet = true,
+                        's' => opt.signoff = true,
+                        'e' => opt.edit = Some(true),
+                        'i' => opt.include = true,
+                        'o' => opt.only = true,
+                        'm' | 'F' => {
+                            let value = if pos + 1 == s.len() {
+                                next()?
+                            } else {
+                                s[pos + 1..].into()
+                            };
+                            if ch == 'm' {
+                                opt.messages.push(value)
+                            } else {
+                                opt.file = Some(value)
+                            }
+                            break;
+                        }
+                        _ => return Err(unknown_option("commit", s, SYN)),
+                    }
+                }
             }
-            s if s.starts_with("--message=") => messages.push(s[10..].to_string()),
-            s if s.starts_with("-m") && s.len() > 2 => messages.push(s[2..].to_string()),
-            "-q" | "--quiet" => quiet = true,
-            "--allow-empty" => allow_empty = true,
-            "--no-edit" => no_edit = true,
-            "-a" | "--all" => all = true,
             s => return Err(unknown_option("commit", s, SYN)),
         }
-        i += 1;
     }
-    let repo = open_here()?;
-    work_tree(&repo, "commit")?;
-    // A merge, cherry-pick or squash in progress has left a message to use.
-    let prepared = match messages.is_empty() {
-        true => ["MERGE_MSG", "SQUASH_MSG"]
-            .iter()
-            .find_map(|f| std::fs::read(repo.git_dir().join(f)).ok()),
-        false => None,
-    };
-    if messages.is_empty() && prepared.is_none() {
-        return Err(Fail::Usage(format!(
-            "error: puregit commit requires -m <message>\nusage: git {SYN}"
-        )));
+    if opt.file.is_some() && !opt.messages.is_empty() {
+        return Err("options '-m' and '-F' cannot be used together".into());
     }
-    let merging = repo.merge_state()?.is_some();
-    // Before anything is staged or written, not even if in the end there is
-    // nothing to commit: but unresolved conflicts come first.
-    if !all {
-        refuse_unmerged(&repo)?;
+    if opt.all && !opt.paths.is_empty() {
+        return Err("paths '...' with -a does not make sense".into());
     }
-    let author = ident(&repo, "AUTHOR")?;
-    let committer = repo.identity(Role::Committer)?;
-    if all {
+    if (opt.all && (opt.only || opt.include)) || (opt.only && opt.include) {
+        return Err("Only one of --include/--only/--all can be used.".into());
+    }
+    if opt.paths.is_empty() && (opt.include || opt.only && !opt.amend) {
+        return Err("No paths with --include/--only does not make sense.".into());
+    }
+    if opt.reset_author && opt.author.is_some() {
+        return Err("using both --reset-author and --author does not make sense".into());
+    }
+    Ok(opt)
+}
+
+fn select(
+    repo: &Repository,
+    opt: &Options,
+    tip: Option<&Commit>,
+    index: &mut Index,
+) -> Result<Option<Index>, Fail> {
+    let wd = open_work_dir(&work_tree(repo, "commit")?)?;
+    let mut edits = BTreeMap::new();
+    if opt.all {
         let options = puregit::status::StatusOptions::new()
             .with_renames(None)
             .with_untracked(puregit::status::UntrackedFiles::No)
             .with_ignore_submodules(Some(IgnoreSubmodules::Dirty));
-        let status = puregit::status::status_with(&repo, &options)?;
-        let wd = open_work_dir(&work_tree(&repo, "commit")?)?;
-        let mut lock = repo.lock_index()?;
-        let mut index = repo.index()?;
-        let mut edits = BTreeMap::new();
-        for (path, now) in tracked_changes(&repo, &wd, status.unstaged, status.unmerged) {
+        let status = puregit::status::status_with(repo, &options)?;
+        for (path, now) in tracked_changes(repo, &wd, status.unstaged, status.unmerged) {
             let action = match now {
-                Tracked::Submodule => add::gitlink(&repo, &path)?,
-                _ => puregit::repository::Stage::File,
+                Tracked::Submodule => add::gitlink(repo, &path)?,
+                _ => Stage::File,
             };
             edits.insert(path, action);
         }
-        repo.stage_paths(&mut index, &edits)?;
-        lock.prepare(&index)?;
-        lock.publish()?;
+        repo.stage_paths(index, &edits)?;
+        return Ok(None);
     }
-    let index = repo.index()?;
-    let tree = puregit::tree_builder::write_tree_from_index(repo.objects(), &index)?;
-    let parent = repo.head_id().ok();
-    let parent_tree = match &parent {
-        Some(p) => Some(read_commit(&repo, p)?.tree),
-        None => None,
+    if opt.paths.is_empty() && !opt.only {
+        return Ok(None);
+    }
+    let mut base = match tip {
+        Some(c) => repo.index_from_tree(&c.tree)?,
+        None => Index::new(repo.algo()),
     };
-    if !merging
-        && !allow_empty
-        && (parent_tree == Some(tree) || (parent.is_none() && index.entries.is_empty()))
+    if opt.paths.is_empty() {
+        return Ok(Some(base));
+    }
+    let spec = Cwd::in_work_tree(repo)?.pathspec(&opt.paths)?;
+    let known: BTreeMap<_, _> = base
+        .entries
+        .iter()
+        .chain(&index.entries)
+        .map(|e| (&e.path, e))
+        .collect();
+    for item in spec.included() {
+        if !known.keys().any(|p| item.matches(p).is_some()) {
+            return Err(Fail::Code(
+                1,
+                format!(
+                    "error: pathspec '{}' did not match any file(s) known to git",
+                    lossy(item.original())
+                ),
+            ));
+        }
+    }
+    for (path, entry) in known {
+        if !spec.matches(path) || entry.extended_flags & EXT_SKIP_WORKTREE != 0 {
+            continue;
+        }
+        let action = if entry.mode == 0o160000 && wd.kind(path)? == Some(FileType::Directory) {
+            add::gitlink(repo, path)?
+        } else {
+            Stage::File
+        };
+        edits.insert(path.clone(), action);
+    }
+    repo.stage_paths(index, &edits)?;
+    if opt.include {
+        return Ok(None);
+    }
+    base.entries.retain(|e| !edits.contains_key(&e.path));
+    base.entries.extend(
+        index
+            .entries
+            .iter()
+            .filter(|e| edits.contains_key(&e.path))
+            .cloned(),
+    );
+    Ok(Some(base))
+}
+
+fn author(repo: &Repository, opt: &Options, tip: Option<&Commit>) -> Result<Signature, Fail> {
+    let mut sig = match tip {
+        Some(previous) if opt.amend && !opt.reset_author => previous.author.clone(),
+        _ => ident(repo, "AUTHOR")?,
+    };
+    if let Some(name) = &opt.author {
+        if let Some((person, email)) = name
+            .trim()
+            .strip_suffix('>')
+            .and_then(|s| s.split_once('<'))
+            && !person.trim().is_empty()
+            && !email.trim().is_empty()
+            && !person.contains(['<', '>', '\n', '\r'])
+            && !email.contains(['<', '>', '\n', '\r'])
+        {
+            sig.name = person.trim().as_bytes().to_vec();
+            sig.email = email.trim().as_bytes().to_vec();
+        } else {
+            return Err(format!(
+                "--author '{name}' is not 'Name <email>' and matches no existing author"
+            )
+            .into());
+        }
+    }
+    if let Some(text) = &opt.date {
+        (sig.time, sig.tz) = puregit::repository::identity::parse_git_date(text)
+            .ok_or_else(|| format!("invalid date format: {text}"))?;
+    }
+    Ok(sig)
+}
+
+pub(super) fn signoff(message: &mut Vec<u8>, who: &Signature) {
+    let line = [
+        b"Signed-off-by: ".as_slice(),
+        &who.name,
+        b" <",
+        &who.email,
+        b">\n",
+    ]
+    .concat();
+    // Git inserts trailers before any final comment block.
+    let suffix = message
+        .split_inclusive(|&b| b == b'\n')
+        .rev()
+        .take_while(|line| line.starts_with(b"#") || line.trim_ascii().is_empty())
+        .map(<[u8]>::len)
+        .sum::<usize>();
+    let comments = message.split_off(message.len() - suffix);
+    if message.ends_with(&line) {
+        message.extend(comments);
+        return;
+    }
+    let trailer = message
+        .trim_ascii_end()
+        .rsplit(|b| *b == b'\n')
+        .next()
+        .is_some_and(|last| {
+            last.iter().position(|b| *b == b':').is_some_and(|i| {
+                let (key, value) = (&last[..i], &last[i + 1..]);
+                !key.is_empty()
+                    && key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                    && value.starts_with(b" ")
+            })
+        });
+    if !trailer && !message.is_empty() {
+        message.push(b'\n');
+    }
+    message.extend(line);
+    message.extend(comments);
+}
+
+fn message(
+    repo: &Repository,
+    opt: &Options,
+    tip: Option<&Commit>,
+    committer: &Signature,
+) -> Result<Vec<u8>, Fail> {
+    use std::io::Read;
+    let gitdir = WorkDir::open(repo.git_dir())?;
+    let editing = opt
+        .edit
+        .unwrap_or(opt.messages.is_empty() && opt.file.is_none());
+    let raw = if let Some(file) = &opt.file {
+        if file == "-" {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            bytes
+        } else {
+            let path = Path::new(file);
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let leaf = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("missing message file")?;
+            WorkDir::open(parent)?
+                .read_file(leaf.as_bytes())?
+                .ok_or_else(|| format!("could not read log file '{file}'"))?
+        }
+    } else if !opt.messages.is_empty() {
+        clean_message(&opt.messages)
+    } else if opt.amend {
+        tip.ok_or("You have nothing to amend.")?.message.clone()
+    } else {
+        gitdir
+            .read_file(b"MERGE_MSG")?
+            .or(gitdir.read_file(b"SQUASH_MSG")?)
+            .unwrap_or_default()
+    };
+    let mut message = clean_prepared(&raw, false);
+    if opt.signoff {
+        signoff(&mut message, committer);
+    }
+    if editing {
+        message.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n");
+    }
+    gitdir.write_file(b"COMMIT_EDITMSG", &message, false)?;
+    if editing {
+        super::editor::run(repo, &repo.git_dir().join("COMMIT_EDITMSG"))?;
+        let edited = gitdir
+            .read_file(b"COMMIT_EDITMSG")?
+            .ok_or("commit message file missing")?;
+        message = clean_prepared(&edited, true);
+    }
+    if message.contains(&0) {
+        return Err("a NUL byte in commit log message not allowed.".into());
+    }
+    if message.is_empty() && !opt.empty_message {
+        return Err(Fail::Code(
+            1,
+            "Aborting commit due to empty commit message.".into(),
+        ));
+    }
+    Ok(message)
+}
+
+pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
+    let opt = parse(args)?;
+    let repo = open_here()?;
+    work_tree(&repo, "commit")?;
+    let merging = repo.merge_state()?.is_some();
+    if merging && opt.amend {
+        return Err("You are in the middle of a merge -- cannot amend.".into());
+    }
+    if merging && !opt.paths.is_empty() && !opt.include {
+        return Err("cannot do a partial commit during a merge.".into());
+    }
+    let mut lock = (opt.all || !opt.paths.is_empty())
+        .then(|| repo.lock_index())
+        .transpose()?;
+    if !opt.all {
+        refuse_unmerged(&repo)?;
+    }
+    let parent = match repo.head_id() {
+        Ok(id) => Some(id),
+        Err(puregit::Error::NotFound(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let tip = parent
+        .as_ref()
+        .map(|id| read_commit(&repo, id))
+        .transpose()?;
+    if opt.amend && tip.is_none() {
+        return Err("You have nothing to amend.".into());
+    }
+    let author = author(&repo, &opt, tip.as_ref())?;
+    let committer = repo.identity(Role::Committer)?;
+    let mut index = repo.index()?;
+    let selected = select(&repo, &opt, tip.as_ref(), &mut index)?;
+    let snapshot = selected.as_ref().unwrap_or(&index);
+    let tree = puregit::tree_builder::write_tree_from_index(repo.objects(), snapshot)?;
+    let parent_tree = if opt.amend {
+        tip.as_ref()
+            .and_then(|t| t.parents.first())
+            .map(|p| read_commit(&repo, p).map(|c| c.tree))
+            .transpose()?
+    } else {
+        tip.as_ref().map(|t| t.tree)
+    };
+    let multiple = merging || opt.amend && tip.as_ref().is_some_and(|t| t.parents.len() > 1);
+    if !multiple
+        && !opt.allow_empty
+        && (parent_tree == Some(tree) || (parent_tree.is_none() && snapshot.entries.is_empty()))
     {
-        // The long `status`, which says why.
         let config = StatusConfig::load(&repo);
         let options = config.options()?;
         let report = puregit::status::status_with(&repo, &options)?;
@@ -87,22 +380,28 @@ pub(super) fn cmd_commit(args: &[String]) -> CmdResult {
         emit(&view.long(&repo, &report, options.untracked)?);
         return Err(Fail::Code(1, String::new()));
     }
-
-    let message = match prepared {
-        // There is no editor to show the comments in, so unless told that the
-        // message is final, they are dropped as if it had been closed again.
-        Some(m) => clean_prepared(&m, !no_edit),
-        None => clean_message(&messages),
-    };
-    if message.is_empty() {
-        return Err(Fail::Code(
-            1,
-            "Aborting commit due to empty commit message.".into(),
-        ));
+    let message = message(&repo, &opt, tip.as_ref(), &committer.signature)?;
+    let who = identity_notes(
+        &repo,
+        &author,
+        &committer,
+        opt.date.is_some() || opt.amend && !opt.reset_author,
+    )?;
+    if let Some(lock) = lock.as_mut() {
+        lock.prepare(&index)?;
     }
-    let who = identity_notes(&repo, &author, &committer)?;
-    let id = repo.commit(&message, author, committer.signature)?;
-    if !quiet {
+    let id = repo.commit_snapshot(
+        tree,
+        parent,
+        opt.amend,
+        &message,
+        author,
+        committer.signature,
+    )?;
+    if let Some(lock) = lock {
+        lock.publish()?;
+    }
+    if !opt.quiet {
         let label = match head_branch(&repo) {
             Some(b) => b.strip_prefix("refs/heads/").unwrap_or(&b).to_string(),
             None => "detached HEAD".to_string(),
@@ -115,7 +414,7 @@ pub(super) fn cmd_commit(args: &[String]) -> CmdResult {
         let subject = subject_of(&message);
         let mut out = format!("[{label}{root} {}] {subject}\n", abbrev(&repo, &id)).into_bytes();
         out.extend_from_slice(&who);
-        if !merging {
+        if !multiple {
             let formats = Formats {
                 shortstat: true,
                 summary: true,
@@ -151,20 +450,24 @@ fn identity_notes(
     repo: &Repository,
     author: &Signature,
     committer: &puregit::repository::identity::Identity,
+    show_date: bool,
 ) -> Result<Vec<u8>, Fail> {
     let mut out = Vec::new();
-    let mut note = |what: &str, who: &Signature| {
+    let note = |out: &mut Vec<u8>, what: &str, who: &Signature| {
         out.extend_from_slice(what.as_bytes());
         out.extend_from_slice(&[&who.name[..], b" <", &who.email, b">\n"].concat());
     };
     let who = &committer.signature;
     if (&author.name, &author.email) != (&who.name, &who.email) {
-        note(" Author: ", author);
+        note(&mut out, " Author: ", author);
+    }
+    if show_date {
+        out.extend_from_slice(format!(" Date: {}\n", fmt_date(author)).as_bytes());
     }
     if committer.explicit {
         return Ok(out);
     }
-    note(" Committer: ", who);
+    note(&mut out, " Committer: ", who);
     if !advice(repo, "implicitIdentity")? {
         return Ok(out);
     }

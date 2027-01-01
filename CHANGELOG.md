@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `commit --amend`, `--reset-author`, `--author`, `--date`, `-s`, `-F`,
+  editor messages, partial commits and `--include`. Failed editing leaves
+  the original index intact.
+
 - Batch staging for `add` and `commit -a`, with one conversion setup and
   index write per batch. Index writers respect Git's exclusive lock file.
 

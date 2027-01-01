@@ -36,8 +36,6 @@ Each item is marked with what there is to build on:
       needs only fetch and merge at first, `--rebase` later.
 - [ ] `remote` and `branch --set-upstream-to` **[new]**: add, remove, rename,
       set-url, show.
-- [ ] `commit --amend`, `-F`, an editor for messages, `--signoff`, `--author`,
-      `--date` and committing given paths **[new]**.
 
 ## 2. Commands
 
@@ -101,7 +99,7 @@ Each item is marked with what there is to build on:
 
 ## 3. Hooks and external programs
 
-None are run today. Running programs named by a repository is a security decision:
+The CLI can run an editor. Running programs named by a repository is a security decision:
 only what git itself would run, after the `safe.directory` check, never from a tree
 being checked out, and always something a library user has to ask for.
 

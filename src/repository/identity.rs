@@ -362,6 +362,11 @@ fn cleaned(text: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// Parse a raw Git timestamp or ISO 8601 date, defaulting to the local offset.
+pub fn parse_git_date(text: &str) -> Option<(i64, Vec<u8>)> {
+    parse_date(text, &Zone::local())
+}
+
 /// Reads the value of a `GIT_*_DATE` variable, giving the time and the offset
 /// from UTC to record. Two formats are understood:
 ///

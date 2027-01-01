@@ -1468,9 +1468,33 @@ impl Repository {
     ) -> Result<ObjectId> {
         let tree = crate::tree_builder::write_tree_from_index(&self.odb, &self.index()?)?;
 
-        let old = self.head_id().ok();
-        let mut parents: alloc::vec::Vec<ObjectId> = old.into_iter().collect();
+        self.commit_snapshot(tree, self.head_id().ok(), false, message, author, committer)
+    }
+
+    /// Commit a prepared tree against the expected tip, without re-reading
+    /// the index. Amending replaces the tip and retains its parents.
+    pub fn commit_snapshot(
+        &self,
+        tree: ObjectId,
+        old: Option<ObjectId>,
+        amend: bool,
+        message: &[u8],
+        author: crate::object::Signature,
+        committer: crate::object::Signature,
+    ) -> Result<ObjectId> {
         let merging = self.merge_state()?;
+        let mut parents: alloc::vec::Vec<ObjectId> = if amend {
+            if merging.is_some() {
+                return Err(Error::Reference("cannot amend during a merge".into()));
+            }
+            let id = old.ok_or_else(|| Error::Reference("nothing to amend".into()))?;
+            let Object::Commit(previous) = self.read_object(&id)? else {
+                return Err(Error::Reference("HEAD is not a commit".into()));
+            };
+            previous.parents
+        } else {
+            old.into_iter().collect()
+        };
         if let Some(state) = &merging {
             for head in &state.heads {
                 if !parents.contains(head) {
@@ -1507,6 +1531,7 @@ impl Repository {
         let kind = match (&old, &merging) {
             (None, _) => " (initial)",
             (_, Some(_)) => " (merge)",
+            _ if amend => " (amend)",
             _ => "",
         };
         let summary = String::from_utf8_lossy(commit_summary(message));

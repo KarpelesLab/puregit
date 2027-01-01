@@ -203,6 +203,7 @@ impl Ctx {
             .env("GIT_COMMITTER_NAME", NAME)
             .env("GIT_COMMITTER_EMAIL", EMAIL)
             .env("GIT_COMMITTER_DATE", DATE)
+            .env("GIT_EDITOR", ":")
             .env("GIT_PAGER", "cat")
             .env("PAGER", "cat")
             .env("GIT_TERMINAL_PROMPT", "0")

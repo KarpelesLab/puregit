@@ -103,7 +103,9 @@ matches git's HEAD, history, and checkout exactly).
   `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
   `checkout`/`switch`, `checkout-index`, `restore`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
-  (`tests/interop_cli*.rs`).
+  (`tests/interop_cli*.rs`). `commit` supports amending, selected paths,
+  author and date overrides, signoffs, files, stdin and a configurable editor.
+  Editor commands accept quoted arguments without shell expansion.
 
 ### Not supported
 

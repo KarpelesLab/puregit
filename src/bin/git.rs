@@ -19,6 +19,7 @@ mod completion;
 mod config;
 mod diff;
 mod diff_tree;
+mod editor;
 mod fsck;
 mod hash_object;
 mod help;
@@ -236,6 +237,7 @@ fn main() -> ExitCode {
         "checkout" if raw[1..].iter().any(|a| a == b"--") => Some(restore::checkout),
         "reset" if raw[1..].iter().any(|a| a == b"--") => Some(restore::reset),
         "add" => Some(cmd_add),
+        "commit" => Some(cmd_commit),
         "rm" => Some(cmd_rm),
         "mv" => Some(cmd_mv),
         "status" => Some(cmd_status),
@@ -262,7 +264,6 @@ fn main() -> ExitCode {
         "read-tree" => cmd_read_tree(rest),
         "mktree" => cmd_mktree(rest),
         "commit-tree" => cmd_commit_tree(rest),
-        "commit" => cmd_commit(rest),
         "log" => cmd_log(rest),
         "reflog" => cmd_reflog(rest),
         "show" => cmd_show(rest),
@@ -366,7 +367,8 @@ commands:
     mktree                      read `ls-tree` lines from stdin, write a tree
     commit-tree <tree> [-p <parent>]... [-m <msg>]
                                 create a commit object, print its id
-    commit -m <msg>             commit the staged index
+    commit [--amend] [-as] [-m <msg>|-F <file>] [--] [<pathspec>...]
+                                commit the index or selected paths
     log [<rev>] [-n <n>] [--oneline] [--format=<fmt>] [-p|--cc|-c] [--] [<path>...]
                                 show commit history
     replace [-f] <old> <new>    replace an object, or use -l, -d or --graft
