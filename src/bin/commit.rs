@@ -16,6 +16,7 @@ struct Options {
     all: bool,
     patch: bool,
     amend: bool,
+    no_post_rewrite: bool,
     reset_author: bool,
     signoff: bool,
     include: bool,
@@ -59,6 +60,7 @@ fn parse(args: &[Vec<u8>]) -> Result<Options, Fail> {
             "--no-edit" => opt.edit = Some(false),
             "--edit" => opt.edit = Some(true),
             "--amend" => opt.amend = true,
+            "--no-post-rewrite" => opt.no_post_rewrite = true,
             "--signoff" => opt.signoff = true,
             "--no-signoff" => opt.signoff = false,
             "--reset-author" => opt.reset_author = true,
@@ -448,6 +450,12 @@ pub(super) fn cmd_commit(args: &[Vec<u8>]) -> CmdResult {
     )?;
     if let Some(lock) = lock {
         lock.publish()?;
+    }
+    if opt.amend
+        && !opt.no_post_rewrite
+        && let Some(old) = parent
+    {
+        notes::after_rewrite(&repo, "amend", &[(old, id)]);
     }
     stash::finish_auto(&repo, true, false)?;
     if !opt.quiet {

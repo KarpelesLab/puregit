@@ -152,7 +152,10 @@ matches git's HEAD, history, and checkout exactly).
 - **Notes** attach messages to objects in separate histories. Use `notes`
   to list, show, add, append, edit, copy, remove and prune annotations.
   Select histories with `--ref`, `log --notes=<ref>` or `show --notes=<ref>`.
-  The `%N` format placeholder prints the note text.
+  The `%N` format placeholder prints the note text. Select notes for
+  `commit --amend`, `rebase` and `notes copy --for-rewrite` with
+  `notes.rewriteRef`. Choose overwrite, ignore, concatenate or
+  `cat_sort_uniq` with `notes.rewriteMode`.
 - **Archives** use `archive` to produce tar, tar.gz, tgz and ZIP files.
   Pathspecs, prefixes, additional files, timestamps, `export-ignore`
   and `export-subst` are supported. `get-tar-commit-id` reads the commit

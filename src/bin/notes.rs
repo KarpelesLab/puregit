@@ -1,7 +1,9 @@
 //! The notes porcelain, and cached presentation for log and show.
 use super::*;
+mod rewrite;
 use puregit::notes::Notes;
 use puregit::vfs::{StdFs, Vfs};
+pub(super) use rewrite::after_rewrite;
 use std::io::{BufRead, Read};
 
 const SYN: &str =
@@ -63,6 +65,13 @@ pub(super) fn run(args: &[String]) -> CmdResult {
     if action == "get-ref" {
         println!("{name}");
         return Ok(());
+    }
+    if action == "copy"
+        && args
+            .clone()
+            .any(|a| a == "--for-rewrite" || a.starts_with("--for-rewrite="))
+    {
+        return rewrite::copy(&repo, args);
     }
     let mut notes = Notes::open(&repo, &name)?;
     let mut values = Vec::new();
@@ -238,12 +247,12 @@ pub(super) fn run(args: &[String]) -> CmdResult {
                         "Cannot copy notes. Found existing notes for object {dst}. Use '-f' to overwrite existing notes"
                     )));
                 }
-                let data = notes.read(&src)?.ok_or_else(|| {
+                let blob = notes.get(&src).ok_or_else(|| {
                     error(format!(
                         "Missing notes on source object {src}. Cannot copy."
                     ))
                 })?;
-                notes.set(dst, &data)?;
+                notes.combine(dst, Some(blob), puregit::notes::Combine::Overwrite)?;
             }
         }
         "remove" => {

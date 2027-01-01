@@ -1,10 +1,12 @@
 //! Replay a branch with the on-disk state used by Git's merge backend.
 use super::*;
+mod rewrites;
 mod todo;
 use puregit::diff::Favor;
 use puregit::merge::{ReplayKind, ReplayOptions};
 use puregit::refs::{RefChange, RefEdit};
 use puregit::status::{StatusOptions, UntrackedFiles};
+use rewrites::Rewrites;
 use todo::{Action, Instruction};
 
 const SYN: &str = "[--onto <newbase>] [<upstream> [<branch>]]\n   or: git rebase (--continue | --skip | --abort | --quit)";
@@ -530,6 +532,12 @@ impl<'a> Rebase<'a> {
             repo.restore_replay_index(&read_commit(repo, &head)?.tree)?;
         } else {
             rb.continue_commit(head)?;
+            if let Some(stopped) = rb.read("stopped-sha")? {
+                let id = ObjectId::from_hex(repo.algo(), lossy(&stopped).trim())?;
+                let mut rewrites = Rewrites::load(&rb)?;
+                rewrites.record(&rb, id, todo.first().is_some_and(|s| s.action.meld()))?;
+                rewrites.save(&rb)?;
+            }
         }
         for file in ["current-fixups", "message-squash", "message-fixup"] {
             rb.remove(file)?;
@@ -613,6 +621,7 @@ impl<'a> Rebase<'a> {
                 pending.len()
             })
             .collect();
+        let mut rewrites = Rewrites::load(self)?;
         let mut past = self.read("done")?.unwrap_or_default();
         for (i, item) in todo.iter().enumerate() {
             let count = done + i + 1;
@@ -623,6 +632,13 @@ impl<'a> Rebase<'a> {
             self.write("msgnum", format!("{count}\n"))?;
             let next_meld = todo.get(i + 1).is_some_and(|s| s.action.meld());
             let step = self.step(item, next_meld);
+            if matches!(step, Ok(Progress::Next)) {
+                if !matches!(item.action, Action::Drop | Action::Noop) {
+                    rewrites.record(self, item.id, next_meld)?;
+                }
+            } else {
+                rewrites.save(self)?;
+            }
             if step.is_err() && self.read("stopped-sha")?.is_none() {
                 return step.map(|_| ());
             }
@@ -635,6 +651,7 @@ impl<'a> Rebase<'a> {
                 Progress::Conflict => return Err(Fail::Code(1, String::new())),
             }
         }
+        rewrites.save(self)?;
         self.finish(false)
     }
 
@@ -999,6 +1016,9 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
                 &target,
                 &format!("{} ({action}): returning to {label}", self.action()),
             );
+        }
+        if !abort {
+            Rewrites::load(self)?.publish(self, head);
         }
         self.cleanup(true)?;
         if !abort && !self.opts.quiet {

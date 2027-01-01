@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Rewrite selected notes after amend and rebase, including autosquash
+  and conflict continuation. Reuse existing blobs for copies and prepare
+  notes reference updates together before publishing.
+
 - Configure individual object and reference diagnostics with `fsck.<id>`
   and ignore known format issues with `fsck.skipList`. Add strict and
   connectivity checks, root and tag reports, unreachable listings and
