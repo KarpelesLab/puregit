@@ -237,6 +237,7 @@ pub(super) fn run(
     let mut notes = notes::Selection::default();
     let mut merges = MergeDiff::Omit;
     let mut revisions = Revisions::default();
+    let mut bisect_mode = None;
     let mut filter = Filter::default();
     let mut listing = Listing::default();
     let (mut skip, mut max) = (0, usize::MAX);
@@ -270,6 +271,7 @@ pub(super) fn run(
             "--max-count" | "-n" => max = number(value()?)?,
             "--skip" => skip = number(value()?)?,
             "--reverse" => reverse = true,
+            "--bisect" | "--bisect-vars" | "--bisect-all" if plumbing => bisect_mode = Some(key),
             "--graph" => graph = true,
             "--children" if plumbing => children = true,
             "--topo-order" => order = Some(Order::Topo),
@@ -372,6 +374,16 @@ pub(super) fn run(
         } else {
             revisions.add(resolve_commit(&repo, &name)?, false);
         }
+    }
+    if let Some(mode) = bisect_mode {
+        return bisect::rev_list(
+            &repo,
+            &revisions.tips,
+            &revisions.exclude,
+            &spec,
+            first_parent,
+            mode,
+        );
     }
     if !revisions.specified {
         if plumbing {

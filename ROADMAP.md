@@ -46,7 +46,6 @@ Each item is marked with what there is to build on:
 
 - [ ] `blame` **[partial]**: reverse attribution, ignored revisions and
       copy and movement detection within and across files.
-- [ ] `bisect` **[new]**.
 - [ ] `notes merge` and notes rewriting **[partial]**.
 - [ ] `range-diff` and `rerere` **[new]**.
 

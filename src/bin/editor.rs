@@ -3,7 +3,7 @@ use super::*;
 use oscall::process::{Command, find_program_vec};
 
 /// Split a simple command line without expanding shell substitutions.
-fn words(text: &str) -> Result<Vec<String>, Fail> {
+pub(super) fn words(text: &str) -> Result<Vec<String>, Fail> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut quote = None;
@@ -21,7 +21,7 @@ fn words(text: &str) -> Result<Vec<String>, Fail> {
             && quote != Some('\'')
             && chars
                 .peek()
-                .is_some_and(|c| matches!(c, '"' | '\'' | ' ' | '\\'))
+                .is_some_and(|c| matches!(c, '"' | '\'' | ' ' | '!' | '\\'))
         {
             current.push(chars.next().unwrap());
         } else {

@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Search a history with `bisect` and rank test candidates with `rev-list`.
+  Support shared search state with Git, automated runs, custom terms,
+  skipped commits, path limits, log replay and checkout-free searches.
+
 - Trace lines with `blame` and `annotate`. Follow renames and merge parents,
   handle checkout changes, line ranges and mailmaps, and use commit-graph
   filters to bypass unchanged history.

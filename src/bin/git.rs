@@ -8,6 +8,7 @@
 
 mod add;
 mod archive;
+mod bisect;
 mod blame;
 mod branch;
 mod bundle;
@@ -300,6 +301,7 @@ fn main() -> ExitCode {
         "count-objects" => info::count(rest),
         "bundle" => bundle::run(rest),
         "notes" => notes::run(rest),
+        "bisect" => bisect::run(rest),
         "blame" => blame::run(rest, false),
         "annotate" => blame::run(rest, true),
         "archive" => archive::run(rest),
@@ -428,6 +430,7 @@ commands:
     archive [--format=<fmt>] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]
     get-tar-commit-id         read the commit ID from a Git tar archive
     bundle (create|verify|list-heads|unbundle) [<options>] <file> [<rev>...]
+    bisect (start|good|bad|skip|next|log|replay|terms|visualize|run|reset)
     blame [-L <start>,<end>] [<rev>] [--] <path>
     annotate [<options>] [<rev>] [--] <path>
     notes [--ref=<ref>] [list|show|add|append|copy|edit|remove|prune|get-ref] [<object>]
@@ -547,6 +550,7 @@ const SUBCOMMANDS: &[&str] = &[
     "count-objects",
     "bundle",
     "notes",
+    "bisect",
     "blame",
     "annotate",
     "archive",

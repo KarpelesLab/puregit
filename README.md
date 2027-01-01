@@ -112,6 +112,11 @@ matches git's HEAD, history, and checkout exactly).
 - **Message trailers** can be read or edited with `interpret-trailers`
   and added with `commit --trailer`. Supports configured keys, separators,
   placement and duplicate policies, and preserves patch text after a divider.
+- **Bisection** finds a change with `bisect start`, `good`, `bad`, `skip`,
+  `next` and `reset`. Use custom terms, paths, `--first-parent`,
+  `--no-checkout`, `visualize`, `log`, `replay` and automated tests with
+  `bisect run`. Git and puregit can resume each other's searches.
+  `rev-list` accepts `--bisect`, `--bisect-all` and `--bisect-vars`.
 - **Line history** uses `blame` and `annotate` to trace lines through renames
   and merges. Select line, pattern and function ranges with `-L`, compare
   external text with `--contents`, or request `--porcelain`,
