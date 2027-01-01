@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `pull --rebase`, interactive pull and autostash. Respect branch and pull
+  settings, require an integration policy for divergent branches, and use
+  the previous tracking tip when rebasing after an upstream rewrite.
+
 - Interactive rebase, `--edit-todo`, sequence editors and autosquash.
   Reuse the unchanged prefix of an interactive sequence in one checkout.
   Resume after editor failures or conflicts while folding commits together.

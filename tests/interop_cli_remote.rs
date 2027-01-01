@@ -275,3 +275,122 @@ fn rejecting_a_stale_lease_preserves_the_other_writers_tip() {
     assert!(result.err().contains("stale info"));
     assert_eq!(before, c.git_ok(&bare, &["show-ref"]));
 }
+
+#[test]
+fn pull_divergence_and_rebase() {
+    let Some(c) = Ctx::new("pull-divergence") else {
+        return;
+    };
+    let src = c.copy("source");
+    let initial = c.git_ok(&src, &["rev-parse", "HEAD"]);
+    support::write(&src, "remote", "theirs\n");
+    c.git_ok(&src, &["add", "remote"]);
+    c.git_ok(&src, &["commit", "-qm", "remote work"]);
+    let version = c.git_ok(&src, &["--version"]);
+    for (i, (policy, local, args)) in [
+        (None, true, &["pull", "-q"][..]),
+        (None, true, &["pull", "-q", "--ff-only"]),
+        (None, true, &["pull", "-q", "--rebase", "--ff-only"]),
+        (None, true, &["pull", "-q", "--no-rebase"]),
+        (None, true, &["pull", "-q", "--ff"]),
+        (None, true, &["pull", "-q", "--rebase"]),
+        (None, true, &["pull", "-q", "--rebase=interactive"]),
+        (None, true, &["pull", "-q", "-r", "origin", "main"]),
+        (None, false, &["pull", "--rebase"]),
+        (Some(("pull.rebase", "true")), true, &["pull", "--quiet"]),
+        (
+            Some(("branch.main.rebase", "true")),
+            true,
+            &["pull", "--quiet"],
+        ),
+        (
+            Some(("branch.main.rebase", "false")),
+            true,
+            &["pull", "--quiet"],
+        ),
+        (
+            Some(("pull.ff", "only")),
+            true,
+            &["pull", "--quiet", "--rebase"],
+        ),
+        (
+            Some(("pull.ff", "only")),
+            true,
+            &["pull", "--quiet", "--no-rebase"],
+        ),
+        (Some(("pull.ff", "only")), true, &["pull", "--quiet"]),
+        (Some(("pull.ff", "false")), false, &["pull", "--quiet"]),
+        (None, true, &["pull", "--rebase", "--autostash", "-q"]),
+        (None, true, &["pull", "--rebase", "--no-autostash", "-q"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let [g, p] = ["g", "p"].map(|label| {
+            let d = c.dir(&format!("pull-{label}-{i}"));
+            c.git_ok(&d, &["clone", "-q", src.to_str().unwrap(), "."]);
+            c.git_ok(&d, &["reset", "--hard", initial.trim()]);
+            if local {
+                support::write(&d, "local", "mine\n");
+                c.git_ok(&d, &["add", "local"]);
+                c.git_ok(&d, &["commit", "-qm", "local work"]);
+            }
+            if args.iter().any(|s| s.ends_with("autostash")) {
+                support::write(&d, "local", "unsaved\n");
+            }
+            if let Some((key, value)) = policy {
+                c.git_ok(&d, &["config", key, value]);
+            }
+            d
+        });
+        let (git, pure) = c.same(&g, &p, args);
+        if version.starts_with("git version 2.55.") {
+            assert_eq!(git.err(), pure.err(), "args {args:?} config {policy:?}");
+        }
+        assert_eq!(c.state(&g), c.state(&p), "args {args:?} config {policy:?}");
+        for file in ["local", "remote", ".git/FETCH_HEAD", ".git/ORIG_HEAD"] {
+            assert_eq!(
+                std::fs::read(g.join(file)).ok(),
+                std::fs::read(p.join(file)).ok(),
+                "args {args:?} file {file}"
+            );
+        }
+        for name in ["HEAD", "main"] {
+            let log = ["reflog", "--format=%H %gs", name];
+            assert_eq!(c.git_ok(&g, &log), c.git_ok(&p, &log), "args {args:?}");
+        }
+    }
+}
+
+#[test]
+fn rebase_pull_after_upstream_rewrite() {
+    let Some(c) = Ctx::new("pull-rewrite") else {
+        return;
+    };
+    let src = c.copy("source");
+    support::write(&src, "obsolete", "removed upstream\n");
+    c.git_ok(&src, &["add", "obsolete"]);
+    c.git_ok(&src, &["commit", "-qm", "old upstream"]);
+    let [g, p] = ["git", "pure"].map(|name| {
+        let d = c.dir(name);
+        c.git_ok(&d, &["clone", "-q", src.to_str().unwrap(), "."]);
+        support::write(&d, "local", "mine\n");
+        c.git_ok(&d, &["add", "local"]);
+        c.git_ok(&d, &["commit", "-qm", "my change"]);
+        d
+    });
+    c.git_ok(&src, &["reset", "--hard", "HEAD^"]);
+    support::write(&src, "replacement", "new upstream\n");
+    c.git_ok(&src, &["add", "replacement"]);
+    c.git_ok(&src, &["commit", "-qm", "rewritten"]);
+    let (_, pure) = c.same(&g, &p, &["pull", "-q", "--rebase"]);
+    assert!(pure.ok(), "{}", pure.err());
+    assert_eq!(c.state(&g), c.state(&p));
+    assert!(!p.join("obsolete").exists());
+    assert_eq!(std::fs::read(p.join("local")).unwrap(), b"mine\n");
+    assert_eq!(
+        std::fs::read(p.join("replacement")).unwrap(),
+        b"new upstream\n"
+    );
+    c.fsck_clean(&p);
+}

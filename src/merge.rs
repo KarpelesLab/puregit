@@ -86,6 +86,8 @@ pub struct MergeOptions<'a> {
     /// What the commit merged is called, as in `git merge <name>`: in conflict
     /// markers, messages and the reflog.
     pub name: &'a [u8],
+    /// Reflog prefix for a merge run by another operation such as pull.
+    pub reflog_action: Option<&'a str>,
     /// Label for the current tree in conflict messages.
     pub our_name: &'a [u8],
     /// Whether to fast-forward.
@@ -117,6 +119,7 @@ impl<'a> MergeOptions<'a> {
         MergeOptions {
             name,
             our_name: b"HEAD",
+            reflog_action: None,
             fast_forward: FastForward::Allowed,
             commit: true,
             allow_unrelated: false,
@@ -381,8 +384,10 @@ impl Repository {
             messages: Vec::new(),
             rename_limit_needed: None,
         };
-        let action =
-            |what: &str| alloc::format!("merge {}: {what}", String::from_utf8_lossy(options.name));
+        let action = |what: &str| match options.reflog_action {
+            Some(name) => alloc::format!("{name}: {what}"),
+            None => alloc::format!("merge {}: {what}", String::from_utf8_lossy(options.name)),
+        };
 
         let ours = match self.head_id() {
             Ok(id) => id,

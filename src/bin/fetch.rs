@@ -21,6 +21,8 @@ struct Options {
     filter: Option<String>,
     args: Vec<String>,
     merge: Vec<String>,
+    rebase: Option<PullMode>,
+    autostash: Option<bool>,
 }
 
 fn parse(args: &[String], pull: bool) -> Result<Options, Fail> {
@@ -61,12 +63,25 @@ fn parse(args: &[String], pull: bool) -> Result<Options, Fail> {
             }
             "--filter" => opts.filter = Some(value()?),
             "--unshallow" => opts.depth = Some(i32::MAX as u32),
-            "--no-rebase" if pull => (),
+            "-r" | "--rebase" if pull => {
+                opts.rebase = Some(if s.contains('=') {
+                    pull_mode(s.split_once('=').unwrap().1, "--rebase")?
+                } else {
+                    PullMode::Rebase
+                })
+            }
+            "--no-rebase" if pull => opts.rebase = Some(PullMode::Merge),
+            "--autostash" if pull => opts.autostash = Some(true),
+            "--no-autostash" if pull => opts.autostash = Some(false),
             "--ff-only"
             | "--ff"
             | "--no-ff"
             | "--no-edit"
             | "--no-commit"
+            | "--squash"
+            | "--signoff"
+            | "-Xours"
+            | "-Xtheirs"
             | "--allow-unrelated-histories"
                 if pull =>
             {
@@ -141,7 +156,7 @@ fn fetch_one(
     name: &str,
     opts: &Options,
     append: bool,
-) -> Result<Vec<ObjectId>, Fail> {
+) -> Result<Vec<(ObjectId, String)>, Fail> {
     let url = network::url(cfg, name, false);
     let tracking = cfg
         .get_all("remote", Some(name), "fetch")
@@ -439,8 +454,178 @@ fn fetch_one(
     Ok(selected
         .into_iter()
         .filter(|s| s.merge)
-        .map(|s| s.source.id)
+        .map(|s| (s.source.id, description(&s.source.name, &url)))
         .collect())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PullMode {
+    Merge,
+    Rebase,
+    Interactive,
+}
+
+fn pull_mode(value: &str, key: &str) -> Result<PullMode, Fail> {
+    match value {
+        "i" | "interactive" => Ok(PullMode::Interactive),
+        _ => match status_bool(value) {
+            Some(true) => Ok(PullMode::Rebase),
+            Some(false) => Ok(PullMode::Merge),
+            None => Err(format!("invalid value for '{key}': '{value}'").into()),
+        },
+    }
+}
+
+impl Options {
+    fn configure_pull(&mut self, repo: &Repository, cfg: &Config) -> CmdResult {
+        if !self
+            .merge
+            .iter()
+            .any(|s| matches!(s.as_str(), "--ff" | "--ff-only" | "--no-ff"))
+            && let Some(value) = cfg.get("pull", None, "ff")
+        {
+            let flag = match value {
+                "only" if self.rebase.is_some() => "--ff",
+                "only" => "--ff-only",
+                _ => match status_bool(value) {
+                    Some(true) => "--ff",
+                    Some(false) => "--no-ff",
+                    None => return Err(format!("invalid value for 'pull.ff': '{value}'").into()),
+                },
+            };
+            self.merge.push(flag.into());
+        }
+        if self.rebase.is_none() {
+            let branch = head_branch(repo);
+            let branch = branch
+                .as_deref()
+                .and_then(|b| b.strip_prefix("refs/heads/"));
+            self.rebase = if let Some(name) = branch
+                && let Some(v) = cfg.get("branch", Some(name), "rebase")
+            {
+                Some(pull_mode(v, &format!("branch.{name}.rebase"))?)
+            } else {
+                cfg.get("pull", None, "rebase")
+                    .map(|v| pull_mode(v, "pull.rebase"))
+                    .transpose()?
+            };
+        }
+        let rebasing = self.rebase.is_some_and(|mode| mode != PullMode::Merge);
+        self.autostash = self
+            .autostash
+            .or_else(|| cfg.get_bool("pull", None, "autoStash"))
+            .or_else(|| cfg.get_bool(if rebasing { "rebase" } else { "merge" }, None, "autoStash"));
+        if rebasing && self.autostash != Some(true) {
+            rebase::require_clean(repo, true)?;
+        }
+        Ok(())
+    }
+
+    fn integrate(
+        mut self,
+        repo: &Repository,
+        args: &[String],
+        heads: &[(ObjectId, String)],
+        previous: Option<ObjectId>,
+    ) -> CmdResult {
+        let [(id, source)] = heads else {
+            return Err(Fail::Code(
+                1,
+                "There is no single branch to merge. Specify a branch to pull.".into(),
+            ));
+        };
+        let target =
+            peel_to(repo, *id, ObjectType::Commit).map_err(|_| "expected a commit to pull")?;
+        let head = match repo.head_id() {
+            Ok(id) => Some(id),
+            Err(puregit::Error::NotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let ff = self
+            .merge
+            .iter()
+            .rev()
+            .find(|s| matches!(s.as_str(), "--ff" | "--no-ff" | "--ff-only"))
+            .map(String::as_str);
+        let can_ff = match head {
+            Some(ours) => puregit::walk::is_ancestor(repo.history(), &ours, &target)?,
+            None => true,
+        };
+        if (ff == Some("--ff-only") || ff.is_none() && self.rebase.is_none())
+            && !can_ff
+            && let Some(ours) = head
+            && !puregit::walk::is_ancestor(repo.history(), &target, &ours)?
+        {
+            if ff == Some("--ff-only") {
+                return merge::not_fast_forward(repo);
+            }
+            eprintln!(
+                r#"hint: You have divergent branches and need to specify how to reconcile them.
+hint: You can do so by running one of the following commands sometime before
+hint: your next pull:
+hint:
+hint:   git config pull.rebase false  # merge
+hint:   git config pull.rebase true   # rebase
+hint:   git config pull.ff only       # fast-forward only
+hint:
+hint: You can replace "git config" with "git config --global" to set a default
+hint: preference for all repositories. You can also pass --rebase, --no-rebase,
+hint: or --ff-only on the command line to override the configured default per
+hint: invocation."#
+            );
+            return Err("Need to specify how to reconcile divergent branches.".into());
+        }
+        let mut action = "pull".to_owned();
+        for arg in args {
+            action.push(' ');
+            let arg = if arg.contains("://") {
+                description("HEAD", arg)
+            } else {
+                arg.clone()
+            };
+            action.push_str(&arg.replace(['\n', '\r', '\t'], " "));
+        }
+        let rebase =
+            self.rebase.is_some_and(|mode| mode != PullMode::Merge) && ff != Some("--ff-only");
+        if self.quiet {
+            self.merge.push("--quiet".into());
+        }
+        if let Some(auto) = self.autostash {
+            self.merge.push(
+                if auto {
+                    "--autostash"
+                } else {
+                    "--no-autostash"
+                }
+                .into(),
+            );
+        }
+        if rebase && !can_ff {
+            self.merge
+                .retain(|s| !matches!(s.as_str(), "--ff" | "--no-ff" | "--no-edit"));
+            if self.rebase == Some(PullMode::Interactive) {
+                self.merge.push("--interactive".into());
+            }
+            // After a forced upstream update the old tip can still identify
+            // where our local work began. Only use it for this tracking branch.
+            if let (Some(old), Some(head)) = (previous, head)
+                && old != target
+                && puregit::walk::is_ancestor(repo.history(), &old, &head)?
+                && !puregit::walk::is_ancestor(repo.history(), &old, &target)?
+            {
+                self.merge
+                    .extend(["--onto".into(), target.to_hex(), old.to_hex()]);
+            } else {
+                self.merge.push(target.to_hex());
+            }
+            return rebase::rebase(&self.merge, Some(action));
+        }
+        if rebase {
+            self.merge.push("--ff-only".into());
+        }
+        self.merge.push(id.to_hex());
+        merge::merge(&self.merge, Some((&action, source)))
+    }
 }
 
 pub(super) fn run(args: &[String], pull: bool) -> CmdResult {
@@ -455,6 +640,7 @@ pub(super) fn run(args: &[String], pull: bool) -> CmdResult {
         if repo.index()?.entries.iter().any(|e| e.stage != 0) {
             return Err(unresolved(&repo, "Pulling")?);
         }
+        opts.configure_pull(&repo, &cfg)?;
     }
     if opts.all {
         for (i, name) in cfg.subsections("remote").into_iter().enumerate() {
@@ -467,30 +653,16 @@ pub(super) fn run(args: &[String], pull: bool) -> CmdResult {
         .first()
         .cloned()
         .unwrap_or_else(|| network::default_remote(&repo, &cfg));
+    let previous = if pull && opts.args.is_empty() {
+        head_branch(&repo)
+            .and_then(|b| upstream_ref(&repo, &b))
+            .and_then(|r| repo.refs().resolve(&r).ok())
+    } else {
+        None
+    };
     let heads = fetch_one(&mut repo, &cfg, &name, &opts, opts.append)?;
     if pull && !opts.dry {
-        let [id] = heads.as_slice() else {
-            return Err(Fail::Code(
-                1,
-                "There is no single branch to merge. Specify a branch to pull.".into(),
-            ));
-        };
-        if opts.quiet {
-            opts.merge.push("--quiet".into());
-        }
-        if !opts
-            .merge
-            .iter()
-            .any(|s| matches!(s.as_str(), "--ff" | "--no-ff" | "--ff-only"))
-        {
-            match cfg.get("pull", None, "ff") {
-                Some("only") => opts.merge.push("--ff-only".into()),
-                Some(v) if is_false(v) => opts.merge.push("--no-ff".into()),
-                _ => (),
-            }
-        }
-        opts.merge.push(id.to_hex());
-        cmd_merge(&opts.merge)?;
+        opts.integrate(&repo, args, &heads, previous)?;
     }
     Ok(())
 }

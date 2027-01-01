@@ -17,6 +17,7 @@ struct Options {
     autosquash: Option<bool>,
     force: bool,
     autostash: bool,
+    reflog_action: Option<String>,
     keep_empty: bool,
     keep_redundant: bool,
     signoff: bool,
@@ -46,7 +47,7 @@ fn tracked(repo: &Repository) -> Result<puregit::status::StatusReport, Fail> {
     Ok(puregit::status::status_with(repo, &options)?)
 }
 
-fn require_clean(repo: &Repository) -> CmdResult {
+pub(super) fn require_clean(repo: &Repository, pull: bool) -> CmdResult {
     let report = tracked(repo)?;
     if !report.unmerged.is_empty() {
         return Err(unresolved(repo, "Rebasing")?);
@@ -59,19 +60,25 @@ fn require_clean(repo: &Repository) -> CmdResult {
             "You have unstaged changes.\nerror: additionally, your index contains uncommitted changes."
         }
     };
+    let operation = if pull { "pull with rebase" } else { "rebase" };
     Err(Fail::Code(
-        1,
-        format!("error: cannot rebase: {why}\nerror: Please commit or stash them."),
+        if pull { 128 } else { 1 },
+        format!("error: cannot {operation}: {why}\nerror: Please commit or stash them."),
     ))
 }
 
 pub(super) fn run(args: &[String]) -> CmdResult {
+    rebase(args, None)
+}
+
+pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResult {
     let repo = open_here()?;
     work_tree(&repo, "rebase")?;
     let dir = WorkDir::open(repo.git_dir())?;
     let config = repo.effective_config()?;
     let mut opts = Options {
         keep_empty: true,
+        reflog_action,
         autostash: config.get_bool("rebase", None, "autoStash") == Some(true),
         ..Options::default()
     };
@@ -235,7 +242,7 @@ If you wish to set tracking information for this branch you can do so with:
         opts,
     };
     if !rb.opts.autostash {
-        require_clean(&repo)?;
+        require_clean(&repo, false)?;
     }
     rb.dir
         .root()
@@ -249,6 +256,10 @@ If you wish to set tracking information for this branch you can do so with:
 }
 
 impl<'a> Rebase<'a> {
+    fn action(&self) -> &str {
+        self.opts.reflog_action.as_deref().unwrap_or("rebase")
+    }
+
     fn write(&self, name: &str, data: impl AsRef<[u8]>) -> CmdResult {
         Ok(self.dir.write_atomic(
             format!("rebase-merge/{name}").as_bytes(),
@@ -411,7 +422,7 @@ impl<'a> Rebase<'a> {
             "HEAD",
             &head,
             &start,
-            &format!("rebase (start): checkout {name}"),
+            &format!("{} (start): checkout {name}", self.action()),
         );
         self.sequence(&todo[skipped..], skipped)
     }
@@ -634,7 +645,12 @@ impl<'a> Rebase<'a> {
             }])?;
             lock.apply_switch(plan_switch(repo, &id, CheckoutMode::Safe)?)?;
             tx.commit()?;
-            repo.write_reflog("HEAD", &head, &id, "rebase: fast-forward");
+            repo.write_reflog(
+                "HEAD",
+                &head,
+                &id,
+                &format!("{}: fast-forward", self.action()),
+            );
             if action == Action::Reword {
                 c.message = self.edit_message(&c.message)?;
                 self.publish(id, c, "reword", true)?;
@@ -873,7 +889,12 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
             .update_if("HEAD", &Reference::Direct(id), &head.into())?;
         if head != id {
             let title = lossy(c.message.split(|b| *b == b'\n').next().unwrap_or_default());
-            repo.write_reflog("HEAD", &head, &id, &format!("rebase ({action}): {title}"));
+            repo.write_reflog(
+                "HEAD",
+                &head,
+                &id,
+                &format!("{} ({action}): {title}", self.action()),
+            );
         }
         if show && !self.opts.quiet {
             let show_date = action != "continue" || c.parents.first() != Some(&head);
@@ -928,7 +949,7 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
                         branch,
                         &self.original,
                         &head,
-                        &format!("rebase (finish): {branch} onto {}", self.onto),
+                        &format!("{} (finish): {branch} onto {}", self.action(), self.onto),
                     );
                 }
             }
@@ -942,7 +963,7 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
                 "HEAD",
                 &head,
                 &target,
-                &format!("rebase ({action}): returning to {label}"),
+                &format!("{} ({action}): returning to {label}", self.action()),
             );
         }
         self.cleanup(true)?;

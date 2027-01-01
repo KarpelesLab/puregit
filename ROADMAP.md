@@ -31,8 +31,7 @@ Each item is marked with what there is to build on:
 ### Everyday commands
 
 - [ ] `fetch`, `pull`, `push` and `ls-remote` **[partial]**: improve progress
-      and rejection messages, follow annotated tags over network transports,
-      support `pull --rebase` and match Git's divergent-branch policy.
+      and rejection messages and follow annotated tags over network transports.
 
 ## 2. Commands
 

@@ -188,6 +188,10 @@ fn merge_in_progress(action: &str) -> CmdResult {
 
 /// `merge [<options>] [<commit>]`, and `--abort`, `--quit` and `--continue`.
 pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
+    merge(args, None)
+}
+
+pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
     use puregit::merge::{FastForward, MergeOptions, MergeStatus};
     if let Some(action) = args
         .iter()
@@ -322,7 +326,16 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
                 (_, Some(b)) => b.strip_prefix("refs/heads/").unwrap_or(b).to_string(),
                 _ => "HEAD".to_string(),
             };
-            merge_message(&repo, &opts.commits, &dest)?
+            if let Some((_, description)) = pull {
+                let mut subject = format!("Merge {description}");
+                if !merges_silently_into(&repo, &dest)? {
+                    subject.push_str(&format!(" into {dest}"));
+                }
+                subject.push('\n');
+                subject.into_bytes()
+            } else {
+                merge_message(&repo, &opts.commits, &dest)?
+            }
         }
     };
     let log = opts
@@ -357,6 +370,7 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
         .with_allow_unrelated(opts.allow_unrelated)
         .with_explicit_message(have_message)
         .with_ancestor_name(ancestor.as_deref().map(str::as_bytes));
+    options.reflog_action = pull.map(|(action, _)| action);
     let (author, committer) = match (ident(&repo, "COMMITTER"), ident(&repo, "AUTHOR")) {
         (Ok(committer), Ok(author)) => (author, committer),
         (Err(e), _) | (_, Err(e)) => {
@@ -486,22 +500,7 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
             }
             return Ok(());
         }
-        MergeStatus::NotFastForward => {
-            if advice(&repo, "diverging")? {
-                emit_err(
-                    b"hint: Diverging branches can't be fast-forwarded, you need to either:\n\
-                      hint:\n\
-                      hint: \tgit merge --no-ff\n\
-                      hint:\n\
-                      hint: or:\n\
-                      hint:\n\
-                      hint: \tgit rebase\n\
-                      hint:\n\
-                      hint: Disable this message with \"git config set advice.diverging false\"\n",
-                );
-            }
-            return Err("Not possible to fast-forward, aborting.".into());
-        }
+        MergeStatus::NotFastForward => return not_fast_forward(&repo),
         MergeStatus::Unrelated => return Err("refusing to merge unrelated histories".into()),
         MergeStatus::Uncommitted => {
             pending(&mut out);
@@ -812,4 +811,21 @@ fn squash_message(repo: &Repository, head: &ObjectId, tips: &[ObjectId]) -> Resu
         }
     }
     Ok(out)
+}
+
+pub(super) fn not_fast_forward(repo: &Repository) -> CmdResult {
+    if advice(repo, "diverging")? {
+        emit_err(
+            b"hint: Diverging branches can't be fast-forwarded, you need to either:\n\
+                      hint:\n\
+                      hint: \tgit merge --no-ff\n\
+                      hint:\n\
+                      hint: or:\n\
+                      hint:\n\
+                      hint: \tgit rebase\n\
+                      hint:\n\
+                      hint: Disable this message with \"git config set advice.diverging false\"\n",
+        );
+    }
+    Err("Not possible to fast-forward, aborting.".into())
 }

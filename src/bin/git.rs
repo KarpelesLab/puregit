@@ -419,7 +419,7 @@ commands:
     check-attr <attr> <path>... report the attributes of paths
     check-ignore <path>...      print the paths the ignore rules exclude
     fetch [--prune] [--tags] [<remote> [<refspec>...]]
-    pull [--ff-only] [<remote> [<branch>]]
+    pull [--ff-only | --rebase] [<remote> [<branch>]]
     push [-u] [--force-with-lease] [<remote> [<refspec>...]]
     check-ref-format [--branch] <refname>
     for-each-ref [--format=<format>] [--sort=<key>] [<pattern>...]
