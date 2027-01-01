@@ -3212,6 +3212,7 @@ struct Differ<'r> {
     /// nothing.
     attributes: std::cell::RefCell<BTreeMap<Vec<u8>, std::rc::Rc<diff_driver::Driver>>>,
     drivers: std::cell::RefCell<BTreeMap<String, std::rc::Rc<diff_driver::Driver>>>,
+    text_caches: std::cell::RefCell<BTreeMap<String, Option<diff_driver::TextCache<'r>>>>,
 }
 
 impl<'r> Differ<'r> {
@@ -3221,6 +3222,7 @@ impl<'r> Differ<'r> {
             opts,
             attributes: Default::default(),
             drivers: Default::default(),
+            text_caches: Default::default(),
         }
     }
 
@@ -3892,7 +3894,7 @@ impl<'r> Differ<'r> {
         merged: &Merged,
         dense: bool,
     ) -> Result<Vec<u8>, Fail> {
-        let (new_mode, new_id, new_bytes, in_work) = match merged {
+        let (new_mode, new_id, mut new_bytes, in_work) = match merged {
             Merged::Tree(side) => (
                 side.map(|s| s.0),
                 side.map(|s| s.1),
@@ -3902,13 +3904,21 @@ impl<'r> Differ<'r> {
             Merged::Work(Some((mode, content))) => (Some(*mode), None, content.clone(), true),
             Merged::Work(None) => (None, None, Vec::new(), true),
         };
+        self.load_attributes(std::iter::once(path))?;
+        let display = |mode: Option<u32>, data: Vec<u8>, stored: bool| {
+            if self.opts.textconv && mode.is_some_and(|m| m & 0o170000 == 0o100000) {
+                self.convert_blob(path, data, stored)
+            } else {
+                Ok(data)
+            }
+        };
+        new_bytes = display(new_mode, new_bytes, !in_work)?;
         let old_bytes = olds
             .iter()
-            .map(|o| side_content(self.repo, *o))
+            .map(|o| display(o.map(|s| s.0), side_content(self.repo, *o)?, true))
             .collect::<Result<Vec<_>, Fail>>()?;
-        self.load_attributes(std::iter::once(path))?;
         let mut contents = old_bytes.iter().chain([&new_bytes]);
-        let binary = contents.any(|b| self.is_binary(path, b));
+        let binary = contents.any(|b| self.display_binary(path, b));
         let hunks = if binary || (in_work && new_mode.is_none()) {
             Vec::new()
         } else {

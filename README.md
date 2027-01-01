@@ -407,7 +407,11 @@ matches git's HEAD, history, and checkout exactly).
   resolutions are staged together and keep `.orig` backups by default.
   Both commands accept quoted arguments without shell expansion.
 - **Diff programs** — configure `diff.<driver>.textconv` for readable
-  patches of binary files. Use `--textconv` with `grep`, `cat-file` and
+  patches of binary files, including combined diffs. Set
+  `diff.<driver>.cachetextconv=true` to reuse conversions of stored blobs
+  across commands. Git and puregit share `refs/notes/textconv/<driver>`.
+  Changing the command invalidates its cache. Edits in the working tree
+  are always converted again. Use `--textconv` with `grep`, `cat-file` and
   `show` for individual blobs. Set `diff.<driver>.command`,
   `diff.external` or `GIT_EXTERNAL_DIFF` for external diffs. Launch
   a two-file viewer with `difftool -x <command>` or configure

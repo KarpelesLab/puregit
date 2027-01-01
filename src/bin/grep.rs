@@ -484,7 +484,7 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
                 }
             };
             if let Some(conv) = &converter {
-                data = conv.convert_blob(&path, data)?;
+                data = conv.convert_blob(&path, data, id.is_some())?;
             }
             search.file(&display(&path), &data, &mut out)?;
             if search.found && search.opts.quiet {
@@ -524,7 +524,7 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
                 let file = [name.as_bytes(), b":", &display(&path)].concat();
                 let mut data = repo.history().read_typed(&id, ObjectType::Blob)?;
                 if let Some(conv) = &converter {
-                    data = conv.convert_blob(&path, data)?;
+                    data = conv.convert_blob(&path, data, true)?;
                 }
                 search.file(&file, &data, &mut out)?;
                 if search.found && search.opts.quiet {

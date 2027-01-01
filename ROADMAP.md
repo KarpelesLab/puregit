@@ -27,8 +27,7 @@ being checked out, and always something a library user has to ask for.
 - [ ] Optional delayed checkout for process filters **[partial]**. Clean
       and smudge requests run synchronously over protocol v2.
 - [ ] `mergetool` **[partial]**: handle delete conflicts, links and submodules.
-- [ ] Diff tools **[partial]**: shell snippets, persistent
-      textconv caching and converted combined diffs.
+- [ ] Diff tools **[partial]**: shell snippets in configured commands.
 - [ ] Credential helpers: `credential.helper` and the `credential` protocol. Library
       users can supply a callback.
 

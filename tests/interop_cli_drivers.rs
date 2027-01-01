@@ -279,3 +279,87 @@ done
             .starts_with("puregit-tmp-")
     }));
 }
+
+#[test]
+fn textconv_cache_is_shared_with_git_and_invalidated_by_command() {
+    let Some(c) = Ctx::new("text-cache") else {
+        return;
+    };
+    let d = c.copy("text");
+    let script = c.root().join("convert");
+    write(
+        c.root(),
+        "convert",
+        r#"#!/bin/sh
+echo "$1" >>.git/calls
+echo "$1"
+cat "$2"
+"#,
+    );
+    set_exec(&script);
+    let command = |tag: &str| format!("'{}' {tag}", script.display());
+    write(&d, ".gitattributes", "*.bin diff=fmt\n");
+    write(&d, "data.bin", "first\n");
+    c.git_ok(&d, &["add", "."]);
+    c.git_ok(&d, &["commit", "-qm", "before"]);
+    write(&d, "data.bin", "second\n");
+    c.git_ok(&d, &["add", "."]);
+    c.git_ok(&d, &["config", "diff.fmt.cachetextconv", "true"]);
+    c.git_ok(&d, &["config", "diff.fmt.textconv", &command("one")]);
+    let calls = || std::fs::read_to_string(d.join(".git/calls")).unwrap();
+    let args = ["diff", "--cached"];
+    let original = c.pure_ok(&d, &args);
+    assert!(original.contains(" one\n"));
+    assert_eq!(calls(), "one\none\n");
+    let cache = "refs/notes/textconv/fmt";
+    assert_eq!(c.git_ok(&d, &["ls-tree", "-r", cache]).lines().count(), 2);
+    assert_eq!(c.git_ok(&d, &args), original);
+    c.pure_ok(&d, &["grep", "--cached", "--textconv", "second"]);
+    c.pure_ok(&d, &["cat-file", "--textconv", "HEAD:data.bin"]);
+    assert_eq!(calls(), "one\none\n");
+    c.git_ok(&d, &["config", "diff.fmt.textconv", &command("two")]);
+    let other = c.git_ok(&d, &args);
+    assert!(other.contains(" two\n"));
+    assert_eq!(c.pure_ok(&d, &args), other);
+    assert_eq!(calls(), "one\none\ntwo\ntwo\n");
+    c.git_ok(&d, &["config", "diff.fmt.textconv", &command("three")]);
+    let changed = c.pure_ok(&d, &args);
+    assert!(changed.contains(" three\n"));
+    assert_eq!(c.git_ok(&d, &args), changed);
+    assert_eq!(calls(), "one\none\ntwo\ntwo\nthree\nthree\n");
+    assert_eq!(c.git_ok(&d, &["rev-list", "--count", cache]).trim(), "1");
+    write(&d, "data.bin", "edited\n");
+    c.pure_ok(&d, &["diff"]);
+    c.pure_ok(&d, &["diff"]);
+    assert_eq!(calls().lines().count(), 8);
+    assert_eq!(c.git_ok(&d, &["ls-tree", "-r", cache]).lines().count(), 2);
+}
+
+#[test]
+fn textconv_in_combined_diffs() {
+    let Some(c) = Ctx::new("text-combined") else {
+        return;
+    };
+    let d = c.dir("combined");
+    divergent(&c, &d);
+    assert!(!c.git(&d, &["merge", "topic"]).ok());
+    write(&d, ".gitattributes", "*.txt diff=fmt\n");
+    c.git_ok(&d, &["config", "diff.fmt.textconv", "od -An -tx1"]);
+    for args in [
+        &["diff", "--cc"][..],
+        &["diff", "-c"],
+        &["diff", "--no-textconv"],
+    ] {
+        c.same(&d, &d, args);
+    }
+    write(&d, "data file.txt", "merged\n");
+    c.git_ok(&d, &["add", "data file.txt"]);
+    c.git_ok(&d, &["commit", "-qm", "resolved"]);
+    for args in [
+        &["show", "--cc"][..],
+        &["show", "-c"],
+        &["show", "--no-textconv"],
+    ] {
+        c.same(&d, &d, args);
+    }
+}

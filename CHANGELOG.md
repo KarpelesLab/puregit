@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Share Git's persistent textconv caches for stored blobs and apply
+  configured converters to combined diffs of merges and conflicts.
+
 - Run a single directory viewer with `difftool --dir-diff`. Isolate both
   snapshots from the originals and clean up after failed tools.
 

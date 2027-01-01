@@ -6,6 +6,7 @@ use regex::bytes::Regex;
 pub(super) struct Driver {
     pub binary: Option<bool>,
     pub textconv: Option<String>,
+    cache: Option<String>,
     pub command: Option<String>,
     pub trust_exit_code: bool,
     pub word_regex: Option<String>,
@@ -41,6 +42,8 @@ impl Driver {
             headings,
             word_regex: get("wordregex").map(str::to_owned),
             textconv: get("textconv").map(str::to_owned),
+            cache: (get("cachetextconv").and_then(status_bool) == Some(true))
+                .then(|| format!("refs/notes/textconv/{name}")),
             command: get("command").map(str::to_owned),
             trust_exit_code: get("trustExitCode").and_then(status_bool) == Some(true),
         })
@@ -110,32 +113,108 @@ fn convert(repo: &Repository, command: &str, bytes: &[u8]) -> Result<Vec<u8>, Fa
     Ok(text)
 }
 
-pub(super) fn textconv(repo: &Repository, path: &[u8], data: Vec<u8>) -> Result<Vec<u8>, Fail> {
-    use puregit::lfs::attributes::AttributeValue;
-    let attrs = repo.attributes_for([path])?;
-    if let AttributeValue::Value(name) = attrs.get(path, "diff")
-        && let Some(command) = repo
-            .effective_config()?
-            .get("diff", Some(&lossy(&name)), "textconv")
-    {
-        convert(repo, command, &data)
-    } else {
-        Ok(data)
+use puregit::notes::Notes;
+
+/// Git stores a textconv cache as a parentless notes commit whose
+/// entire message is the command. A changed command invalidates all
+/// entries. Keep one snapshot per active driver and publish once.
+pub(super) struct TextCache<'r> {
+    repo: &'r Repository,
+    expected: Expected,
+    command: String,
+    notes: Option<Notes<'r>>,
+    dirty: bool,
+}
+
+impl<'r> TextCache<'r> {
+    fn open(repo: &'r Repository, name: &str, command: &str) -> Option<Self> {
+        let tip = match repo.refs().lookup(name) {
+            Ok(Reference::Direct(id)) => Some(id),
+            Err(puregit::Error::NotFound(_)) => None,
+            _ => return None,
+        };
+        let valid = match tip {
+            Some(id) => read_commit(repo, &id).ok()?.message == command.as_bytes(),
+            None => false,
+        };
+        let notes = Notes::at(repo, name, tip.filter(|_| valid)).ok()?;
+        Some(Self {
+            repo,
+            expected: tip.map_or(Expected::Missing, Expected::from),
+            command: command.into(),
+            notes: Some(notes),
+            dirty: false,
+        })
+    }
+
+    fn publish(&mut self) -> CmdResult {
+        if !self.dirty {
+            return Ok(());
+        }
+        let notes = self.notes.take().unwrap();
+        let name = notes.name().to_owned();
+        let id = notes.write_commit(
+            Vec::new(),
+            ident(self.repo, "AUTHOR")?,
+            ident(self.repo, "COMMITTER")?,
+            self.command.as_bytes().to_vec(),
+        )?;
+        self.repo
+            .refs()
+            .update_if(&name, &Reference::Direct(id), &self.expected)?;
+        Ok(())
     }
 }
 
-impl Differ<'_> {
-    pub(super) fn convert_blob(&self, path: &[u8], data: Vec<u8>) -> Result<Vec<u8>, Fail> {
-        if let Some(command) = self
-            .attributes
-            .borrow()
-            .get(path)
-            .and_then(|d| d.textconv.as_ref())
-        {
-            convert(self.repo, command, &data)
-        } else {
-            Ok(data)
+impl Drop for TextCache<'_> {
+    fn drop(&mut self) {
+        // Read-only repositories and concurrent cache writers are fine.
+        if !std::thread::panicking() {
+            let _ = self.publish();
         }
+    }
+}
+
+pub(super) fn textconv(repo: &Repository, path: &[u8], data: Vec<u8>) -> Result<Vec<u8>, Fail> {
+    let differ = Differ::new(repo, DiffOpts::plumbing(repo)?);
+    differ.load_attributes(std::iter::once(path))?;
+    differ.convert_blob(path, data, true)
+}
+
+impl Differ<'_> {
+    pub(super) fn convert_blob(
+        &self,
+        path: &[u8],
+        data: Vec<u8>,
+        stored: bool,
+    ) -> Result<Vec<u8>, Fail> {
+        let attrs = self.attributes.borrow();
+        let Some(driver) = attrs.get(path) else {
+            return Ok(data);
+        };
+        let Some(command) = driver.textconv.as_deref() else {
+            return Ok(data);
+        };
+        let Some(name) = driver.cache.as_deref().filter(|_| stored) else {
+            return convert(self.repo, command, &data);
+        };
+        let mut caches = self.text_caches.borrow_mut();
+        let Some(cache) = caches
+            .entry(name.to_owned())
+            .or_insert_with(|| TextCache::open(self.repo, name, command))
+        else {
+            return convert(self.repo, command, &data);
+        };
+        // Hash the actual content. A replace ref can give a requested
+        // object a different blob's contents.
+        let key = puregit::hash::hash_object(self.repo.algo(), ObjectType::Blob, &data);
+        let notes = cache.notes.as_mut().unwrap();
+        if let Ok(Some(hit)) = notes.read(&key) {
+            return Ok(hit);
+        }
+        let result = convert(self.repo, command, &data)?;
+        cache.dirty |= notes.set(key, &result).is_ok();
+        Ok(result)
     }
 
     pub(super) fn display_binary(&self, path: &[u8], data: &[u8]) -> bool {
@@ -154,15 +233,12 @@ impl Differ<'_> {
     pub(super) fn display_contents(&self, change: &Change) -> Result<(Vec<u8>, Vec<u8>), Fail> {
         let (mut old, mut new) = self.contents(change)?;
         if self.opts.textconv {
-            let attrs = self.attributes.borrow();
-            for (path, side, data) in [
-                (change.old_path(), change.old, &mut old),
-                (&change.path, change.new, &mut new),
+            for (path, side, data, stored) in [
+                (change.old_path(), change.old, &mut old, true),
+                (&change.path, change.new, &mut new, change.content.is_none()),
             ] {
-                if side.is_some_and(|s| s.0 & 0o170000 == 0o100000)
-                    && let Some(command) = attrs.get(path).and_then(|d| d.textconv.as_ref())
-                {
-                    *data = convert(self.repo, command, data)?;
+                if side.is_some_and(|s| s.0 & 0o170000 == 0o100000) {
+                    *data = self.convert_blob(path, std::mem::take(data), stored)?;
                 }
             }
         }
