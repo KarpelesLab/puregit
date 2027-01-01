@@ -620,3 +620,55 @@ fn local_pack_limit_and_recovery() {
     assert!(saved.iter().all(|name| name.starts_with("pack-")));
     c.git_ok(&remote, &["fsck", "--strict"]);
 }
+
+#[test]
+fn shallow_sender_and_receiver_preserve_existing_history() {
+    let Some(c) = Ctx::new("shallow-push") else {
+        return;
+    };
+    let d = c.dir("shallow");
+    let source = c.fixture();
+    c.git_ok(
+        &d,
+        &[
+            "clone",
+            "--depth=1",
+            "--no-local",
+            "-q",
+            source.to_str().unwrap(),
+            ".",
+        ],
+    );
+    c.git_ok(&d, &["commit", "--allow-empty", "-qm", "new tip"]);
+    let remote = c.dir("empty.git");
+    c.git_ok(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    let args = ["push", remote.to_str().unwrap(), "main"];
+    let result = c.pure(&d, &args);
+    assert!(
+        result.err().contains("shallow update not allowed"),
+        "{}",
+        result.err()
+    );
+    assert!(!remote.join("shallow").exists());
+    c.git_ok(&remote, &["config", "receive.shallowUpdate", "true"]);
+    std::fs::write(remote.join("shallow.lock"), b"busy").unwrap();
+    assert!(!c.pure(&d, &args).ok());
+    assert!(c.git_ok(&remote, &["for-each-ref"]).is_empty());
+    assert_eq!(std::fs::read(remote.join("shallow.lock")).unwrap(), b"busy");
+    std::fs::remove_file(remote.join("shallow.lock")).unwrap();
+    c.pure_ok(&d, &args);
+    assert_eq!(
+        std::fs::read(remote.join("shallow")).unwrap(),
+        std::fs::read(d.join(".git/shallow")).unwrap()
+    );
+    c.git_ok(&remote, &["fsck", "--strict"]);
+    let full = c.dir("full.git");
+    c.git_ok(
+        &full,
+        &["clone", "-q", "--bare", source.to_str().unwrap(), "."],
+    );
+    c.git_ok(&full, &["config", "receive.shallowUpdate", "true"]);
+    c.pure_ok(&d, &["push", full.to_str().unwrap(), "main"]);
+    assert!(!full.join("shallow").exists());
+    c.git_ok(&full, &["fsck", "--strict"]);
+}

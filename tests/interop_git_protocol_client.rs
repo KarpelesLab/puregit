@@ -970,3 +970,53 @@ fn stage_all_offloaded_packs_before_installing_any() {
         }
     }
 }
+
+#[test]
+fn push_from_a_shallow_sender_to_git() {
+    require_git!();
+    let env = GitEnv::new("cli-shallow-send");
+    for algo in algos(&env) {
+        let source = make_fixture(&env, &format!("upstream-{algo}.git"), algo, 7);
+        let local = env.path(&format!("client-{algo}"));
+        env.git(
+            env.root(),
+            &[
+                "clone",
+                "-q",
+                "--depth=2",
+                &file_url(&source.bare),
+                local.to_str().unwrap(),
+            ],
+        );
+        let dest = env.path(&format!("remote-{algo}.git"));
+        env.git(
+            env.root(),
+            &[
+                "init",
+                "--bare",
+                "-q",
+                &format!("--object-format={algo}"),
+                dest.to_str().unwrap(),
+            ],
+        );
+        let repo = Repository::open(&local).unwrap();
+        let send = || {
+            client::push(
+                &repo,
+                &mut StreamTransport::new(&env, dest.clone(), 0),
+                "refs/heads/main",
+                "refs/heads/main",
+            )
+            .unwrap()
+        };
+        assert!(!send().is_ok());
+        assert!(!dest.join("shallow").exists());
+        env.git(&dest, &["config", "receive.shallowUpdate", "true"]);
+        assert!(send().is_ok());
+        assert_eq!(
+            repo.shallow().unwrap(),
+            Repository::open(&dest).unwrap().shallow().unwrap()
+        );
+        env.fsck(&dest, "shallow target");
+    }
+}

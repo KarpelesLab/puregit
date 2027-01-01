@@ -209,6 +209,16 @@ fn collect_closure<D: ObjectDatabase>(
     roots: &[ObjectId],
     exclude: &BTreeSet<ObjectId>,
 ) -> Result<BTreeSet<ObjectId>> {
+    reachable_until(odb, roots, exclude, &BTreeSet::new())
+}
+
+/// Collect a transfer closure without traversing a shallow commit's parents.
+pub(crate) fn reachable_until<D: ObjectDatabase>(
+    odb: &D,
+    roots: &[ObjectId],
+    exclude: &BTreeSet<ObjectId>,
+    shallow: &BTreeSet<ObjectId>,
+) -> Result<BTreeSet<ObjectId>> {
     // A regular file or symlink is a leaf. Its tree entry already
     // supplies the ID and type. The pack writer validates the contents
     // when actually sending that blob, avoiding a full extra inflate.
@@ -233,8 +243,10 @@ fn collect_closure<D: ObjectDatabase>(
             ObjectType::Commit => {
                 let commit = Commit::parse(odb.algo(), &payload)?;
                 push_if_new(&mut stack, &seen, exclude, commit.tree);
-                for parent in commit.parents {
-                    push_if_new(&mut stack, &seen, exclude, parent);
+                if !shallow.contains(&id) {
+                    for parent in commit.parents {
+                        push_if_new(&mut stack, &seen, exclude, parent);
+                    }
                 }
             }
             ObjectType::Tree => {

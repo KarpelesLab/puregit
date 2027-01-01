@@ -85,6 +85,7 @@ pub(super) struct Policy {
     unpack_limit: usize,
     advertise_atomic: bool,
     pub(super) push_options: bool,
+    shallow_update: bool,
     hidden: HiddenRefs,
 }
 
@@ -100,6 +101,7 @@ impl Default for Policy {
             unpack_limit: 100,
             advertise_atomic: true,
             push_options: false,
+            shallow_update: false,
             hidden: HiddenRefs::default(),
         }
     }
@@ -161,6 +163,7 @@ impl Policy {
                 })
                 .transpose()?
                 .unwrap_or(default.unpack_limit),
+            shallow_update: flag("shallowUpdate", false)?,
             push_options: flag("advertisePushOptions", false)?,
             advertise_atomic: flag("advertiseAtomic", default.advertise_atomic)?,
             hidden: HiddenRefs::from_config(config, "receive"),
@@ -661,6 +664,8 @@ struct Push<'a, D, V: Vfs> {
     shallow: BTreeSet<ObjectId>,
     /// Whether the client says that its own history is cut short.
     client_is_shallow: bool,
+    /// New boundaries eligible for publication if the accepted tips need them.
+    new_shallow: BTreeSet<ObjectId>,
     atomic: bool,
     /// What to tell the client about updates that were made regardless.
     warnings: RefCell<Vec<&'static str>>,
@@ -748,6 +753,18 @@ where
     let (command_bytes, mut pack_start) = split_at_flush(request)?;
     let packets = pktline::decode_all(command_bytes)?;
     let req = PushRequest::parse(odb.algo(), &packets)?;
+    let mut offered = BTreeSet::new();
+    for p in &packets {
+        let Packet::Data(line) = p else {
+            break;
+        };
+        let Some(hex) = line.strip_prefix(b"shallow ") else {
+            break;
+        };
+        let text = core::str::from_utf8(hex.trim_ascii_end())
+            .map_err(|_| Error::Protocol("invalid shallow declaration".into()))?;
+        offered.insert(ObjectId::from_hex(odb.algo(), text)?);
+    }
     let options = if req.capabilities.has("push-options") {
         if !policy.push_options {
             return Err(Error::Protocol("push options are disabled".into()));
@@ -820,6 +837,30 @@ where
             Err(reason)
         }
         Ok(objects) => {
+            let mut shallow: BTreeSet<_> = match repo {
+                Some(repo) => repo.shallow()?.into_iter().collect(),
+                None => BTreeSet::new(),
+            };
+            let mut new_shallow = BTreeSet::new();
+            if policy.shallow_update && repo.is_some() {
+                // Never truncate existing history because the client has a
+                // shorter view. Only a newly supplied commit with an absent
+                // parent can introduce a boundary.
+                for id in &offered {
+                    if !objects.received.contains_key(id) || odb.contains(id) {
+                        continue;
+                    }
+                    if let Ok(crate::object::Object::Commit(commit)) = objects.read_object(id)
+                        && commit
+                            .parents
+                            .iter()
+                            .any(|parent| !objects.contains(parent))
+                        && shallow.insert(*id)
+                    {
+                        new_shallow.insert(*id);
+                    }
+                }
+            }
             let push = Push {
                 objects: &objects,
                 refs,
@@ -828,13 +869,9 @@ where
                 hook,
                 callbacks: callbacks.as_deref(),
                 commands: &req.commands,
-                shallow: match repo {
-                    Some(repo) => repo.shallow()?.into_iter().collect(),
-                    None => BTreeSet::new(),
-                },
-                client_is_shallow: packets
-                    .iter()
-                    .any(|p| matches!(p, Packet::Data(d) if d.starts_with(b"shallow "))),
+                shallow,
+                new_shallow,
+                client_is_shallow: !offered.is_empty(),
                 atomic: req.capabilities.has("atomic"),
                 warnings: RefCell::new(Vec::new()),
             };
@@ -1091,7 +1128,36 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
         // passes the hook and expected-old checks. A veto of every update
         // must leave the receiver's permanent object store untouched.
         let stored = std::cell::OnceCell::new();
-        let store = || *stored.get_or_init(|| self.objects.keep(&wanted, repo).is_ok());
+        let store = |group: &[&Update]| -> Outcome {
+            let additions = if self.new_shallow.is_empty() {
+                Vec::new()
+            } else if group.len() == good.len() {
+                self.new_shallow.intersection(&wanted).copied().collect()
+            } else {
+                let news: Vec<_> = group
+                    .iter()
+                    .filter_map(|u| (!u.new.is_zero()).then_some(u.new))
+                    .collect();
+                let needed = self.reach(&news, &tips)?;
+                self.new_shallow.intersection(&needed).copied().collect()
+            };
+            let install = || {
+                if *stored.get_or_init(|| self.objects.keep(&wanted, repo).is_ok()) {
+                    Ok(())
+                } else {
+                    Err("failed to store the objects".to_string())
+                }
+            };
+            if additions.is_empty() {
+                install()
+            } else {
+                extend_shallow(
+                    repo.expect("shallow updates require a repository"),
+                    &additions,
+                    install,
+                )
+            }
+        };
         let groups = if self.atomic { good.len().max(1) } else { 1 };
         for group in good.chunks(groups) {
             for (update, outcome) in group.iter().zip(self.write(group, &store)) {
@@ -1172,7 +1238,7 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
 
     /// Carries out all of `group`, or nothing if one of the refs has changed or
     /// cannot be locked, or a work tree is in the way.
-    fn write(&self, group: &[&Update], store: &impl Fn() -> bool) -> Vec<Outcome> {
+    fn write(&self, group: &[&Update], store: &impl Fn(&[&Update]) -> Outcome) -> Vec<Outcome> {
         let fail = |at, reason| all_failed(group.len(), at, reason);
         let transaction = |phase| -> Outcome {
             if let Some(hooks) = self.callbacks {
@@ -1226,10 +1292,10 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
             let _ = transaction(TransactionPhase::Aborted);
             return fail(0, reason);
         }
-        if !store() {
+        if let Err(reason) = store(group) {
             drop(locks);
             let _ = transaction(TransactionPhase::Aborted);
-            return fail(0, "failed to store the objects".to_string());
+            return fail(0, reason);
         }
         let mut moved: Vec<(Vec<Moved>, Option<&str>)> = Vec::new();
         for (i, update) in group.iter().enumerate() {
@@ -1283,6 +1349,31 @@ impl<D: ObjectDatabase, V: Vfs> Push<'_, D, V> {
         });
         written
     }
+}
+
+/// Serialize boundary extensions between receivers. Read after locking,
+/// install objects before the boundary, then publish the new refs.
+fn extend_shallow(
+    repo: &Repository,
+    ids: &[ObjectId],
+    install: impl FnOnce() -> Outcome,
+) -> Outcome {
+    let fs = StdFs::new(repo.common_dir());
+    fs.create_new("shallow.lock", b"")
+        .map_err(|_| "failed to lock shallow file".to_string())?;
+    let result = (|| {
+        let mut boundary: BTreeSet<_> = repo
+            .shallow()
+            .map_err(|_| "cannot read shallow file".to_string())?
+            .into_iter()
+            .collect();
+        boundary.extend(ids);
+        install()?;
+        repo.write_shallow(&boundary.into_iter().collect::<Vec<_>>())
+            .map_err(|_| "shallow update failed".to_string())
+    })();
+    let _ = fs.remove_file("shallow.lock");
+    result
 }
 
 /// Refuses a ref `a/b` if there is a ref `a`, or the other way round: they

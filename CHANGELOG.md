@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Send shallow boundaries with pushes. Honor `receive.shallowUpdate`,
+  lock new boundaries during publication and preserve complete history.
+
 - Stream local pushes directly into the receiver's staged pack and
   enforce `receive.maxInputSize` while writing. Skip inflating file
   contents during reachability walks. Compare peak memory and elapsed

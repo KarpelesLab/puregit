@@ -895,12 +895,19 @@ pub fn push_with_options(
     if !options.is_empty() {
         request.capabilities.add_flag("push-options");
     }
-    let bytes = request.encode_with_options(options)?;
+    let shallow: alloc::collections::BTreeSet<_> = repo.shallow()?.into_iter().collect();
+    let mut bytes = Vec::new();
+    for id in &shallow {
+        bytes.extend(pktline::encode_data(
+            alloc::format!("shallow {id}\n").as_bytes(),
+        )?);
+    }
+    bytes.extend(request.encode_with_options(options)?);
     let response = if !wants.is_empty() {
         // Traverse the remote history once for both exclusion and thin bases.
         let haves: Vec<_> = remote.into_values().filter(|id| !id.is_zero()).collect();
         let have = crate::walk::reachable_objects(repo.objects(), &haves)?;
-        let to_send = crate::walk::reachable_objects_excluding(repo.objects(), &wants, &have)?;
+        let to_send = crate::walk::reachable_until(repo.objects(), &wants, &have, &shallow)?;
         transport.push_pack(bytes, &mut |out| {
             crate::pack::stream_pack(
                 repo.objects(),

@@ -46,6 +46,7 @@
 //! | `receive.fsckObjects`, `transfer.fsckObjects` | Objects are not checked for their form. |
 //! | `receive.maxInputSize` | A pack may be of any size the transport lets through. |
 //! | `receive.hideRefs`, `transfer.hideRefs` | No ref is hidden. |
+//! | `receive.shallowUpdate` | Pushes requiring a new shallow boundary are rejected. |
 //! | `receive.advertisePushOptions` | Push options are disabled. |
 //! | `receive.advertiseAtomic` | Atomic pushes are offered. |
 //! | `core.logAllRefUpdates` | Updates are logged, unless the repository is bare. |
@@ -58,9 +59,8 @@
 //!
 //! The CLI installs [`ReceiveHooks`] to run Git hooks. Library callers opt
 //! in with [`Repository::set_receive_hooks`] or pass [`UpdateHook`] and
-//! [`PostReceiveHook`] callbacks. Neither are the `receive.fsck.*`
-//! settings known, which relax single checks, nor `receive.shallowUpdate`: a
-//! push that would need it is refused.
+//! [`PostReceiveHook`] callbacks. The `receive.fsck.*` settings for
+//! individual checks are not supported yet.
 
 mod access;
 pub mod daemon;
@@ -140,7 +140,18 @@ pub fn advertise_refs(
                 head: None,
                 symref: None,
             };
-            advertise_listed(repo.objects(), of, service, &capabilities)
+            let mut bytes = advertise_listed(repo.objects(), of, service, &capabilities)?;
+            let shallow = repo.shallow()?;
+            if !shallow.is_empty() {
+                bytes.truncate(bytes.len() - 4);
+                for id in shallow {
+                    bytes.extend(pktline::encode_data(
+                        alloc::format!("shallow {id}\n").as_bytes(),
+                    )?);
+                }
+                bytes.extend_from_slice(b"0000");
+            }
+            Ok(bytes)
         }
     }
 }

@@ -102,6 +102,8 @@ matches git's HEAD, history, and checkout exactly).
   an explicit policy. `push` can update multiple refs with `--atomic`,
   `--force-with-lease`, branch tracking and deletion. Local transfers use the
   same receive rules as the server, including its default fast-forward policy.
+  Shallow clones can push to a complete repository. To let pushes add a
+  shallow boundary, enable `receive.shallowUpdate` on the receiver.
 - **Configuration** includes system, global, local, worktree and command
   settings, including URL-conditional includes. Pass options with `-c` and
   `--config-env`, and select the checkout with `-C`, `--git-dir` and

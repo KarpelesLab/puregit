@@ -884,4 +884,14 @@ fn from_a_shallow_clone() {
         w.env.git(w.env.root(), &["init", "-q", "--bare", dir]);
     });
     pair.push_from(&shallow, &["HEAD:main"], &[(MAIN, false)]);
+    pair.run(&["config", "receive.shallowUpdate", "true"]);
+    pair.push_from(&shallow, &["HEAD:main"], &[(MAIN, true)]);
+    assert_eq!(
+        std::fs::read(pair.git.join("shallow")).unwrap(),
+        std::fs::read(pair.pure.join("shallow")).unwrap()
+    );
+    assert!(!pair.pure.join("shallow.lock").exists());
+    w.env.write_and_add(&shallow, "another", "follow-up\n");
+    w.env.commit_at(&shallow, "again", 21);
+    pair.push_from(&shallow, &["HEAD:main"], &[(MAIN, true)]);
 }
