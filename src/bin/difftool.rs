@@ -11,11 +11,12 @@ pub(super) struct Tool {
     append_paths: bool,
     trust: bool,
     prompt: bool,
+    pub(super) directory: bool,
 }
 
 impl Tool {
     pub fn parse(cfg: &Config, args: &[String]) -> Result<(Self, Vec<String>), Fail> {
-        const SYN: &str = "[-y] [-t <tool> | -x <command>] [<commit>...] [--] [<path>...]";
+        const SYN: &str = "[-y] [-d] [-t <tool> | -x <command>] [<commit>...] [--] [<path>...]";
         let mut prompt = cfg.get_bool("difftool", None, "prompt").unwrap_or(true);
         let mut trust = cfg
             .get_bool("difftool", None, "trustExitCode")
@@ -24,6 +25,7 @@ impl Tool {
             .get_bool("difftool", None, "guiDefault")
             .unwrap_or(false);
         let (mut tool, mut ext) = (None, None);
+        let mut directory = false;
         let mut diff = Vec::new();
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
@@ -40,6 +42,9 @@ impl Tool {
                 }
                 "--no-prompt" | "-y" => prompt = false,
                 "--prompt" => prompt = true,
+                "-d" | "--dir-diff" => directory = true,
+                "--no-dir-diff" => directory = false,
+                "--no-symlinks" => (),
                 "--trust-exit-code" => trust = true,
                 "--no-trust-exit-code" => trust = false,
                 "-g" | "--gui" => gui = true,
@@ -91,7 +96,8 @@ impl Tool {
                 args: words,
                 append_paths,
                 trust,
-                prompt,
+                prompt: prompt && !directory,
+                directory,
             },
             diff,
         ))
@@ -132,9 +138,79 @@ impl Tool {
             args.extend([local.clone(), remote.clone()]);
         }
         let (status, out) = external::run_env(repo, &self.program, &args, &[], false, &env)?;
+        if self.directory && status != 0 {
+            return Err(Fail::Code(
+                status.try_into().unwrap_or(1),
+                format!("warning: failed: {status}"),
+            ));
+        }
         if status != 0 && (self.trust || !(0..126).contains(&status)) {
             return Err(format!("external diff died, stopping at {}", lossy(path)).into());
         }
         Ok(out)
+    }
+}
+
+/// Two isolated directory trees containing only the selected changes.
+/// Use regular files for link targets as Git does with --no-symlinks.
+struct Snapshots {
+    root: WorkDir,
+    name: String,
+}
+
+impl Drop for Snapshots {
+    fn drop(&mut self) {
+        let _ = self.root.remove_dir_all(self.name.as_bytes());
+    }
+}
+
+impl Tool {
+    pub(super) fn show_directories(&self, differ: &Differ<'_>, changes: &[Change]) -> CmdResult {
+        if !changes.iter().any(|c| !c.unmerged) {
+            return Ok(());
+        }
+        differ.prefetch_changes(changes)?;
+        let repo = differ.repo;
+        let root = WorkDir::open(repo.git_dir())?;
+        let mut nonce = [0; 16];
+        oscall::rand::fill(&mut nonce).map_err(|e| e.to_string())?;
+        let name = format!("puregit-tmp-{:032x}", u128::from_ne_bytes(nonce));
+        root.create_private_dir(name.as_bytes())?;
+        let scratch = Snapshots { root, name };
+        let dirs = scratch.root.subdir(scratch.name.as_bytes())?;
+        dirs.create_dir(b"left")?;
+        dirs.create_dir(b"right")?;
+        let left = dirs.subdir(b"left")?;
+        let right = dirs.subdir(b"right")?;
+        for c in changes.iter().filter(|c| !c.unmerged) {
+            let (old, new) = differ.contents(c)?;
+            for (dir, path, side, mut bytes) in [
+                (&left, c.old_path(), c.old, old),
+                (&right, c.path.as_slice(), c.new, new),
+            ] {
+                let Some((mode, _)) = side else { continue };
+                if !puregit::index::is_safe_index_path(path) {
+                    return Err("unsafe path in directory comparison".into());
+                }
+                if mode == 0o120000 {
+                    bytes.push(b'\n');
+                }
+                dir.write_file(path, &bytes, mode == 0o100755)?;
+            }
+        }
+        let base = repo.git_dir().join(&scratch.name);
+        let env = [
+            ("GIT_DIFF_PATH_COUNTER", "1".into()),
+            ("GIT_DIFF_PATH_TOTAL", "1".into()),
+        ];
+        let result = self.show(
+            repo,
+            b"",
+            &base.join("left").into(),
+            &base.join("right").into(),
+            &env,
+        )?;
+        emit(&result);
+        Ok(())
     }
 }

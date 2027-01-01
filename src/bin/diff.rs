@@ -101,6 +101,10 @@ pub(super) fn run(command: &str, args: &[String]) -> CmdResult {
         map.retain(|p, _| spec.matches(p));
         Ok(map)
     };
+    let directory = differ.opts.tool.as_ref().filter(|tool| tool.directory);
+    if revs.len() > 2 && directory.is_some() {
+        return Err("difftool --dir-diff needs a two-sided comparison".into());
+    }
     if revs.len() > 2 {
         let new = resolve_tree(&repo, &revs[0])?;
         let mut lists = Vec::new();
@@ -179,6 +183,7 @@ pub(super) fn run(command: &str, args: &[String]) -> CmdResult {
                 changes.push(Change::unmerged(path, None, mode));
             }
             if base.is_none()
+                && directory.is_none()
                 && let (Some(ours), Some(theirs)) = (stage(2), stage(3))
             {
                 let bytes = match &content {
@@ -213,7 +218,9 @@ pub(super) fn run(command: &str, args: &[String]) -> CmdResult {
         changes = differ.find_renames(changes, || Ok(old_side))?;
     }
     let differs = !changes.is_empty();
-    if !quiet {
+    if !quiet && let Some(tool) = directory {
+        tool.show_directories(&differ, &changes)?;
+    } else if !quiet {
         if exit_code && !plumbing {
             // git then compares the files themselves, and has their ids.
             changes.iter_mut().for_each(|c| c.hashed = true);

@@ -412,7 +412,10 @@ matches git's HEAD, history, and checkout exactly).
   `diff.external` or `GIT_EXTERNAL_DIFF` for external diffs. Launch
   a two-file viewer with `difftool -x <command>` or configure
   `difftool.<tool>.cmd` with separate `$LOCAL` and `$REMOTE` arguments.
-  Programs receive temporary snapshots, including for worktree edits.
+  Use `difftool -d` for a single comparison of two directories containing
+  only changed paths. Tools receive temporary snapshots, including for
+  worktree edits. Directory comparisons always use copies, and edits to
+  them are discarded when the tool exits.
 - **Content filters** — configure `filter.<driver>.clean`, `.smudge` or
   `.process` and select a driver with `.gitattributes`. Commands accept
   quoted arguments without shell expansion. One-shot commands accept

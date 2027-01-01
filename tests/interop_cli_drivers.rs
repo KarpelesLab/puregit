@@ -205,3 +205,75 @@ fn mergetool_preserves_conflicts_on_failure_and_records_resolution() {
         c.git_ok(&p, &["ls-files", "--resolve-undo"])
     );
 }
+
+#[test]
+fn difftool_directory_snapshots_include_only_selected_paths() {
+    let Some(c) = Ctx::new("dir-diff") else {
+        return;
+    };
+    let d = c.copy("directory");
+    write(&d, "a.txt", "change\n");
+    write(&d, "dir/d.txt", "new text\n");
+    write(&d, "dir/with space", "also changed\n");
+    std::os::unix::fs::symlink("../a.txt", d.join("dir/s")).unwrap();
+    c.git_ok(&d, &["add", "."]);
+    let script = c.root().join("viewer");
+    write(
+        c.root(),
+        "viewer",
+        r#"#!/bin/sh
+set -eu
+test "$#" = 2
+for side; do
+    (cd "$side"; find . -type f | LC_ALL=C sort | while read -r f; do
+        echo "$f"
+        cat "$f"
+    done)
+done
+"#,
+    );
+    set_exec(&script);
+    let command = script.to_str().unwrap();
+    c.git_ok(
+        &d,
+        &[
+            "config",
+            "difftool.demo.cmd",
+            &format!("'{command}' \"$LOCAL\" \"$REMOTE\""),
+        ],
+    );
+    for args in [
+        &["difftool", "-d", "--no-symlinks", "-x", command, "--cached"][..],
+        &[
+            "difftool",
+            "--dir-diff",
+            "--no-symlinks",
+            "-t",
+            "demo",
+            "HEAD",
+            "--",
+            "dir",
+        ],
+        &["difftool", "-d", "-x", command, "HEAD", "HEAD"],
+        &["difftool", "-d", "-x", command, "HEAD", "v1"],
+    ] {
+        let (g, _) = c.same(&d, &d, args);
+        assert!(g.ok(), "{args:?} {}", g.err());
+    }
+    write(
+        c.root(),
+        "viewer",
+        "#!/bin/sh\necho edit > \"$2/a.txt\"\nexit 3\n",
+    );
+    assert_eq!(
+        c.pure(&d, &["difftool", "-d", "-x", command, "HEAD"]).code,
+        3
+    );
+    assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"change\n");
+    assert!(!std::fs::read_dir(d.join(".git")).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("puregit-tmp-")
+    }));
+}

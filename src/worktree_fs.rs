@@ -246,6 +246,11 @@ impl WorkDir {
         self.root.create_dir(check_rel(rel)?, 0o777).map_err(fs_err)
     }
 
+    /// Create an exclusive directory with owner-only permissions on Unix.
+    pub fn create_private_dir(&self, rel: &[u8]) -> Result<()> {
+        self.root.create_dir(check_rel(rel)?, 0o700).map_err(fs_err)
+    }
+
     /// Creates the directory `rel` and any missing parents. An existing
     /// directory is fine; a link, or a file, in the way is an error.
     pub fn create_dir_all(&self, rel: &[u8]) -> Result<()> {

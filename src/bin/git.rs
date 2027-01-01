@@ -599,7 +599,7 @@ commands:
     diff-index [--cached] [<options>] <tree-ish> [--] [<path>...]
     diff-tree [-r] [-M] [--name-only|--name-status|-p] <a> <b> [--] [<path>...]
                                 compare two trees
-    difftool [-y] [-t <tool> | -x <command>] [<commit>...] [--] [<path>...]
+    difftool [-y] [-d] [-t <tool> | -x <command>] [<commit>...] [--] [<path>...]
     diff [--cached] [<commit> [<commit>]] [--] [<path>...]
                                 unified diff of the work tree, index, or commits
     index-pack [--stdin] [<pack>]  verify and index a pack

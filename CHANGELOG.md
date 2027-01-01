@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Run a single directory viewer with `difftool --dir-diff`. Isolate both
+  snapshots from the originals and clean up after failed tools.
+
 - Fetch missing LFS objects in batches across selected revisions. Stream
   verified downloads to disk with `LfsClient::download_to` and limit
   JSON response sizes for both transfers and lock operations.
