@@ -109,6 +109,9 @@ matches git's HEAD, history, and checkout exactly).
 - **Worktree diffs** read the index once and skip regular file contents
   when exact, non-racy stat data matches. The raw and name formats
   support `-z` and patches accept `--abbrev` and `--full-index`.
+- **Message trailers** can be read or edited with `interpret-trailers`
+  and added with `commit --trailer`. Supports configured keys, separators,
+  placement and duplicate policies, and preserves patch text after a divider.
 - **Repository information** includes `var` for logical variables and
   `count-objects -vH` for loose and packed storage, garbage, redundant
   loose objects and alternates.

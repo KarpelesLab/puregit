@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Parse, unfold, insert and replace commit trailers with `interpret-trailers`
+  and `commit --trailer`. Support configured keys, positions, separators,
+  duplicate handling and atomic in-place edits.
+
 - Report Git variables with `var` inside and outside repositories.
   Add `count-objects`, including packed duplicates, garbage in local and
   alternate pack directories, and human-readable sizes.

@@ -5,6 +5,7 @@ use puregit::repository::Stage;
 #[derive(Default)]
 struct Options {
     messages: Vec<String>,
+    trailers: Vec<String>,
     file: Option<String>,
     author: Option<String>,
     date: Option<String>,
@@ -42,6 +43,8 @@ fn parse(args: &[Vec<u8>]) -> Result<Options, Fail> {
         let text = std::str::from_utf8(arg).map_err(|_| "invalid commit option")?;
         match text {
             "--message" => opt.messages.push(next()?),
+            "--trailer" => opt.trailers.push(next()?),
+            s if s.starts_with("--trailer=") => opt.trailers.push(s[10..].into()),
             "--file" => opt.file = Some(next()?),
             "--author" => opt.author = Some(next()?),
             "--date" => opt.date = Some(next()?),
@@ -304,6 +307,9 @@ fn message(
     let mut message = clean_prepared(&raw, replay);
     if opt.signoff {
         signoff(&mut message, committer);
+    }
+    if !opt.trailers.is_empty() {
+        message = trailers::append(repo, &message, &opt.trailers)?;
     }
     if editing {
         message.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n");

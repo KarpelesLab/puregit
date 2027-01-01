@@ -69,6 +69,7 @@ mod status;
 mod submodule;
 mod switch;
 mod tag;
+mod trailers;
 mod unpack_objects;
 mod update_index;
 mod verify_pack;
@@ -291,6 +292,7 @@ fn main() -> ExitCode {
         "init" => cmd_init(rest),
         "var" => info::var(rest),
         "count-objects" => info::count(rest),
+        "interpret-trailers" => trailers::run(rest),
         "submodule" => submodule::run(rest),
         "hash-object" => cmd_hash_object(rest),
         "cat-file" => cmd_cat_file(rest),
@@ -410,6 +412,7 @@ usage: git <command> [<args>]
 commands:
     init [--bare] [-b <branch>] [--object-format=<fmt>] [<dir>]
                                 create an empty repository
+    interpret-trailers [--parse] [--trailer <key>=<value>]... [<file>...]
     var (-l | <variable>)      show a Git logical variable
     count-objects [-v] [-H]    report object storage usage
     hash-object [-w] [-t <type>] [--path=<file>|--no-filters] [--stdin] <file>...
@@ -524,6 +527,7 @@ const SUBCOMMANDS: &[&str] = &[
     "init",
     "var",
     "count-objects",
+    "interpret-trailers",
     "hash-object",
     "cat-file",
     "replace",
