@@ -65,8 +65,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
       passes, more expansion tokens and multiple identity files.
 - [ ] Signed pushes **[new]**.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
-- [ ] `bundle-uri` **[partial]**. Add protocol v2 discovery, nested and
-      filtered lists, and reuse of creation tokens across fetches.
+- [ ] `bundle-uri` **[partial]**. Add protocol v2 discovery and reuse
+      of creation tokens across fetches.
 - [ ] Partial clones **[partial]**. Batch more history reads and support
       promisor-aware connectivity checks during maintenance.
 - [ ] LFS **[partial]**: locking, `prune`, `migrate`, pointer extensions, and transfers

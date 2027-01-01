@@ -312,6 +312,26 @@ pub fn check_connected<D: ObjectDatabase>(
     shallow: &BTreeSet<ObjectId>,
     is_new: &dyn Fn(&ObjectId) -> bool,
 ) -> Result<BTreeSet<ObjectId>> {
+    check_connected_filtered(
+        odb,
+        tips,
+        existing,
+        shallow,
+        is_new,
+        crate::object_filter::ObjectFilter::None,
+    )
+}
+
+// Only an explicitly filtered import may omit content. Ref tips, tags
+// and parent commits must still be present and have their expected types.
+pub(crate) fn check_connected_filtered<D: ObjectDatabase>(
+    odb: &D,
+    tips: &[ObjectId],
+    existing: &[ObjectId],
+    shallow: &BTreeSet<ObjectId>,
+    is_new: &dyn Fn(&ObjectId) -> bool,
+    filter: crate::object_filter::ObjectFilter,
+) -> Result<BTreeSet<ObjectId>> {
     let read = |id: &ObjectId, expected: Option<ObjectType>| {
         let (actual, payload) = odb.read(id)?;
         match expected {
@@ -400,7 +420,13 @@ pub fn check_connected<D: ObjectDatabase>(
             }
             None => {}
         }
-        let (ty, payload) = read(&id, Some(expected))?;
+        let (ty, payload) = match read(&id, Some(expected)) {
+            Err(Error::NotFound(_)) if !filter.keeps(expected, usize::MAX) => {
+                checked.insert(id, expected);
+                continue;
+            }
+            result => result?,
+        };
         checked.insert(id, ty);
         if ty == ObjectType::Tree {
             content.extend(links(odb.algo(), ty, &payload)?);

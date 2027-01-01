@@ -431,7 +431,7 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
         }
         repo.write_config(&cfg)?;
         if let Some(uri) = &opts.bundle
-            && seed::load(&repo, &config, uri).is_err()
+            && seed::load(&repo, &config, uri, filter.as_deref()).is_err()
         {
             eprintln!(
                 "warning: failed to fetch objects from bundle URI '{}'",

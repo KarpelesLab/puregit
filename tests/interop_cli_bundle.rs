@@ -326,3 +326,146 @@ fn http_bundle_list_uses_same_origin_relative_links() {
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn nested_lists_share_prerequisites_and_stop_cycles() {
+    let Some(c) = Ctx::new("seed-nested") else {
+        return;
+    };
+    let src = source(&c, &[]);
+    std::fs::create_dir(src.join("parts")).unwrap();
+    c.git_ok(&src, &["bundle", "create", "base.bundle", "base"]);
+    c.git_ok(
+        &src,
+        &["bundle", "create", "parts/more.bundle", "base..main"],
+    );
+    write(
+        &src,
+        "list",
+        "[bundle]\nversion = 1\nmode = all\n[bundle \"a\"]\nuri=parts/list\n[bundle \"b\"]\nuri=base.bundle\n",
+    );
+    write(
+        &src,
+        "parts/list",
+        "[bundle]\nversion = 1\nmode = any\n[bundle \"a\"]\nuri=list\n[bundle \"b\"]\nuri=more.bundle\n",
+    );
+    let dest = c.dir("nested");
+    c.pure_ok(
+        &dest,
+        &[
+            "clone",
+            "-q",
+            "--bundle-uri",
+            src.join("list").to_str().unwrap(),
+            src.to_str().unwrap(),
+            ".",
+        ],
+    );
+    for (name, rev) in [("tags/base", "base"), ("heads/main", "main")] {
+        assert_eq!(
+            c.git_ok(&dest, &["rev-parse", &format!("refs/bundles/{name}")]),
+            c.git_ok(&src, &["rev-parse", rev])
+        );
+    }
+    c.git_ok(&dest, &["fsck", "--strict"]);
+}
+
+#[test]
+fn filtered_lists_only_install_matching_promisor_packs() {
+    let Some(c) = Ctx::new("seed-filter") else {
+        return;
+    };
+    let src = source(&c, &[]);
+    c.git_ok(&src, &["config", "uploadpack.allowfilter", "true"]);
+    c.git_ok(&src, &["bundle", "create", "full.bundle", "base"]);
+    if !c
+        .git(
+            &src,
+            &[
+                "bundle",
+                "create",
+                "partial.bundle",
+                "--filter=blob:none",
+                "main",
+            ],
+        )
+        .ok()
+    {
+        return;
+    }
+    write(
+        &src,
+        "list",
+        "[bundle]\nversion=1\nmode=all\n[bundle \"full\"]\nuri=full.bundle\n[bundle \"partial\"]\nfilter=blob:none\nuri=partial.bundle\n",
+    );
+    let list = src.join("list");
+    let mut args = vec![
+        "clone",
+        "--no-local",
+        "--no-checkout",
+        "-q",
+        "--bundle-uri",
+        list.to_str().unwrap(),
+        src.to_str().unwrap(),
+        ".",
+    ];
+    let full = c.dir("complete");
+    c.pure_ok(&full, &args);
+    assert_eq!(
+        c.git_ok(
+            &full,
+            &["for-each-ref", "--format=%(refname)", "refs/bundles"]
+        ),
+        "refs/bundles/tags/base\n"
+    );
+    let partial = c.dir("partial");
+    args.insert(1, "--filter=blob:none");
+    c.pure_ok(&partial, &args);
+    assert_eq!(
+        c.git_ok(
+            &partial,
+            &["for-each-ref", "--format=%(refname)", "refs/bundles"]
+        ),
+        "refs/bundles/heads/main\n"
+    );
+    let missing = c.git_ok(
+        &partial,
+        &["rev-list", "--objects", "--missing=print", "HEAD"],
+    );
+    assert_eq!(
+        missing.lines().filter(|line| line.starts_with('?')).count(),
+        2,
+        "{missing}"
+    );
+    assert!(
+        std::fs::read_dir(partial.join(".git/objects/pack"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "promisor"))
+    );
+    c.git_ok(&partial, &["fsck", "--strict"]);
+    assert_eq!(c.pure_ok(&partial, &["show", "HEAD:a"]), "second\n");
+
+    // A blobless header cannot excuse a missing tree.
+    c.git_ok(
+        &src,
+        &[
+            "bundle",
+            "create",
+            "treeless.bundle",
+            "--filter=tree:0",
+            "main",
+        ],
+    );
+    let mut data = std::fs::read(src.join("treeless.bundle")).unwrap();
+    let n = data.windows(6).position(|v| v == b"tree:0").unwrap();
+    data.splice(n..n + 6, b"blob:none".iter().copied());
+    std::fs::write(src.join("partial.bundle"), data).unwrap();
+    let fallback = c.dir("incomplete");
+    c.pure_ok(&fallback, &args);
+    assert!(
+        c.git_ok(&fallback, &["for-each-ref", "refs/bundles"])
+            .is_empty()
+    );
+    c.git_ok(&fallback, &["fsck", "--strict"]);
+}

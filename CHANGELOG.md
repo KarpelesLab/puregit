@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Seed partial clones with matching filtered bundles. Check the remaining
+  graph before publishing a promisor pack. Follow nested bundle lists with
+  shared request limits and resolve prerequisites between lists.
+
 - Compact similarly sized reftables during updates. Retain deletion
   records when older tables remain and retire obsolete files only after
   publishing the verified replacement.

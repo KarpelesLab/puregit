@@ -99,9 +99,10 @@ matches git's HEAD, history, and checkout exactly).
   See [remaining storage work](ROADMAP.md#3-formats-and-storage).
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
   Use `clone --bundle-uri=<uri>` to seed a clone from a local or HTTP(S)
-  bundle or a v1 list of bundles. The list supports `all` and `any`
-  modes, relative links and creation token ordering. Web lists are limited
-  to the same origin. The CLI publishes verified tips under `refs/bundles/`
+  bundle or a v1 list of bundles. Lists support `all` and `any` modes,
+  nested lists, relative links and creation token ordering. Web lists
+  are limited to the same origin. Partial clones accept matching filtered
+  bundles and mark their packs for on-demand retrieval. The CLI publishes verified tips under `refs/bundles/`
   before fetching from the origin. Shallow options are incompatible.
   History reads in partial clones fetch missing objects from configured
   promisor remotes. Use `--no-lazy-fetch` before the command or set

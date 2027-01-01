@@ -143,9 +143,41 @@ impl Header {
     /// Stream the pack following this header, verify connectivity in a
     /// private view, then publish the pack and its index. Does not edit
     /// refs. The stream must be positioned just after [`Self::read`].
-    pub fn install(&self, repo: &Repository, mut input: impl Read) -> Result<()> {
-        if self.filter.is_some() || self.refs.is_empty() || !self.missing(repo)?.is_empty() {
-            return Err(Error::Protocol("bundle is incomplete or filtered".into()));
+    pub fn install(&self, repo: &Repository, input: impl Read) -> Result<()> {
+        self.install_pack(repo, input, crate::object_filter::ObjectFilter::None)
+    }
+
+    /// Install a matching v3 bundle in a partial clone. The repository
+    /// must already have a promisor remote. Only the requested kinds of
+    /// content may be absent and the pack is marked as a promisor pack.
+    pub fn install_filtered(
+        &self,
+        repo: &Repository,
+        input: impl Read,
+        expected: crate::object_filter::ObjectFilter,
+    ) -> Result<()> {
+        if !expected.is_active() || !repo.config()?.is_partial_clone() {
+            return Err(Error::Protocol(
+                "filtered bundle requires a promisor remote".into(),
+            ));
+        }
+        self.install_pack(repo, input, expected)
+    }
+
+    fn install_pack(
+        &self,
+        repo: &Repository,
+        mut input: impl Read,
+        filter: crate::object_filter::ObjectFilter,
+    ) -> Result<()> {
+        if self.filter.is_some() != filter.is_active()
+            || crate::object_filter::from_spec(self.filter.as_deref()) != filter
+            || self.refs.is_empty()
+            || !self.missing(repo)?.is_empty()
+        {
+            return Err(Error::Protocol(
+                "bundle is incomplete or has a different filter".into(),
+            ));
         }
         let prepared = repo.prepare_pack(
             |out| {
@@ -158,15 +190,16 @@ impl Header {
         let tips: Vec<_> = self.refs.iter().map(|r| r.id).collect();
         let boundary: Vec<_> = self.prerequisites.iter().map(|p| p.0).collect();
         repo.objects().during_hook(incoming.clone(), || {
-            crate::walk::check_connected(
+            crate::walk::check_connected_filtered(
                 repo.objects(),
                 &tips,
                 &boundary,
                 &BTreeSet::new(),
                 &|_| true,
+                filter,
             )
         })?;
-        prepared.pending.publish(false)?;
+        prepared.pending.publish(filter.is_active())?;
         incoming.attach(repo.objects());
         Ok(())
     }

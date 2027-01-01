@@ -1,6 +1,7 @@
 //! Populate refs/bundles before negotiating with the authoritative remote.
 use super::*;
 use puregit::bundle::Header;
+use puregit::object_filter::{ObjectFilter, from_spec};
 use puregit::refs::{Expected, RefChange, RefEdit};
 use std::io::{BufReader, Read};
 
@@ -70,7 +71,7 @@ fn resolve(base: &str, item: &str) -> Option<String> {
     Some(file_path(base).parent()?.join(item).to_str()?.into())
 }
 
-fn install(repo: &Repository, header: &Header, reader: Input) -> CmdResult {
+fn install(repo: &Repository, header: &Header, reader: Input, filter: ObjectFilter) -> CmdResult {
     let mut edits = Vec::new();
     for r in &header.refs {
         let Some(tail) = r.name.strip_prefix("refs/") else {
@@ -89,100 +90,163 @@ fn install(repo: &Repository, header: &Header, reader: Input) -> CmdResult {
             change: RefChange::Set(Reference::Direct(r.id)),
         });
     }
-    header.install(repo, reader)?;
+    if filter.is_active() {
+        header.install_filtered(repo, reader, filter)?;
+    } else {
+        header.install(repo, reader)?;
+    }
     if !edits.is_empty() {
         repo.refs().prepare(&edits)?.commit()?;
     }
     Ok(())
 }
 
-pub(super) fn load(repo: &Repository, cfg: &Config, uri: &str) -> CmdResult {
-    let mut input = open(repo, cfg, uri)?;
-    let mut prefix = [0u8; 16];
-    input.read_exact(&mut prefix)?;
-    let mut root: Input = BufReader::new(Box::new(std::io::Cursor::new(prefix).chain(input)));
-    if matches!(&prefix, b"# v2 git bundle\n" | b"# v3 git bundle\n") {
-        let header = Header::read(&mut root)?;
-        return install(repo, &header, root);
+// One budget for the entire tree of lists, including retries. Defer
+// incremental bundles by their prerequisites across list boundaries.
+struct Loader<'a> {
+    repo: &'a Repository,
+    cfg: &'a Config,
+    filter: ObjectFilter,
+    active: BTreeSet<String>,
+    deferred: Vec<(Vec<ObjectId>, String)>,
+    requests: usize,
+    list_bytes: usize,
+    installed: bool,
+}
+
+impl Loader<'_> {
+    fn visit(&mut self, uri: &str, depth: usize) -> CmdResult {
+        if depth > 8 || self.requests >= 512 || !self.active.insert(uri.into()) {
+            return Err("excessive or recursive bundle requests".into());
+        }
+        self.requests += 1;
+        let result = self.read(uri, depth);
+        self.active.remove(uri);
+        result
     }
-    let mut text = String::new();
-    root.take(1_048_577).read_to_string(&mut text)?;
-    if text.len() > 1_048_576 {
-        return Err("bundle list too large".into());
-    }
-    let list = Config::parse(&text)?;
-    let value = |key| list.get("bundle", None, key);
-    let any = match (value("version"), value("mode")) {
-        (Some("1"), Some("all")) => false,
-        (Some("1"), Some("any")) => true,
-        _ => return Err("invalid bundle list".into()),
-    };
-    let mut pending: Vec<_> = list
-        .subsections("bundle")
-        .into_iter()
-        .filter_map(|id| {
-            let token = list
-                .get("bundle", Some(id), "creationtoken")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or_default();
-            let url = resolve(uri, list.get("bundle", Some(id), "uri")?)?;
-            Some((token, url))
-        })
-        .collect();
-    if pending.len() > 256 {
-        return Err("too many bundles".into());
-    }
-    if !any {
-        pending.sort_by_key(|entry| entry.0)
-    }
-    let mut installed = false;
-    // A list can give an incremental bundle before its base. Re-open its
-    // header once prerequisites become available, keeping no bodies in RAM.
-    let mut deferred = Vec::new();
-    let mut attempts = 0;
-    loop {
-        for (_, url) in pending.drain(..) {
-            attempts += 1;
-            if attempts > 512 {
-                return Err("too many bundle requests".into());
+
+    fn read(&mut self, uri: &str, depth: usize) -> CmdResult {
+        let mut input = open(self.repo, self.cfg, uri)?;
+        let mut prefix = [0u8; 16];
+        input.read_exact(&mut prefix)?;
+        let mut root: Input = BufReader::new(Box::new(std::io::Cursor::new(prefix).chain(input)));
+        if matches!(&prefix, b"# v2 git bundle\n" | b"# v3 git bundle\n") {
+            let header = Header::read(&mut root)?;
+            if header.algo != self.repo.algo() || !self.matches(header.filter.as_deref()) {
+                return Err("incompatible bundle".into());
             }
-            let Ok(mut reader) = open(repo, cfg, &url) else {
-                continue;
-            };
-            let Ok(header) = Header::read(&mut reader) else {
-                continue;
-            };
-            if header.algo != repo.algo() || header.filter.is_some() {
-                continue;
-            }
-            let missing = header.missing(repo)?;
+            let missing = header.missing(self.repo)?;
             if !missing.is_empty() {
-                if missing.len() <= 4096 {
-                    deferred.push((missing, url));
+                if missing.len() <= 4096
+                    && self.deferred.iter().map(|(v, _)| v.len()).sum::<usize>() + missing.len()
+                        <= 16384
+                {
+                    self.deferred.push((missing, uri.to_owned()));
                 }
-                continue;
+                return Err("bundle prerequisites unavailable".into());
             }
-            if install(repo, &header, reader).is_ok() {
-                installed = true;
+            install(self.repo, &header, root, self.filter)?;
+            self.installed = true;
+            return Ok(());
+        }
+        let mut text = String::new();
+        root.take(1_048_577).read_to_string(&mut text)?;
+        self.list_bytes += text.len();
+        if text.len() > 1_048_576 || self.list_bytes > 8 * 1_048_576 {
+            return Err("bundle list too large".into());
+        }
+        self.list(uri, depth, &Config::parse(&text)?)
+    }
+
+    fn matches(&self, spec: Option<&str>) -> bool {
+        spec.is_some() == self.filter.is_active() && from_spec(spec) == self.filter
+    }
+
+    fn list(&mut self, uri: &str, depth: usize, list: &Config) -> CmdResult {
+        let value = |key| list.get("bundle", None, key);
+        let any = match (value("version"), value("mode")) {
+            (Some("1"), Some("all")) => false,
+            (Some("1"), Some("any")) => true,
+            _ => return Err("invalid bundle list".into()),
+        };
+        let ids = list.subsections("bundle");
+        if ids.len() > 256 {
+            return Err("too many bundles".into());
+        }
+        let mut pending: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let value = |key| list.get("bundle", Some(id), key);
+                if value("filter").is_some() && !self.matches(value("filter")) {
+                    return None;
+                }
+                let token = value("creationtoken")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_default();
+                let url = resolve(uri, value("uri")?)?;
+                Some((token, url))
+            })
+            .collect();
+        if !any {
+            pending.sort_by_key(|entry| entry.0)
+        }
+        let mark = self.deferred.len();
+        let mut success = false;
+        for (_, url) in pending {
+            if self.visit(&url, depth + 1).is_ok() {
                 if any {
+                    self.deferred.truncate(mark);
                     return Ok(());
                 }
+                success = true;
             }
         }
-        deferred.retain(|(missing, url)| {
-            if missing.iter().all(|id| repo.objects().contains(id)) {
-                pending.push((0, url.clone()));
-                false
-            } else {
-                true
-            }
-        });
-        if pending.is_empty() {
-            break;
+        if success {
+            Ok(())
+        } else {
+            Err("no usable bundle".into())
         }
     }
-    if !installed {
-        return Err("no usable bundle".into());
+
+    fn finish(mut self) -> CmdResult {
+        // Reopen only the bundles whose prerequisites are now present.
+        // Recheck the header before installing in case the file changed.
+        while self.requests < 512 {
+            let mut ready = Vec::new();
+            self.deferred.retain(|(missing, url)| {
+                if missing.iter().all(|id| self.repo.objects().contains(id)) {
+                    ready.push(url.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if ready.is_empty() {
+                break;
+            }
+            for url in ready {
+                let _ = self.visit(&url, 0);
+            }
+        }
+        if self.installed {
+            Ok(())
+        } else {
+            Err("no usable bundle".into())
+        }
     }
-    Ok(())
+}
+
+pub(super) fn load(repo: &Repository, cfg: &Config, uri: &str, filter: Option<&str>) -> CmdResult {
+    let mut loader = Loader {
+        repo,
+        cfg,
+        filter: from_spec(filter),
+        active: BTreeSet::new(),
+        deferred: Vec::new(),
+        requests: 0,
+        list_bytes: 0,
+        installed: false,
+    };
+    loader.visit(uri, 0)?;
+    loader.finish()
 }
