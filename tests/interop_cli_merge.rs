@@ -1960,3 +1960,187 @@ fn rebase_keeps_recovery_state_and_checks_branch_tip() {
     assert!(ctx.pure(&d, &["rebase", "--abort"]).ok());
     assert_eq!(std::fs::read(d.join("keep")).unwrap(), b"local work\n");
 }
+
+fn interactive_fixture(ctx: &Ctx) -> PathBuf {
+    let d = repo(ctx, &[], &[W("ours", "first\n")], &[W("side", "side\n")]);
+    for (file, message) in [("another", "second"), ("ours", "fixup! ours")] {
+        write(&d, file, "update\n");
+        ctx.git_ok(&d, &["add", file]);
+        ctx.git_ok(&d, &["commit", "-qm", message]);
+    }
+    d
+}
+
+#[test]
+fn rebase_autosquash() {
+    let ctx = ctx!("rebase-autosquash");
+    let d = interactive_fixture(&ctx);
+    for steps in [
+        &[Run(&["rebase", "-i", "side"])][..],
+        &[Run(&["rebase", "-i", "--autosquash", "side"])],
+        &[Run(&["rebase", "--autosquash", "side"])],
+        &[Run(&["rebase", "-i", "--autosquash", "start^"])],
+        &[Run(&["rebase", "-i", "start^"])],
+        &[
+            Git(&["config", "rebase.autoSquash", "true"]),
+            Run(&["rebase", "-i", "side"]),
+        ],
+        &[
+            Git(&["commit", "--amend", "-qm", "squash! ours"]),
+            Run(&["rebase", "-i", "--autosquash", "side"]),
+        ],
+        &[
+            Git(&[
+                "commit",
+                "--amend",
+                "-qm",
+                "amend! ours",
+                "-m",
+                "replacement",
+            ]),
+            Run(&["rebase", "-i", "--autosquash", "side"]),
+        ],
+    ] {
+        assert_eq!(case(&ctx, &d, "autosquash", steps), 0);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn rebase_interactive() {
+    let ctx = ctx!("rebase-interactive");
+    let d = interactive_fixture(&ctx);
+    for editor in [
+        "sed -i.bak '1s/pick/reword/'",
+        "sed -i.bak '2s/pick/squash/'",
+        "sed -i.bak '2s/pick/fixup/'",
+        "sed -i.bak '2s/pick/fixup -C/'",
+        "sed -i.bak '2s/pick/fixup/;3s/pick/fixup/'",
+        "sed -i.bak '2s/pick/squash/;3s/pick/fixup/'",
+        "sed -i.bak '2s/pick/drop/'",
+        "sed -i.bak '2d'",
+        "sed -i.bak '1h;1d;2G'",
+    ] {
+        ctx.git_ok(&d, &["config", "sequence.editor", editor]);
+        assert_eq!(
+            case(&ctx, &d, editor, &[Run(&["rebase", "-i", "side"]),]),
+            0
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn rebase_interactive_stops() {
+    let ctx = ctx!("rebase-stops");
+    let d = interactive_fixture(&ctx);
+    for steps in [
+        &[
+            Git(&["config", "sequence.editor", "sed -i.bak '1s/pick/edit/'"]),
+            Run(&["rebase", "-i", "side"]),
+            Run(&["status"]),
+            Run(&["rebase", "--continue"]),
+        ][..],
+        &[
+            Git(&["config", "sequence.editor", "sed -i.bak '2s/pick/edit/'"]),
+            Run(&["rebase", "-i", "side"]),
+            Run(&["status"]),
+            Run(&["rebase", "--abort"]),
+        ],
+        &[
+            Git(&["config", "sequence.editor", "sed -i.bak '1s/pick/edit/'"]),
+            Run(&["rebase", "-i", "start^"]),
+            Run(&["rebase", "--continue"]),
+        ],
+        &[
+            Git(&["config", "sequence.editor", "sed -i.bak '1s/^/break\\n/'"]),
+            Run(&["rebase", "-i", "side"]),
+            Run(&["status"]),
+            Run(&["rebase", "--continue"]),
+        ],
+    ] {
+        assert_eq!(case(&ctx, &d, "stops", steps), 0);
+    }
+    assert_ne!(
+        case(
+            &ctx,
+            &d,
+            "cancel",
+            &[
+                Git(&["config", "sequence.editor", "sed -i.bak '1,$d'"]),
+                W("keep", "mine\n"),
+                Run(&["rebase", "-i", "--autostash", "side"]),
+            ]
+        ),
+        0
+    );
+}
+
+#[test]
+fn rebase_fixup_conflicts() {
+    let ctx = ctx!("rebase-fixup-conflict");
+    let d = repo(&ctx, &[], &[W("ours", "first\n")], &[W("side", "side\n")]);
+    write(&d, "ours", "first\nmiddle\n");
+    ctx.git_ok(&d, &["commit", "-qam", "middle"]);
+    write(&d, "ours", "first\nmiddle\nend\n");
+    ctx.git_ok(
+        &d,
+        &[
+            "commit",
+            "-qam",
+            "fixup! ours",
+            "--author=Someone Else <else@example.org>",
+        ],
+    );
+    let begin = Run(&["rebase", "-i", "--autosquash", "side"]);
+    for steps in [
+        &[begin, Run(&["rebase", "--skip"])][..],
+        &[begin, Run(&["rebase", "--abort"])],
+        &[
+            begin,
+            W("ours", "new\n"),
+            Run(&["add", "ours"]),
+            Run(&["rebase", "--continue"]),
+            Run(&["rebase", "--skip"]),
+        ],
+    ] {
+        assert_eq!(case(&ctx, &d, "fixup conflict", steps), 0);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn rebase_editor_recovery() {
+    let ctx = ctx!("rebase-recovery");
+    let d = interactive_fixture(&ctx);
+    write(&d, "keep", "precious\n");
+    let before = ctx.state(&d);
+    let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak '2s/pick/unknown/'")];
+    let args = ["rebase", "-i", "--autostash", "side"];
+    assert!(!ctx.run_full(Tool::Pure, &d, &args, None, &env).ok());
+    assert_eq!(ctx.state(&d), before);
+    assert!(!d.join(".git/rebase-merge").exists());
+    assert_eq!(std::fs::read(d.join("keep")).unwrap(), b"precious\n");
+    let env = [
+        ("GIT_SEQUENCE_EDITOR", "sed -i.bak '1s/pick/reword/'"),
+        ("GIT_EDITOR", "false"),
+    ];
+    assert!(!ctx.run_full(Tool::Pure, &d, &args, None, &env).ok());
+    assert!(d.join(".git/rebase-merge/autostash").exists());
+    assert!(
+        ctx.run_full(
+            Tool::Pure,
+            &d,
+            &["rebase", "--continue"],
+            None,
+            &[("GIT_EDITOR", ":")]
+        )
+        .ok()
+    );
+    assert_eq!(std::fs::read(d.join("keep")).unwrap(), b"precious\n");
+    assert_eq!(
+        ctx.git_ok(&d, &["rev-list", "--count", "side..main"])
+            .trim(),
+        "3"
+    );
+}

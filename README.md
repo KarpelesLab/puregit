@@ -111,6 +111,11 @@ matches git's HEAD, history, and checkout exactly).
   Rebase a branch with `rebase [--onto <newbase>] [<upstream> [<branch>]]`.
   Use `--autostash` to preserve local changes. Inspect remaining steps and
   conflicts with `status` and resume in either Git or puregit.
+  Edit the replay order with `rebase -i` or `--edit-todo`. Supported actions
+  include pick, edit, reword, squash, fixup, drop and break. Use
+  `--autosquash` to place `fixup!`, `squash!` and `amend!` commits after
+  their targets. The sequence editor follows `GIT_SEQUENCE_EDITOR` and
+  `sequence.editor`, then the commit editor.
   Resume a sequence with `--continue`, `--skip`, `--abort` or `--quit`.
 - **Work tree safety** — every path is looked up beneath the open work tree with
   symbolic links refused (`toctou`), so a hostile tree or a directory swapped for

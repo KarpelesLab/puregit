@@ -38,13 +38,28 @@ fn words(text: &str) -> Result<Vec<String>, Fail> {
 }
 
 pub(super) fn run(repo: Option<&Repository>, file: &Path) -> CmdResult {
+    select(repo, file, false)
+}
+
+pub(super) fn sequence(repo: &Repository, file: &Path) -> CmdResult {
+    select(Some(repo), file, true)
+}
+
+fn select(repo: Option<&Repository>, file: &Path, sequence: bool) -> CmdResult {
     use std::io::IsTerminal;
     let config = match repo {
         Some(repo) => repo.effective_config()?,
         None => puregit::config::Config::of_user()?,
     };
-    let value = std::env::var("GIT_EDITOR")
-        .ok()
+    let sequence_editor = if sequence {
+        std::env::var("GIT_SEQUENCE_EDITOR")
+            .ok()
+            .or_else(|| config.get("sequence", None, "editor").map(str::to_owned))
+    } else {
+        None
+    };
+    let value = sequence_editor
+        .or_else(|| std::env::var("GIT_EDITOR").ok())
         .or_else(|| config.get("core", None, "editor").map(str::to_owned))
         .or_else(|| std::env::var("VISUAL").ok())
         .or_else(|| std::env::var("EDITOR").ok())

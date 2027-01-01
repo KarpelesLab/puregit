@@ -1,9 +1,11 @@
 //! Replay a branch with the on-disk state used by Git's merge backend.
 use super::*;
+mod todo;
 use puregit::diff::Favor;
 use puregit::merge::{ReplayKind, ReplayOptions};
 use puregit::refs::{RefChange, RefEdit};
 use puregit::status::{StatusOptions, UntrackedFiles};
+use todo::{Action, Instruction};
 
 const SYN: &str = "[--onto <newbase>] [<upstream> [<branch>]]\n   or: git rebase (--continue | --skip | --abort | --quit)";
 const DETACHED: &str = "detached HEAD";
@@ -11,6 +13,8 @@ const DETACHED: &str = "detached HEAD";
 #[derive(Default)]
 struct Options {
     quiet: bool,
+    interactive: bool,
+    autosquash: Option<bool>,
     force: bool,
     autostash: bool,
     keep_empty: bool,
@@ -28,16 +32,11 @@ struct Rebase<'a> {
     opts: Options,
 }
 
-#[derive(Clone)]
-struct Instruction {
-    id: ObjectId,
-    subject: String,
-}
-
-impl Instruction {
-    fn render(&self) -> String {
-        format!("pick {} # {}\n", self.id, self.subject)
-    }
+#[derive(PartialEq, Eq)]
+enum Progress {
+    Next,
+    Stop,
+    Conflict,
 }
 
 fn tracked(repo: &Repository) -> Result<puregit::status::StatusReport, Fail> {
@@ -82,13 +81,21 @@ pub(super) fn run(args: &[String]) -> CmdResult {
     let usage = || usage("rebase", SYN);
     while let Some(arg) = rest.next() {
         match arg {
-            "--abort" | "--quit" | "--skip" | "--continue" | "--show-current-patch"
+            "--abort"
+            | "--quit"
+            | "--skip"
+            | "--continue"
+            | "--show-current-patch"
+            | "--edit-todo"
                 if args.len() == 1 =>
             {
                 return Rebase::resume(&repo, dir, arg);
             }
             "--onto" => onto = Some(rest.next().ok_or_else(usage)?),
             s if s.starts_with("--onto=") => onto = Some(&s[7..]),
+            "-i" | "--interactive" => opts.interactive = true,
+            "--autosquash" => opts.autosquash = Some(true),
+            "--no-autosquash" => opts.autosquash = Some(false),
             "-q" | "--quiet" => opts.quiet = true,
             "-f" | "--force-rebase" | "--no-ff" => opts.force = true,
             "--autostash" => opts.autostash = true,
@@ -188,7 +195,12 @@ If you wish to set tracking information for this branch you can do so with:
         .map_err(|_| format!("Does not point to a valid commit '{name}'"))?;
     let commits = log::range_commits(&repo, original, &[base])?;
     let linear = commits.iter().all(|(_, c)| c.parents.len() <= 1);
-    let current = onto == base
+    let autosquash = opts.autosquash.unwrap_or_else(|| {
+        opts.interactive && config.get_bool("rebase", None, "autosquash") == Some(true)
+    });
+    let current = !opts.interactive
+        && !autosquash
+        && onto == base
         && linear
         && (base == original
             || commits
@@ -206,9 +218,13 @@ If you wish to set tracking information for this branch you can do so with:
             continue;
         }
         todo.push(Instruction {
+            action: Action::Pick,
             id,
             subject: subject_of(&c.message),
         });
+    }
+    if autosquash {
+        todo::autosquash(&mut todo);
     }
     let rb = Rebase {
         repo: &repo,
@@ -296,7 +312,46 @@ impl<'a> Rebase<'a> {
         }
         let lines: String = todo.iter().map(Instruction::render).collect();
         self.write("git-rebase-todo.backup", &lines)?;
-        self.write("git-rebase-todo", &lines)?;
+        let edited;
+        let todo = if self.opts.interactive {
+            edited = self.edit_todo(todo, true)?;
+            &edited[..]
+        } else {
+            todo
+        };
+        // Reuse the longest unmodified prefix as a single checkout.
+        let mut start = self.onto;
+        let mut skipped = 0;
+        if !self.opts.force && !self.opts.signoff {
+            for item in todo {
+                match item.action {
+                    Action::Noop | Action::Drop => (),
+                    Action::Pick
+                        if read_commit(repo, &item.id)?.parents.first() == Some(&start) =>
+                    {
+                        start = item.id
+                    }
+                    _ => break,
+                }
+                skipped += 1;
+            }
+        }
+        if skipped > 0 {
+            self.write(
+                "done",
+                todo[..skipped]
+                    .iter()
+                    .map(Instruction::render)
+                    .collect::<String>(),
+            )?;
+        }
+        self.write(
+            "git-rebase-todo",
+            todo[skipped..]
+                .iter()
+                .map(Instruction::render)
+                .collect::<String>(),
+        )?;
         self.write("end", format!("{}\n", todo.len()))?;
         self.write("onto", format!("{}\n", self.onto))?;
         self.write("orig-head", format!("{}\n", self.original))?;
@@ -327,11 +382,11 @@ impl<'a> Rebase<'a> {
             )?;
         }
         let lock = repo.lock_index()?;
-        let plan = plan_switch(repo, &self.onto, CheckoutMode::Safe)?;
+        let plan = plan_switch(repo, &start, CheckoutMode::Safe)?;
         let mut checks = vec![RefEdit {
             name: "HEAD".into(),
             expected: Expected::Value(repo.head()?),
-            change: RefChange::Set(Reference::Direct(self.onto)),
+            change: RefChange::Set(Reference::Direct(start)),
         }];
         if self.branch != DETACHED {
             checks.push(RefEdit {
@@ -355,10 +410,10 @@ impl<'a> Rebase<'a> {
         repo.write_reflog(
             "HEAD",
             &head,
-            &self.onto,
+            &start,
             &format!("rebase (start): checkout {name}"),
         );
-        self.sequence(todo, 0)
+        self.sequence(&todo[skipped..], skipped)
     }
 
     fn resume(repo: &'a Repository, dir: WorkDir, action: &str) -> CmdResult {
@@ -413,36 +468,29 @@ impl<'a> Rebase<'a> {
         if action == "--show-current-patch" {
             return cmd_show(&["REBASE_HEAD".into()]);
         }
-        let mut todo = Vec::new();
         let data = rb
             .read("git-rebase-todo")?
             .ok_or("missing git-rebase-todo")?;
-        for line in lossy(&data)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        {
-            let mut parts = line.split_ascii_whitespace();
-            let Some("pick" | "p") = parts.next() else {
-                return Err(format!("unsupported rebase command: {line}").into());
-            };
-            let id = resolve_commit(repo, parts.next().ok_or("missing commit")?)?;
-            todo.push(Instruction {
-                id,
-                subject: subject_of(&read_commit(repo, &id)?.message),
-            });
-        }
         let done = rb.read("done")?.unwrap_or_default();
         let count = lossy(&done)
             .lines()
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
             .count();
+        let todo = rb.parse_todo(&data, count > 0)?;
+        if action == "--edit-todo" {
+            let edited = rb.edit_todo(&todo, false)?;
+            return rb.write("end", format!("{}\n", count + edited.len()));
+        }
         if action == "--skip" {
             repo.restore_replay_index(&read_commit(repo, &head)?.tree)?;
         } else {
             rb.continue_commit(head)?;
         }
-        rb.clear_step()?;
+        for file in ["current-fixups", "message-squash", "message-fixup"] {
+            rb.remove(file)?;
+        }
+        // Git leaves REBASE_HEAD in place until another step starts.
+        rb.clear_step(!todo.is_empty())?;
         rb.sequence(&todo, count)
     }
 
@@ -466,7 +514,19 @@ impl<'a> Rebase<'a> {
             let message = self.edit_message(&bytes)?;
             let tree =
                 puregit::tree_builder::write_tree_from_index(repo.objects(), &repo.index()?)?;
-            self.publish(head, tree, original.author, message, "continue", true)?;
+            let mut c = original;
+            c.tree = tree;
+            c.parents = vec![head];
+            c.message = message;
+            if let Some(amend) = self.read("amend")? {
+                if lossy(&amend).trim() != head.to_hex() {
+                    return Err("current commit has changed since the edit stop".into());
+                }
+                let prev = read_commit(repo, &head)?;
+                c.parents = prev.parents;
+                c.author = prev.author;
+            }
+            self.publish(head, c, "continue", true)?;
         }
         Ok(())
     }
@@ -488,9 +548,11 @@ impl<'a> Rebase<'a> {
         Ok(message)
     }
 
-    fn clear_step(&self) -> CmdResult {
+    fn clear_step(&self, clear_head: bool) -> CmdResult {
         self.repo.clear_merge_state()?;
-        self.dir.remove_file(b"REBASE_HEAD")?;
+        if clear_head {
+            self.dir.remove_file(b"REBASE_HEAD")?;
+        }
         for name in ["stopped-sha", "message", "author-script", "patch", "amend"] {
             self.remove(name)?;
         }
@@ -514,20 +576,40 @@ impl<'a> Rebase<'a> {
                 eprint!("Rebasing ({count}/{end})\r");
             }
             self.write("msgnum", format!("{count}\n"))?;
-            let step = self.step(item)?;
+            let next_meld = todo.get(i + 1).is_some_and(|s| s.action.meld());
+            let step = self.step(item, next_meld);
+            if step.is_err() && self.read("stopped-sha")?.is_none() {
+                return step.map(|_| ());
+            }
             past.extend_from_slice(item.render().as_bytes());
             self.write("done", &past)?;
             self.write("git-rebase-todo", &pending[offsets[i]..])?;
-            if !step {
-                return Err(Fail::Code(1, String::new()));
+            match step? {
+                Progress::Next => (),
+                Progress::Stop => return Ok(()),
+                Progress::Conflict => return Err(Fail::Code(1, String::new())),
             }
         }
         self.finish(false)
     }
 
-    fn step(&self, item: &Instruction) -> Result<bool, Fail> {
+    fn step(&self, item: &Instruction, next_meld: bool) -> Result<Progress, Fail> {
         let repo = self.repo;
         let id = item.id;
+        let action = item.action;
+        match action {
+            Action::Drop | Action::Noop => return Ok(Progress::Next),
+            Action::Break => {
+                let head = repo.head_id()?;
+                eprintln!(
+                    "Stopped at {} ({})",
+                    abbrev(repo, &head),
+                    subject_of(&read_commit(repo, &head)?.message)
+                );
+                return Ok(Progress::Stop);
+            }
+            _ => (),
+        }
         let mut c = read_commit(repo, &id)?;
         let subject = &item.subject;
         let short = abbrev(repo, &id);
@@ -538,12 +620,41 @@ impl<'a> Rebase<'a> {
         if self.opts.signoff {
             commit::signoff(&mut c.message, &repo.identity(Role::Committer)?.signature);
         }
+        let head = repo.head_id()?;
+        if !self.opts.force
+            && !self.opts.signoff
+            && !action.meld()
+            && c.parents.first() == Some(&head)
+        {
+            let lock = repo.lock_index()?;
+            let tx = repo.refs().prepare(&[RefEdit {
+                name: "HEAD".into(),
+                expected: head.into(),
+                change: RefChange::Set(Reference::Direct(id)),
+            }])?;
+            lock.apply_switch(plan_switch(repo, &id, CheckoutMode::Safe)?)?;
+            tx.commit()?;
+            repo.write_reflog("HEAD", &head, &id, "rebase: fast-forward");
+            if action == Action::Reword {
+                c.message = self.edit_message(&c.message)?;
+                self.publish(id, c, "reword", true)?;
+            }
+            return self.after_step(item);
+        }
         let step = repo.stage_replay(&id, &c.message, &options)?;
         if !step.merged.conflicts.is_empty() {
-            let msg = self
-                .dir
-                .read_file(b"MERGE_MSG")?
-                .ok_or("missing merge message")?;
+            let msg = if action.meld() {
+                let prev = read_commit(repo, &head)?;
+                let (msg, _) = self.combine(action, &prev.message, &c.message, true)?;
+                self.write("current-fixups", format!("{} {id}", action.name()))?;
+                self.write("amend", format!("{head}\n"))?;
+                self.dir.write_atomic(b"MERGE_MSG", &msg, 0o666)?;
+                msg
+            } else {
+                self.dir
+                    .read_file(b"MERGE_MSG")?
+                    .ok_or("missing merge message")?
+            };
             self.write("message", &msg)?;
             self.write("stopped-sha", format!("{id}\n"))?;
             self.dir
@@ -566,16 +677,148 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
                 );
             }
             eprintln!("Could not apply {short}... # {subject}");
-            return Ok(false);
+            return Ok(Progress::Conflict);
         }
-        if step.merged.tree == step.before && !step.originally_empty && !self.opts.keep_redundant {
+        let mut edited_squash = false;
+        if step.merged.tree == step.before
+            && !step.originally_empty
+            && !self.opts.keep_redundant
+            && !action.meld()
+        {
             eprintln!("dropping {id} {subject} -- patch contents already upstream");
         } else {
             let head = step.head.ok_or("missing HEAD")?;
-            self.publish(head, step.merged.tree, c.author, c.message, "pick", false)?;
+            c.tree = step.merged.tree;
+            let mut edit = action == Action::Reword;
+            if action.meld() {
+                let previous = read_commit(repo, &head)?;
+                c.parents = previous.parents;
+                c.author = previous.author;
+                (c.message, edit) =
+                    self.combine(action, &previous.message, &c.message, next_meld)?;
+            } else {
+                c.parents = vec![head];
+            }
+            if edit {
+                edited_squash = action.meld();
+                if edited_squash {
+                    self.write("amend", format!("{head}\n"))?;
+                }
+                self.write("message", &c.message)?;
+                self.write_author(&c.author)?;
+                self.write("stopped-sha", format!("{id}\n"))?;
+                self.dir
+                    .write_atomic(b"REBASE_HEAD", format!("{id}\n").as_bytes(), 0o666)?;
+                c.message = self.edit_message(&c.message)?;
+            }
+            self.publish(head, c, action.name(), edit)?;
         }
-        self.clear_step()?;
-        Ok(true)
+        let result = self.after_step(item)?;
+        if edited_squash {
+            self.dir
+                .write_atomic(b"REBASE_HEAD", format!("{id}\n").as_bytes(), 0o666)?;
+        }
+        Ok(result)
+    }
+
+    fn after_step(&self, item: &Instruction) -> Result<Progress, Fail> {
+        self.clear_step(true)?;
+        if item.action != Action::Edit {
+            return Ok(Progress::Next);
+        }
+        let id = item.id;
+        let original = read_commit(self.repo, &id)?;
+        let head = self.repo.head_id()?;
+        let mut message = original.message.clone();
+        if head == id {
+            message.push(b'\n');
+        }
+        self.write("message", &message)?;
+        self.write("amend", format!("{head}\n"))?;
+        self.write("stopped-sha", format!("{id}\n"))?;
+        self.dir
+            .write_atomic(b"REBASE_HEAD", format!("{id}\n").as_bytes(), 0o666)?;
+        self.write_author(&original.author)?;
+        self.write("patch", self.patch(&original)?)?;
+        eprintln!(
+            "Stopped at {}...  # {}\nYou can amend the commit now, with\n\n  git commit --amend \n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue",
+            abbrev(self.repo, &id),
+            item.subject
+        );
+        Ok(Progress::Stop)
+    }
+
+    fn combine(
+        &self,
+        action: Action,
+        previous: &[u8],
+        message: &[u8],
+        next_meld: bool,
+    ) -> Result<(Vec<u8>, bool), Fail> {
+        let ongoing = self.read("message-squash")?;
+        let mut counter = 2;
+        let mut text = if let Some(text) = ongoing {
+            let mut parts = text.splitn(2, |b| *b == b'\n');
+            counter = lossy(parts.next().unwrap_or_default())
+                .split_whitespace()
+                .nth(6)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2)
+                + 1;
+            parts.next().unwrap_or_default().to_vec()
+        } else {
+            self.write("message-fixup", previous)?;
+            [
+                b"# This is the 1st commit message:\n\n".as_slice(),
+                previous,
+            ]
+            .concat()
+        };
+        if !text.ends_with(b"\n") {
+            text.push(b'\n');
+        }
+        if action == Action::Squash {
+            self.remove("message-fixup")?;
+            writeln!(text, "\n# This is the commit message #{counter}:\n")?;
+            if message.starts_with(b"squash! ")
+                || message.starts_with(b"fixup! ")
+                || message.starts_with(b"amend! ")
+            {
+                text.extend_from_slice(b"# ");
+            }
+            text.extend_from_slice(message);
+        } else if matches!(action, Action::FixupEdit | Action::FixupReplace) {
+            let msg = if message.starts_with(b"amend! ") {
+                message
+                    .splitn(2, |b| *b == b'\n')
+                    .nth(1)
+                    .unwrap_or_default()
+                    .trim_ascii_start()
+            } else {
+                message
+            };
+            self.write("message-fixup", msg)?;
+            text = msg.to_vec();
+        } else {
+            writeln!(text, "\n# The commit message #{counter} will be skipped:\n")?;
+            for line in message.split_inclusive(|b| *b == b'\n') {
+                text.extend_from_slice(if line == b"\n" { b"#" } else { b"# " });
+                text.extend_from_slice(line);
+            }
+        }
+        let mut combined = format!("# This is a combination of {counter} commits.\n").into_bytes();
+        combined.extend(text);
+        if next_meld {
+            self.write("message-squash", &combined)?;
+            return Ok((combined, false));
+        }
+        let keep = self.read("message-fixup")?;
+        self.remove("message-squash")?;
+        self.remove("message-fixup")?;
+        Ok(match keep {
+            Some(msg) => (msg, action == Action::FixupEdit),
+            None => (combined, true),
+        })
     }
 
     fn patch(&self, c: &Commit) -> Result<Vec<u8>, Fail> {
@@ -620,42 +863,31 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
         self.write("author-script", data)
     }
 
-    fn publish(
-        &self,
-        head: ObjectId,
-        tree: ObjectId,
-        author: Signature,
-        message: Vec<u8>,
-        action: &str,
-        show: bool,
-    ) -> CmdResult {
+    fn publish(&self, head: ObjectId, mut c: Commit, action: &str, show: bool) -> CmdResult {
         let repo = self.repo;
         let committer = repo.identity(Role::Committer)?;
-        let c = Commit {
-            tree,
-            author,
-            committer: committer.signature.clone(),
-            parents: vec![head],
-            extra_headers: Vec::new(),
-            message,
-        };
+        c.committer = committer.signature.clone();
+        c.extra_headers.clear();
         let id = repo.objects().write(ObjectType::Commit, &c.serialize())?;
         repo.refs()
             .update_if("HEAD", &Reference::Direct(id), &head.into())?;
-        repo.write_reflog(
-            "HEAD",
-            &head,
-            &id,
-            &format!("rebase ({action}): {}", subject_of(&c.message)),
-        );
+        if head != id {
+            let title = lossy(c.message.split(|b| *b == b'\n').next().unwrap_or_default());
+            repo.write_reflog("HEAD", &head, &id, &format!("rebase ({action}): {title}"));
+        }
         if show && !self.opts.quiet {
-            let who = commit::identity_notes(repo, &c.author, &committer, false)?;
-            let parent_tree = read_commit(repo, &head)?.tree;
+            let show_date = action != "continue" || c.parents.first() != Some(&head);
+            let who = commit::identity_notes(repo, &c.author, &committer, show_date)?;
+            let parent_tree = c
+                .parents
+                .first()
+                .map(|p| read_commit(repo, p).map(|c| c.tree))
+                .transpose()?;
             commit::summary(
                 repo,
                 &id,
-                Some(&parent_tree),
-                &tree,
+                parent_tree.as_ref(),
+                &c.tree,
                 &c.message,
                 &who,
                 false,
@@ -687,7 +919,7 @@ hint: Disable this message with "git config set advice.mergeConflict false""#
                     return Err("original branch changed during rebase".into());
                 }
                 repo.restore_replay_index(&read_commit(repo, &target)?.tree)?;
-                self.clear_step()?;
+                self.clear_step(true)?;
             } else {
                 repo.refs()
                     .update_if(branch, &Reference::Direct(head), &self.original.into())?;

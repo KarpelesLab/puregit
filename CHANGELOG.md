@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Interactive rebase, `--edit-todo`, sequence editors and autosquash.
+  Reuse the unchanged prefix of an interactive sequence in one checkout.
+  Resume after editor failures or conflicts while folding commits together.
+
 - Rebase with `--onto`, autostash, signoffs, empty commit handling and
   conflict preferences. Continue, skip, abort or quit across Git and puregit
   invocations. Show rebase progress, upcoming commands and hints in `status`.

@@ -38,7 +38,8 @@ Each item is marked with what there is to build on:
 
 ### Rewriting and moving work
 
-- [ ] `rebase` **[partial]**: `--interactive`, autosquash and skipping equivalent patches.
+- [ ] `rebase` **[partial]**: skipping equivalent patches, `--rebase-merges`
+      and the remaining interactive commands (exec, label, reset, merge and update-ref).
 - [ ] `apply`, `am` and `format-patch` **[new]**.
 
 ### History and search

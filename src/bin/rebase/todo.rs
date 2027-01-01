@@ -1,0 +1,225 @@
+//! Interactive rebase plans. Parse the entire edit before moving HEAD.
+//! Unsupported commands, including shell commands, are never run.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Pick,
+    Edit,
+    Reword,
+    Fixup,
+    FixupEdit,
+    FixupReplace,
+    Squash,
+    Drop,
+    Break,
+    Noop,
+}
+
+impl Action {
+    pub(super) fn meld(self) -> bool {
+        matches!(
+            self,
+            Self::Fixup | Self::FixupEdit | Self::FixupReplace | Self::Squash
+        )
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Edit => "edit",
+            Self::Reword => "reword",
+            Self::Fixup | Self::FixupEdit | Self::FixupReplace => "fixup",
+            Self::Squash => "squash",
+            Self::Drop => "drop",
+            Self::Break => "break",
+            Self::Noop => "noop",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Instruction {
+    pub(super) action: Action,
+    pub(super) id: ObjectId,
+    pub(super) subject: String,
+}
+
+impl Instruction {
+    pub(super) fn render(&self) -> String {
+        self.line(&self.id.to_hex())
+    }
+    fn line(&self, id: &str) -> String {
+        let name = self.action.name();
+        let flag = match self.action {
+            Action::Break | Action::Noop => return format!("{name}\n"),
+            Action::FixupEdit => " -c",
+            Action::FixupReplace => " -C",
+            _ => "",
+        };
+        format!("{name}{flag} {id} # {}\n", self.subject)
+    }
+}
+
+/// Place each marked commit directly after its target. Repeated markers
+/// are peeled for matching, so a fixup of a fixup joins the same series.
+pub(super) fn autosquash(items: &mut Vec<Instruction>) {
+    let mut titles = BTreeMap::new();
+    let mut by_id = BTreeMap::new();
+    let mut following: BTreeMap<usize, Vec<Instruction>> = BTreeMap::new();
+    let mut main = Vec::new();
+    for mut item in items.drain(..) {
+        let mut title = item.subject.as_str();
+        let mut action = None;
+        while let Some((prefix, rest)) = title.split_once("! ") {
+            let kind = match prefix {
+                "fixup" => Action::Fixup,
+                "squash" => Action::Squash,
+                "amend" => Action::FixupReplace,
+                _ => break,
+            };
+            action.get_or_insert(kind);
+            title = rest.trim_start();
+        }
+        if let Some(kind) = action
+            && !title.is_empty()
+        {
+            let index = titles.get(title).copied().or_else(|| {
+                if title.len() >= 4 && title.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let mut found =
+                        by_id
+                            .range(title.to_ascii_lowercase()..)
+                            .take_while(|(id, _)| {
+                                String::as_str(id).starts_with(&title.to_ascii_lowercase())
+                            });
+                    if let Some((_, idx)) = found.next()
+                        && found.next().is_none()
+                    {
+                        return Some(*idx);
+                    }
+                }
+                titles
+                    .range(title.to_owned()..)
+                    .take_while(|(s, _)| String::as_str(s).starts_with(title))
+                    .map(|(_, i)| *i)
+                    .min()
+            });
+            if let Some(index) = index {
+                item.action = kind;
+                by_id.insert(item.id.to_hex(), index);
+                following.entry(index).or_default().push(item);
+                continue;
+            }
+        }
+        titles.entry(item.subject.clone()).or_insert(main.len());
+        by_id.insert(item.id.to_hex(), main.len());
+        main.push(item);
+    }
+    for (i, item) in main.into_iter().enumerate() {
+        items.push(item);
+        if let Some(mut more) = following.remove(&i) {
+            items.append(&mut more);
+        }
+    }
+}
+
+impl Rebase<'_> {
+    pub(super) fn parse_todo(
+        &self,
+        bytes: &[u8],
+        previous: bool,
+    ) -> Result<Vec<Instruction>, Fail> {
+        let mut todo = Vec::new();
+        let mut can_meld = previous;
+        for (i, line) in lossy(bytes).lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let bad = || Fail::Code(1, format!("error: invalid line {}: {line}", i + 1));
+            let mut fields = line.split_ascii_whitespace().peekable();
+            let action = match fields.next().unwrap() {
+                "pick" | "p" => Action::Pick,
+                "edit" | "e" => Action::Edit,
+                "reword" | "r" => Action::Reword,
+                "squash" | "s" => Action::Squash,
+                "fixup" | "f" => match fields.peek() {
+                    Some(&"-C") => {
+                        fields.next();
+                        Action::FixupReplace
+                    }
+                    Some(&"-c") => {
+                        fields.next();
+                        Action::FixupEdit
+                    }
+                    _ => Action::Fixup,
+                },
+                "drop" | "d" => Action::Drop,
+                "break" | "b" => Action::Break,
+                "noop" => Action::Noop,
+                _ => return Err(bad()),
+            };
+            if action.meld() && !can_meld {
+                return Err(bad());
+            }
+            let (id, subject) = if matches!(action, Action::Noop | Action::Break) {
+                if fields.next().is_some_and(|s| !s.starts_with('#')) {
+                    return Err(bad());
+                }
+                (ObjectId::zero(self.repo.algo()), String::new())
+            } else {
+                let name = fields.next().ok_or_else(bad)?;
+                let id = resolve_commit(self.repo, name).map_err(|_| bad())?;
+                let commit = read_commit(self.repo, &id)?;
+                if commit.parents.len() > 1 {
+                    return Err(bad());
+                }
+                can_meld |= action != Action::Drop;
+                (id, subject_of(&commit.message))
+            };
+            todo.push(Instruction {
+                action,
+                id,
+                subject,
+            });
+        }
+        Ok(todo)
+    }
+
+    pub(super) fn edit_todo(
+        &self,
+        items: &[Instruction],
+        initial: bool,
+    ) -> Result<Vec<Instruction>, Fail> {
+        let mut text: String = items
+            .iter()
+            .map(|s| s.line(&abbrev(self.repo, &s.id)))
+            .collect();
+        if items.is_empty() && initial {
+            text.push_str("noop\n");
+        }
+        text.push_str(&format!(
+            "\n# Rebase {} onto {}\n",
+            abbrev(self.repo, &self.original),
+            abbrev(self.repo, &self.onto)
+        ));
+        text.push_str("# p, pick = use commit\n# r, reword = edit the message\n# e, edit = stop to amend\n# s, squash = combine with the previous commit\n# f, fixup [-C | -c] = combine and keep one message\n# b, break = pause before the next instruction\n# d, drop = omit commit\n#\n# Reorder lines to reorder commits. Removing a line drops that commit.\n");
+        self.write("git-rebase-todo", text)?;
+        editor::sequence(
+            self.repo,
+            &self.repo.git_path("rebase-merge/git-rebase-todo"),
+        )?;
+        let data = self
+            .read("git-rebase-todo")?
+            .ok_or("missing git-rebase-todo")?;
+        let updated = self.parse_todo(&data, !initial)?;
+        if updated.is_empty() && initial {
+            return Err(Fail::Code(1, "error: nothing to do".into()));
+        }
+        self.write(
+            "git-rebase-todo",
+            updated.iter().map(Instruction::render).collect::<String>(),
+        )?;
+        Ok(updated)
+    }
+}
