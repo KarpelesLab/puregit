@@ -293,7 +293,7 @@ matches git's HEAD, history, and checkout exactly).
   pointers it writes are byte-compatible with `git lfs`.
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
-  `rev-list`, `cherry`, `shortlog`, `check-mailmap`, `describe`, `name-rev`, `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),
+  `rev-list`, `cherry`, `range-diff`, `shortlog`, `check-mailmap`, `describe`, `name-rev`, `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),
   `check-ref-format`, `symbolic-ref`, `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-files`, `diff-index`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
   `checkout`/`switch`, `checkout-index`, `restore`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, git://, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
@@ -308,6 +308,10 @@ matches git's HEAD, history, and checkout exactly).
   Compare patches with `cherry` or the `--cherry-mark`, `--cherry-pick`
   and `--cherry` options to `log` and `rev-list`. Rebase skips patches
   already applied upstream unless given `--reapply-cherry-picks`.
+  Compare two versions of a series with `range-diff base old new`,
+  `range-diff old...new` or two explicit ranges. Include merge commits
+  with `--diff-merges=first-parent`, `--diff-merges=separate` or
+  `--remerge-diff`. Use `--creation-factor` to adjust patch pairing.
   `merge-file` merges three files or blob ids and returns the number of
   unresolved regions, capped at 127.
   `merge-tree` previews a merge without touching files or the index. It

@@ -59,6 +59,7 @@ mod network;
 mod notes;
 mod packs;
 mod push;
+mod range_diff;
 mod read_tree;
 mod rebase;
 mod ref_commands;
@@ -347,6 +348,7 @@ fn main() -> ExitCode {
         "log" => cmd_log(rest),
         "describe" => names::describe(rest),
         "cherry" => cherry::run(rest),
+        "range-diff" => range_diff::run(rest),
         "shortlog" => shortlog::command(rest),
         "check-mailmap" => mailmap::check(rest),
         "name-rev" => names::name_rev(rest),
@@ -490,6 +492,7 @@ commands:
                                 commit the index or selected paths
     grep [-inw] [--cached] <pattern> [<tree>...] [-- <path>...]
     describe [--tags] [<rev>]    describe a commit using a reachable tag
+    range-diff <old> <new>       compare two versions of a patch series
     cherry [-v] [<upstream>]     find changes missing upstream
     shortlog [-sne] [<range>]    summarize commits by contributor
     check-mailmap <contact>...   resolve canonical identities
@@ -612,6 +615,7 @@ const SUBCOMMANDS: &[&str] = &[
     "log",
     "describe",
     "cherry",
+    "range-diff",
     "shortlog",
     "check-mailmap",
     "name-rev",

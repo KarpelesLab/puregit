@@ -99,6 +99,18 @@ impl Presentation {
         Ok(true)
     }
 
+    pub fn words_enabled(&self) -> bool {
+        self.style != Style::Lines
+    }
+
+    pub fn porcelain(&self) -> bool {
+        self.style == Style::Porcelain
+    }
+
+    pub fn color_enabled(&self) -> bool {
+        self.color
+    }
+
     pub fn bar(&self, sign: u8, count: usize, out: &mut Vec<u8>) {
         if count == 0 {
             return;

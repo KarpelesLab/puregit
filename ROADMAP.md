@@ -38,7 +38,7 @@ Each item is marked with what there is to build on:
 
 ### History and search
 
-- [ ] `range-diff` and `rerere` **[new]**.
+- [ ] `rerere` **[new]**.
 
 ### Plumbing for scripts
 

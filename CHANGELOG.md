@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compare patch series with `range-diff`. Match identical changes before
+  computing edit costs, then find a minimum-cost assignment for the
+  remaining patches. Include notes, merge resolutions, word changes and
+  dual-color output.
+
 - Reuse deinitialized submodule repositories without downloading objects
   again. Clone independent modules in parallel with `-j` and support
   `clone --remote-submodules`. Use the available CPU count for `-j0`.
