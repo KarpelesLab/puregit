@@ -28,7 +28,7 @@ mod staging;
 pub use staging::{IndexLock, Stage};
 pub(crate) mod submodule;
 
-pub use conversion::NoticeHandler;
+pub use conversion::{FilterHandler, FilterRequest, NoticeHandler};
 
 use crate::config::Config;
 use crate::discovery::{Environment, Location};
@@ -65,6 +65,7 @@ pub struct Repository {
     refs: RefStore<StdFs>,
     /// Told about the conversion of files; see `set_notice_handler`.
     pub(crate) notices: Option<NoticeHandler>,
+    filter_handler: Option<FilterHandler>,
     #[cfg(any(feature = "client", feature = "server"))]
     pub(crate) receive_hooks: Option<crate::server::ReceiveHookFactory>,
 }
@@ -209,6 +210,7 @@ impl Repository {
             odb: history::History::new(odb),
             refs,
             notices: None,
+            filter_handler: None,
             #[cfg(any(feature = "client", feature = "server"))]
             receive_hooks: None,
         };

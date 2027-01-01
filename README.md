@@ -335,6 +335,13 @@ matches git's HEAD, history, and checkout exactly).
   use an explicit signer via `Repository::commit_snapshot_with_signer`.
   The optional `signing` feature supplies native Ed25519 SSH and OpenPGP
   signing and verification with caller-supplied keys.
+- **Content filters** — configure `filter.<driver>.clean`, `.smudge` or
+  `.process` and select a driver with `.gitattributes`. Commands accept
+  quoted arguments without shell expansion. One-shot commands accept
+  `%f` for the path. Process filters negotiate version 2 and reuse the
+  same child across files. Use `cat-file --filters` to preview checkout.
+  The Rust library needs an explicit `Repository::set_filter_handler`
+  for non-LFS drivers. A failed required filter stops conversion.
 - **Git LFS** — pointer format, the local `.git/lfs/objects` store, clean/smudge
   filters wired into `add`/checkout, `.gitattributes` tracking, and the batch
   API + object transfer over HTTP — with a dependency-free JSON reader. The
@@ -403,9 +410,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
-- **External programs** — clean/smudge filters other than
-  LFS, textconv and external merge or diff drivers are not run. A filter that the
-  configuration says is required (`filter.<driver>.required`) is an error.
+- **External programs** — textconv and external merge or diff drivers are not run.
 
 ## Usage
 

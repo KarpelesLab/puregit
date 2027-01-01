@@ -619,7 +619,7 @@ fn working_tree_encoding() {
     pair.same(&["add", "x.set"]);
 }
 
-/// Drivers other than Git LFS are not run. That matters only if one is needed.
+/// Missing drivers and failing commands matter when the filter is required.
 #[test]
 fn external_filters() {
     let Some(ctx) = Ctx::new("eol-filter") else {

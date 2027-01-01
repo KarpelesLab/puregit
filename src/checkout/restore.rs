@@ -133,6 +133,7 @@ impl Repository {
                     paths.iter().map(Vec::as_slice),
                 )?,
             };
+            let filemode = opts.no_clobber && core_bool(self, "filemode", cfg!(unix))?;
             let mut writes = Vec::new();
             let mut removes = Vec::new();
             for path in &paths {
@@ -150,6 +151,9 @@ impl Repository {
                     continue;
                 };
                 if opts.no_clobber && existing.is_some() {
+                    if is_checked_out(&converter, &wd, path, mode, &id, filemode, None)? {
+                        continue;
+                    }
                     return Err(Error::Reference(alloc::format!(
                         "{} already exists, no checkout",
                         String::from_utf8_lossy(path)

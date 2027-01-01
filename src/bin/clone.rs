@@ -354,6 +354,7 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
         } else {
             Repository::init_with(&dest, algo)?
         };
+        filters::enable(&mut repo);
         print_notices(&mut repo, true);
         if !alternates.is_empty() {
             let data = format!("{}\n", alternates.join("\n"));

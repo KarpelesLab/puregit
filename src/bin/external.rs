@@ -27,6 +27,7 @@ pub(super) fn capture(
     let (stdin, writer) = oscall::io::pipe().map_err(|e| e.to_string())?;
     let (reader, stdout) = oscall::io::pipe().map_err(|e| e.to_string())?;
     let mut child = Command::new(exe.as_path())
+        .arg0(program)
         .args(args)
         .current_dir(repo.work_tree().unwrap_or(repo.git_dir()))
         .stdin(Stdio::Handle(stdin.as_handle()))

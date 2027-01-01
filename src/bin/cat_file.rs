@@ -20,9 +20,11 @@ pub(super) fn cmd_cat_file(args: &[String]) -> CmdResult {
     let mut flag: Option<&str> = None;
     let mut batch: Option<(bool, Option<String>)> = None;
     let mut positional = Vec::new();
+    let mut path = None;
     for a in args {
         match a.as_str() {
-            "-t" | "-s" | "-p" | "-e" => flag = Some(a.as_str()),
+            s if s.starts_with("--path=") => path = Some(&s[7..]),
+            "-t" | "-s" | "-p" | "-e" | "--filters" => flag = Some(a.as_str()),
             "--batch" => batch = Some((true, None)),
             "--batch-check" => batch = Some((false, None)),
             s if s.starts_with("--batch=") => batch = Some((true, Some(s[8..].to_string()))),
@@ -32,6 +34,9 @@ pub(super) fn cmd_cat_file(args: &[String]) -> CmdResult {
             s if s.starts_with('-') => return Err(unknown_option("cat-file", s, SYN)),
             s => positional.push(s),
         }
+    }
+    if path.is_some() && flag != Some("--filters") {
+        return Err(usage("cat-file", SYN));
     }
     if let Some((contents, fmt)) = batch {
         if !positional.is_empty() || flag.is_some() {
@@ -55,6 +60,17 @@ pub(super) fn cmd_cat_file(args: &[String]) -> CmdResult {
     let id = resolve_object(&repo, spec)?;
     let (ty, payload) = read_raw(&repo, &id)?;
     match flag {
+        "--filters" => {
+            let path = path
+                .or_else(|| spec.split_once(':').map(|(_, path)| path))
+                .filter(|path| !path.is_empty())
+                .ok_or("git cat-file --filters requires <object>:<path>")?;
+            if ty == ObjectType::Blob {
+                emit(&repo.convert_to_work_tree(path.as_bytes(), payload)?);
+            } else {
+                emit(&payload);
+            }
+        }
         "-t" => println!("{ty}"),
         "-s" => println!("{}", payload.len()),
         "-p" => match ty {

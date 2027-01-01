@@ -7,9 +7,8 @@
 //! `filter` driver comes first, then encoding, line endings and keywords; into
 //! the work tree it is the reverse.
 //!
-//! The only driver there is is Git LFS. Any other one named by the attributes is
-//! an error if the configuration says it is required. Otherwise the file is
-//! taken as it is, as git does with a driver that is not configured.
+//! Git LFS runs in-process. Other configured drivers are handled only by an
+//! explicitly installed callback. Required filters fail if unavailable.
 
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
@@ -35,7 +34,42 @@ use crate::worktree_fs::{WorkDir, WorkEntry};
 pub type NoticeHandler =
     Arc<dyn Fn(&ConversionNotice) + Send + Sync + UnwindSafe + RefUnwindSafe + 'static>;
 
+/// One configured conversion. The pathname is relative to the work tree.
+/// The command comes from configuration, never from the attribute file.
+pub struct FilterRequest<'a> {
+    /// Driver selected by the filter attribute.
+    pub driver: &'a str,
+    /// Configured process or one-shot command.
+    pub command: &'a str,
+    /// Whether the command speaks Git's long-running filter protocol.
+    pub process: bool,
+    /// True for smudge, false for clean.
+    pub checkout: bool,
+    /// Unquoted path bytes.
+    pub path: &'a [u8],
+    /// Input for the driver.
+    pub input: &'a [u8],
+}
+
+/// Opt-in handler for external filters. Return None on failure or when the
+/// requested capability is unavailable. Only required filters then fail
+/// the operation. An explicit error always stops the operation.
+pub type FilterHandler = Arc<
+    dyn Fn(&Repository, FilterRequest<'_>) -> Result<Option<Vec<u8>>>
+        + Send
+        + Sync
+        + UnwindSafe
+        + RefUnwindSafe
+        + 'static,
+>;
+
 impl Repository {
+    /// Allow the caller to process configured clean and smudge filters.
+    /// By default no external commands are run, even for required drivers.
+    pub fn set_filter_handler(&mut self, handler: Option<FilterHandler>) {
+        self.filter_handler = handler;
+    }
+
     /// Sets the function to be told what `git` prints as a warning, or as an
     /// error that does not stop it, when the content of files is converted: that
     /// the line endings of a file being staged will change (`core.safecrlf`), or
@@ -109,14 +143,14 @@ pub(crate) struct AtPath {
     conversion: Conversion,
     /// Whether the file goes through Git LFS.
     lfs: bool,
-    /// The filter driver that must be used, but cannot.
-    required: Option<Vec<u8>>,
+    driver: Option<alloc::string::String>,
+    unavailable: bool,
 }
 
 impl AtPath {
     /// Whether the file and the blob are the same.
     pub(crate) fn is_noop(&self) -> bool {
-        !self.lfs && self.required.is_none() && self.conversion.is_noop()
+        !self.lfs && self.driver.is_none() && self.conversion.is_noop()
     }
 
     pub(crate) fn is_lfs(&self) -> bool {
@@ -125,7 +159,7 @@ impl AtPath {
 
     /// Whether nothing can be done with the file for want of a filter.
     pub(crate) fn needs_filter(&self) -> bool {
-        self.required.is_some()
+        self.unavailable
     }
 }
 
@@ -212,12 +246,67 @@ impl<'r> Converter<'r> {
             && let AttributeValue::Value(driver) = self.attributes.get(path, "filter")
         {
             at.lfs = driver == b"lfs";
-            let required = |name| self.config.get_bool("filter", Some(name), "required");
-            if !at.lfs && core::str::from_utf8(&driver).ok().and_then(required) == Some(true) {
-                at.required = Some(driver);
+            if !at.lfs
+                && let Ok(name) = core::str::from_utf8(&driver)
+            {
+                let configured = |key| {
+                    self.config
+                        .get("filter", Some(name), key)
+                        .is_some_and(|v| !v.is_empty())
+                };
+                let required = self.config.get_bool("filter", Some(name), "required") == Some(true);
+                let available = self.repo.filter_handler.is_some();
+                at.unavailable =
+                    required && (!available || !(configured("clean") || configured("process")));
+                if required
+                    || (available && ["clean", "smudge", "process"].into_iter().any(configured))
+                {
+                    at.driver = Some(name.into());
+                }
             }
         }
         Ok(at)
+    }
+
+    fn filter(
+        &self,
+        at: &AtPath,
+        path: &[u8],
+        input: &[u8],
+        checkout: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(name) = &at.driver else {
+            return Ok(None);
+        };
+        let get = |key| {
+            self.config
+                .get("filter", Some(name), key)
+                .filter(|s| !s.is_empty())
+        };
+        let process = get("process");
+        let command = process.or_else(|| get(if checkout { "smudge" } else { "clean" }));
+        if let (Some(command), Some(run)) = (command, &self.repo.filter_handler)
+            && let Some(bytes) = run(
+                self.repo,
+                FilterRequest {
+                    driver: name,
+                    command,
+                    process: process.is_some(),
+                    checkout,
+                    path,
+                    input,
+                },
+            )?
+        {
+            return Ok(Some(bytes));
+        }
+        // Git does not require a smudge step for a completely unspecified driver.
+        if self.config.get_bool("filter", Some(name), "required") == Some(true)
+            && (!checkout || command.is_some() || get("clean").is_some())
+        {
+            return Err(self.unavailable(path, name.as_bytes(), checkout));
+        }
+        Ok(None)
     }
 
     /// Converts the content of the file at `path` to what staging it stores.
@@ -228,8 +317,8 @@ impl<'r> Converter<'r> {
         mut content: Cow<'c, [u8]>,
         how: Clean<'_>,
     ) -> Result<Cow<'c, [u8]>> {
-        if let Some(driver) = &at.required {
-            return Err(self.unavailable(path, driver, false));
+        if let Some(filtered) = self.filter(at, path, &content, false)? {
+            content = Cow::Owned(filtered);
         }
         if at.lfs {
             // A file that still holds a pointer (its object was never fetched)
@@ -279,15 +368,6 @@ impl<'r> Converter<'r> {
         id: &ObjectId,
         report: bool,
     ) -> Result<Vec<u8>> {
-        if let Some(driver) = &at.required {
-            let name = core::str::from_utf8(driver).unwrap_or_default();
-            // Declaring it as required, and nothing else, only prevents staging.
-            if (["clean", "smudge", "process"].iter())
-                .any(|key| self.config.get("filter", Some(name), key).is_some())
-            {
-                return Err(self.unavailable(path, driver, true));
-            }
-        }
         if at.lfs {
             let content = self.repo.lfs_smudge(&blob)?;
             if content != blob {
@@ -295,7 +375,7 @@ impl<'r> Converter<'r> {
             }
         }
         if at.conversion.is_noop() {
-            return Ok(blob);
+            return Ok(self.filter(at, path, &blob, true)?.unwrap_or(blob));
         }
         let notice = |notice| {
             if report {
@@ -303,15 +383,25 @@ impl<'r> Converter<'r> {
             }
         };
         let content = (at.conversion).to_work_tree(path, Cow::Owned(blob), &id.to_hex(), &notice);
-        Ok(content.into_owned())
+        Ok(self
+            .filter(at, path, &content, true)?
+            .unwrap_or_else(|| content.into_owned()))
     }
 
     /// Brings a blob into the form that staging the file at `path` anew would
     /// give it, for merging (`merge.renormalize`).
     pub(crate) fn renormalize(&self, path: &[u8], blob: Vec<u8>) -> Result<Vec<u8>> {
         let at = self.at(path)?;
-        if let Some(driver) = &at.required {
-            return Err(self.unavailable(path, driver, false));
+        if at.driver.is_some() {
+            let id = crate::hash::hash_object(self.repo.algo(), ObjectType::Blob, &blob);
+            let smudged = self.smudge(&at, path, blob, &id, false)?;
+            let how = Clean {
+                renormalize: true,
+                ..Clean::compare(None)
+            };
+            return self
+                .clean(&at, path, Cow::Owned(smudged), how)
+                .map(Cow::into_owned);
         }
         let content = at.conversion.renormalize(path, Cow::Owned(blob))?;
         Ok(content.into_owned())
@@ -346,7 +436,7 @@ impl<'r> Converter<'r> {
         let is = |content: &[u8]| {
             crate::hash::hash_object(self.repo.algo(), ObjectType::Blob, content) == e.id
         };
-        at.required.is_some()
+        at.unavailable
             || is(&file.content)
             || file.content.contains(&b'\r') && is(&without_crlf(&file.content))
     }

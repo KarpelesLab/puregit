@@ -24,8 +24,8 @@ The CLI can run client and server hooks and an editor. Running programs named by
 only what git itself would run, after the `safe.directory` check, never from a tree
 being checked out, and always something a library user has to ask for.
 
-- [ ] Clean and smudge filters other than LFS, including the long-running process
-      protocol. A filter marked `required` is an error until then.
+- [ ] Optional delayed checkout for process filters **[partial]**. Clean
+      and smudge requests run synchronously over protocol v2.
 - [ ] `textconv`, external diff and merge drivers, `difftool` and `mergetool`.
 - [ ] Credential helpers: `credential.helper` and the `credential` protocol. Library
       users can supply a callback.

@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Apply one-shot clean and smudge filters and long-running v2 filter
+  processes during conversion. Add a Rust callback and CLI `cat-file
+  --filters`. Skip unchanged files in `checkout-index` without overwriting
+  local edits.
+
 - Sign commits, commit trees and tags with configured OpenPGP, SSH or
   X.509 programs. Verify original object bytes, respect SSH signer validity
   and revocation, and use the SHA-256 signature header where applicable.

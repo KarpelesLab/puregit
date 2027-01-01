@@ -249,8 +249,7 @@ pub enum ConversionError {
     /// The `working-tree-encoding` attribute is set without a value.
     NoEncodingName,
     /// The `filter` attribute names a driver that the configuration declares as
-    /// required (`filter.<driver>.required`), and that is not available: puregit
-    /// runs no external filters.
+    /// required (`filter.<driver>.required`), and that failed or was unavailable.
     Filter {
         /// The file.
         path: Vec<u8>,

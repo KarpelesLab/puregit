@@ -35,6 +35,7 @@ mod editor;
 mod external;
 mod fast;
 mod fetch;
+mod filters;
 mod format_patch;
 mod fsck;
 mod global;
@@ -748,6 +749,7 @@ fn open_optional() -> Result<Option<Repository>, Fail> {
         check_owner(&location, root)?;
     }
     let mut repo = Repository::open_at(location).map_err(plain)?;
+    filters::enable(&mut repo);
     print_notices(&mut repo, true);
     Ok(Some(repo))
 }
