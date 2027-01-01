@@ -2,7 +2,7 @@
 use super::*;
 use crate::repository::identity::Role;
 use crate::status::{ChangeKind, StatusOptions, UnmergedKind, UntrackedFiles};
-use crate::walk::TreeChange;
+use crate::walk::TreeVisit;
 use core::ffi::c_void;
 
 pub(super) fn operation(
@@ -133,20 +133,29 @@ pub unsafe extern "C" fn git_diff_tree_to_tree(
             }
             ObjectId::from_hex(repo.algo(), unsafe { cstr(p) }.unwrap_or_default()).map(Some)
         };
-        for e in
-            crate::walk::diff_trees(repo.history(), parse(old)?.as_ref(), parse(new)?.as_ref())?
-        {
-            let x = match e.change {
-                TreeChange::Added => b'A',
-                TreeChange::Deleted => b'D',
-                TreeChange::Modified => b'M',
-            };
-            let code = unsafe { cb(e.path.as_ptr(), e.path.len(), x, b' ', payload) };
-            if code != 0 {
-                return Ok(code);
-            }
-        }
-        Ok(GIT_OK)
+        let mut code = GIT_OK;
+        crate::walk::visit_tree_changes(
+            repo.history(),
+            parse(old)?,
+            parse(new)?,
+            |path, old, new| {
+                if old.or(new).is_some_and(|(mode, _)| mode.is_tree()) {
+                    return TreeVisit::Descend;
+                }
+                let x = match (old, new) {
+                    (None, _) => b'A',
+                    (_, None) => b'D',
+                    _ => b'M',
+                };
+                code = unsafe { cb(path.as_ptr(), path.len(), x, b' ', payload) };
+                if code == 0 {
+                    TreeVisit::Skip
+                } else {
+                    TreeVisit::Stop
+                }
+            },
+        )?;
+        Ok(code)
     })
 }
 

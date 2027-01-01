@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compare trees in path order with `walk::visit_tree_changes`. Skip
+  identical subtrees, borrow entry names from the tree payload and allow
+  callbacks to prune or end the walk. Share the implementation between
+  the CLI, Rust and C API. Add a wide-directory benchmark.
+
 - Ship a C header and extend the C API with tree, index, diff, status
   and remote iteration, staging, blob and tree writes, commits and local
   fetch and push. Honor the bare flag and preserve existing repositories

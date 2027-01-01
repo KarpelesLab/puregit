@@ -2766,68 +2766,25 @@ fn tree_changes(
     spec: &Pathspec,
     depth: Depth,
 ) -> Result<Vec<Change>, Fail> {
-    let read = |id: Option<ObjectId>| -> Result<Tree, Fail> {
-        match id.map(|id| repo.read_object(&id)).transpose()? {
-            None => Ok(Tree {
-                entries: Vec::new(),
-            }),
-            Some(Object::Tree(t)) => Ok(t),
-            Some(_) => Err("not a tree".into()),
-        }
-    };
+    use puregit::walk::{TreeVisit, visit_tree_changes};
     let mut out = Vec::new();
-    // Directories left to compare, as `(path with trailing slash, old, new)`.
-    let mut todo = vec![(Vec::new(), old, new)];
-    while let Some((dir, old, new)) = todo.pop() {
-        if old == new {
-            continue;
+    visit_tree_changes(repo.history(), old, new, |path, old, new| {
+        let dir = old.or(new).is_some_and(|(m, _)| m.is_tree());
+        if dir && depth != Depth::Entries {
+            return if spec.may_match_beneath(path) {
+                TreeVisit::Descend
+            } else {
+                TreeVisit::Skip
+            };
         }
-        let (old, new) = (read(old)?, read(new)?);
-        let mut sides: BTreeMap<&[u8], [Option<Entry>; 2]> = BTreeMap::new();
-        for (n, tree) in [&old, &new].into_iter().enumerate() {
-            for e in &tree.entries {
-                sides.entry(&e.name).or_default()[n] = Some((e.mode, e.id));
-            }
-        }
-        for (name, sides) in sides {
-            if sides[0] == sides[1] {
-                continue;
-            }
-            let path = [&dir, name].concat();
-            let is_dir = |e: &Entry| e.0 == FileMode::Tree;
-            let dirs = sides.map(|s| s.filter(|e| is_dir(e)).map(|e| e.1));
-            let has_dir = dirs != [None, None];
-            if depth == Depth::Entries {
-                if spec.matches(&path) || (has_dir && names_directory(spec, &path)) {
-                    let [old, new] = sides.map(|s| s.map(side_of));
-                    // A file in place of a directory is two changes.
-                    if dirs[0].is_some() == dirs[1].is_some() || old.is_none() || new.is_none() {
-                        out.push(Change::new(&path, old, new));
-                    } else {
-                        out.push(Change::new(&path, old, None));
-                        out.push(Change::new(&path, None, new));
-                    }
-                }
-                continue;
-            }
-            let [old, new] = sides.map(|s| s.filter(|e| !is_dir(e)).map(side_of));
-            if (old.is_some() || new.is_some()) && old != new && spec.matches(&path) {
-                out.push(Change::new(&path, old, new));
-            }
-            if has_dir && spec.may_match_beneath(&path) {
-                todo.push(([&path[..], b"/"].concat(), dirs[0], dirs[1]));
+        if spec.matches(path) || (dir && names_directory(spec, path)) {
+            out.push(Change::new(path, old.map(side_of), new.map(side_of)));
+            if depth == Depth::First {
+                return TreeVisit::Stop;
             }
         }
-        if depth == Depth::First && !out.is_empty() {
-            break;
-        }
-    }
-    // Directories sort as if they ended in a slash.
-    out.sort_by_cached_key(|c| {
-        let (old, new) = c.modes();
-        let dir = new.or(old) == Some(mode_num(FileMode::Tree));
-        [&c.path[..], if dir { b"/" } else { b"" }].concat()
-    });
+        TreeVisit::Skip
+    })?;
     Ok(out)
 }
 

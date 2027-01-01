@@ -499,3 +499,10 @@ files, measures local clone, status, log, diff and a two-parent merge, and
 checks the merged files, parents and work tree after each run. Pass
 `--files`, `--commits` and `--samples` to change the workload. Times are
 wall-clock medians on the same filesystem and are sensitive to cache state.
+
+
+For a single edit in a wide directory, run
+`python3 benchmarks/tree_diff.py target/release/puregit` on Unix. Pass
+several builds to compare them against Git. The benchmark checks the
+changed path, warms each executable, then reports median wall time and
+peak resident memory in the platform's `wait4` units.

@@ -103,6 +103,44 @@ pub struct TreeEntry {
     pub id: ObjectId,
 }
 
+/// A view into the original tree payload for streaming comparisons.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryRef<'a> {
+    pub mode: FileMode,
+    pub name: &'a [u8],
+    pub id: ObjectId,
+}
+
+pub(crate) fn parse_entry(algo: HashAlgo, payload: &[u8]) -> Result<(EntryRef<'_>, &[u8])> {
+    let space = payload
+        .iter()
+        .position(|&b| b == b' ')
+        .ok_or_else(|| Error::Parse("tree: entry missing mode separator".into()))?;
+    let mode = FileMode::from_octal(&payload[..space])?;
+    let rest = &payload[space + 1..];
+    let nul = rest
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| Error::Parse("tree: entry missing name terminator".into()))?;
+    let name = &rest[..nul];
+    if name.is_empty() || name.contains(&b'/') {
+        return Err(Error::Parse(
+            "tree: entry name is not a single path component".into(),
+        ));
+    }
+    let (raw, tail) = rest[nul + 1..]
+        .split_at_checked(algo.raw_len())
+        .ok_or_else(|| Error::Parse("tree: truncated entry id".into()))?;
+    Ok((
+        EntryRef {
+            mode,
+            name,
+            id: ObjectId::from_bytes(algo, raw)?,
+        },
+        tail,
+    ))
+}
+
 /// A parsed tree object: its entries in git's canonical order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tree {
@@ -114,43 +152,15 @@ pub struct Tree {
 impl Tree {
     /// Parses a tree payload under the repository's hash algorithm.
     pub fn parse(algo: HashAlgo, mut payload: &[u8]) -> Result<Self> {
-        let id_len = algo.raw_len();
         let mut entries = Vec::new();
-
         while !payload.is_empty() {
-            let space = payload
-                .iter()
-                .position(|&b| b == b' ')
-                .ok_or_else(|| Error::Parse("tree: entry missing mode separator".into()))?;
-            let mode = FileMode::from_octal(&payload[..space])?;
-
-            let rest = &payload[space + 1..];
-            let nul = rest
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| Error::Parse("tree: entry missing name terminator".into()))?;
-            let name = rest[..nul].to_vec();
-
-            // The doc comment on `TreeEntry::name` promises a single path
-            // component with no `/` or NUL; enforce that invariant here so the
-            // guarantee holds at the parse boundary rather than only being
-            // re-checked at the checkout sink (D1). The NUL cannot appear (it
-            // terminates the name), but an empty name or an embedded `/` can,
-            // and both are illegal in a git tree.
-            if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
-                return Err(Error::Parse(
-                    "tree: entry name is not a single path component".into(),
-                ));
-            }
-
-            let after_name = &rest[nul + 1..];
-            if after_name.len() < id_len {
-                return Err(Error::Parse("tree: truncated entry id".into()));
-            }
-            let id = ObjectId::from_bytes(algo, &after_name[..id_len])?;
-
-            entries.push(TreeEntry { mode, name, id });
-            payload = &after_name[id_len..];
+            let (e, rest) = parse_entry(algo, payload)?;
+            entries.push(TreeEntry {
+                mode: e.mode,
+                name: e.name.to_vec(),
+                id: e.id,
+            });
+            payload = rest;
         }
         Ok(Tree { entries })
     }

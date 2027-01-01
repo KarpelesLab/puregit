@@ -651,6 +651,9 @@ fn parents_if_present<D: ObjectDatabase>(odb: &D, id: &ObjectId) -> Result<Optio
     }
 }
 
+mod trees;
+pub use trees::{TreeVisit, visit_tree_changes};
+
 /// One entry of a tree-to-tree diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeDiffEntry {
@@ -679,40 +682,22 @@ pub fn diff_trees<D: ObjectDatabase>(
     old: Option<&ObjectId>,
     new: Option<&ObjectId>,
 ) -> Result<alloc::vec::Vec<TreeDiffEntry>> {
-    let old_map = match old {
-        Some(id) => flatten_tree(odb, id)?,
-        None => alloc::collections::BTreeMap::new(),
-    };
-    let new_map = match new {
-        Some(id) => flatten_tree(odb, id)?,
-        None => alloc::collections::BTreeMap::new(),
-    };
-
-    let mut out = alloc::vec::Vec::new();
-    for (path, (old_mode, old_id)) in &old_map {
-        match new_map.get(path) {
-            None => out.push(TreeDiffEntry {
-                path: path.clone(),
-                change: TreeChange::Deleted,
-            }),
-            Some((new_mode, new_id)) if new_mode != old_mode || new_id != old_id => {
-                out.push(TreeDiffEntry {
-                    path: path.clone(),
-                    change: TreeChange::Modified,
-                })
-            }
-            Some(_) => {}
+    let mut out = Vec::new();
+    visit_tree_changes(odb, old.copied(), new.copied(), |path, a, b| {
+        if a.or(b).is_some_and(|(m, _)| m.is_tree()) {
+            return TreeVisit::Descend;
         }
-    }
-    for path in new_map.keys() {
-        if !old_map.contains_key(path) {
-            out.push(TreeDiffEntry {
-                path: path.clone(),
-                change: TreeChange::Added,
-            });
-        }
-    }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+        let change = match (a, b) {
+            (None, _) => TreeChange::Added,
+            (_, None) => TreeChange::Deleted,
+            _ => TreeChange::Modified,
+        };
+        out.push(TreeDiffEntry {
+            path: path.to_vec(),
+            change,
+        });
+        TreeVisit::Skip
+    })?;
     Ok(out)
 }
 
