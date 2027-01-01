@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Expand quoted and nested Git aliases, detect cycles and pass shell
+  aliases their original arguments and directory prefix. Page terminal
+  output using global flags, environment and per-command configuration.
+
 - Send shallow boundaries with pushes. Honor `receive.shallowUpdate`,
   lock new boundaries during publication and preserve complete history.
 

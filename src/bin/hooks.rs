@@ -172,14 +172,7 @@ impl<'r> Hooks<'r> {
             }
         }
         env.extend(self.env.clone());
-        let env: Vec<_> = env
-            .into_iter()
-            .map(|(mut k, v)| {
-                k.push("=");
-                k.push(v);
-                k
-            })
-            .collect();
+        let env = global::environment(env);
         let (reader, writer) = match input {
             Some(_) => {
                 let (r, w) = oscall::io::pipe().map_err(|e| e.to_string())?;

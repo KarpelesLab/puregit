@@ -14,7 +14,8 @@ pub(super) fn parse(args: &mut Vec<Vec<u8>>) -> CmdResult {
         };
         match arg.as_slice() {
             b"--no-replace-objects" => NO_REPLACE.set(true),
-            b"--no-pager" | b"-P" => (),
+            b"--no-pager" | b"-P" => PAGINATE.set(Some(false)),
+            b"--paginate" | b"-p" => PAGINATE.set(Some(true)),
             b"-C" => {
                 let dir = next()?;
                 if !dir.is_empty() {
@@ -88,4 +89,144 @@ fn set(name: &str, value: impl AsRef<std::ffi::OsStr>) {
     unsafe {
         std::env::set_var(name, value);
     }
+}
+
+thread_local! {
+    static PAGINATE: std::cell::Cell<Option<bool>> = const {std::cell::Cell::new(None)};
+}
+
+use std::ffi::OsString;
+
+pub(super) fn environment(vars: BTreeMap<OsString, OsString>) -> Vec<OsString> {
+    vars.into_iter()
+        .map(|(mut key, value)| {
+            key.push("=");
+            key.push(value);
+            key
+        })
+        .collect()
+}
+
+pub(super) fn program(repo: Option<&Repository>, name: &str) -> Result<PathBuf, Fail> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let program = oscall::process::find_program_vec(name, path.as_os_str())
+        .map_err(|_| format!("cannot run {name}: No such file or directory"))?;
+    let path = discovery::real_path(os_path(&program))?;
+    if let Some(root) = repo.and_then(Repository::work_tree)
+        && path.starts_with(discovery::real_path(root)?)
+    {
+        return Err(format!("refusing to run '{name}' from the work tree").into());
+    }
+    Ok(path)
+}
+
+pub(super) fn wait(child: &mut oscall::process::Child) -> Result<ExitCode, Fail> {
+    loop {
+        match child.wait() {
+            Err(e) if e.kind() == oscall::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string().into()),
+            Ok(status) => return Ok(ExitCode::from(status.code().unwrap_or(1) as u8)),
+        }
+    }
+}
+
+/// Connect another invocation of this executable to the pager. This keeps
+/// Rust's standard output handle intact and propagates the command's status.
+pub(super) fn page(raw: &[Vec<u8>]) -> Result<Option<ExitCode>, Fail> {
+    use oscall::{
+        AsHandle,
+        process::{Command, Stdio},
+    };
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal()
+        || PAGINATE.get() == Some(false)
+        || std::env::var_os("GIT_PAGER_IN_USE").is_some()
+    {
+        return Ok(None);
+    }
+    let Some(cmd) = raw.first().and_then(|v| std::str::from_utf8(v).ok()) else {
+        return Ok(None);
+    };
+    if cmd.starts_with('-') || !SUBCOMMANDS.contains(&cmd) {
+        return Ok(None);
+    }
+    let repo = open_optional()?;
+    let cfg = match &repo {
+        Some(repo) => repo.effective_config()?,
+        None => puregit::config::Config::of_user()?,
+    };
+    let by_command = cfg.get("pager", None, cmd);
+    let default = matches!(
+        cmd,
+        "log"
+            | "show"
+            | "diff"
+            | "blame"
+            | "annotate"
+            | "shortlog"
+            | "reflog"
+            | "range-diff"
+            | "grep"
+            | "cherry"
+    );
+    let enabled = PAGINATE
+        .get()
+        .or_else(|| by_command.map(|s| status_bool(s).unwrap_or(true)))
+        .unwrap_or(default);
+    if !enabled {
+        return Ok(None);
+    }
+    let pager = std::env::var("GIT_PAGER")
+        .ok()
+        .or_else(|| {
+            by_command
+                .filter(|s| status_bool(s).is_none())
+                .map(str::to_owned)
+        })
+        .or_else(|| cfg.get("core", None, "pager").map(str::to_owned))
+        .or_else(|| std::env::var("PAGER").ok())
+        .unwrap_or_else(|| "less".into());
+    if matches!(pager.as_str(), "" | "cat") {
+        return Ok(None);
+    }
+    let words = editor::words(&pager)?;
+    let Some((name, options)) = words.split_first() else {
+        return Ok(None);
+    };
+    let exe = match program(repo.as_ref(), name) {
+        Ok(path) => path,
+        Err(_) if name == "less" => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let me = std::env::current_exe()?;
+    let mut vars: BTreeMap<_, _> = std::env::vars_os().collect();
+    vars.insert("GIT_PAGER_IN_USE".into(), "true".into());
+    let command_env = environment(vars.clone());
+    vars.entry("LESS".into()).or_insert_with(|| "FRX".into());
+    vars.entry("LV".into()).or_insert_with(|| "-c".into());
+    let pager_env = environment(vars);
+    let (read, write) = oscall::io::pipe().map_err(|e| e.to_string())?;
+    let mut pager = Command::new(exe.as_path())
+        .args(options)
+        .env(&pager_env)
+        .stdin(Stdio::Handle(read.as_handle()))
+        .spawn()
+        .map_err(|e| format!("cannot start pager: {e}"))?;
+    drop(read);
+    let mut args: Vec<OsString> = vec!["--no-pager".into()];
+    if NO_REPLACE.get() {
+        args.push("--no-replace-objects".into());
+    }
+    args.extend(raw.iter().map(|v| os_path(v).into_os_string()));
+    let command = Command::new(me.as_path())
+        .args(&args)
+        .env(&command_env)
+        .stdout(Stdio::Handle(write.as_handle()))
+        .spawn();
+    drop(write);
+    let result = command
+        .map_err(|e| Fail::from(e.to_string()))
+        .and_then(|mut child| wait(&mut child));
+    let _ = wait(&mut pager)?;
+    result.map(Some)
 }

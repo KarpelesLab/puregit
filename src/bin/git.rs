@@ -7,6 +7,7 @@
 //! rather than silently ignored.
 
 mod add;
+mod alias;
 mod am;
 mod apply;
 mod archive;
@@ -245,6 +246,14 @@ fn main() -> ExitCode {
     let mut raw: Vec<Vec<u8>> = std::env::args_os().skip(1).map(arg_bytes).collect();
     if let Err(e) = global::parse(&mut raw) {
         return finish(Err(e));
+    }
+    match alias::expand(&mut raw).and_then(|status| match status {
+        Some(code) => Ok(Some(code)),
+        None => global::page(&raw),
+    }) {
+        Ok(Some(code)) => return code,
+        Ok(None) => (),
+        Err(e) => return finish(Err(e)),
     }
     let args: Vec<String> = raw
         .iter()
@@ -663,6 +672,8 @@ const SUBCOMMANDS: &[&str] = &[
     "config",
     "ls-files",
     "gc",
+    "commit-graph",
+    "multi-pack-index",
     "pack-refs",
     "repack",
     "fsck",

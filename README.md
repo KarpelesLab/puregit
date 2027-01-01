@@ -106,7 +106,11 @@ matches git's HEAD, history, and checkout exactly).
   shallow boundary, enable `receive.shallowUpdate` on the receiver.
 - **Configuration** includes system, global, local, worktree and command
   settings, including URL-conditional includes. Pass options with `-c` and
-  `--config-env`, and select the checkout with `-C`, `--git-dir` and
+  `--config-env`. Use `alias.<name>` for quoted command aliases or explicit
+  `!` shell aliases. Shell aliases run from the repository root with
+  `GIT_PREFIX` set. Terminal output supports `--paginate`, `--no-pager`,
+  `GIT_PAGER`, `pager.<command>`, `core.pager` and `PAGER`. Pager commands
+  accept quoted arguments without shell expansion. Select the checkout with `-C`, `--git-dir` and
   `--work-tree`. Use `config --show-origin`
   to inspect their sources or `config --file <path> --edit` to open a file.
 - **Tree walks** use `walk::visit_tree` for ordered traversal with optional

@@ -277,3 +277,90 @@ fn regular_expression_config_queries() {
         }
     }
 }
+
+#[test]
+fn aliases_preserve_quoted_arguments_and_command_precedence() {
+    let Some(c) = Ctx::new("aliases") else { return };
+    let (g, p) = c.pair("alias");
+    let modern = c
+        .git_ok(&g, &["--version"])
+        .starts_with("git version 2.55.");
+    for dir in [&g, &p] {
+        for (key, value) in [
+            ("brief", "status --short"),
+            ("files", "ls-files -- 'sp ace.txt'"),
+            ("ss", "brief --branch"),
+            ("custom", r#"-c "demo.value=two words" config demo.value"#),
+            ("status", "log --oneline"),
+            ("recursive", "recursive --all"),
+            ("one", "two"),
+            ("two", "three"),
+            ("three", "two"),
+            ("bad", "log 'unclosed"),
+            ("escape", "-C / status"),
+            ("broken", "nonexistent-command"),
+            ("label", "config demo.label ''"),
+        ] {
+            c.git_ok(dir, &["config", &format!("alias.{key}"), value]);
+        }
+        write(dir, "new", "local");
+    }
+    for args in [
+        &["brief"][..],
+        &["ss"],
+        &["files"],
+        &["custom"],
+        &["label"],
+        &["config", "demo.label"],
+        &["status", "-s"],
+        &["recursive"],
+        &["bad"],
+        &["escape"],
+        &["broken"],
+        &["-c", "alias.showhead=rev-parse HEAD", "showhead"],
+        &["-p", "--no-pager", "log", "-1", "--oneline"],
+    ] {
+        let (a, b) = c.same(&g, &p, args);
+        if modern {
+            assert_eq!(a.err(), b.err(), "{args:?}");
+        }
+    }
+    if modern {
+        let (a, b) = c.same(&g, &p, &["one"]);
+        assert_eq!(a.err(), b.err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_aliases_receive_prefix_and_verbatim_arguments() {
+    let Some(c) = Ctx::new("shell-alias") else {
+        return;
+    };
+    let (g, p) = c.pair("shell");
+    for dir in [&g, &p] {
+        c.git_ok(
+            dir,
+            &[
+                "config",
+                "alias.args",
+                r#"!f() { test -d .git && printf '<%s>\n' "$GIT_PREFIX" "$@" ; }; f"#,
+            ],
+        );
+        c.git_ok(dir, &["config", "alias.denied", "!exit 17"]);
+    }
+    let args = ["args", "sp ace", "", "$HOME", ";", "'", "*"];
+    let (_, out) = c.same(&g.join("dir"), &p.join("dir"), &args);
+    assert!(out.out().starts_with("<dir/>"), "{}", out.out());
+    assert_eq!(c.same(&g, &p, &["denied"]).1.code, 17);
+    let deny = c.run_full(
+        Tool::Pure,
+        &p,
+        &args,
+        None,
+        &[("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")],
+    );
+    assert_eq!(deny.code, 128);
+    assert!(deny.err().contains("dubious ownership"));
+    assert!(deny.out().is_empty());
+}
