@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stage incoming daemon and SSH pushes on disk until hooks and policy
+  checks finish. Read fragmented pack frames incrementally, without
+  repeatedly inflating a growing prefix while waiting for the trailer.
+
 - Stream fetches and clones over TCP and SSH to disk as packets arrive,
   with support for raw and multiplexed packs, shallow boundaries and
   partial clone backfills.

@@ -168,11 +168,6 @@ impl Policy {
         self.advertise_atomic
     }
 
-    /// The largest pack to accept, in bytes.
-    pub(super) fn max_input(&self) -> Option<u64> {
-        self.max_input
-    }
-
     /// Whether `receive.hideRefs` or `transfer.hideRefs` hides the ref `name`.
     pub(super) fn hides(&self, name: &str) -> bool {
         self.hidden.hides(name)
@@ -213,6 +208,7 @@ struct Quarantine<'a, D> {
     received: crate::odb::Incoming,
     ids: Vec<ObjectId>,
     indexed: Option<Vec<u8>>,
+    pending: RefCell<Option<crate::repository::incoming::PendingPack>>,
 }
 
 impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
@@ -223,6 +219,7 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
             received: Default::default(),
             ids: Vec::new(),
             indexed: None,
+            pending: RefCell::new(None),
         };
         if pack.is_empty() {
             return Ok(quarantine);
@@ -239,6 +236,39 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
                     _ => one_line(&e.to_string()),
                 },
             )?;
+        if policy.fsck {
+            quarantine.fsck()?;
+        }
+        Ok(quarantine)
+    }
+
+    fn stream(
+        base: &'a D,
+        repo: &Repository,
+        input: &mut dyn std::io::Read,
+        policy: &Policy,
+    ) -> core::result::Result<Self, String> {
+        let limit = policy
+            .max_input
+            .unwrap_or(u64::MAX)
+            .min(2 * 1024 * 1024 * 1024);
+        let prepared = repo
+            .prepare_pack(
+                |out| crate::pack::copy_stream(input, out, base.algo(), limit),
+                true,
+            )
+            .map_err(|e| match e {
+                Error::Pack(msg) => one_line(&msg),
+                _ => one_line(&e.to_string()),
+            })?;
+        let keep = prepared.ids.len() >= policy.unpack_limit;
+        let quarantine = Self {
+            base,
+            ids: prepared.ids,
+            received: crate::odb::Incoming::from_file(prepared.pack, prepared.index),
+            indexed: None,
+            pending: RefCell::new(keep.then_some(prepared.pending)),
+        };
         if policy.fsck {
             quarantine.fsck()?;
         }
@@ -267,11 +297,18 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
         if wanted.is_empty() {
             return Ok(());
         }
+        let indexed = self.indexed.is_some() || self.pending.borrow().is_some();
         if let Some(repo) = repo
-            && let Some(idx) = &self.indexed
+            && indexed
         {
             if self.ids.iter().all(|id| wanted.contains(id)) {
-                return self.received.install(repo.objects(), idx);
+                if let Some(idx) = &self.indexed {
+                    return self.received.install(repo.objects(), idx);
+                }
+                let pending = self.pending.take().expect("file-backed pack");
+                pending.publish(false)?;
+                self.received.attach(repo.objects());
+                return Ok(());
             }
             // There can be extra objects, or more than one command and only
             // some accepted. A delta may depend on a refused object's bytes.
@@ -645,6 +682,11 @@ struct Push<'a, D, V: Vfs> {
     warnings: RefCell<Vec<&'static str>>,
 }
 
+pub(super) enum Request<'a> {
+    Buffered(&'a [u8]),
+    Stream(&'a [u8], &'a mut dyn std::io::Read),
+}
+
 /// Handles a push: see the [module docs](self). `repo` is the repository that
 /// `odb` and `refs` are part of, if there is one.
 pub(super) fn receive<D, V>(
@@ -652,7 +694,7 @@ pub(super) fn receive<D, V>(
     refs: &RefStore<V>,
     repo: Option<&Repository>,
     policy: &Policy,
-    request: &[u8],
+    request: Request<'_>,
     hook: &UpdateHook<'_>,
     post: &PostReceiveHook<'_>,
 ) -> Result<Vec<u8>>
@@ -662,10 +704,19 @@ where
 {
     // The commands are pkt-lines up to the first flush; then comes the pack,
     // unless there is nothing but deletions.
+    let (request, stream) = match request {
+        Request::Buffered(bytes) => (bytes, None),
+        Request::Stream(commands, input) => (commands, Some(input)),
+    };
     let (command_bytes, pack_start) = split_at_flush(request)?;
     let packets = pktline::decode_all(command_bytes)?;
     let req = PushRequest::parse(odb.algo(), &packets)?;
-    let quarantine = Quarantine::unpack(odb, &request[pack_start..], policy);
+    let quarantine = match (repo, stream) {
+        (Some(repo), Some(input)) if req.commands.iter().any(|c| !c.new.is_zero()) => {
+            Quarantine::stream(odb, repo, input, policy)
+        }
+        _ => Quarantine::unpack(odb, &request[pack_start..], policy),
+    };
 
     let mut outcomes = Outcomes(alloc::vec![None; req.commands.len()]);
     let mut warnings = Vec::new();

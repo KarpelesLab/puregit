@@ -57,13 +57,13 @@ pub fn inflate_exact(data: &[u8], max: usize) -> Result<(Vec<u8>, usize)> {
 
 /// Like [`inflate_capped`], but also returns the consumed zlib stream length.
 pub fn inflate_counted(data: &[u8], max: usize) -> Result<(Vec<u8>, usize)> {
-    decode_counted(compcol::zlib::Decoder::new(), data, max)
+    decode_counted(compcol::zlib::Decoder::new(), data, max, true)
 }
 
 /// Decode a gzip member, bounding the expanded body of a smart HTTP request.
 #[cfg(feature = "server")]
 pub fn gunzip_capped(data: &[u8], max: usize) -> Result<Vec<u8>> {
-    let (bytes, consumed) = decode_counted(compcol::gzip::Decoder::new(), data, max)?;
+    let (bytes, consumed) = decode_counted(compcol::gzip::Decoder::new(), data, max, true)?;
     if consumed != data.len() {
         return Err(Error::Compression("trailing data after gzip stream".into()));
     }
@@ -91,6 +91,15 @@ pub(crate) fn inflate_reader(
     reader: &mut impl std::io::BufRead,
     max: usize,
 ) -> Result<(Vec<u8>, usize)> {
+    read_member(reader, max, true)
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn read_member(
+    reader: &mut impl std::io::BufRead,
+    max: usize,
+    collect: bool,
+) -> Result<(Vec<u8>, usize)> {
     struct Stream<'a, R>(&'a mut R);
     impl<R: std::io::BufRead> Input for Stream<'_, R> {
         fn bytes(&mut self) -> Result<&[u8]> {
@@ -100,13 +109,14 @@ pub(crate) fn inflate_reader(
             self.0.consume(n);
         }
     }
-    decode_counted(compcol::zlib::Decoder::new(), Stream(reader), max)
+    decode_counted(compcol::zlib::Decoder::new(), Stream(reader), max, collect)
 }
 
 fn decode_counted(
     mut dec: impl compcol::Decoder,
     mut data: impl Input,
     max: usize,
+    collect: bool,
 ) -> Result<(Vec<u8>, usize)> {
     use compcol::Status;
     let mut out = Vec::new();
@@ -116,6 +126,7 @@ fn decode_counted(
     let mut scratch = [0u8; 16 * 1024];
 
     let mut consumed = 0usize;
+    let mut written = 0usize;
     loop {
         let chunk = data.bytes()?;
         if chunk.is_empty() {
@@ -123,9 +134,12 @@ fn decode_counted(
         }
         let (progress, status) = dec.decode(chunk, &mut scratch).map_err(map_err)?;
         data.advance(progress.consumed);
-        out.extend_from_slice(&scratch[..progress.written]);
+        written = written.saturating_add(progress.written);
+        if collect {
+            out.extend_from_slice(&scratch[..progress.written]);
+        }
         consumed += progress.consumed;
-        if out.len() > max {
+        if written > max {
             return Err(Error::Compression("inflate exceeded declared size".into()));
         }
         match status {
@@ -147,8 +161,11 @@ fn decode_counted(
     // nothing left to write means the input was truncated mid-stream.
     loop {
         let (progress, status) = dec.finish(&mut scratch).map_err(map_err)?;
-        out.extend_from_slice(&scratch[..progress.written]);
-        if out.len() > max {
+        written = written.saturating_add(progress.written);
+        if collect {
+            out.extend_from_slice(&scratch[..progress.written]);
+        }
+        if written > max {
             return Err(Error::Compression("inflate exceeded declared size".into()));
         }
         match status {

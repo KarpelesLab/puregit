@@ -301,6 +301,75 @@ pub fn pack_frame_end(data: &[u8], offset: usize, algo: HashAlgo) -> Result<usiz
     Ok(frame.body + data.inflate(frame.body, frame.size)?.1)
 }
 
+/// A push has no terminator. Copy through the checksum without waiting for
+/// EOF, walking each zlib member once regardless of network fragmentation.
+#[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
+pub(crate) fn copy_stream(
+    input: &mut dyn std::io::Read,
+    output: &mut dyn std::io::Write,
+    algo: HashAlgo,
+    limit: u64,
+) -> Result<()> {
+    use std::io::{BufReader, Read};
+    struct Tee<'a> {
+        input: &'a mut dyn Read,
+        output: &'a mut dyn std::io::Write,
+        remaining: u64,
+    }
+    impl Read for Tee<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = loop {
+                match self.input.read(buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => break other?,
+                }
+            };
+            if n as u64 > self.remaining {
+                return Err(std::io::Error::other("pack exceeds maximum allowed size"));
+            }
+            self.output.write_all(&buf[..n])?;
+            self.remaining -= n as u64;
+            Ok(n)
+        }
+    }
+    fn varint(input: &mut impl Read, buf: &mut [u8; 10]) -> Result<usize> {
+        for (i, byte) in buf.iter_mut().enumerate() {
+            input.read_exact(core::slice::from_mut(byte))?;
+            if *byte < 128 {
+                return Ok(i + 1);
+            }
+        }
+        Err(Error::Pack("pack: invalid varint".into()))
+    }
+    let mut stream = BufReader::with_capacity(
+        65536,
+        Tee {
+            input,
+            output,
+            remaining: limit,
+        },
+    );
+    let mut header = [0; 12];
+    stream.read_exact(&mut header)?;
+    let count = check_header(&header)?;
+    let mut id = [0; 32];
+    let mut var = [0; 10];
+    for _ in 0..count {
+        let len = varint(&mut stream, &mut var)?;
+        let (kind, size, _) = parse_entry_header_at(&var[..len], 0)?;
+        match kind {
+            PackObjectType::OfsDelta => {
+                varint(&mut stream, &mut var)?;
+            }
+            PackObjectType::RefDelta => stream.read_exact(&mut id[..algo.raw_len()])?,
+            _ => {}
+        }
+        compress::read_member(&mut stream, size, false)?;
+    }
+    stream.read_exact(&mut id[..algo.raw_len()])?;
+    Ok(())
+}
+
 /// A parsed v1 or v2 pack index (`*.idx`): the id→offset map for a [`Pack`].
 #[derive(Debug, Clone)]
 pub struct PackIndex {

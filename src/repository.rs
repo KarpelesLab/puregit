@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 pub(crate) mod conversion;
 mod history;
 pub mod identity;
-mod incoming;
+pub(crate) mod incoming;
 mod maintenance;
 mod staging;
 pub use staging::{IndexLock, Stage};

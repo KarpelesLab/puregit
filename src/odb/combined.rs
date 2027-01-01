@@ -41,6 +41,20 @@ pub(crate) struct Incoming {
 
 #[cfg(any(feature = "server", all(feature = "client", feature = "std")))]
 impl Incoming {
+    pub(crate) fn from_file(pack: crate::pack::FilePack, index: PackIndex) -> Self {
+        Self {
+            packed: Some(Arc::new(LoadedPack {
+                pack: Storage::Disk(pack),
+                index,
+            })),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn attach<V: Vfs + Clone>(&self, odb: &CombinedOdb<V>) {
+        odb.attach_loaded(self.packed.as_ref().expect("packed quarantine").clone());
+    }
+
     pub(crate) fn unpack(
         data: &[u8],
         algo: HashAlgo,
@@ -272,12 +286,18 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
 
     #[cfg(feature = "std")]
     pub(crate) fn attach_file(&self, pack: crate::pack::FilePack, index: PackIndex) {
+        self.attach_loaded(Arc::new(LoadedPack {
+            index,
+            pack: Storage::Disk(pack),
+        }));
+    }
+
+    #[cfg(feature = "std")]
+    fn attach_loaded(&self, loaded: Arc<LoadedPack>) {
         let mut packs = self.packs.write().unwrap_or_else(|e| e.into_inner());
-        if !packs.iter().any(|p| p.checksum() == Some(pack.hash)) {
-            packs.push(Arc::new(LoadedPack {
-                index,
-                pack: Storage::Disk(pack),
-            }));
+        let hash = loaded.checksum();
+        if !packs.iter().any(|p| p.checksum() == hash) {
+            packs.push(loaded);
         }
     }
 
@@ -304,10 +324,7 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         let stem = format!("pack/pack-{hash}");
         fs.write(&format!("{stem}.pack"), pack.as_bytes())?;
         fs.write(&format!("{stem}.idx"), idx)?;
-        let mut packs = self.packs.write().unwrap_or_else(|e| e.into_inner());
-        if !packs.iter().any(|p| p.checksum() == Some(hash)) {
-            packs.push(loaded);
-        }
+        self.attach_loaded(loaded);
         Ok(())
     }
 

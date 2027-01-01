@@ -609,12 +609,20 @@ pub fn serve_receive_pack_stream<S: std::io::Read + std::io::Write>(
         .flush()
         .map_err(|e| crate::error::Error::Io(e.to_string()))?;
 
-    let limit = receive::Policy::of(repo)?.max_input();
-    let request = read_receive_request(stream, repo.algo(), limit)?;
-    if request.is_empty() {
-        return Ok(()); // client sent a flush with no commands — nothing to do
+    let policy = receive::Policy::of(repo)?;
+    let commands = read_receive_commands(stream)?;
+    if commands.is_empty() || commands == b"0000" {
+        return Ok(());
     }
-    let response = receive_pack_with(repo, &request, hook)?;
+    let response = receive::receive(
+        repo.objects(),
+        repo.refs(),
+        Some(repo),
+        &policy,
+        receive::Request::Stream(&commands, stream),
+        hook,
+        &|_| {},
+    )?;
     stream
         .write_all(&response)
         .map_err(|e| crate::error::Error::Io(e.to_string()))?;
@@ -623,29 +631,8 @@ pub fn serve_receive_pack_stream<S: std::io::Read + std::io::Write>(
         .map_err(|e| crate::error::Error::Io(e.to_string()))
 }
 
-/// The largest packfile the streaming SSH `receive-pack` reader will accept, a
-/// backstop against an endless push consuming memory without bound.
-const MAX_RECEIVE_PACK_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
-/// Reads a `receive-pack` request off a stream: the ref-update command pkt-lines
-/// through their terminating flush, then — unless every command is a deletion —
-/// the packfile that follows. The returned buffer is exactly what
-/// [`receive_pack_with`] parses (commands + flush + pack).
-///
-/// The command list is flush-terminated, so it reads cleanly; the packfile is
-/// not, so [`read_full_pack`] delimits it by walking its frames. A delete-only
-/// push carries no pack, and reading one would block forever waiting for bytes
-/// the client will never send — so the commands are parsed first to decide.
-///
-/// A pack larger than `limit` (`receive.maxInputSize`) is not read to its end:
-/// what is returned then is too large as well, and gets refused.
-fn read_receive_request<S: std::io::Read>(
-    stream: &mut S,
-    algo: crate::oid::HashAlgo,
-    limit: Option<u64>,
-) -> Result<Vec<u8>> {
-    use crate::protocol::PushRequest;
-
+/// Stop at the command flush. An all-deletion push sends no pack.
+fn read_receive_commands(stream: &mut impl std::io::Read) -> Result<Vec<u8>> {
     // 1. The command list: raw pkt-lines up to and including the flush-pkt.
     let mut buf = Vec::new();
     let mut packets = 0usize;
@@ -653,7 +640,7 @@ fn read_receive_request<S: std::io::Read>(
     // an empty or truncated command section.
     while let Ok((packet, raw)) = daemon::read_pktline(stream) {
         packets += 1;
-        if packets > 100_000 {
+        if packets > 100_000 || buf.len() + raw.len() > 32 * 1024 * 1024 {
             return Err(crate::error::Error::Protocol(
                 "ssh: receive-pack command count exceeded".into(),
             ));
@@ -663,118 +650,7 @@ fn read_receive_request<S: std::io::Read>(
             break;
         }
     }
-    if buf.is_empty() {
-        return Ok(buf);
-    }
-
-    // 2. Decide whether a pack follows: any create/update (non-zero `new`) means
-    //    the client will send one; a delete-only push sends none.
-    let (command_bytes, _) = split_at_flush(&buf)?;
-    let req = PushRequest::parse(algo, &pktline::decode_all(command_bytes)?)?;
-    let expects_pack = req.commands.iter().any(|c| !c.new.is_zero());
-    if expects_pack {
-        read_full_pack(stream, algo, limit, &mut buf)?;
-    }
     Ok(buf)
-}
-
-/// Appends a complete packfile read from `stream` onto `buf`, delimiting it by
-/// walking its frames (the pack has no on-wire terminator). Reads in chunks,
-/// retrying the frame walk as more bytes arrive, and stops the instant the last
-/// object and trailing checksum are present — so it never blocks waiting past the
-/// pack for bytes the client will not send.
-fn read_full_pack<S: std::io::Read>(
-    stream: &mut S,
-    algo: crate::oid::HashAlgo,
-    limit: Option<u64>,
-    buf: &mut Vec<u8>,
-) -> Result<()> {
-    let start = buf.len();
-    let id_len = algo.raw_len();
-    let mut chunk = [0u8; 65536];
-
-    // Ensure the 12-byte header is present, then read the declared object count.
-    fill_to(stream, buf, start + 12, &mut chunk)?;
-    if &buf[start..start + 4] != b"PACK" {
-        return Err(crate::error::Error::Pack("ssh: expected a packfile".into()));
-    }
-    let count = u32::from_be_bytes([
-        buf[start + 8],
-        buf[start + 9],
-        buf[start + 10],
-        buf[start + 11],
-    ]);
-
-    // Walk each frame, reading more bytes whenever the current one is truncated.
-    let mut off = 12usize; // relative to `start`
-    let mut parsed = 0u32;
-    while parsed < count {
-        if limit.is_some_and(|max| (buf.len() - start) as u64 > max) {
-            return Ok(());
-        }
-        match crate::pack::pack_frame_end(&buf[start..], off, algo) {
-            Ok(end) => {
-                off = end;
-                parsed += 1;
-            }
-            Err(_) => {
-                // Truncated (or not yet valid): pull in more bytes and retry the
-                // same frame. A genuinely corrupt pack fails once EOF is reached.
-                read_more(stream, buf, &mut chunk)?;
-            }
-        }
-    }
-
-    // The trailing checksum follows the last object.
-    fill_to(stream, buf, start + off + id_len, &mut chunk)?;
-    buf.truncate(start + off + id_len);
-    Ok(())
-}
-
-/// Reads from `stream` until `buf` holds at least `target` bytes (or errors on a
-/// premature EOF / the size cap).
-fn fill_to<S: std::io::Read>(
-    stream: &mut S,
-    buf: &mut Vec<u8>,
-    target: usize,
-    chunk: &mut [u8],
-) -> Result<()> {
-    while buf.len() < target {
-        read_more(stream, buf, chunk)?;
-    }
-    Ok(())
-}
-
-/// Reads one chunk from `stream` onto `buf`, erroring on EOF or the size cap.
-fn read_more<S: std::io::Read>(stream: &mut S, buf: &mut Vec<u8>, chunk: &mut [u8]) -> Result<()> {
-    if buf.len() > MAX_RECEIVE_PACK_BYTES {
-        return Err(crate::error::Error::Pack(
-            "ssh: receive-pack packfile too large".into(),
-        ));
-    }
-    let n = read_retrying(stream, chunk)?;
-    if n == 0 {
-        return Err(crate::error::Error::Pack(
-            "ssh: receive-pack packfile truncated".into(),
-        ));
-    }
-    buf.extend_from_slice(&chunk[..n]);
-    Ok(())
-}
-
-/// `Read::read`, retried while it fails with [`std::io::ErrorKind::Interrupted`]
-/// (`EINTR` from a signal landing mid-call) — `std::io::Read` leaves that retry
-/// to the caller.
-pub(crate) fn read_retrying<S: std::io::Read + ?Sized>(
-    stream: &mut S,
-    buf: &mut [u8],
-) -> Result<usize> {
-    loop {
-        match stream.read(buf) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            other => return other.map_err(|e| crate::error::Error::Io(e.to_string())),
-        }
-    }
 }
 
 /// Parses a git SSH exec command (`git-upload-pack '<path>'` /
@@ -867,7 +743,7 @@ pub fn receive_pack_with_hooks(
         repo.refs(),
         Some(repo),
         &policy,
-        request,
+        receive::Request::Buffered(request),
         hook,
         post,
     )
@@ -903,7 +779,15 @@ where
     V: Vfs,
 {
     let policy = receive::Policy::default();
-    receive::receive(odb, refs, None, &policy, request, hook, post)
+    receive::receive(
+        odb,
+        refs,
+        None,
+        &policy,
+        receive::Request::Buffered(request),
+        hook,
+        post,
+    )
 }
 
 /// Splits a receive-pack request into `(command_section_bytes, pack_offset)` at
@@ -1660,7 +1544,10 @@ mod tests {
         let tip = local.commit(b"only\n", sig(), sig()).unwrap();
 
         let remote_dir = scratch("sshpush-remote");
-        init_bare(&remote_dir);
+        let remote = init_bare(&remote_dir);
+        let mut cfg = remote.config().unwrap();
+        cfg.set("receive", None, "unpackLimit", "1");
+        remote.write_config(&cfg).unwrap();
 
         // The client bytes for `create refs/heads/main -> tip`, with the pack.
         let request = encode_push_request(
@@ -1673,6 +1560,19 @@ mod tests {
             &[],
         );
 
+        let mut rejected = MockChannel::new(request.clone());
+        serve_receive_pack_stream(&remote, &mut rejected, &|cmd| {
+            assert!(remote.read_object(&cmd.new).is_ok());
+            Err("blocked".into())
+        })
+        .unwrap();
+        assert!(!remote.objects().contains(&tip));
+        assert_eq!(
+            std::fs::read_dir(remote.git_path("objects/pack"))
+                .unwrap()
+                .count(),
+            0
+        );
         // Drive the SSH receive-pack handler over the mock channel.
         let remote_path = remote_dir.clone();
         let mut ch = MockChannel::new(request);
@@ -1692,6 +1592,7 @@ mod tests {
         );
         let remote = Repository::open(&remote_dir).unwrap();
         assert_eq!(remote.refs().resolve("refs/heads/main").unwrap(), tip);
+        assert_eq!(remote.objects().pack_count(), 1);
         assert!(remote.objects().contains(&tip));
 
         let _ = std::fs::remove_dir_all(&local_dir);
@@ -2135,22 +2036,29 @@ mod tests {
     }
 
     #[test]
-    fn read_retrying_retries_interrupted_reads() {
-        // A reader that is interrupted twice before yielding data.
-        struct Flaky(u8);
-        impl std::io::Read for Flaky {
+    fn copy_push_retries_interrupted_reads_and_checks_the_limit() {
+        struct Flaky<'a>(&'a [u8], bool);
+        impl std::io::Read for Flaky<'_> {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.0 < 2 {
-                    self.0 += 1;
+                self.1 = !self.1;
+                if self.1 {
                     return Err(std::io::ErrorKind::Interrupted.into());
                 }
-                buf[0] = b'x';
-                Ok(1)
+                self.0.read(&mut buf[..1])
             }
         }
-        let mut buf = [0u8; 4];
-        assert_eq!(read_retrying(&mut Flaky(0), &mut buf).unwrap(), 1);
-        assert_eq!(buf[0], b'x');
+        let mut writer = crate::pack::PackWriter::new(HashAlgo::Sha1);
+        writer.add(crate::object::ObjectType::Blob, b"payload");
+        let pack = writer.finish().unwrap().pack;
+        let mut copy = Vec::new();
+        let limit = pack.len() as u64;
+        crate::pack::copy_stream(&mut Flaky(&pack, false), &mut copy, HashAlgo::Sha1, limit)
+            .unwrap();
+        assert_eq!(copy, pack);
+        assert!(
+            crate::pack::copy_stream(&mut &pack[..], &mut Vec::new(), HashAlgo::Sha1, limit - 1)
+                .is_err()
+        );
     }
 
     #[test]

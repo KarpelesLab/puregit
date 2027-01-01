@@ -5,16 +5,17 @@ use crate::pack::{FilePack, PackIndex, index_pack_file};
 use crate::worktree_fs::{fs_err, to_std_file};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use toctou::{Dir, OpenOptions, Resolve, Symlinks};
 
-struct Temporary<'a> {
-    dir: &'a Dir,
+struct Temporary {
+    dir: Arc<Dir>,
     name: Option<String>,
 }
 
-impl<'a> Temporary<'a> {
-    fn create(dir: &'a Dir) -> Result<(Self, File)> {
+impl Temporary {
+    fn create(dir: &Arc<Dir>) -> Result<(Self, File)> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let opts = OpenOptions::new()
             .read(true)
@@ -31,7 +32,7 @@ impl<'a> Temporary<'a> {
                 Ok(file) => {
                     return Ok((
                         Self {
-                            dir,
+                            dir: dir.clone(),
                             name: Some(name),
                         },
                         to_std_file(file),
@@ -46,14 +47,14 @@ impl<'a> Temporary<'a> {
 
     fn publish(mut self, dest: &str) -> Result<()> {
         self.dir
-            .rename(self.name.as_ref().unwrap(), self.dir, dest)
+            .rename(self.name.as_ref().unwrap(), &self.dir, dest)
             .map_err(fs_err)?;
         self.name = None;
         Ok(())
     }
 }
 
-impl Drop for Temporary<'_> {
+impl Drop for Temporary {
     fn drop(&mut self) {
         if let Some(name) = &self.name {
             let _ = self.dir.remove_file(name);
@@ -114,6 +115,35 @@ impl Repository {
         limit: u32,
         promisor: bool,
     ) -> Result<(ObjectId, Vec<ObjectId>)> {
+        let Prepared {
+            pack,
+            index,
+            ids,
+            pending,
+        } = self.prepare_pack(write, fix_thin)?;
+        let hash = pack.hash;
+        if ids.len() < limit as usize && !promisor {
+            for id in &ids {
+                if !self.objects().contains(id) {
+                    let offset = index
+                        .offset_of(id)
+                        .ok_or_else(|| Error::Pack("missing pack entry".into()))?;
+                    let (ty, data) = pack.read(offset, &index, &|id| self.objects().read(id))?;
+                    self.write_object(ty, &data)?;
+                }
+            }
+            return Ok((hash, ids));
+        }
+        pending.publish(promisor)?;
+        self.objects().attach_file(pack, index);
+        Ok((hash, ids))
+    }
+
+    pub(crate) fn prepare_pack(
+        &self,
+        write: impl FnOnce(&mut dyn Write) -> Result<()>,
+        fix_thin: bool,
+    ) -> Result<Prepared> {
         let root = Dir::open(&self.git_path("objects"))
             .map_err(fs_err)?
             .with_resolve(Resolve::new().symlinks(Symlinks::Deny));
@@ -129,7 +159,7 @@ impl Repository {
             }
             Err(e) => return Err(fs_err(e)),
         };
-        let (temp, mut file) = Temporary::create(&dir)?;
+        let (temp, mut file) = Temporary::create(&Arc::new(dir))?;
         {
             let mut out = BufWriter::with_capacity(65536, &mut file);
             write(&mut out)?;
@@ -147,29 +177,41 @@ impl Repository {
         let (idx, ids, hash) = index_pack_file(&mut file, self.algo(), fix_thin, &resolver)?;
         let index = PackIndex::parse(self.algo(), &idx)?;
         let pack = FilePack::open(file, self.algo())?;
-        if ids.len() < limit as usize && !promisor {
-            for id in &ids {
-                if !self.objects().contains(id) {
-                    let offset = index
-                        .offset_of(id)
-                        .ok_or_else(|| Error::Pack("missing pack entry".into()))?;
-                    let (ty, data) = pack.read(offset, &index, &resolver)?;
-                    self.write_object(ty, &data)?;
-                }
-            }
-            return Ok((hash, ids));
-        }
-        let (idx_temp, mut index_file) = Temporary::create(&dir)?;
+        Ok(Prepared {
+            pack,
+            index,
+            ids,
+            pending: PendingPack { temp, idx, hash },
+        })
+    }
+}
+
+pub(crate) struct Prepared {
+    pub(crate) pack: FilePack,
+    pub(crate) index: PackIndex,
+    pub(crate) ids: Vec<ObjectId>,
+    pub(crate) pending: PendingPack,
+}
+
+pub(crate) struct PendingPack {
+    temp: Temporary,
+    idx: Vec<u8>,
+    hash: ObjectId,
+}
+
+impl PendingPack {
+    pub(crate) fn publish(self, promisor: bool) -> Result<()> {
+        let Self { temp, idx, hash } = self;
+        let (idx_temp, mut index_file) = Temporary::create(&temp.dir)?;
         index_file.write_all(&idx)?;
         drop(index_file);
         if promisor {
-            let (marker, file) = Temporary::create(&dir)?;
+            let (marker, file) = Temporary::create(&temp.dir)?;
             drop(file);
             marker.publish(&format!("pack-{hash}.promisor"))?;
         }
         temp.publish(&format!("pack-{hash}.pack"))?;
         idx_temp.publish(&format!("pack-{hash}.idx"))?;
-        self.objects().attach_file(pack, index);
-        Ok((hash, ids))
+        Ok(())
     }
 }

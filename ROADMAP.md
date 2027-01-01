@@ -25,8 +25,8 @@ Each item is marked with what there is to build on:
 - [ ] Streaming fetch and receive **[partial]**: fetch keeps packs according to
       `fetch.unpackLimit` and receive uses `receive.unpackLimit`. Indexing and
       verification use a bounded cache of delta bases. TCP and SSH fetch
-      stream to disk. Do the same for HTTP and receive-pack, including
-      partially accepted pushes.
+      and receive stream to disk. Do the same for HTTP and bound memory
+      when repacking the accepted part of a push.
 - [ ] `gc` **[partial]**: incremental multi-pack-index maintenance
       and cruft-pack generation. The default grace period uses file times.
 
