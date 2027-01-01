@@ -759,8 +759,8 @@ impl Repository {
     /// not run this concurrently with an operation staging new objects.
     ///
     /// Fails, deleting nothing, if any of that cannot be read or an object is
-    /// missing or damaged: what else it refers to is then not known. (Missing
-    /// objects are to be expected in a partial clone, and do not count there.)
+    /// missing or damaged. In partial clones, only targets referenced by
+    /// objects in marked promisor packs may be absent.
     pub fn prune(&mut self) -> Result<usize> {
         let dangling = self.prune_candidates()?;
         for id in &dangling {
@@ -777,8 +777,7 @@ impl Repository {
         let mut roots = self.roots()?;
         roots.extend(self.recent_roots()?);
         let report = crate::fsck::check_from(self, &roots)?;
-        let partial = self.config()?.is_partial_clone();
-        if let Some(p) = (report.problems.iter()).find(|p| !partial || !p.is_missing()) {
+        if let Some(p) = report.problems.first() {
             return Err(Error::Io(alloc::format!(
                 "prune: not deleting anything, as the repository is damaged: {} {}",
                 p.message,

@@ -599,7 +599,12 @@ enum Metadata {
 impl Checks<'_> {
     /// A blob may have been visited through the index or an unrelated
     /// entry before discovering its special role in a tree.
-    pub(super) fn check_files(&self, repo: &Repository, report: &mut Report) {
+    pub(super) fn check_files(
+        &self,
+        repo: &Repository,
+        report: &mut Report,
+        promised: &BTreeSet<ObjectId>,
+    ) {
         for &(id, role) in self.files.borrow().iter() {
             if self.skip.contains(&id) {
                 continue;
@@ -613,6 +618,7 @@ impl Checks<'_> {
             };
             let (kind, data) = match repo.objects().read(&id) {
                 Ok(pair) => pair,
+                Err(Error::NotFound(_)) if promised.contains(&id) => continue,
                 Err(_) => {
                     match role {
                         Metadata::Modules => {

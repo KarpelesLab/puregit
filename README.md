@@ -220,6 +220,11 @@ matches git's HEAD, history, and checkout exactly).
   loose and packed refs, roots, tags and unreachable objects, or recover
   dangling content with `--lost-found`. A connectivity-only walk checks
   the presence of referenced blobs without loading their contents.
+  In a partial clone, `fsck`, `prune` and `gc` check connectivity offline.
+  They tolerate missing targets named by objects in marked promisor packs.
+  A missing local dependency still blocks deletion. The walk follows
+  locally present parents even at a promisor boundary, so Git can show
+  additional dangling tips with `--connectivity-only`.
 - **Sparse checkout** selects directories in cone mode or uses ordered
   patterns with `--no-cone`. Use `sparse-checkout set`, `add`, `list`,
   `check-rules`, `reapply` and `disable` to manage a worktree. Local edits

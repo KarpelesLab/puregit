@@ -7,7 +7,9 @@
 //! re-hashed by the object store on read, so a content/​id mismatch surfaces as
 //! an unreadable object), and parses as its declared type. Anything missing or
 //! malformed is collected into the [`Report`] rather than aborting the walk, so
-//! a single fsck run surfaces every problem at once.
+//! a single fsck run surfaces every problem at once. In a partial clone,
+//! targets directly named by objects in promisor packs may be absent.
+//! Checking the physical store never calls the lazy fetch handler.
 //!
 //! Dangling objects are the tips of unreachable history in the local loose
 //! store and pack indexes. Objects borrowed from alternates are never candidates.
@@ -126,7 +128,8 @@ pub fn fsck_with(repo: &Repository, options: &Options) -> Result<Report> {
     } else {
         options.heads.clone()
     };
-    let mut report = walk(repo, &roots, Some(&checks), &blobs)?;
+    let mut promises = Promises::new(repo)?;
+    let mut report = walk(repo, &roots, Some(&checks), &blobs, &mut promises)?;
     // Only tips are dangling, but inspect all local objects, including
     // unreachable ones. Keep parsed links even if a diagnostic is ignored.
     let mut referenced = BTreeSet::new();
@@ -143,7 +146,11 @@ pub fn fsck_with(repo: &Repository, options: &Options) -> Result<Report> {
                         message: "object hash mismatch".into(),
                     });
                 }
+                let marked = promises.members.contains(&id);
                 checks.inspect(id, ty, &data, &mut report, |target, _| {
+                    if marked {
+                        promises.links.insert(target);
+                    }
                     referenced.insert(target);
                 });
             }
@@ -158,7 +165,8 @@ pub fn fsck_with(repo: &Repository, options: &Options) -> Result<Report> {
     if options.unreachable {
         report.unreachable = unreachable;
     }
-    checks.check_files(repo, &mut report);
+    promises.finish(&mut report);
+    checks.check_files(repo, &mut report, &promises.links);
     if !options.no_references {
         references::verify(repo, &checks, &mut report)?;
     }
@@ -166,9 +174,39 @@ pub fn fsck_with(repo: &Repository, options: &Options) -> Result<Report> {
     Ok(report)
 }
 
+/// Track direct references separately from pack membership. A promised
+/// tree fetched or created locally does not on its own promise its children.
+#[derive(Default)]
+struct Promises {
+    members: BTreeSet<ObjectId>,
+    links: BTreeSet<ObjectId>,
+}
+
+impl Promises {
+    fn new(repo: &Repository) -> Result<Self> {
+        let mut promises = Self::default();
+        if repo.config()?.is_partial_clone() {
+            promises.members = repo.objects().promisor_object_ids();
+        }
+        Ok(promises)
+    }
+
+    fn finish(&self, report: &mut Report) {
+        // A missing object can be encountered first through the index,
+        // a local tree, or a ref. Resolve promises after inspecting every
+        // edge, without overlooking a corrupt local copy.
+        report
+            .problems
+            .retain(|p| !p.is_missing() || !self.links.contains(&p.id));
+    }
+}
+
 /// Strict reachability check for maintenance. All unused IDs are returned.
 pub(crate) fn check_from(repo: &Repository, roots: &[ObjectId]) -> Result<Report> {
-    walk(repo, roots, None, &[])
+    let mut promises = Promises::new(repo)?;
+    let mut report = walk(repo, roots, None, &[], &mut promises)?;
+    promises.finish(&mut report);
+    Ok(report)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,6 +221,7 @@ fn walk(
     roots: &[ObjectId],
     checks: Option<&Checks<'_>>,
     blobs: &[ObjectId],
+    promises: &mut Promises,
 ) -> Result<Report> {
     let odb = repo.objects();
     let mut report = Report::default();
@@ -196,6 +235,10 @@ fn walk(
     let connectivity = checks.is_some_and(|c| c.options.connectivity_only);
     let mut queue: VecDeque<_> = roots.iter().map(|id| (*id, None, Edge::Object)).collect();
     queue.extend(blobs.iter().map(|&id| (id, None, Edge::Blob)));
+    if checks.is_none() {
+        // Never prune a local dependency of a protected promisor pack.
+        queue.extend(promises.members.iter().map(|&id| (id, None, Edge::Object)));
+    }
     while let Some((id, parent, edge)) = queue.pop_front() {
         if !seen.insert(id) {
             continue;
@@ -242,12 +285,17 @@ fn walk(
         }
         checked += 1;
 
+        let marked = ty != ObjectType::Blob && promises.members.contains(&id);
+        let mut enqueue = |target, edge| {
+            if marked {
+                promises.links.insert(target);
+            }
+            if edge != Edge::Parent || !shallow.contains(&id) {
+                queue.push_back((target, Some(id), edge));
+            }
+        };
         if let Some(checks) = checks {
-            checks.inspect(id, ty, &payload, &mut report, |target, edge| {
-                if edge != Edge::Parent || !shallow.contains(&id) {
-                    queue.push_back((target, Some(id), edge));
-                }
-            });
+            checks.inspect(id, ty, &payload, &mut report, enqueue);
             continue;
         }
 
@@ -256,11 +304,9 @@ fn walk(
         match ty {
             ObjectType::Commit => match Commit::parse(odb.algo(), &payload) {
                 Ok(c) => {
-                    queue.push_back((c.tree, Some(id), Edge::Object));
-                    if !shallow.contains(&id) {
-                        for p in c.parents {
-                            queue.push_back((p, Some(id), Edge::Object));
-                        }
+                    enqueue(c.tree, Edge::Object);
+                    for p in c.parents {
+                        enqueue(p, Edge::Parent);
                     }
                 }
                 Err(e) => problems.push(malformed(id, parent, "commit", e)),
@@ -271,14 +317,14 @@ fn walk(
                         // Gitlink entries name commits in another repository and
                         // are expected to be absent locally.
                         if entry.mode != FileMode::Gitlink {
-                            queue.push_back((entry.id, Some(id), Edge::Object));
+                            enqueue(entry.id, Edge::Object);
                         }
                     }
                 }
                 Err(e) => problems.push(malformed(id, parent, "tree", e)),
             },
             ObjectType::Tag => match Tag::parse(odb.algo(), &payload) {
-                Ok(t) => queue.push_back((t.object, Some(id), Edge::Object)),
+                Ok(t) => enqueue(t.object, Edge::Object),
                 Err(e) => problems.push(malformed(id, parent, "tag", e)),
             },
             ObjectType::Blob => {}

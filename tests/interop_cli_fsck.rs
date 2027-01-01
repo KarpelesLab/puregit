@@ -239,3 +239,90 @@ fn check_loose_and_packed_references() {
         compare(&ctx, &p, &["fsck.packedRefUnsorted=warn"], &[]);
     }
 }
+
+#[test]
+fn offline_partial_clone_accepts_only_promised_objects() {
+    use puregit::{ObjectId, Repository, odb::ObjectDatabase};
+    let Some(ctx) = Ctx::new("fsck-partial") else {
+        return;
+    };
+    let src = fixture(&ctx, "source");
+    write(&src, ".gitattributes", "* text=auto\n");
+    write(&src, ".gitmodules", "# metadata\n");
+    ctx.git_ok(&src, &["add", "."]);
+    ctx.git_ok(&src, &["commit", "-qm", "metadata"]);
+    ctx.git_ok(&src, &["config", "uploadpack.allowFilter", "true"]);
+    for (filter, missing) in [("blob:none", "HEAD:file"), ("tree:0", "HEAD^{tree}")] {
+        let dir = ctx.dir(&filter.replace(':', "-"));
+        ctx.git_ok(
+            &dir,
+            &[
+                "clone",
+                "-q",
+                "--no-local",
+                "--no-checkout",
+                &format!("--filter={filter}"),
+                src.to_str().unwrap(),
+                ".",
+            ],
+        );
+        ctx.git_ok(&dir, &["config", "remote.origin.url", "../offline"]);
+        let id = ctx.git_ok(&src, &["rev-parse", missing]);
+        let absent = || {
+            let repo = Repository::open(&dir).unwrap();
+            assert!(
+                !repo
+                    .objects()
+                    .contains(&ObjectId::from_hex(repo.algo(), id.trim()).unwrap())
+            );
+        };
+        absent();
+        // Git can stop its connectivity walk at a promisor commit and
+        // label present parents as dangling. Compare connectivity without
+        // those notices. Our maintenance walk follows every present edge.
+        for args in [
+            &["fsck", "--connectivity-only", "--no-dangling"][..],
+            &["fsck", "--full"],
+        ] {
+            let (git, pure) = ctx.same(&dir, &dir, args);
+            assert!(git.ok(), "{} {}", git.err(), pure.err());
+        }
+        ctx.pure_ok(&dir, &["prune", "-n"]);
+        ctx.pure_ok(&dir, &["gc", "--prune=now"]);
+        absent();
+        ctx.git_ok(&dir, &["fsck"]);
+        let marker = std::fs::read_dir(dir.join(".git/objects/pack"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|s| s == "promisor"))
+            .unwrap();
+        let saved = marker.with_extension("saved");
+        std::fs::rename(&marker, &saved).unwrap();
+        assert!(!ctx.pure(&dir, &["fsck"]).ok());
+        std::fs::rename(&saved, &marker).unwrap();
+
+        // A local commit can reference an unrelated missing tree. A
+        // configured promisor must not turn this into a clean repository.
+        let missing = "abcdef0000000000000000000000000000000000";
+        let raw =
+            format!("tree {missing}\nauthor T <t> 100 +0000\ncommitter T <t> 102 +0000\n\nlocal\n");
+        let bad = put(&ctx, &dir, "commit", raw.as_bytes());
+        ctx.git_ok(&dir, &["update-ref", "refs/heads/broken", &bad]);
+        let keep = put(&ctx, &dir, "blob", b"keep me");
+        let path = dir.join(".git/objects").join(&keep[..2]).join(&keep[2..]);
+        for args in [
+            &["fsck"][..],
+            &["fsck", "--connectivity-only"],
+            &["prune"],
+            &["gc", "--prune=now"],
+        ] {
+            let result = ctx.pure(&dir, args);
+            assert!(!result.ok(), "{args:?}");
+            assert!(
+                result.out().contains(missing) || result.err().contains(missing),
+                "{args:?}: {result:?}"
+            );
+            assert!(path.is_file());
+        }
+    }
+}

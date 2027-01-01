@@ -371,6 +371,24 @@ impl<V: Vfs + Clone> CombinedOdb<V> {
         ids
     }
 
+    /// Only marked local packs can supply evidence that an absent object
+    /// has been promised. A remote setting alone is insufficient.
+    #[cfg(feature = "std")]
+    pub(crate) fn promisor_object_ids(&self) -> BTreeSet<ObjectId> {
+        let mut ids = BTreeSet::new();
+        for p in self.packs().iter() {
+            if let Some(hash) = p.checksum()
+                && self
+                    .loose
+                    .vfs()
+                    .exists(&format!("pack/pack-{hash}.promisor"))
+            {
+                ids.extend((0..p.index.len()).filter_map(|i| p.index.id_at(i)));
+            }
+        }
+        ids
+    }
+
     /// Find at most two distinct matches for an abbreviated id. Two suffice
     /// to distinguish an ambiguous name. Inspect only the relevant loose
     /// directory and the start of the matching range in each pack.

@@ -65,8 +65,7 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
       `CanonicalDomains` and agent-backed `IdentitiesOnly` keys.
 - [ ] Signed pushes **[new]**.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
-- [ ] Partial clones **[partial]**. Batch more history reads and support
-      promisor-aware connectivity checks during maintenance.
+- [ ] Partial clones **[partial]**. Batch more history reads.
 - [ ] LFS **[partial]**: locking, `prune`, `migrate` and transfers
       other than `basic`.
 
