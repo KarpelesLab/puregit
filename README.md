@@ -382,8 +382,13 @@ matches git's HEAD, history, and checkout exactly).
   requests. Set `http.saveCookies=true` to persist changes. The file must
   be a regular file or a new path in an existing directory. Concurrent
   edits abort the save. Cookies, custom headers and TLS settings stay on
-  the original origin. With these
-  settings, discovery only follows redirects within that origin.
+  the original origin. With these settings, discovery only follows
+  redirects within that origin.
+  Set both `http.lowSpeedLimit` (bytes per second) and `http.lowSpeedTime`
+  (seconds) to abort slow HTTP responses. The environment variables
+  `GIT_HTTP_LOW_SPEED_LIMIT` and `GIT_HTTP_LOW_SPEED_TIME` take precedence.
+  The client measures successive response windows, excluding processing
+  time between reads of streamed packs.
   A remote's proxy overrides the HTTP default. HTTPS proxies have separate
   `http.proxySSLCAInfo`, `http.proxySSLCert` and `http.proxySSLKey` settings.
   CGI and stateless RPC commands stream outgoing packs and stage incoming

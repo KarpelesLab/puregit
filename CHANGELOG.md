@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Honor Git low-speed settings for HTTP responses, including streamed
+  packs, bundles, LFS transfers and dumb HTTP.
+
 - Use URL-scoped Netscape cookie files for HTTP and LFS. Persist changes
   on request, including session cookies, with checked atomic writes.
 

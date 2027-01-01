@@ -100,3 +100,55 @@ fn cookie_file_matches_git_across_a_redirect() {
         }
     }
 }
+
+#[test]
+fn low_speed_transfer_aborts_like_git() {
+    let Some(c) = Ctx::new("low-speed") else {
+        return;
+    };
+    let d = c.copy("slow-client");
+    c.git_ok(&d, &["config", "http.lowSpeedLimit", "1k"]);
+    c.git_ok(&d, &["config", "http.lowSpeedTime", "1"]);
+    for tool in [Tool::Git, Tool::Pure] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/project", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let mut socket = loop {
+                if let Ok((socket, _)) = listener.accept() {
+                    break socket;
+                }
+                assert!(std::time::Instant::now() < until, "no request");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body = b"001e# service=git-upload-pack\n00000000";
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+            for chunk in body.chunks(2) {
+                if socket.write_all(chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        let result = c.run_full(
+            tool,
+            &d,
+            &["ls-remote", &url],
+            None,
+            &[("NO_PROXY", "*"), ("no_proxy", "*")],
+        );
+        server.join().unwrap();
+        assert!(!result.ok());
+        assert!(result.err().contains("bytes/sec"), "{}", result.err());
+    }
+}

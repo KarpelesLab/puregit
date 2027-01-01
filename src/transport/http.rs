@@ -15,6 +15,7 @@
 
 pub(crate) mod config;
 mod cookies;
+mod speed;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -247,7 +248,7 @@ impl HttpTransport {
         url: &str,
         headers: &[(&str, &str)],
         body: Option<Body<'_>>,
-        send: fn(rsurl::Request) -> rsurl::Result<T>,
+        send: impl Fn(rsurl::Request) -> rsurl::Result<T>,
     ) -> Result<T> {
         // A blocking socket call can fail with `EINTR` when a signal lands on
         // this thread; `std::io::Read`'s contract leaves retrying to the
@@ -313,8 +314,9 @@ impl HttpTransport {
         let mut retried = false;
         let mut hops = 0;
         loop {
-            let mut response =
-                self.send_once(method, &target, headers, body, rsurl::Request::send)?;
+            let mut response = self.send_once(method, &target, headers, body, |req| {
+                self.settings.send(req)
+            })?;
             if response.status == 401
                 && !retried
                 && (response.final_url.is_empty()
@@ -542,7 +544,7 @@ impl Transport for HttpTransport {
                 "unexpected content encoding in upload-pack stream".into(),
             ));
         }
-        Ok(Some(Box::new(response)))
+        Ok(Some(Box::new(self.settings.monitor(response))))
     }
 
     fn packfile_uri_stream(&mut self, uri: &str) -> Result<Box<dyn std::io::Read>> {
@@ -968,7 +970,7 @@ impl HttpTransport {
                 "unexpected encoding for offloaded pack".into(),
             ));
         }
-        Ok(Box::new(response))
+        Ok(Box::new(self.settings.monitor(response)))
     }
 
     /// After a redirected `info/refs`, adopts the redirected base URL for later

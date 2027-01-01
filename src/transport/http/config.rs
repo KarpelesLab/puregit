@@ -22,6 +22,7 @@ pub(crate) struct Settings {
     proxy_key: Option<String>,
     version: HttpVersionPref,
     headers: Vec<(String, String)>,
+    pub(super) low_speed: Option<super::speed::Limit>,
     cookies: Option<super::cookies::Cookies>,
     pub(super) initial_only: bool,
     pub(super) post_buffer: Option<u64>,
@@ -79,6 +80,8 @@ impl Settings {
         validate_base_url(base_url)?;
         let target = Url::parse(base_url).map_err(map_rsurl_err)?;
         let mut follow = None;
+        let mut rate = 0;
+        let mut seconds = 0;
         let mut cookie_file = None;
         let mut save_cookies = false;
         let mut settings = Settings {
@@ -106,6 +109,8 @@ impl Settings {
         entries.sort_by_key(|e| e.0);
         for (_, key, value) in entries {
             match key {
+                "lowspeedlimit" => rate = speed(value, "http.lowSpeedLimit")?,
+                "lowspeedtime" => seconds = speed(value, "http.lowSpeedTime")?,
                 "cookiefile" => cookie_file = nonempty(value),
                 "savecookies" => {
                     save_cookies = matches!(
@@ -171,11 +176,29 @@ impl Settings {
         {
             return Err(Error::Protocol("invalid http.userAgent".into()));
         }
+        if let Ok(value) = std::env::var("GIT_HTTP_LOW_SPEED_LIMIT") {
+            rate = speed(&value, "GIT_HTTP_LOW_SPEED_LIMIT")?;
+        }
+        if let Ok(value) = std::env::var("GIT_HTTP_LOW_SPEED_TIME") {
+            seconds = speed(&value, "GIT_HTTP_LOW_SPEED_TIME")?;
+        }
+        if rate != 0 && seconds != 0 {
+            settings.low_speed = Some(super::speed::Limit {
+                bytes_per_second: rate,
+                window: std::time::Duration::from_secs(seconds),
+            });
+        }
         if let Some(path) = cookie_file {
             settings.cookies = Some(super::cookies::Cookies::open(&path, save_cookies)?);
         }
         Ok((settings, follow))
     }
+}
+
+fn speed(value: &str, key: &str) -> Result<u64> {
+    crate::config::parse_size(value)
+        .filter(|&v| v <= i32::MAX as u64)
+        .ok_or_else(|| Error::Config(format!("invalid {key}")))
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -217,6 +240,9 @@ impl Settings {
     }
 
     pub(crate) fn apply(&self, mut req: Request, origin: bool, redirects: bool) -> Result<Request> {
+        if let Some(limit) = self.low_speed {
+            req = req.read_timeout(Some(limit.window));
+        }
         if let Some(proxy) = self.proxy.as_deref().filter(|p| !p.is_empty()) {
             // Configure the HTTPS proxy independently of the origin.
             if let Some(path) = &self.proxy_ca {

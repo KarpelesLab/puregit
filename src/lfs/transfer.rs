@@ -112,7 +112,10 @@ impl LfsClient {
             return Err(Error::Protocol(format!("lfs {operation}: HTTP {status}")));
         }
         let mut text = String::new();
-        response.take(LIMIT + 1).read_to_string(&mut text)?;
+        self.settings
+            .monitor(response)
+            .take(LIMIT + 1)
+            .read_to_string(&mut text)?;
         if text.len() > LIMIT as usize {
             return Err(Error::Protocol("LFS JSON response too large".into()));
         }
@@ -150,7 +153,7 @@ impl LfsClient {
         for (k, v) in &action.headers {
             req = req.header(k, v);
         }
-        let mut response = req.send_reader().map_err(map_err)?;
+        let response = req.send_reader().map_err(map_err)?;
         self.settings
             .record_cookies(&self.endpoint, &action.href, &response.head().headers)?;
         if response.status() != 200 {
@@ -172,6 +175,7 @@ impl LfsClient {
                 "LFS content length differs from pointer size".into(),
             ));
         }
+        let mut response = self.settings.monitor(response);
         let got = Pointer::copy_and_hash((&mut response).take(pointer.size), output)?;
         if &got != pointer || response.read(&mut [0])? != 0 {
             return Err(Error::InvalidOid(
@@ -191,7 +195,10 @@ impl LfsClient {
         for (k, v) in &action.headers {
             req = req.header(k, v);
         }
-        let response = req.body(content.to_vec()).send().map_err(map_err)?;
+        let response = self
+            .settings
+            .send(req.body(content.to_vec()))
+            .map_err(map_err)?;
         self.settings
             .record_cookies(&self.endpoint, &action.href, &response.headers)?;
         if !(200..300).contains(&response.status) {
