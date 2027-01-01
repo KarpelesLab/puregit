@@ -10,6 +10,16 @@ pub(crate) struct Settings {
     agent: Option<String>,
     ca_info: Option<String>,
     ca_path: Option<String>,
+    cert: Option<String>,
+    key: Option<String>,
+    cert_der: bool,
+    key_der: bool,
+    pinned: Option<String>,
+    ciphers: Option<String>,
+    tls_min: Option<rsurl::tls::ProtocolVersion>,
+    proxy_ca: Option<String>,
+    proxy_cert: Option<String>,
+    proxy_key: Option<String>,
     version: HttpVersionPref,
     headers: Vec<(String, String)>,
     pub(super) initial_only: bool,
@@ -86,6 +96,24 @@ impl HttpTransport {
                 "useragent" => settings.agent = Some(value.into()),
                 "sslcainfo" => settings.ca_info = Some(value.into()),
                 "sslcapath" => settings.ca_path = Some(value.into()),
+                "sslcert" => settings.cert = nonempty(value),
+                "sslkey" => settings.key = nonempty(value),
+                "sslcerttype" => settings.cert_der = der(value)?,
+                "sslkeytype" => settings.key_der = der(value)?,
+                "pinnedpubkey" => settings.pinned = nonempty(value),
+                "sslcipherlist" => settings.ciphers = nonempty(value),
+                "sslversion" => {
+                    use rsurl::tls::ProtocolVersion::*;
+                    settings.tls_min = match value.to_ascii_lowercase().as_str() {
+                        "" | "default" | "tlsv1" | "tlsv1.0" | "tlsv1.1" => None,
+                        "tlsv1.2" => Some(TLSv1_2),
+                        "tlsv1.3" => Some(TLSv1_3),
+                        _ => return Err(Error::Config("unsupported http.sslVersion".into())),
+                    }
+                }
+                "proxysslcainfo" => settings.proxy_ca = nonempty(value),
+                "proxysslcert" => settings.proxy_cert = nonempty(value),
+                "proxysslkey" => settings.proxy_key = nonempty(value),
                 "extraheader" => settings.header(value)?,
                 "version" => {
                     settings.version = match value {
@@ -120,6 +148,20 @@ impl HttpTransport {
     }
 }
 
+fn nonempty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.into())
+}
+
+fn der(value: &str) -> Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "der" => Ok(true),
+        "" | "pem" => Ok(false),
+        _ => Err(Error::Config(
+            "expected PEM or DER for HTTP client identity".into(),
+        )),
+    }
+}
+
 impl Settings {
     fn header(&mut self, value: &str) -> Result<()> {
         if value.is_empty() {
@@ -146,31 +188,63 @@ impl Settings {
 
     pub(crate) fn apply(&self, mut req: Request, origin: bool, redirects: bool) -> Result<Request> {
         if let Some(proxy) = self.proxy.as_deref().filter(|p| !p.is_empty()) {
+            // Configure the HTTPS proxy independently of the origin.
+            if let Some(path) = &self.proxy_ca {
+                req = req.proxy_ca_bundle(path);
+            }
+            if let Some(path) = &self.proxy_cert {
+                req = req.proxy_client_cert(path);
+            }
+            if let Some(path) = &self.proxy_key {
+                req = req.proxy_client_key(path);
+            }
             req = req
                 .proxy(proxy)
                 .map_err(|_| Error::Protocol("invalid HTTP proxy".into()))?;
         }
-        if let Some(path) = &self.ca_info {
-            req = req.ca_bundle(path);
-        }
-        if let Some(path) = &self.ca_path {
-            req = req.ca_path(path);
-        }
         if origin {
+            if let Some(path) = &self.ca_info {
+                req = req.ca_bundle(path);
+            }
+            if let Some(path) = &self.ca_path {
+                req = req.ca_path(path);
+            }
+            if let Some(path) = &self.cert {
+                req = req.client_cert(path).cert_type_der(self.cert_der);
+            }
+            if let Some(path) = &self.key {
+                req = req.client_key(path).key_type_der(self.key_der);
+            }
+            if let Some(pin) = &self.pinned {
+                req = req.pinned_pubkey(pin);
+            }
+            if let Some(ciphers) = &self.ciphers {
+                req = req.ciphers(ciphers);
+            }
+            if let Some(version) = self.tls_min {
+                req = req.tls_min_version(version);
+            }
             for (name, value) in &self.headers {
                 req = req.header(name, value);
             }
         }
-        // A custom header can carry credentials under an arbitrary name.
-        // Delegate redirects only when there are no such headers to forward.
+        // Follow redirects ourselves when a request carries an identity,
+        // custom trust settings, pins or potentially sensitive headers.
         Ok(req
             .http_version(self.version)
-            .follow_redirects(redirects && (!origin || self.headers.is_empty()))
+            .follow_redirects(redirects && (!origin || !self.origin_bound()))
             .header("User-Agent", self.agent.as_deref().unwrap_or(USER_AGENT)))
     }
 
-    pub(super) fn custom_headers(&self) -> bool {
+    pub(super) fn origin_bound(&self) -> bool {
         !self.headers.is_empty()
+            || self.cert.is_some()
+            || self.key.is_some()
+            || self.ca_info.is_some()
+            || self.ca_path.is_some()
+            || self.pinned.is_some()
+            || self.ciphers.is_some()
+            || self.tls_min.is_some()
     }
 }
 
@@ -227,6 +301,40 @@ mod tests {
         cfg.add("http", None, "extraHeader", "bad: x\r\nHidden: value");
         assert!(
             HttpTransport::new("https://host", HashAlgo::Sha1)
+                .with_config(&cfg, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn client_identity_is_scoped_to_the_origin() {
+        let mut cfg = Config::default();
+        let origin = "https://git.example.org";
+        for (key, value) in [
+            ("sslCert", "client.crt"),
+            ("sslKey", "private.key"),
+            ("sslCertType", "DER"),
+            ("sslVersion", "tlsv1.3"),
+            ("proxySSLCAInfo", "proxy.pem"),
+        ] {
+            cfg.set("http", Some(origin), key, value);
+        }
+        let transport = HttpTransport::new(origin, HashAlgo::Sha1)
+            .with_config(&cfg, None)
+            .unwrap();
+        assert!(!format!("{transport:?}").contains("private.key"));
+        let s = transport.settings;
+        assert_eq!(s.tls_min, Some(rsurl::tls::ProtocolVersion::TLSv1_3));
+        assert!(s.cert_der && !s.key_der);
+        assert_eq!(s.proxy_ca.as_deref(), Some("proxy.pem"));
+        assert!(s.origin_bound());
+        let req = Request::new("GET", "https://other.example.org/pack").unwrap();
+        let offloaded = s.apply(req, false, false).unwrap();
+        let debug = format!("{offloaded:?}");
+        assert!(!debug.contains("private.key") && !debug.contains("client.crt"));
+        cfg.set("http", Some(origin), "sslKeyType", "unknown");
+        assert!(
+            HttpTransport::new(origin, HashAlgo::Sha1)
                 .with_config(&cfg, None)
                 .is_err()
         );

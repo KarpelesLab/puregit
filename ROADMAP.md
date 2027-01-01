@@ -59,8 +59,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 4. Network and server
 
-- [ ] `http.*` **[partial]**: cookie files, low-speed limits, client
-      certificates and remaining TLS and proxy options.
+- [ ] `http.*` **[partial]**: cookie files, low-speed limits, encrypted
+      client key prompts and remaining TLS and proxy options.
 - [ ] SSH configuration **[partial]**. Add canonical and final matching
       passes, more expansion tokens and multiple identity files.
 - [ ] Signed pushes **[new]**.

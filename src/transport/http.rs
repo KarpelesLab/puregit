@@ -270,7 +270,7 @@ impl HttpTransport {
                 retried = true;
                 continue;
             }
-            if self.settings.custom_headers()
+            if self.settings.origin_bound()
                 && self.follow_redirects
                 && method == "GET"
                 && matches!(response.status, 301 | 302 | 303 | 307 | 308)
@@ -293,7 +293,7 @@ impl HttpTransport {
                 validate_base_url(&next)?;
                 if !config::same_origin(&self.base_url, &next) {
                     return Err(Error::Protocol(
-                        "refusing cross-origin redirect with extra headers".into(),
+                        "refusing cross-origin redirect with origin-specific HTTP settings".into(),
                     ));
                 }
                 target = next;

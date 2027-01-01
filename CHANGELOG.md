@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Support client certificates, SHA-256 public key pins, cipher selection
+  and minimum TLS versions on smart HTTP requests. Configure HTTPS proxy
+  certificates separately. Keep origin-specific settings on their host.
+
 - Avoid allocating keys for configuration reads. List unique subsections
   in insertion order with a set to avoid quadratic comparisons. Include
   configuration and reftable lookups in the weekly benchmarks.

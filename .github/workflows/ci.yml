@@ -64,6 +64,10 @@ jobs:
           # machine's settings. Git for Windows comes with core.autocrlf=true.
           GIT_CONFIG_NOSYSTEM: "1"
 
+      - name: Compare mutual TLS and public key pinning with Git
+        if: runner.os == 'Linux' && matrix.build.name == 'full'
+        run: python3 tests/interop_git_protocol/mtls.py "$PWD/target/debug/puregit"
+
       - name: Doc
         run: cargo doc --no-deps ${{ matrix.build.flags }}
         env:

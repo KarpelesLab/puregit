@@ -341,9 +341,15 @@ matches git's HEAD, history, and checkout exactly).
   and allows authentication retries without rebuilding a pack.
   The CLI and `HttpTransport::with_config` read URL-specific `http.proxy`,
   `http.extraHeader`, `http.userAgent`, `http.followRedirects`, `http.version`,
-  `http.sslCAInfo` and `http.sslCAPath`. A remote's proxy overrides the
-  HTTP default. Custom headers stay on the original origin. With these
-  headers set, discovery only follows redirects within that origin.
+  `http.sslCAInfo` and `http.sslCAPath`. Set `http.sslCert` and `http.sslKey`
+  for mutual TLS. Both default to PEM and accept DER with `http.sslCertType`
+  and `http.sslKeyType`. Use `http.pinnedPubkey` with `sha256//` SPKI hashes,
+  `http.sslCipherList` for cipher selection and `http.sslVersion` for a
+  TLS 1.2 or 1.3 minimum. Certificate verification stays enabled.
+  Custom headers and TLS settings stay on the original origin. With these
+  settings, discovery only follows redirects within that origin.
+  A remote's proxy overrides the HTTP default. HTTPS proxies have separate
+  `http.proxySSLCAInfo`, `http.proxySSLCert` and `http.proxySSLKey` settings.
   CGI and stateless RPC commands stream outgoing packs and stage incoming
   pushes on disk. CGI decompresses gzip bodies incrementally, checking
   both sizes and the trailer before accepting updates. Embedded servers
