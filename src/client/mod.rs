@@ -746,7 +746,6 @@ pub fn push_updates(
     commands: Vec<crate::protocol::RefUpdateCommand>,
     atomic: bool,
 ) -> Result<crate::protocol::ReportStatus> {
-    use crate::pack::PackWriter;
     use crate::protocol::{PushRequest, RefStatus};
     if commands.is_empty() || advert.object_format != repo.algo() {
         return Err(Error::Protocol(
@@ -799,28 +798,24 @@ pub fn push_updates(
     if atomic {
         request.capabilities.add_flag("atomic");
     }
-    let mut bytes = request.encode()?;
-    if !wants.is_empty() {
+    let bytes = request.encode()?;
+    let response = if !wants.is_empty() {
         // Traverse the remote history once for both exclusion and thin bases.
         let haves: Vec<_> = remote.into_values().filter(|id| !id.is_zero()).collect();
         let have = crate::walk::reachable_objects(repo.objects(), &haves)?;
         let to_send = crate::walk::reachable_objects_excluding(repo.objects(), &wants, &have)?;
-        let mut writer = PackWriter::new(repo.algo());
-        for id in &to_send {
-            let (ty, payload) = repo.objects().read(id)?;
-            writer.add_owned(ty, payload);
-        }
-        if !to_send.is_empty() {
-            for id in have.iter().take(MAX_THIN_PACK_BASES) {
-                if let Ok((ty, payload)) = repo.objects().read(id) {
-                    writer.add_external_base(ty, &payload);
-                }
-            }
-        }
-        bytes.extend_from_slice(&writer.finish()?.pack);
-    }
-
-    let response = transport.exchange(Service::ReceivePack, &bytes)?;
+        transport.push_pack(bytes, &mut |out| {
+            crate::pack::stream_pack(
+                repo.objects(),
+                &to_send,
+                have.iter().take(MAX_THIN_PACK_BASES),
+                |chunk| Ok(out.write_all(chunk)?),
+            )?;
+            Ok(())
+        })?
+    } else {
+        transport.exchange(Service::ReceivePack, &bytes)?
+    };
     // The report-status comes from an untrusted server; cap the packet count so
     // a flood of tiny pkt-lines cannot force an unbounded allocation (B2).
     let packets = pktline::decode_all_bounded(&response, pktline::MAX_PACKETS)?;

@@ -42,6 +42,19 @@ pub(super) fn advertisement(input: impl Read, algo: HashAlgo) -> Result<RefAdver
     RefAdvertisement::parse_lines(algo, std::iter::from_fn(|| next().transpose()))
 }
 
+pub(super) fn push(
+    mut stream: impl Read + std::io::Write,
+    send: &mut super::PackSender<'_>,
+) -> Result<Vec<u8>> {
+    use std::io::Write;
+    {
+        let mut output = std::io::BufWriter::with_capacity(65536, &mut stream);
+        send(&mut output)?;
+        output.flush()?;
+    }
+    response(stream)
+}
+
 pub(super) fn response(input: impl Read) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     input.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut data)?;

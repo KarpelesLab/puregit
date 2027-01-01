@@ -32,7 +32,7 @@ mod writer;
 pub use ingest::index_pack_file;
 pub use ingest::index_pack_prefix;
 
-pub use writer::{PackOutput, PackWriter};
+pub use writer::{PackOutput, PackWriter, stream_pack};
 
 use alloc::vec::Vec;
 

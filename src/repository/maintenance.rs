@@ -99,26 +99,26 @@ impl Repository {
     }
 
     fn consolidate(&mut self, inventory: Inventory, delete: bool) -> Result<usize> {
-        let mut writer = crate::pack::PackWriter::new(self.algo);
-        for id in &inventory.ids {
-            let (kind, bytes) = self.objects().read(id)?;
-            if writer.add_owned(kind, bytes) != *id {
-                return Err(Error::Pack(alloc::format!("corrupt object {id}")));
-            }
-        }
-        let new = if writer.is_empty() {
+        let new = if inventory.ids.is_empty() {
             None
         } else {
-            let pack = writer.finish()?;
-            let stem = alloc::format!("pack-{}", pack.hash);
+            let prepared = self.prepare_pack(
+                |out| {
+                    crate::pack::stream_pack(self.objects(), &inventory.ids, [], |chunk| {
+                        Ok(out.write_all(chunk)?)
+                    })?;
+                    Ok(())
+                },
+                false,
+            )?;
+            let stem = alloc::format!("pack-{}", prepared.pack.hash);
             let dir = StdFs::new(self.git_path("objects/pack"));
             if exempt(&dir, &stem) {
                 return Err(Error::Pack("new pack is protected".into()));
             }
-            self.write_pack(&pack)?;
+            prepared.pending.publish(false)?;
             Some(stem)
         };
-        drop(writer);
         self.reload_odb()?;
         if !delete {
             return Ok(inventory.ids.len());
@@ -127,12 +127,15 @@ impl Repository {
         if let Some(stem) = &new {
             // Verify what made it to disk before discarding the only other
             // copies. Do not allow external bases in the resulting pack.
-            let data = fs.read(&alloc::format!("{stem}.pack"))?;
+            let mut file = fs
+                .open_pack_file(&alloc::format!("{stem}.pack"))?
+                .ok_or_else(|| Error::Pack("new pack is missing".into()))?;
             let idx = fs.read(&alloc::format!("{stem}.idx"))?;
-            let report = crate::pack::verify_pack(&data, &idx, self.algo, &|_| {
-                Err(Error::Pack("unexpected thin pack".into()))
-            })?;
-            if !report.is_ok() || report.objects != inventory.ids.len() {
+            let (verified, ids, _) =
+                crate::pack::index_pack_file(&mut file, self.algo, false, &|_| {
+                    Err(Error::Pack("unexpected thin pack".into()))
+                })?;
+            if verified != idx || !ids.iter().eq(&inventory.ids) {
                 return Err(Error::Pack("failed to verify new pack".into()));
             }
         }

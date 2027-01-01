@@ -25,8 +25,7 @@ Each item is marked with what there is to build on:
 - [ ] Streaming fetch and receive **[partial]**: fetch keeps packs according to
       `fetch.unpackLimit` and receive uses `receive.unpackLimit`. Indexing and
       verification use a bounded cache of delta bases. TCP and SSH fetch
-      and receive stream to disk. Do the same for HTTP and bound memory
-      when repacking the accepted part of a push.
+      and receive stream to disk. Do the same for smart HTTP.
 - [ ] `gc` **[partial]**: incremental multi-pack-index maintenance
       and cruft-pack generation. The default grace period uses file times.
 
@@ -133,8 +132,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
       settings **[new]**.
 - [ ] `~/.ssh/config` **[partial]**: `Include`, `Match`, token expansion, `ProxyJump`.
 - [ ] Push options, signed pushes and `receive.shallowUpdate` **[new]**.
-- [ ] Streaming **[partial]**: build and send packs incrementally. Incoming
-      packs are covered under large repositories above.
+- [ ] Streaming **[partial]**: smart HTTP still buffers request and response
+      bodies. The largest individual object still has to fit in memory.
 - [ ] `bundle-uri`, and partial clones that fetch missing objects on demand in every
       command rather than only at checkout **[partial]**.
 - [ ] LFS **[partial]**: locking, `prune`, `migrate`, pointer extensions, and transfers

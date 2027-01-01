@@ -9,7 +9,7 @@
 //! - [`plan`] — the object set to send, including every shallow flavour
 //!   (`deepen <n>`, `deepen-relative`, `deepen-since`, `deepen-not`) with the
 //!   resulting `shallow` / `unshallow` boundary updates;
-//! - [`build_pack`] / [`encode_pack_stream`] — the filtered (partial clone),
+//! - [`send_pack`] / [`encode_pack_stream`] — the filtered (partial clone),
 //!   optionally thin packfile and its sideband framing.
 //!
 //! [`serve_session`] drives a whole stateful v0/v1 conversation over a stream.
@@ -627,32 +627,81 @@ pub(crate) fn include_tags<D: ObjectDatabase>(
 /// Builds the response packfile for `plan`, omitting what the partial-clone
 /// `filter` excludes — except explicitly `wanted` objects, which are always
 /// sent. With `thin`, objects the client holds are offered as delta bases.
-pub(crate) fn build_pack<D: ObjectDatabase>(
-    odb: &D,
+fn stream_pack(
+    odb: &impl ObjectDatabase,
     plan: &Plan,
     filter: Option<&str>,
     wanted: &[ObjectId],
     thin: bool,
-) -> Result<Vec<u8>> {
-    use crate::pack::PackWriter;
-    let filter = crate::object_filter::from_spec(filter);
-    let wanted: BTreeSet<ObjectId> = wanted.iter().copied().collect();
-    let mut writer = PackWriter::new(odb.algo());
-    for id in &plan.objects {
-        let (ty, payload) = odb.read(id)?;
-        if !wanted.contains(id) && !filter.keeps(ty, payload.len()) {
-            continue;
-        }
-        writer.add_owned(ty, payload);
-    }
-    if thin {
-        for id in plan.client_has.iter().take(THIN_PACK_BASE_CAP) {
-            if let Ok((ty, payload)) = odb.read(id) {
-                writer.add_external_base(ty, &payload);
+    emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut filtered = BTreeSet::new();
+    let ids = if let Some(filter) = filter {
+        // Count the selected objects before sending the pack header.
+        let filter = crate::object_filter::from_spec(Some(filter));
+        let wanted: BTreeSet<ObjectId> = wanted.iter().copied().collect();
+        for id in &plan.objects {
+            let (ty, payload) = odb.read(id)?;
+            if wanted.contains(id) || filter.keeps(ty, payload.len()) {
+                filtered.insert(*id);
             }
         }
+        &filtered
+    } else {
+        &plan.objects
+    };
+    let bases = plan
+        .client_has
+        .iter()
+        .take(if thin { THIN_PACK_BASE_CAP } else { 0 });
+    crate::pack::stream_pack(odb, ids, bases, emit)?;
+    Ok(())
+}
+
+/// Buffer one sideband packet. Raw connections bypass packet framing.
+pub(super) fn send_pack(
+    stream: &mut impl std::io::Write,
+    odb: &impl ObjectDatabase,
+    plan: &Plan,
+    filter: Option<&str>,
+    wanted: &[ObjectId],
+    thin: bool,
+    band_size: Option<usize>,
+) -> Result<()> {
+    let mut pending = Vec::with_capacity(band_size.unwrap_or(0) + 1);
+    pending.push(1);
+    stream_pack(odb, plan, filter, wanted, thin, |mut chunk| {
+        let Some(max) = band_size else {
+            return Ok(stream.write_all(chunk)?);
+        };
+        while !chunk.is_empty() {
+            let n = (max + 1 - pending.len()).min(chunk.len());
+            pending.extend_from_slice(&chunk[..n]);
+            chunk = &chunk[n..];
+            if pending.len() > max {
+                stream.write_all(&pktline::encode_data(&pending)?)?;
+                pending.truncate(1);
+            }
+        }
+        Ok(())
+    })?;
+    if band_size.is_some() {
+        if pending.len() > 1 {
+            stream.write_all(&pktline::encode_data(&pending)?)?;
+        }
+        stream.write_all(b"0000")?;
     }
-    Ok(writer.finish()?.pack)
+    Ok(stream.flush()?)
+}
+
+fn band_size(caps: &Capabilities) -> Option<usize> {
+    if caps.has("side-band-64k") {
+        Some(pktline::MAX_PKTLINE_LEN - 5)
+    } else if caps.has("side-band") {
+        Some(1000 - 5)
+    } else {
+        None
+    }
 }
 
 /// Appends `pack` to `out` as the v0/v1 response body: multiplexed over
@@ -663,11 +712,7 @@ pub(crate) fn encode_pack_stream(
     caps: &Capabilities,
     pack: &[u8],
 ) -> Result<()> {
-    let max = if caps.has("side-band-64k") {
-        pktline::MAX_PKTLINE_LEN - 5
-    } else if caps.has("side-band") {
-        1000 - 5
-    } else {
+    let Some(max) = band_size(caps) else {
         out.extend_from_slice(pack);
         return Ok(());
     };
@@ -776,8 +821,15 @@ pub(crate) fn serve_stateless<D: ObjectDatabase>(
         include_tags(odb, refs, &mut p)?;
     }
     let thin = req.capabilities.has("thin-pack");
-    let pack = build_pack(odb, &p, req.filter.as_deref(), &req.wants, thin)?;
-    encode_pack_stream(&mut out, &req.capabilities, &pack)?;
+    send_pack(
+        &mut out,
+        odb,
+        &p,
+        req.filter.as_deref(),
+        &req.wants,
+        thin,
+        band_size(&req.capabilities),
+    )?;
     Ok(out)
 }
 
@@ -880,10 +932,15 @@ where
         include_tags(odb, refs, &mut p)?;
     }
     let thin = req.capabilities.has("thin-pack");
-    let pack = build_pack(odb, &p, req.filter.as_deref(), &req.wants, thin)?;
-    let mut out = Vec::new();
-    encode_pack_stream(&mut out, &req.capabilities, &pack)?;
-    write_all(stream, &out)
+    send_pack(
+        stream,
+        odb,
+        &p,
+        req.filter.as_deref(),
+        &req.wants,
+        thin,
+        band_size(&req.capabilities),
+    )
 }
 
 fn write_all<S: std::io::Write>(stream: &mut S, bytes: &[u8]) -> Result<()> {

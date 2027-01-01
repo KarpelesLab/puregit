@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream outgoing packs for TCP and SSH pushes, server fetch responses
+  including protocol v2, and `pack-objects --stdout`. Repack incrementally
+  during maintenance and when accepting only part of a push.
+
 - Stage incoming daemon and SSH pushes on disk until hooks and policy
   checks finish. Read fragmented pack frames incrementally, without
   repeatedly inflating a growing prefix while waiting for the trailer.

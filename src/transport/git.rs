@@ -162,6 +162,14 @@ impl Transport for GitTransport {
         stream::response(self.send(service, request)?)
     }
 
+    fn push_pack(
+        &mut self,
+        commands: Vec<u8>,
+        send: &mut super::PackSender<'_>,
+    ) -> Result<Vec<u8>> {
+        stream::push(self.send(Service::ReceivePack, &commands)?, send)
+    }
+
     fn upload_pack_stream(&mut self, request: &[u8]) -> Result<Option<Box<dyn std::io::Read>>> {
         Ok(Some(Box::new(self.send(Service::UploadPack, request)?)))
     }

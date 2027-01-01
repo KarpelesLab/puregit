@@ -40,6 +40,10 @@ impl Service {
     }
 }
 
+/// Produces the pack after the receive-pack command section.
+#[cfg(feature = "std")]
+pub type PackSender<'a> = dyn FnMut(&mut dyn std::io::Write) -> Result<()> + 'a;
+
 /// A connection to a remote repository over some concrete transport.
 ///
 /// The lifecycle is: [`Transport::discover`] to read the ref advertisement,
@@ -54,6 +58,15 @@ pub trait Transport {
     /// and returns the raw response bytes (the sideband-demuxed pack for a
     /// fetch, or the report-status for a push).
     fn exchange(&mut self, service: Service, request: &[u8]) -> Result<Vec<u8>>;
+
+    /// Send update commands followed by a generated pack. Streaming
+    /// transports can forward it as it is built. The default combines both
+    /// parts for stateless transports and existing implementations.
+    #[cfg(feature = "std")]
+    fn push_pack(&mut self, mut commands: Vec<u8>, send: &mut PackSender<'_>) -> Result<Vec<u8>> {
+        send(&mut commands)?;
+        self.exchange(Service::ReceivePack, &commands)
+    }
 
     /// Optionally send a final upload-pack request and return the live
     /// response, including negotiation packets and sideband framing.

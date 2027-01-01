@@ -347,7 +347,8 @@ where
             if request.len() == 4 {
                 return Ok(()); // a lone flush ends the session
             }
-            write(stream, &serve_v2_upload_pack(repo, &request)?)?;
+            serve_v2_upload_pack_to(repo, &request, stream)?;
+            stream.flush()?;
         }
     }
     // What may be asked for is what is advertised now, even if a ref moves on
@@ -373,13 +374,26 @@ pub fn v2_capability_advertisement(repo: &Repository) -> Result<Vec<u8>> {
 /// [`upload_pack`]; the HTTP handler dispatches here when the client negotiated
 /// `Git-Protocol: version=2`.
 pub fn serve_v2_upload_pack(repo: &Repository, request: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    serve_v2_upload_pack_to(repo, request, &mut out)?;
+    Ok(out)
+}
+
+/// Serve a v2 command to a writer, emitting packfile packets incrementally.
+pub fn serve_v2_upload_pack_to(
+    repo: &Repository,
+    request: &[u8],
+    stream: &mut impl std::io::Write,
+) -> Result<()> {
     use crate::protocol::v2;
 
     let packets = pktline::decode_all(request)?;
     let command = v2::Command::parse(&packets)?;
     match command.name.as_str() {
-        "ls-refs" => v2::encode_ls_refs_response(&command, &v2_ref_list(repo)?),
-        "fetch" => v2_fetch(repo, &command),
+        "ls-refs" => {
+            Ok(stream.write_all(&v2::encode_ls_refs_response(&command, &v2_ref_list(repo)?)?)?)
+        }
+        "fetch" => v2_fetch(repo, &command, stream),
         other => Err(crate::error::Error::Protocol(alloc::format!(
             "v2: unsupported command {other:?}"
         ))),
@@ -437,7 +451,11 @@ fn peel_tag_over<D: ObjectDatabase>(odb: &D, id: &ObjectId) -> Option<ObjectId> 
 /// `have`s. With `done` the pack is sent directly. Shallow requests add a
 /// `shallow-info` section; `want-ref`s a `wanted-refs` section. An object that
 /// does not exist, or a ref that does not or is hidden, gets an `ERR` line.
-fn v2_fetch(repo: &Repository, command: &crate::protocol::v2::Command) -> Result<Vec<u8>> {
+fn v2_fetch(
+    repo: &Repository,
+    command: &crate::protocol::v2::Command,
+    stream: &mut impl std::io::Write,
+) -> Result<()> {
     use crate::protocol::v2;
 
     let mut args = v2::FetchArgs::parse(repo.algo(), command)?;
@@ -448,7 +466,9 @@ fn v2_fetch(repo: &Repository, command: &crate::protocol::v2::Command) -> Result
     let access = access::Access::of(repo)?;
     for name in &args.want_refs {
         let Some(id) = access.lookup(name) else {
-            return pktline::encode_data(alloc::format!("ERR unknown ref {name}").as_bytes());
+            return Ok(stream.write_all(&pktline::encode_data(
+                alloc::format!("ERR unknown ref {name}").as_bytes(),
+            )?)?);
         };
         wanted_refs.push((id, name.clone()));
         args.wants.push(id);
@@ -460,7 +480,7 @@ fn v2_fetch(repo: &Repository, command: &crate::protocol::v2::Command) -> Result
         ));
     }
     if let Some(id) = access.refused(&args.wants, access::Conversation::V2)? {
-        return upload::not_our_ref(&id);
+        return Ok(stream.write_all(&upload::not_our_ref(&id)?)?);
     }
 
     let odb = repo.objects();
@@ -484,7 +504,7 @@ fn v2_fetch(repo: &Repository, command: &crate::protocol::v2::Command) -> Result
         let common_set = common.iter().copied().collect();
         if !upload::ok_to_give_up(odb, &args.wants, &common_set)? {
             out.extend_from_slice(&pktline::encode_control(&Packet::Flush));
-            return Ok(out);
+            return Ok(stream.write_all(&out)?);
         }
         out.extend_from_slice(&pktline::encode_data(b"ready\n")?);
         out.extend_from_slice(&pktline::encode_control(&Packet::Delim));
@@ -509,26 +529,23 @@ fn v2_fetch(repo: &Repository, command: &crate::protocol::v2::Command) -> Result
     if command.has_arg("include-tag") {
         upload::include_tags(odb, &access, &mut plan)?;
     }
-    let pack = upload::build_pack(
-        odb,
-        &plan,
-        args.filter.as_deref(),
-        &args.wants,
-        args.thin_pack,
-    )?;
-    // puregit's server builds a single inline pack — it never offloads to
-    // `packfile-uris` (which needs a static pack hosted at a URL), so the
-    // section is empty. The capability is advertised for the *client* half:
-    // puregit can fetch from a server that does offload.
-    out.extend_from_slice(&v2::encode_fetch_sections(
+    out.extend_from_slice(&v2::encode_fetch_header(
         None,
         &plan.shallow,
         &plan.unshallow,
         &wanted_refs,
         &[],
-        &pack,
     )?);
-    Ok(out)
+    stream.write_all(&out)?;
+    upload::send_pack(
+        stream,
+        odb,
+        &plan,
+        args.filter.as_deref(),
+        &args.wants,
+        args.thin_pack,
+        Some(pktline::MAX_PKTLINE_LEN - 5),
+    )
 }
 
 /// Serves a git SSH `exec` of `git-upload-pack '<path>'` over a bidirectional

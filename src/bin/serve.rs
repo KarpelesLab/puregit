@@ -126,7 +126,9 @@ pub(super) fn pack(command: &str, args: &[String]) -> CmdResult {
         let response = if !upload {
             server::receive_pack(&repo, &data)?
         } else if version == 2 {
-            server::serve_v2_upload_pack(&repo, &data)?
+            server::serve_v2_upload_pack_to(&repo, &data, &mut stream)?;
+            stream.flush()?;
+            return Ok(());
         } else {
             server::upload_pack(&repo, &data)?
         };

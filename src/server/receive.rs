@@ -312,15 +312,25 @@ impl<'a, D: ObjectDatabase> Quarantine<'a, D> {
             }
             // There can be extra objects, or more than one command and only
             // some accepted. A delta may depend on a refused object's bytes.
-            let mut writer = crate::pack::PackWriter::new(repo.algo());
-            for id in &self.ids {
-                if wanted.contains(id) {
-                    let (ty, data) = self.read(id)?;
-                    writer.add_owned(ty, data);
-                }
-            }
-            if !writer.is_empty() {
-                repo.objects().install_pack(writer.finish()?)?;
+            let ids: BTreeSet<_> = self
+                .ids
+                .iter()
+                .filter(|id| wanted.contains(id))
+                .copied()
+                .collect();
+            if !ids.is_empty() {
+                let prepared =
+                    repo.prepare_pack(
+                        |out| {
+                            crate::pack::stream_pack(self, &ids, [], |chunk| {
+                                Ok(out.write_all(chunk)?)
+                            })?;
+                            Ok(())
+                        },
+                        false,
+                    )?;
+                prepared.pending.publish(false)?;
+                repo.objects().attach_file(prepared.pack, prepared.index);
             }
             return Ok(());
         }

@@ -151,6 +151,13 @@ pub(super) fn pack_objects(args: &[String]) -> CmdResult {
             .into_iter()
             .collect();
     }
+    if stdout {
+        let ids = wants.into_iter().collect();
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        puregit::pack::stream_pack(repo.objects(), &ids, [], |bytes| Ok(out.write_all(bytes)?))?;
+        out.flush()?;
+        return Ok(());
+    }
     let mut writer = puregit::pack::PackWriter::new(repo.algo());
     for id in wants {
         let (ty, data) = repo.objects().read(&id)?;
@@ -164,8 +171,6 @@ pub(super) fn pack_objects(args: &[String]) -> CmdResult {
         write(Path::new(&format!("{stem}.pack")), &out.pack)?;
         write(Path::new(&format!("{stem}.idx")), &out.idx)?;
         println!("{}", out.hash);
-    } else {
-        std::io::stdout().lock().write_all(&out.pack)?;
     }
     Ok(())
 }

@@ -14,8 +14,10 @@
 //! over each object's on-pack bytes (header + compressed data).
 
 use crate::hash::hash_bytes;
+use alloc::borrow::Cow;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+use purecrypto::hash::{Digest, Sha1, Sha256};
 
 use crate::compress;
 use crate::error::Result;
@@ -35,6 +37,7 @@ pub struct PackWriter {
     external_bases: Vec<Entry>,
 }
 
+#[derive(Clone)]
 struct Entry {
     id: ObjectId,
     ty: ObjectType,
@@ -60,9 +63,9 @@ const DELTA_WINDOW: usize = 10;
 
 /// A candidate delta base: a full (undeltified) object already written to the
 /// pack, referenced by its type, byte offset, and index into `entries`.
-struct BaseCand {
+struct BaseCand<'a> {
     offset: u64,
-    idx: usize,
+    entry: Cow<'a, Entry>,
 }
 
 /// Encodes an `OFS_DELTA` base distance the way [`super::Pack`] decodes it: a
@@ -151,23 +154,50 @@ impl PackWriter {
     /// The two share a trailer hash (the pack checksum), so they form a valid
     /// matched pair: write them as `pack-<hash>.pack` / `pack-<hash>.idx`.
     pub fn finish(&self) -> Result<PackOutput> {
-        // --- pack body ---
         let mut pack = Vec::new();
-        pack.extend_from_slice(b"PACK");
-        pack.extend_from_slice(&2u32.to_be_bytes());
-        pack.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
+        let entries = self.entries.iter().map(|entry| Ok(Cow::Borrowed(entry)));
+        let (hash, idx) = self.encode(entries, true, |bytes| {
+            pack.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        Ok(PackOutput { pack, idx, hash })
+    }
 
+    fn encode<'a>(
+        &self,
+        entries: impl ExactSizeIterator<Item = Result<Cow<'a, Entry>>>,
+        indexed: bool,
+        emit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<(ObjectId, Vec<u8>)> {
+        match self.algo {
+            HashAlgo::Sha1 => self.encode_with::<Sha1>(entries, indexed, emit),
+            HashAlgo::Sha256 => self.encode_with::<Sha256>(entries, indexed, emit),
+        }
+    }
+
+    fn encode_with<'a, D: Digest>(
+        &self,
+        entries: impl ExactSizeIterator<Item = Result<Cow<'a, Entry>>>,
+        indexed: bool,
+        mut emit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<(ObjectId, Vec<u8>)> {
+        let count = u32::try_from(entries.len())
+            .map_err(|_| crate::Error::Pack("pack: too many objects".into()))?;
+        let mut hash = D::new();
+        let mut header = b"PACK\0\0\0\x02\0\0\0\0".to_vec();
+        header[8..].copy_from_slice(&count.to_be_bytes());
+        hash.update(&header);
+        emit(&header)?;
         let id_len = self.algo.raw_len();
-        // Per-object pack offset and CRC-32, for the index.
-        let mut meta: Vec<(ObjectId, u64, u32)> = Vec::with_capacity(self.entries.len());
-        // Recent *full* (undeltified) entries, as candidate delta bases. An
-        // OFS_DELTA's base must be earlier in the pack and — since the reader
-        // takes the delta object's type from its base — of the same type. We
-        // only base on full objects, keeping delta chains at depth 1.
-        let mut windows: [Vec<BaseCand>; 4] = core::array::from_fn(|_| Vec::new());
-        for (k, e) in self.entries.iter().enumerate() {
-            let offset = pack.len() as u64;
-            let entry_start = pack.len();
+        let mut meta = Vec::with_capacity(if indexed { entries.len() } else { 0 });
+        // Retain only recent non-delta bases, separately by type. The
+        // queued API borrows these, while the streaming API owns them.
+        let mut windows: [Vec<BaseCand<'_>>; 4] = core::array::from_fn(|_| Vec::new());
+        let mut offset = 12u64;
+        for e in entries {
+            let e = e?;
+            let id = e.id;
+            header.clear();
             let raw = compress::deflate(&e.payload)?;
             let bases = &mut windows[pack_tag(e.ty) as usize - 1];
 
@@ -186,7 +216,7 @@ impl PackWriter {
                 };
                 // In-pack OFS_DELTA candidates.
                 for cand in bases.iter().rev() {
-                    let base = &self.entries[cand.idx].payload;
+                    let base = &cand.entry.payload;
                     let delta = super::delta::create_delta(base, &e.payload);
                     let zdelta = compress::deflate(&delta)?;
                     let ofs = encode_ofs(offset - cand.offset);
@@ -210,42 +240,73 @@ impl PackWriter {
                 }
             }
 
-            match best {
+            let body = match best {
                 Some((zdelta, prefix, delta_len, tag)) => {
-                    // OFS/REF_DELTA: header size is the *delta* stream's length,
-                    // then the base reference (offset varint or base id), then
-                    // the compressed delta.
-                    write_entry_header(&mut pack, tag, delta_len);
-                    pack.extend_from_slice(&prefix);
-                    pack.extend_from_slice(&zdelta);
-                    // A delta is not itself used as a base (keeps chains shallow).
+                    write_entry_header(&mut header, tag, delta_len);
+                    header.extend_from_slice(&prefix);
+                    zdelta
                 }
                 None => {
-                    write_entry_header(&mut pack, pack_tag(e.ty), e.payload.len());
-                    pack.extend_from_slice(&raw);
+                    write_entry_header(&mut header, pack_tag(e.ty), e.payload.len());
                     if (50..=MAX_DELTA_SIZE).contains(&e.payload.len()) {
                         if bases.len() == DELTA_WINDOW {
                             bases.remove(0);
                         }
-                        bases.push(BaseCand { offset, idx: k });
+                        bases.push(BaseCand { offset, entry: e });
                     }
+                    raw
                 }
+            };
+            if indexed {
+                let mut crc = compcol::checksum::Crc32::new();
+                crc.update(&header);
+                crc.update(&body);
+                meta.push((id, offset, crc.finalize()));
             }
-            let crc = crc32(&pack[entry_start..]);
-            meta.push((e.id, offset, crc));
+            for chunk in [&header, &body] {
+                hash.update(chunk);
+                emit(chunk)?;
+                offset += chunk.len() as u64;
+            }
         }
-        let pack_hash = hash_bytes(self.algo, &pack);
-        pack.extend_from_slice(&pack_hash);
-
-        // --- index ---
-        let idx = build_index(self.algo, &mut meta, &pack_hash);
-
-        Ok(PackOutput {
-            pack,
-            idx,
-            hash: ObjectId::from_bytes(self.algo, &pack_hash).expect("hash length matches algo"),
-        })
+        let digest = hash.finalize();
+        let hash = ObjectId::from_bytes(self.algo, digest.as_ref())?;
+        emit(hash.as_bytes())?;
+        let idx = if indexed {
+            build_index(self.algo, &mut meta, hash.as_bytes())
+        } else {
+            Vec::new()
+        };
+        Ok((hash, idx))
     }
+}
+
+/// Emit a pack one entry at a time, without retaining every expanded object
+/// or constructing an index. `external` lists candidate bases already present
+/// at the receiver. Pass an empty iterator for a self-contained pack.
+/// Discard any partial bytes if this returns an error.
+pub fn stream_pack<'a>(
+    odb: &impl crate::odb::ObjectDatabase,
+    ids: &BTreeSet<ObjectId>,
+    external: impl IntoIterator<Item = &'a ObjectId>,
+    emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<ObjectId> {
+    let mut writer = PackWriter::new(odb.algo());
+    if !ids.is_empty() {
+        for id in external {
+            if !ids.contains(id)
+                && let Ok((ty, payload)) = odb.read(id)
+            {
+                writer.add_external_base(ty, &payload);
+            }
+        }
+    }
+    let entries = ids.iter().map(|&id| {
+        let (ty, payload) = odb.read(&id)?;
+        crate::hash::verify(&id, ty, &payload)?;
+        Ok(Cow::Owned(Entry { id, ty, payload }))
+    });
+    writer.encode(entries, false, emit).map(|(hash, _)| hash)
 }
 
 /// The result of [`PackWriter::finish`]: the two files and their shared name.
@@ -355,6 +416,36 @@ pub(super) fn crc32(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::pack::{Pack, PackIndex};
+
+    #[test]
+    fn streaming_matches_queued_output_and_propagates_write_errors() {
+        use crate::odb::{MemoryOdb, ObjectDatabase};
+        for algo in [HashAlgo::Sha1, HashAlgo::Sha256] {
+            let db = MemoryOdb::new(algo);
+            let mut ids = BTreeSet::new();
+            let mut data = (0..7000).map(|i| (i * 41) as u8).collect::<Vec<_>>();
+            for i in 0..14 {
+                data[30 * i] ^= 7;
+                ids.insert(db.write(ObjectType::Blob, &data).unwrap());
+            }
+            let mut queued = PackWriter::new(algo);
+            for id in &ids {
+                let (ty, payload) = db.read(id).unwrap();
+                queued.add_owned(ty, payload);
+            }
+            let expected = queued.finish().unwrap();
+            let mut wire = Vec::new();
+            let hash = stream_pack(&db, &ids, [], |chunk| {
+                wire.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(expected.hash, hash);
+            assert_eq!(expected.pack, wire);
+            let err = stream_pack(&db, &ids, [], |_| Err(crate::Error::Io("cancelled".into())));
+            assert!(matches!(err, Err(crate::Error::Io(_))));
+        }
+    }
 
     #[test]
     fn write_then_read_back() {

@@ -500,6 +500,32 @@ pub fn encode_fetch_sections(
     packfile_uris: &[(String, String)],
     pack: &[u8],
 ) -> Result<Vec<u8>> {
+    let mut out = encode_fetch_header(
+        acknowledgments,
+        shallow,
+        unshallow,
+        wanted_refs,
+        packfile_uris,
+    )?;
+    for chunk in pack.chunks(SIDEBAND_MAX_PAYLOAD) {
+        let mut line = Vec::with_capacity(chunk.len() + 1);
+        line.push(1);
+        line.extend_from_slice(chunk);
+        out.extend_from_slice(&pktline::encode_data(&line)?);
+    }
+    out.extend_from_slice(&pktline::encode_control(&Packet::Flush));
+    Ok(out)
+}
+
+/// Encode all sections up to and including the packfile section header.
+/// Follow it with sideband packets and a flush, as in [`encode_fetch_sections`].
+pub fn encode_fetch_header(
+    acknowledgments: Option<&[ObjectId]>,
+    shallow: &[ObjectId],
+    unshallow: &[ObjectId],
+    wanted_refs: &[(ObjectId, String)],
+    packfile_uris: &[(String, String)],
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     if let Some(common) = acknowledgments {
         out.extend_from_slice(&pktline::encode_data(b"acknowledgments\n")?);
@@ -552,13 +578,6 @@ pub fn encode_fetch_sections(
         out.extend_from_slice(&pktline::encode_control(&Packet::Delim));
     }
     out.extend_from_slice(&pktline::encode_data(b"packfile\n")?);
-    for chunk in pack.chunks(SIDEBAND_MAX_PAYLOAD) {
-        let mut line = Vec::with_capacity(chunk.len() + 1);
-        line.push(1);
-        line.extend_from_slice(chunk);
-        out.extend_from_slice(&pktline::encode_data(&line)?);
-    }
-    out.extend_from_slice(&pktline::encode_control(&Packet::Flush));
     Ok(out)
 }
 
