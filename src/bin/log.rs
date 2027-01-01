@@ -232,6 +232,7 @@ pub(super) fn run(
 ) -> CmdResult {
     let repo = open_here()?;
     let mut opts = DiffOpts::porcelain(&repo)?;
+    opts.textconv = !plumbing;
     let mut identities = mailmap::Identities::new(&repo, plumbing)?;
     let mut pretty = Pretty::Medium;
     let mut notes = notes::Selection::default();
@@ -846,13 +847,15 @@ impl Pickaxe {
         if change.old.map(|s| s.1) == change.new.map(|s| s.1) {
             return Ok(false);
         }
-        let (old, new) = differ.contents(change)?;
+        let (old, new) = differ.display_contents(change)?;
         Ok(match self {
             Self::Count(pattern) => {
                 pattern.find_iter(&old).count() != pattern.find_iter(&new).count()
             }
             Self::ChangedLines(pattern) => {
-                if differ.is_binary(&change.path, &old) || differ.is_binary(&change.path, &new) {
+                if differ.display_binary(change.old_path(), &old)
+                    || differ.display_binary(&change.path, &new)
+                {
                     return Ok(false);
                 }
                 puregit::diff::any_changed_line(&old, &new, &differ.opts.hunks, |line| {
@@ -899,9 +902,12 @@ impl FileFilter<'_> {
         let Some(search) = &self.search else {
             return Ok(changes);
         };
-        if matches!(search, Pickaxe::ChangedLines(_)) {
-            self.differ
-                .load_attributes(changes.iter().map(|c| c.path.as_slice()))?;
+        if self.differ.opts.textconv || matches!(search, Pickaxe::ChangedLines(_)) {
+            self.differ.load_attributes(
+                changes
+                    .iter()
+                    .flat_map(|c| [c.old_path(), c.path.as_slice()]),
+            )?;
         }
         let mut hits = Vec::new();
         for (index, change) in changes.iter().enumerate() {

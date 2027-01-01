@@ -256,6 +256,7 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
     let (mut cached, mut untracked, mut ignored) = (false, false, false);
     let (mut syntax, mut insensitive) = (Syntax::Basic, false);
     let cfg = repo.effective_config()?;
+    let mut textconv = false;
     let mut use_color = color::use_color(&cfg, "grep")?;
     let mut opts = Options {
         numbers: cfg.get_bool("grep", None, "lineNumber") == Some(true),
@@ -335,6 +336,8 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
             "-w" | "--word-regexp" => opts.word = true,
             "-v" | "--invert-match" => opts.invert = true,
             "-a" | "--text" => opts.text = true,
+            "--textconv" => textconv = true,
+            "--no-textconv" => textconv = false,
             "-I" => opts.ignore_binary = true,
             "-o" | "--only-matching" => opts.only = true,
             "-q" | "--quiet" => opts.quiet = true,
@@ -414,6 +417,11 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
             cwd.relative(path)
         }
     };
+    let converter = if textconv {
+        Some(Differ::new(&repo, DiffOpts::plumbing(&repo)?))
+    } else {
+        None
+    };
     if trees.is_empty() {
         let index = repo.index()?;
         let wd = if cached {
@@ -457,8 +465,11 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
                 }
             }
         }
+        if let Some(conv) = &converter {
+            conv.load_attributes(files.keys().map(Vec::as_slice))?;
+        }
         for (path, id) in files {
-            let data = match id {
+            let mut data = match id {
                 Some(id) => repo.history().read_typed(&id, ObjectType::Blob)?,
                 None => {
                     let Some(data) = wd.as_ref().unwrap().read_file(&path)? else {
@@ -467,6 +478,9 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
                     data
                 }
             };
+            if let Some(conv) = &converter {
+                data = conv.convert_blob(&path, data)?;
+            }
             search.file(&display(&path), &data, &mut out)?;
             if search.found && search.opts.quiet {
                 break;
@@ -491,13 +505,19 @@ pub(super) fn run(args: &[Vec<u8>]) -> CmdResult {
                 }
                 if matches!(e.mode, FileMode::Regular | FileMode::Executable) && spec.matches(path)
                 {
-                    files.push((display(path), e.id));
+                    files.push((path.to_vec(), e.id));
                 }
                 Ok(false)
             })?;
+            if let Some(conv) = &converter {
+                conv.load_attributes(files.iter().map(|(path, _)| path.as_slice()))?;
+            }
             for (path, id) in files {
-                let file = [name.as_bytes(), b":", &path].concat();
-                let data = repo.history().read_typed(&id, ObjectType::Blob)?;
+                let file = [name.as_bytes(), b":", &display(&path)].concat();
+                let mut data = repo.history().read_typed(&id, ObjectType::Blob)?;
+                if let Some(conv) = &converter {
+                    data = conv.convert_blob(&path, data)?;
+                }
                 search.file(&file, &data, &mut out)?;
                 if search.found && search.opts.quiet {
                     return Ok(());

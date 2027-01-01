@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Show converted patches with textconv drivers, search converted files
+  and view converted blobs. Run configured diff commands and two-file
+  viewers with `difftool`. Keep raw file sizes for binary statistics.
+
 - Write Windows creation and modification timestamps into index entries.
   Honor `core.symlinks` for checkouts, including opt-in native links on
   Windows. Keep symlink mode when staging edits to plain-file placeholders.

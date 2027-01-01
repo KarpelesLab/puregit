@@ -26,7 +26,9 @@ being checked out, and always something a library user has to ask for.
 
 - [ ] Optional delayed checkout for process filters **[partial]**. Clean
       and smudge requests run synchronously over protocol v2.
-- [ ] `textconv`, external diff and merge drivers, `difftool` and `mergetool`.
+- [ ] External merge drivers and `mergetool`.
+- [ ] Diff tools **[partial]**: directory mode, shell snippets, persistent
+      textconv caching and converted combined diffs.
 - [ ] Credential helpers: `credential.helper` and the `credential` protocol. Library
       users can supply a callback.
 

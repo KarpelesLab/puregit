@@ -5,6 +5,9 @@ use regex::bytes::Regex;
 #[derive(Default)]
 pub(super) struct Driver {
     pub binary: Option<bool>,
+    pub textconv: Option<String>,
+    pub command: Option<String>,
+    pub trust_exit_code: bool,
     pub word_regex: Option<String>,
     headings: Vec<(bool, Regex)>,
 }
@@ -37,6 +40,9 @@ impl Driver {
             binary,
             headings,
             word_regex: get("wordregex").map(str::to_owned),
+            textconv: get("textconv").map(str::to_owned),
+            command: get("command").map(str::to_owned),
+            trust_exit_code: get("trustExitCode").and_then(status_bool) == Some(true),
         })
     }
 
@@ -85,5 +91,157 @@ fn builtin(name: &str) -> &'static str {
 ^[ \t]*((?:.*\b(?:struct|class|interface|enum|namespace|trait)[ \t]+.*|[a-zA-Z_$][^;=]*\([^;]*))$"
         }
         _ => "",
+    }
+}
+
+use external::Scratch;
+use std::ffi::OsString;
+
+fn convert(repo: &Repository, command: &str, bytes: &[u8]) -> Result<Vec<u8>, Fail> {
+    let words = editor::words(command)?;
+    let (program, args) = words.split_first().ok_or("empty textconv command")?;
+    let file = Scratch::new(repo, bytes)?;
+    let mut args: Vec<OsString> = args.iter().map(Into::into).collect();
+    args.push(file.path.clone().into());
+    let (ok, text) = external::run(repo, program, &args, &[])?;
+    if !ok {
+        return Err(format!("unable to read files through textconv '{command}'").into());
+    }
+    Ok(text)
+}
+
+pub(super) fn textconv(repo: &Repository, path: &[u8], data: Vec<u8>) -> Result<Vec<u8>, Fail> {
+    use puregit::lfs::attributes::AttributeValue;
+    let attrs = repo.attributes_for([path])?;
+    if let AttributeValue::Value(name) = attrs.get(path, "diff")
+        && let Some(command) = repo
+            .effective_config()?
+            .get("diff", Some(&lossy(&name)), "textconv")
+    {
+        convert(repo, command, &data)
+    } else {
+        Ok(data)
+    }
+}
+
+impl Differ<'_> {
+    pub(super) fn convert_blob(&self, path: &[u8], data: Vec<u8>) -> Result<Vec<u8>, Fail> {
+        if let Some(command) = self
+            .attributes
+            .borrow()
+            .get(path)
+            .and_then(|d| d.textconv.as_ref())
+        {
+            convert(self.repo, command, &data)
+        } else {
+            Ok(data)
+        }
+    }
+
+    pub(super) fn display_binary(&self, path: &[u8], data: &[u8]) -> bool {
+        if self.opts.textconv
+            && self
+                .attributes
+                .borrow()
+                .get(path)
+                .is_some_and(|d| d.textconv.is_some())
+        {
+            return false;
+        }
+        self.is_binary(path, data)
+    }
+
+    pub(super) fn display_contents(&self, change: &Change) -> Result<(Vec<u8>, Vec<u8>), Fail> {
+        let (mut old, mut new) = self.contents(change)?;
+        if self.opts.textconv {
+            let attrs = self.attributes.borrow();
+            for (path, side, data) in [
+                (change.old_path(), change.old, &mut old),
+                (&change.path, change.new, &mut new),
+            ] {
+                if side.is_some_and(|s| s.0 & 0o170000 == 0o100000)
+                    && let Some(command) = attrs.get(path).and_then(|d| d.textconv.as_ref())
+                {
+                    *data = convert(self.repo, command, data)?;
+                }
+            }
+        }
+        Ok((old, new))
+    }
+
+    pub(super) fn external_diff(
+        &self,
+        c: &Change,
+        index: usize,
+        total: usize,
+    ) -> Result<Option<Vec<u8>>, Fail> {
+        let drivers = self.attributes.borrow();
+        let driver = &drivers[c.old_path()];
+        let (command, trust) = if self.opts.tool.is_some() {
+            ("", false)
+        } else if let Some(command) = &driver.command {
+            (command.as_str(), driver.trust_exit_code)
+        } else if let Some(command) = &self.opts.external_command {
+            (command.as_str(), self.opts.trust_exit_code)
+        } else {
+            return Ok(None);
+        };
+        let mut args: Vec<OsString> = Vec::new();
+        args.push(os_path(c.old_path()).into());
+        let mut files = Vec::new();
+        if !c.unmerged {
+            let (old, new) = self.contents(c)?;
+            for (side, bytes, work) in [(c.old, old, false), (c.new, new, c.content.is_some())] {
+                if let Some((mode, id)) = side {
+                    let file = Scratch::new(self.repo, &bytes)?;
+                    let id = if work {
+                        ObjectId::zero(self.repo.algo())
+                    } else {
+                        id
+                    };
+                    args.extend([
+                        file.path.clone().into(),
+                        id.to_hex().into(),
+                        format!("{mode:06o}").into(),
+                    ]);
+                    files.push(file);
+                } else {
+                    args.extend(["/dev/null".into(), ".".into(), ".".into()]);
+                }
+            }
+            if let Some(from) = &c.from {
+                args.push(os_path(&c.path).into());
+                let action = if from.copy { "copy" } else { "rename" };
+                args.push(
+                    format!(
+                        "similarity index {}%\n{action} from {}\n{action} to {}\n",
+                        from.similarity.percent(),
+                        lossy(&self.path(c.old_path())),
+                        lossy(&self.path(&c.path))
+                    )
+                    .into(),
+                );
+            }
+        }
+        let vars = [
+            ("GIT_DIFF_PATH_COUNTER", index.to_string().into()),
+            ("GIT_DIFF_PATH_TOTAL", total.to_string().into()),
+        ];
+        if let Some(tool) = &self.opts.tool {
+            if c.unmerged {
+                return Ok(Some(Vec::new()));
+            }
+            return tool
+                .show(self.repo, &c.path, &args[1], &args[4], &vars)
+                .map(Some);
+        }
+        let words = editor::words(command)?;
+        let (program, options) = words.split_first().ok_or("empty external diff command")?;
+        args.splice(..0, options.iter().map(OsString::from));
+        let (code, out) = external::run_env(self.repo, program, &args, &[], false, &vars)?;
+        if code != 0 && !(trust && code == 1) {
+            return Err(format!("external diff died, stopping at {}", lossy(&c.path)).into());
+        }
+        Ok(Some(out))
     }
 }

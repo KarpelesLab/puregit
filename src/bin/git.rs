@@ -31,6 +31,7 @@ mod config;
 mod diff;
 mod diff_driver;
 mod diff_tree;
+mod difftool;
 mod editor;
 mod external;
 mod fast;
@@ -412,6 +413,7 @@ fn main() -> ExitCode {
         "diff-tree" => cmd_diff_tree(rest),
         "diff-files" | "diff-index" => diff::run(command, rest),
         "diff" => cmd_diff(rest),
+        "difftool" => diff::run(command, rest),
         "pack-objects" => packs::pack_objects(rest),
         "index-pack" => packs::index_pack(rest),
         "unpack-objects" => cmd_unpack_objects(rest),
@@ -589,6 +591,7 @@ commands:
     diff-index [--cached] [<options>] <tree-ish> [--] [<path>...]
     diff-tree [-r] [-M] [--name-only|--name-status|-p] <a> <b> [--] [<path>...]
                                 compare two trees
+    difftool [-y] [-t <tool> | -x <command>] [<commit>...] [--] [<path>...]
     diff [--cached] [<commit> [<commit>]] [--] [<path>...]
                                 unified diff of the work tree, index, or commits
     index-pack [--stdin] [<pack>]  verify and index a pack
@@ -699,6 +702,7 @@ const SUBCOMMANDS: &[&str] = &[
     "diff-files",
     "diff-index",
     "diff",
+    "difftool",
     "index-pack",
     "pack-objects",
     #[cfg(feature = "server")]
@@ -2935,6 +2939,11 @@ struct DiffOpts {
     abbrev: usize,
     full_index: bool,
     binary_patch: bool,
+    textconv: bool,
+    external: bool,
+    external_command: Option<String>,
+    tool: Option<difftool::Tool>,
+    trust_exit_code: bool,
     /// The `<width>`, `<name-width>` and `<count>` of `--stat`.
     stat: [Option<usize>; 3],
 }
@@ -2973,6 +2982,18 @@ impl DiffOpts {
             abbrev: 7,
             full_index: false,
             binary_patch: false,
+            textconv: false,
+            external: false,
+            tool: None,
+            external_command: std::env::var("GIT_EXTERNAL_DIFF")
+                .ok()
+                .or_else(|| config.get("diff", None, "external").map(str::to_owned)),
+            trust_exit_code: std::env::var("GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE")
+                .ok()
+                .as_deref()
+                .and_then(status_bool)
+                .or_else(|| config.0.get_bool("diff", None, "trustExitCode"))
+                == Some(true),
             stat: [None; 3],
         })
     }
@@ -3039,6 +3060,10 @@ impl DiffOpts {
                 self.full_index = true;
             }
             "--no-binary" => self.binary_patch = false,
+            "--textconv" => self.textconv = true,
+            "--no-textconv" => self.textconv = false,
+            "--ext-diff" => self.external = true,
+            "--no-ext-diff" => self.external = false,
             "--no-full-index" => self.full_index = false,
             "--abbrev" => {
                 self.full_ids = false;
@@ -3294,9 +3319,9 @@ impl<'r> Differ<'r> {
         for c in changes {
             let (a, b) = c.modes();
             if !c.unmerged && c.from.is_none() && a == b && a.is_some() && a != Some(0o040000) {
-                let (old, new) = self.contents(&c)?;
-                if !self.is_binary(&c.path, &old)
-                    && !self.is_binary(&c.path, &new)
+                let (old, new) = self.display_contents(&c)?;
+                if !self.display_binary(c.old_path(), &old)
+                    && !self.display_binary(&c.path, &new)
                     && puregit::diff::count_changes_with(&old, &new, opts) == (0, 0)
                 {
                     continue;
@@ -3788,8 +3813,14 @@ impl<'r> Differ<'r> {
                 out.push(self.terminator());
             }
             self.load_attributes(changes.iter().flat_map(|c| [c.old_path(), &c.path]))?;
-            for c in changes {
-                out.extend(self.patch(c)?);
+            for (i, c) in changes.iter().enumerate() {
+                if self.opts.external
+                    && let Some(result) = self.external_diff(c, i + 1, changes.len())?
+                {
+                    out.extend(result);
+                } else {
+                    out.extend(self.patch(c)?);
+                }
             }
         }
         Ok(())
@@ -3995,11 +4026,11 @@ impl<'r> Differ<'r> {
         let (old, new) = match images {
             Some(pair) => pair,
             None => {
-                owned = self.contents(c)?;
+                owned = self.display_contents(c)?;
                 (&owned.0[..], &owned.1[..])
             }
         };
-        let binary = self.is_binary(c.old_path(), old) || self.is_binary(&c.path, new);
+        let binary = self.display_binary(c.old_path(), old) || self.display_binary(&c.path, new);
         let display = |id: Option<ObjectId>| {
             if binary && self.opts.binary_patch {
                 id.unwrap_or_else(|| ObjectId::zero(self.repo.algo()))

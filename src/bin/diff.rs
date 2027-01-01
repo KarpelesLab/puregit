@@ -16,7 +16,7 @@ pub(super) fn cmd_diff(args: &[String]) -> CmdResult {
 }
 
 pub(super) fn run(command: &str, args: &[String]) -> CmdResult {
-    let plumbing = command != "diff";
+    let plumbing = !matches!(command, "diff" | "difftool");
     let mut quiet = false;
     let mut exit_code = false;
     let mut cached = false;
@@ -26,6 +26,17 @@ pub(super) fn run(command: &str, args: &[String]) -> CmdResult {
         DiffOpts::plumbing(&repo)?
     } else {
         DiffOpts::porcelain(&repo)?
+    };
+    opts.textconv = !plumbing;
+    opts.external = !plumbing;
+    let tool_args;
+    let args = if command == "difftool" {
+        let (tool, rest) = difftool::Tool::parse(&repo.effective_config()?, args)?;
+        opts.tool = Some(tool);
+        tool_args = rest;
+        &tool_args[..]
+    } else {
+        args
     };
     let mut merges = MergeDiff::Dense;
     let dashes = args.iter().position(|a| a == "--");

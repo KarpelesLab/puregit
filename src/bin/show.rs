@@ -8,6 +8,7 @@ use super::*;
 pub(super) fn cmd_show(args: &[String]) -> CmdResult {
     let repo = open_here()?;
     let mut opts = DiffOpts::porcelain(&repo)?;
+    opts.textconv = true;
     let mut identities = mailmap::Identities::new(&repo, false)?;
     let mut pretty = Pretty::Medium;
     let mut notes = notes::Selection::default();
@@ -34,6 +35,10 @@ pub(super) fn cmd_show(args: &[String]) -> CmdResult {
         .iter()
         .map(|spec| resolve_rev(&repo, spec))
         .collect::<Result<Vec<_>, _>>()?;
+    let blob_textconv = opts.textconv
+        && args[..dashes.unwrap_or(args.len())]
+            .iter()
+            .any(|a| a == "--textconv");
     let mut printer = CommitPrinter::new(
         &repo,
         opts,
@@ -45,6 +50,13 @@ pub(super) fn cmd_show(args: &[String]) -> CmdResult {
     )?;
     printer.notes = notes.load(&repo, &printer.pretty)?;
     for (spec, id) in specs.iter().zip(&ids) {
+        if blob_textconv
+            && let Some((_, path)) = spec.split_once(':')
+            && let Object::Blob(data) = repo.read_object(id)?
+        {
+            emit(&diff_driver::textconv(&repo, path.as_bytes(), data)?);
+            continue;
+        }
         let mut out = Vec::new();
         printer.object(spec, id, &mut out)?;
         emit(&out);

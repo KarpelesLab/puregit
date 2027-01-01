@@ -23,16 +23,40 @@ pub(super) fn capture(
     input: &[u8],
     quiet: bool,
 ) -> Result<(bool, Vec<u8>), Fail> {
+    let (status, out) = run_env(repo, program, args, input, quiet, &[])?;
+    Ok((status == 0, out))
+}
+
+pub(super) fn run_env(
+    repo: &Repository,
+    program: &str,
+    args: &[OsString],
+    input: &[u8],
+    quiet: bool,
+    extra: &[(&str, OsString)],
+) -> Result<(i32, Vec<u8>), Fail> {
     let exe = global::program(Some(repo), program)?;
     let (stdin, writer) = oscall::io::pipe().map_err(|e| e.to_string())?;
     let (reader, stdout) = oscall::io::pipe().map_err(|e| e.to_string())?;
-    let mut child = Command::new(exe.as_path())
+    let command = Command::new(exe.as_path())
         .arg0(program)
         .args(args)
         .current_dir(repo.work_tree().unwrap_or(repo.git_dir()))
         .stdin(Stdio::Handle(stdin.as_handle()))
         .stdout(Stdio::Handle(stdout.as_handle()))
-        .stderr(if quiet { Stdio::Null } else { Stdio::Inherit })
+        .stderr(if quiet { Stdio::Null } else { Stdio::Inherit });
+    let env;
+    let command = if extra.is_empty() {
+        command
+    } else {
+        let mut vars: BTreeMap<_, _> = std::env::vars_os().collect();
+        for (key, value) in extra {
+            vars.insert((*key).into(), value.clone());
+        }
+        env = global::environment(vars);
+        command.env(&env)
+    };
+    let mut child = command
         .spawn()
         .map_err(|e| format!("cannot run {program}: {e}"))?;
     drop((stdin, stdout));
@@ -65,11 +89,17 @@ pub(super) fn capture(
         send.join()
             .map_err(|_| "failed to write to child process")?
     });
-    let success = global::wait(&mut child)? == ExitCode::SUCCESS;
-    if success {
+    let status = loop {
+        match child.wait() {
+            Err(e) if e.kind() == oscall::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string().into()),
+            Ok(status) => break status.code().unwrap_or(-1),
+        }
+    };
+    if status == 0 {
         transfer?;
     }
-    Ok((success, output))
+    Ok((status, output))
 }
 
 /// Private, exclusively created file in the repository's administrative
@@ -98,4 +128,22 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = self.root.remove_file(self.name.as_bytes());
     }
+}
+
+/// Expand only explicit tool variables, after argument splitting.
+pub(super) fn expand_args(args: &[String], vars: &[(&str, OsString)]) -> Vec<OsString> {
+    args.iter()
+        .map(|arg| {
+            if let Some(name) = arg.strip_prefix('$') {
+                let name = name
+                    .strip_prefix('{')
+                    .and_then(|n| n.strip_suffix('}'))
+                    .unwrap_or(name);
+                if let Some((_, value)) = vars.iter().find(|(k, _)| *k == name) {
+                    return value.clone();
+                }
+            }
+            arg.into()
+        })
+        .collect()
 }

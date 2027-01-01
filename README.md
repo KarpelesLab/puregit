@@ -339,6 +339,13 @@ matches git's HEAD, history, and checkout exactly).
   `core.symlinks=true` to create native links with Developer Mode or
   the appropriate privilege. With `core.symlinks=false`, edits to link
   placeholders keep their original link mode in the index.
+- **Diff programs** — configure `diff.<driver>.textconv` for readable
+  patches of binary files. Use `--textconv` with `grep`, `cat-file` and
+  `show` for individual blobs. Set `diff.<driver>.command`,
+  `diff.external` or `GIT_EXTERNAL_DIFF` for external diffs. Launch
+  a two-file viewer with `difftool -x <command>` or configure
+  `difftool.<tool>.cmd` with separate `$LOCAL` and `$REMOTE` arguments.
+  Programs receive temporary snapshots, including for worktree edits.
 - **Content filters** — configure `filter.<driver>.clean`, `.smudge` or
   `.process` and select a driver with `.gitattributes`. Commands accept
   quoted arguments without shell expansion. One-shot commands accept
@@ -414,7 +421,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
   (the same caveat as `rsurl`/`puressh`); key, password and ssh-agent auth work.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
-- **External programs** — textconv and external merge or diff drivers are not run.
+- **External programs** — external merge drivers are not run.
 
 ## Usage
 

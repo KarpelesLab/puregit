@@ -24,7 +24,7 @@ pub(super) fn cmd_cat_file(args: &[String]) -> CmdResult {
     for a in args {
         match a.as_str() {
             s if s.starts_with("--path=") => path = Some(&s[7..]),
-            "-t" | "-s" | "-p" | "-e" | "--filters" => flag = Some(a.as_str()),
+            "-t" | "-s" | "-p" | "-e" | "--filters" | "--textconv" => flag = Some(a.as_str()),
             "--batch" => batch = Some((true, None)),
             "--batch-check" => batch = Some((false, None)),
             s if s.starts_with("--batch=") => batch = Some((true, Some(s[8..].to_string()))),
@@ -35,7 +35,7 @@ pub(super) fn cmd_cat_file(args: &[String]) -> CmdResult {
             s => positional.push(s),
         }
     }
-    if path.is_some() && flag != Some("--filters") {
+    if path.is_some() && !matches!(flag, Some("--filters" | "--textconv")) {
         return Err(usage("cat-file", SYN));
     }
     if let Some((contents, fmt)) = batch {
@@ -60,12 +60,14 @@ pub(super) fn cmd_cat_file(args: &[String]) -> CmdResult {
     let id = resolve_object(&repo, spec)?;
     let (ty, payload) = read_raw(&repo, &id)?;
     match flag {
-        "--filters" => {
+        "--filters" | "--textconv" => {
             let path = path
                 .or_else(|| spec.split_once(':').map(|(_, path)| path))
                 .filter(|path| !path.is_empty())
                 .ok_or("git cat-file --filters requires <object>:<path>")?;
-            if ty == ObjectType::Blob {
+            if ty == ObjectType::Blob && flag == "--textconv" {
+                emit(&diff_driver::textconv(&repo, path.as_bytes(), payload)?);
+            } else if ty == ObjectType::Blob {
                 emit(&repo.convert_to_work_tree(path.as_bytes(), payload)?);
             } else {
                 emit(&payload);
