@@ -1,4 +1,4 @@
-//! Compare lock requests and the CLI with git-lfs over loopback.
+//! Exercise LFS transfers and compare locking with git-lfs over loopback.
 #![cfg(all(feature = "client", feature = "http"))]
 #[path = "interop_cli_support/mod.rs"]
 mod support;
@@ -70,7 +70,10 @@ fn run(
                 "200 OK"
             };
             requests.push((command, String::from_utf8(body).unwrap()));
-            let data = responses.next().unwrap_or_else(|| "{}".into());
+            let data = responses
+                .next()
+                .unwrap_or_else(|| "{}".into())
+                .replace("@BASE@", &remote);
             write!(connection,"HTTP/1.1 {status}\r\nContent-Type: application/vnd.git-lfs+json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",data.len()).unwrap();
         }
         requests
@@ -161,4 +164,73 @@ fn pagination_and_unambiguous_unlock() {
         assert!(!out.ok());
         assert!(requests.iter().all(|(cmd, _)| cmd.starts_with("GET ")));
     }
+}
+
+#[test]
+fn fetch_streams_verified_batches_without_changing_the_checkout() {
+    use puregit::lfs::{
+        Pointer,
+        batch::{self, Action, ObjectResult},
+    };
+    let Some(c) = Ctx::new("lfs-fetch") else {
+        return;
+    };
+    let dir = c.fixture();
+    write(dir, ".gitattributes", "*.bin filter=lfs\n");
+    let mut data = ["abc\n".repeat(50000), "other".into()]
+        .map(|body| (Pointer::for_content(body.as_bytes()), body));
+    data.sort_by(|a, b| a.0.oid.cmp(&b.0.oid));
+    let [(first, first_data), (second, second_data)] = &data;
+    for (path, pointer) in [("a.bin", first), ("same.bin", first), ("other.bin", second)] {
+        write(dir, path, &String::from_utf8(pointer.serialize()).unwrap());
+    }
+    c.git_ok(dir, &["add", "."]);
+    c.git_ok(dir, &["commit", "-qm", "pointers"]);
+    write(dir, "a.bin", "local edit");
+    let action = |ptr: &Pointer| ObjectResult {
+        oid: ptr.oid.clone(),
+        size: ptr.size,
+        error: None,
+        upload: None,
+        download: Some(Action {
+            href: format!("@BASE@/download/{}", ptr.oid),
+            headers: vec![],
+        }),
+    };
+    let reply = batch::build_response(&[action(second), action(first)]);
+    let args = &["lfs", "fetch", "origin", "HEAD", "HEAD"];
+    let path = dir
+        .join(".git/lfs/objects")
+        .join(first.storage_path().unwrap());
+    for bad in ["too short".into(), "x".repeat(first_data.len())] {
+        let (out, _) = run(&c, Tool::Pure, args, vec![reply.clone(), bad]);
+        assert!(!out.ok());
+        assert!(!path.exists() && !path.with_extension("lock").exists());
+    }
+    let (out, requests) = run(
+        &c,
+        Tool::Pure,
+        args,
+        vec![reply, first_data.clone(), second_data.clone()],
+    );
+    assert!(out.ok(), "{}", out.err());
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].0, "POST /project.git/info/lfs/objects/batch");
+    assert_eq!(
+        batch::parse_request(&requests[0].1).unwrap().1,
+        [first.clone(), second.clone()]
+    );
+    assert_eq!(std::fs::read(path).unwrap(), first_data.as_bytes());
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"local edit");
+    assert_eq!(
+        std::fs::read(dir.join("other.bin")).unwrap(),
+        second.serialize()
+    );
+    let (out, requests) = run(&c, Tool::Pure, args, Vec::new());
+    assert!(out.ok() && requests.is_empty());
+    c.pure_ok(dir, &["lfs", "checkout", "other.bin"]);
+    assert_eq!(
+        std::fs::read(dir.join("other.bin")).unwrap(),
+        second_data.as_bytes()
+    );
 }

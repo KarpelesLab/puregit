@@ -429,7 +429,13 @@ matches git's HEAD, history, and checkout exactly).
   require an explicit filter handler. Use `lfs checkout [<path>...]` to
   expand unchanged pointers from local storage, `lfs pointer --file=<path>`
   to stream a file into a pointer, or `lfs pointer --check --strict --stdin`
-  to check the canonical encoding. Use `lfs lock <path>`, `lfs locks`
+  to check the canonical encoding.
+  Use `lfs fetch [--dry-run] [remote [ref...]]` to fetch missing objects
+  from selected snapshots (default `origin HEAD`). Downloads stream into
+  the local store and are published only after size and SHA-256 checks.
+  The working tree stays untouched. The allocating `LfsClient::download`
+  and `lfs pull` still limit individual downloads to 2 GiB.
+  Use `lfs lock <path>`, `lfs locks`
   and `lfs unlock <path>` with an HTTP(S) endpoint. Listings support
   pagination, `--verify`, `--limit`, `--json` and path or ID filters.
   Select a remote with `--remote` or configure `lfs.url` or

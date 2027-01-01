@@ -586,6 +586,7 @@ commands:
     merge <branch>...           merge branches into the current branch
     lfs track <pattern>         track a path pattern with Git LFS
     lfs ls-files                list LFS-pointer files in the index
+    lfs fetch [remote [ref...]] download LFS objects without changing the worktree
     lfs pull                    download LFS objects for the current checkout
     lfs lock | locks | unlock   manage remote file locks
     lfs checkout [<path>...]    expand pointers using locally stored objects

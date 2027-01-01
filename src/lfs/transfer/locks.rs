@@ -1,7 +1,6 @@
 //! Git LFS file locking API. The library returns one page per request.
 use super::*;
 use crate::lfs::json::{Json, escape};
-use std::io::Read;
 
 /// A server-side LFS file lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,23 +97,11 @@ impl LfsClient {
         let url = format!("{}/locks{suffix}", self.endpoint.trim_end_matches('/'));
         let mut req = self
             .request(if body.is_some() { "POST" } else { "GET" }, &url)?
-            .header("Accept", LFS_JSON)
-            .header("Accept-Encoding", "identity");
+            .header("Accept", LFS_JSON);
         if let Some(body) = body {
             req = req.header("Content-Type", LFS_JSON).body(body.into_bytes());
         }
-        let response = req.send_reader().map_err(map_err)?;
-        let status = response.status();
-        if !(200..300).contains(&status) {
-            return Err(Error::Protocol(format!("lfs locks: HTTP {status}")));
-        }
-        const LIMIT: u64 = 16 << 20;
-        let mut text = String::new();
-        response.take(LIMIT + 1).read_to_string(&mut text)?;
-        if text.len() > LIMIT as usize {
-            return Err(invalid());
-        }
-        Json::parse(&text)
+        Json::parse(&Self::json_response(req, "locks")?)
     }
 
     /// Create a lock for a worktree-relative path on the given branch.

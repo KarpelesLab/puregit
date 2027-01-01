@@ -75,7 +75,16 @@ impl Pointer {
 
     /// Hash a file or other byte stream in constant space.
     #[cfg(feature = "std")]
-    pub fn from_reader(mut input: impl std::io::Read) -> Result<Pointer> {
+    pub fn from_reader(input: impl std::io::Read) -> Result<Pointer> {
+        Self::copy_and_hash(input, std::io::sink())
+    }
+
+    /// Copy a stream while computing its size and SHA-256 in constant space.
+    #[cfg(feature = "std")]
+    pub fn copy_and_hash(
+        mut input: impl std::io::Read,
+        mut output: impl std::io::Write,
+    ) -> Result<Pointer> {
         let mut hash = Sha256::new();
         let mut size = 0u64;
         let mut buf = [0; 64 * 1024];
@@ -86,6 +95,7 @@ impl Pointer {
                     size = size
                         .checked_add(n as u64)
                         .ok_or_else(|| Error::Io("LFS file too large".into()))?;
+                    output.write_all(&buf[..n])?;
                     hash.update(&buf[..n]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,

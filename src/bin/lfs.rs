@@ -1,6 +1,8 @@
 use super::*;
 
 #[cfg(feature = "http")]
+mod fetch;
+#[cfg(feature = "http")]
 mod locks;
 
 #[cfg(feature = "http")]
@@ -65,11 +67,15 @@ pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
         "pointer" => pointer(&repo, &args[1..]),
         "pull" => cmd_lfs_pull(&repo),
         #[cfg(feature = "http")]
+        "fetch" => fetch::run(&repo, &args[1..]),
+        #[cfg(not(feature = "http"))]
+        "fetch" => Err("lfs fetch requires the `http` feature".into()),
+        #[cfg(feature = "http")]
         "lock" | "unlock" | "locks" => locks::run(&repo, sub, &args[1..]),
         #[cfg(not(feature = "http"))]
         "lock" | "unlock" | "locks" => Err("lfs locking requires the `http` feature".into()),
         other => Err(format!(
-            "lfs: unknown subcommand '{other}' (try track|ls-files|checkout|pointer|pull|lock|locks|unlock)"
+            "lfs: unknown subcommand '{other}' (try track|ls-files|checkout|pointer|fetch|pull|lock|locks|unlock)"
         )
         .into()),
     }

@@ -22,10 +22,7 @@ use crate::transport::http::config::{Settings, same_origin};
 /// Content types the LFS batch API requires.
 const LFS_JSON: &str = "application/vnd.git-lfs+json";
 
-/// An absolute cap on any single object we will buffer from a transfer,
-/// regardless of the declared `size`, so a malicious server cannot exhaust
-/// memory by declaring (and then delivering) an enormous object. 2 GiB is far
-/// above any realistic LFS blob while still being a hard ceiling. See E3/E5.
+/// Cap the allocating convenience method. Larger objects can stream to disk.
 const MAX_OBJECT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// An LFS transfer client bound to a batch endpoint.
@@ -92,69 +89,91 @@ impl LfsClient {
         pointers: &[Pointer],
     ) -> Result<Vec<batch::ObjectResult>> {
         let body = batch::build_request(operation, pointers);
-        let response = self
+        let request = self
             .request("POST", &self.batch_url())?
             .header("Accept", LFS_JSON)
             .header("Content-Type", LFS_JSON)
-            .body(body.into_bytes())
-            .send()
-            .map_err(map_err)?;
-        if response.status != 200 {
-            return Err(Error::Protocol(alloc::format!(
-                "lfs batch: HTTP {}",
-                response.status
-            )));
-        }
-        let text = String::from_utf8(response.body)
-            .map_err(|_| Error::Protocol("lfs batch: non-utf8 response".into()))?;
-        batch::parse_response(&text)
+            .body(body.into_bytes());
+        batch::parse_response(&Self::json_response(request, "batch")?)
     }
 
-    /// Downloads one object via a batch `download` action, verifying its hash
-    /// against `pointer`.
-    ///
-    /// Two defenses apply to the server-supplied action here:
-    ///
-    /// * **SSRF (E4):** `action.href` is validated against the batch endpoint
-    ///   before any request is made — see `validate_transfer_href`. A `file:`,
-    ///   `gopher:`, `http://169.254.169.254/…` (cloud metadata), or otherwise
-    ///   off-origin href is rejected, and the server-supplied `header` entries
-    ///   are only forwarded because the href is confined to the endpoint's own
-    ///   origin.
-    /// * **Memory DoS (E3):** the transfer is bounded by the pointer's declared
-    ///   `size` (and an absolute cap). The content must hash to exactly that
-    ///   size anyway, so a body longer than `size` — or a `Content-Length`
-    ///   promising more — is invalid and rejected up front / before buffering
-    ///   the whole thing.
-    pub fn download(&self, pointer: &Pointer, action: &batch::Action) -> Result<Vec<u8>> {
-        validate_transfer_href(&self.endpoint, &action.href)?;
+    fn json_response(request: rsurl::Request, operation: &str) -> Result<String> {
+        use std::io::Read;
+        const LIMIT: u64 = 16 << 20;
+        let response = request
+            .header("Accept-Encoding", "identity")
+            .send_reader()
+            .map_err(map_err)?;
+        let status = response.status();
+        if !(200..300).contains(&status) {
+            return Err(Error::Protocol(format!("lfs {operation}: HTTP {status}")));
+        }
+        let mut text = String::new();
+        response.take(LIMIT + 1).read_to_string(&mut text)?;
+        if text.len() > LIMIT as usize {
+            return Err(Error::Protocol("LFS JSON response too large".into()));
+        }
+        Ok(text)
+    }
 
-        let mut req = self.request("GET", &action.href)?;
+    /// Download and verify one object in memory. For files larger than
+    /// 2 GiB, stream to a temporary file with [`Self::download_to`].
+    pub fn download(&self, pointer: &Pointer, action: &batch::Action) -> Result<Vec<u8>> {
+        if pointer.size > MAX_OBJECT_BYTES {
+            return Err(Error::Protocol(
+                "LFS object too large for an in-memory download".into(),
+            ));
+        }
+        let mut data = Vec::new();
+        self.download_to(pointer, action, &mut data)?;
+        Ok(data)
+    }
+
+    /// Stream a basic transfer, checking both the exact size and SHA-256.
+    /// The caller must discard the output on error. Use a staging file and
+    /// publish only after this method returns successfully.
+    pub fn download_to(
+        &self,
+        pointer: &Pointer,
+        action: &batch::Action,
+        output: impl std::io::Write,
+    ) -> Result<()> {
+        use std::io::Read;
+        validate_transfer_href(&self.endpoint, &action.href)?;
+        pointer.storage_path()?;
+        let mut req = self
+            .request("GET", &action.href)?
+            .header("Accept-Encoding", "identity");
         for (k, v) in &action.headers {
             req = req.header(k, v);
         }
-        let response = req.send().map_err(map_err)?;
-        if response.status != 200 {
+        let mut response = req.send_reader().map_err(map_err)?;
+        if response.status() != 200 {
             return Err(Error::Protocol(alloc::format!(
                 "lfs download: HTTP {}",
-                response.status
+                response.status()
             )));
         }
-
-        // Fail fast on a Content-Length that already exceeds what the object may
-        // be, before trusting the buffered body length.
-        let content_length = response
-            .header("content-length")
-            .and_then(|s| s.parse::<u64>().ok());
-        check_download_size(pointer.size, content_length, response.body.len())?;
-
-        let got = Pointer::for_content(&response.body);
-        if &got != pointer {
+        if response
+            .header("Content-Encoding")
+            .is_some_and(|s| !s.eq_ignore_ascii_case("identity"))
+        {
+            return Err(Error::Protocol("unexpected LFS content encoding".into()));
+        }
+        if let Some(size) = response.header("Content-Length")
+            && size.parse::<u64>().ok() != Some(pointer.size)
+        {
+            return Err(Error::Protocol(
+                "LFS content length differs from pointer size".into(),
+            ));
+        }
+        let got = Pointer::copy_and_hash((&mut response).take(pointer.size), output)?;
+        if &got != pointer || response.read(&mut [0])? != 0 {
             return Err(Error::InvalidOid(
                 "lfs download: content does not match its pointer".into(),
             ));
         }
-        Ok(response.body)
+        Ok(())
     }
 
     /// Uploads one object via a batch `upload` action.
@@ -176,38 +195,6 @@ impl LfsClient {
         }
         Ok(())
     }
-}
-
-/// Enforces the download size bound (E3): rejects a transfer whose declared
-/// `Content-Length` (if any) or actual buffered `body_len` exceeds what the
-/// object may legitimately be.
-///
-/// A legitimate object hashes to exactly `declared_size` bytes, so that is the
-/// hard upper bound — clamped to `MAX_OBJECT_BYTES` as a belt-and-suspenders
-/// absolute cap against a bogus (huge) declared size. The `Content-Length`
-/// check lets us fail fast before trusting a body we may not have fully read;
-/// the body-length check is the defense in depth against a lying or absent
-/// `Content-Length`. Any deviation above the bound is invalid regardless, since
-/// the subsequent hash check would fail anyway.
-fn check_download_size(
-    declared_size: u64,
-    content_length: Option<u64>,
-    body_len: usize,
-) -> Result<()> {
-    let limit = declared_size.min(MAX_OBJECT_BYTES);
-    if let Some(len) = content_length
-        && len > limit
-    {
-        return Err(Error::Protocol(alloc::format!(
-            "lfs download: Content-Length {len} exceeds declared size {declared_size}"
-        )));
-    }
-    if body_len as u64 > limit {
-        return Err(Error::Protocol(alloc::format!(
-            "lfs download: body of {body_len} bytes exceeds declared size {declared_size}"
-        )));
-    }
-    Ok(())
 }
 
 /// Splits a URL into `(scheme, host)`, lowercased, discarding userinfo, port,
@@ -369,24 +356,16 @@ mod tests {
     }
 
     #[test]
-    fn download_size_bound_is_enforced() {
-        // E3: `download`'s size guard is `check_download_size`; exercise it
-        // directly (the network path can't run in a unit test).
-
-        // Exact-size body with a matching Content-Length is accepted.
-        assert!(check_download_size(4, Some(4), 4).is_ok());
-        // No Content-Length, exact body — accepted.
-        assert!(check_download_size(4, None, 4).is_ok());
-
-        // A body larger than the declared size is rejected (defends against a
-        // lying/absent Content-Length).
-        assert!(check_download_size(4, None, 5).is_err());
-        // A Content-Length promising more than the declared size fails fast.
-        assert!(check_download_size(4, Some(1_000_000), 0).is_err());
-        // Both over-limit.
-        assert!(check_download_size(4, Some(5), 5).is_err());
-
-        // The absolute cap applies even to an absurd declared size.
-        assert!(check_download_size(u64::MAX, Some(MAX_OBJECT_BYTES + 1), 0).is_err());
+    fn buffered_download_size_is_checked_before_opening_a_connection() {
+        let mut pointer = Pointer::for_content(b"");
+        pointer.size = MAX_OBJECT_BYTES + 1;
+        let client = LfsClient::new("https://host.example.com");
+        let action = batch::Action {
+            href: String::new(),
+            headers: Vec::new(),
+        };
+        assert!(
+            matches!(client.download(&pointer, &action), Err(Error::Protocol(s)) if s.contains("too large"))
+        );
     }
 }

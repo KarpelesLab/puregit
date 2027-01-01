@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Fetch missing LFS objects in batches across selected revisions. Stream
+  verified downloads to disk with `LfsClient::download_to` and limit
+  JSON response sizes for both transfers and lock operations.
+
 - Create, list, verify and release Git LFS locks over HTTP(S). Add
   paginated queries, JSON output and selection by path or ID. Use scoped
   HTTP configuration for LFS transfers and explicit LFS endpoints.
