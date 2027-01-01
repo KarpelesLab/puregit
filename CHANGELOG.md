@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Multi-branch octopus merges with redundant parent removal, resumable
+  merge state and intermediate conflict checks. Find merge bases across
+  multiple tips and avoid reading shared commit history repeatedly.
+
 - Merge strategies `-s ours`, `-Xours` and `-Xtheirs`, signoffs, squash merges
   and conflict counts in the three-way file merger.
 

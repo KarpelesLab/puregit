@@ -93,6 +93,9 @@ matches git's HEAD, history, and checkout exactly).
   detection, `log`, checkout and `reset`. Checkout and merge refuse to overwrite
   uncommitted or untracked work. Merges follow renamed files and directories,
   leave conflicts in the index and work tree, and can be continued or aborted.
+  Octopus merges combine multiple branches in order and stop before writing
+  files on an intermediate conflict. `merge-base` supports `--octopus`,
+  `--all` and `--independent`.
   Use `-Xours` or `-Xtheirs` to resolve conflicting regions, `-s ours` to keep
   the current tree, `--signoff` for a trailer and `--squash` to stage the result.
 - **Work tree safety** — every path is looked up beneath the open work tree with

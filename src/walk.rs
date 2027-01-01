@@ -543,59 +543,91 @@ pub fn merge_base<D: ObjectDatabase>(
 /// All best common ancestors of two commits (`git merge-base --all a b`),
 /// sorted by id; empty if the histories are unrelated.
 ///
-/// The common ancestors form an ancestor-closed set, so a common ancestor is
-/// redundant exactly when it is a parent of some other common ancestor; the
-/// best bases are the common ancestors no common ancestor has as a parent.
 /// Missing commits (a shallow boundary) end their branch of the walk.
 pub fn merge_bases<D: ObjectDatabase>(
     odb: &D,
     a: &ObjectId,
     b: &ObjectId,
 ) -> Result<Vec<ObjectId>> {
-    let ancestors_of_a = commit_ancestors(odb, a)?;
-    let ancestors_of_b = commit_ancestors(odb, b)?;
-    let common: BTreeSet<ObjectId> = ancestors_of_a
-        .intersection(&ancestors_of_b)
-        .copied()
-        .collect();
-    let mut redundant = BTreeSet::new();
-    for id in &common {
-        let payload = match odb.read_typed(id, ObjectType::Commit) {
-            Ok(p) => p,
-            Err(Error::NotFound(_)) | Err(Error::UnexpectedType { .. }) => continue,
-            Err(e) => return Err(e),
-        };
-        for parent in Commit::parse(odb.algo(), &payload)?.parents {
-            if common.contains(&parent) {
-                redundant.insert(parent);
-            }
-        }
-    }
-    Ok(common
-        .into_iter()
-        .filter(|id| !redundant.contains(id) && odb.contains(id))
-        .collect())
+    merge_bases_many(odb, a, core::slice::from_ref(b))
 }
 
-/// Collects a commit and all its ancestors.
-fn commit_ancestors<D: ObjectDatabase>(odb: &D, tip: &ObjectId) -> Result<BTreeSet<ObjectId>> {
+/// All best bases of `a` and a hypothetical merge of the other tips, sorted
+/// by id. Each commit is read at most once, including shared history.
+pub fn merge_bases_many<D: ObjectDatabase>(
+    odb: &D,
+    a: &ObjectId,
+    others: &[ObjectId],
+) -> Result<Vec<ObjectId>> {
+    // Keep only the first side's edges. When the second walk encounters
+    // one of them, all its ancestors are also common. Only the first hits
+    // can be best bases, though one hit may still be below another one.
+    let mut edges = BTreeMap::new();
+    let mut stack = alloc::vec![*a];
+    while let Some(id) = stack.pop() {
+        if edges.contains_key(&id) {
+            continue;
+        }
+        if let Some(parents) = parents_if_present(odb, &id)? {
+            stack.extend_from_slice(&parents);
+            edges.insert(id, parents);
+        }
+    }
+    let mut hits = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(*tip);
-    seen.insert(*tip);
-    while let Some(id) = queue.pop_front() {
-        let payload = match odb.read_typed(&id, ObjectType::Commit) {
-            Ok(p) => p,
-            Err(Error::NotFound(_)) | Err(Error::UnexpectedType { .. }) => continue,
-            Err(e) => return Err(e),
-        };
-        for parent in Commit::parse(odb.algo(), &payload)?.parents {
-            if seen.insert(parent) {
-                queue.push_back(parent);
+    stack.extend_from_slice(others);
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if edges.contains_key(&id) {
+            hits.insert(id);
+        } else if let Some(parents) = parents_if_present(odb, &id)? {
+            stack.extend(parents);
+        }
+    }
+    if hits.len() > 1 {
+        stack.extend(hits.iter().copied());
+        while let Some(id) = stack.pop() {
+            if let Some(parents) = edges.remove(&id) {
+                for parent in parents {
+                    hits.remove(&parent);
+                    stack.push(parent);
+                }
             }
         }
     }
-    Ok(seen)
+    Ok(hits.into_iter().collect())
+}
+
+/// Keep the tips which are not ancestors of any other tip. Order and the
+/// first occurrence of each distinct id are retained (`merge-base --independent`).
+pub fn independent<D: ObjectDatabase>(odb: &D, tips: &[ObjectId]) -> Result<Vec<ObjectId>> {
+    let mut keep: BTreeSet<_> = tips.iter().copied().collect();
+    if keep.len() > 1 {
+        let mut seen = BTreeSet::new();
+        let mut stack = tips.to_vec();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(parents) = parents_if_present(odb, &id)? {
+                for parent in parents {
+                    keep.remove(&parent);
+                    stack.push(parent);
+                }
+            }
+        }
+    }
+    Ok(tips.iter().copied().filter(|id| keep.remove(id)).collect())
+}
+
+fn parents_if_present<D: ObjectDatabase>(odb: &D, id: &ObjectId) -> Result<Option<Vec<ObjectId>>> {
+    match odb.read_typed(id, ObjectType::Commit) {
+        Ok(bytes) => Ok(Some(Commit::parse(odb.algo(), &bytes)?.parents)),
+        Err(Error::NotFound(_) | Error::UnexpectedType { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// One entry of a tree-to-tree diff.

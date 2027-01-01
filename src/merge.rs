@@ -181,6 +181,8 @@ pub enum MergeStatus {
     NotFastForward,
     /// The histories have no common ancestor. Nothing was changed.
     Unrelated,
+    /// A non-final octopus step conflicted. No index or work tree changes.
+    OctopusFailed,
 }
 
 /// The outcome of [`Repository::start_merge`].
@@ -205,8 +207,7 @@ pub struct MergeReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MergeState {
-    /// The commits being merged into `HEAD` (more than one for an octopus
-    /// merge started by git).
+    /// The commits being merged into `HEAD`, in parent order.
     pub heads: Vec<ObjectId>,
     /// The prepared commit message, with comment lines (`#`) listing the
     /// conflicts.
@@ -271,6 +272,7 @@ impl Repository {
         let name = theirs.to_hex();
         let options = MergeOptions::new(name.as_bytes()).with_allow_unrelated(true);
         let run = MergeRun {
+            octopus: &[],
             theirs,
             author,
             committer,
@@ -309,6 +311,7 @@ impl Repository {
             return Err(Error::Io("merge: bare repository has no work tree".into()));
         }
         let run = MergeRun {
+            octopus: &[],
             theirs,
             author,
             committer,
@@ -319,9 +322,45 @@ impl Repository {
         self.run_merge(run, options)
     }
 
+    /// Merge two or more independent tips into the current branch. Pass
+    /// tips in parent order with their display names, after removing ancestors
+    /// of HEAD and other tips using [`walk::independent`]. The name in
+    /// `options` is used for the whole operation in the reflog.
+    ///
+    /// Intermediate results live in the object database. Only the final
+    /// step can leave a merge in progress. An earlier conflict returns
+    /// [`MergeStatus::OctopusFailed`] with no work tree or index changes.
+    pub fn start_octopus(
+        &self,
+        tips: &[(ObjectId, &[u8])],
+        author: Signature,
+        committer: Signature,
+        message: &[u8],
+        options: &MergeOptions<'_>,
+    ) -> Result<MergeReport> {
+        if tips.len() < 2 || self.work_tree().is_none() {
+            return Err(Error::Reference(
+                "octopus merge requires a work tree and multiple tips".into(),
+            ));
+        }
+        self.run_merge(
+            MergeRun {
+                theirs: &tips[0].0,
+                octopus: tips,
+                author,
+                committer,
+                message,
+                mode: CheckoutMode::Safe,
+                leave_in_progress: true,
+            },
+            options,
+        )
+    }
+
     /// What both ways of merging have in common.
     fn run_merge(&self, run: MergeRun<'_>, options: &MergeOptions<'_>) -> Result<MergeReport> {
         let theirs = run.theirs;
+        let multi = !run.octopus.is_empty();
         // A bare repository has no local work, and no index to speak of.
         let has_work = self.work_tree().is_some();
         let guarded = has_work && run.mode == CheckoutMode::Safe;
@@ -342,7 +381,7 @@ impl Repository {
 
         let ours = match self.head_id() {
             Ok(id) => id,
-            Err(Error::NotFound(_)) if run.leave_in_progress => {
+            Err(Error::NotFound(_)) if run.leave_in_progress && !multi => {
                 if options.squash.is_some() {
                     return Err(Error::Reference("squash into empty head".into()));
                 }
@@ -357,13 +396,14 @@ impl Repository {
             self.write_state_file("ORIG_HEAD", alloc::format!("{ours}\n").as_bytes())?;
         }
         // If theirs is already an ancestor of ours, we're up to date.
-        if ours == *theirs || walk::is_ancestor(self.history(), theirs, &ours)? {
+        if !multi && (ours == *theirs || walk::is_ancestor(self.history(), theirs, &ours)?) {
             return Ok(report(MergeStatus::AlreadyUpToDate));
         }
         let ours_tree = self.commit_tree(&ours)?;
         let theirs_tree = self.commit_tree(theirs)?;
         // If ours is an ancestor of theirs, fast-forward.
-        if !options.ours
+        if !multi
+            && !options.ours
             && options.fast_forward != FastForward::Never
             && walk::is_ancestor(self.history(), &ours, theirs)?
         {
@@ -389,23 +429,80 @@ impl Repository {
             return Ok(report(MergeStatus::NotFastForward));
         }
 
-        let bases = walk::merge_bases(self.history(), &ours, theirs)?;
-        if bases.is_empty() && !options.allow_unrelated {
-            return Ok(report(MergeStatus::Unrelated));
-        }
         if guarded {
             checkout::refuse_staged(self, &self.index()?, &ours_tree)?;
         }
-        let merged = if options.ours {
-            TreeMerge {
-                tree: ours_tree,
-                conflicts: Vec::new(),
-                messages: Vec::new(),
-                rename_limit_needed: None,
+        let mut parents = alloc::vec![ours];
+        let mut merged = TreeMerge {
+            tree: ours_tree,
+            conflicts: Vec::new(),
+            messages: Vec::new(),
+            rename_limit_needed: None,
+        };
+        if multi {
+            for (i, &(tip, name)) in run.octopus.iter().enumerate() {
+                let bases = walk::merge_bases_many(self.history(), &tip, &parents)?;
+                if bases.is_empty() && !options.allow_unrelated {
+                    return Ok(report(MergeStatus::Unrelated));
+                }
+                if !options.ours {
+                    let step = |what: &str| {
+                        let mut text = what.as_bytes().to_vec();
+                        text.extend_from_slice(name);
+                        text
+                    };
+                    if i == 0 && bases == [ours] {
+                        merged.messages.push(step("Fast-forwarding to: "));
+                        merged.tree = theirs_tree;
+                    } else {
+                        merged.messages.push(step("Trying simple merge with "));
+                        let mut opts = options.clone();
+                        opts.name = name;
+                        let next = self.merge_histories(
+                            &bases,
+                            &merged.tree,
+                            &self.commit_tree(&tip)?,
+                            &opts,
+                        )?;
+                        if !next.messages.is_empty() || !next.conflicts.is_empty() {
+                            merged.messages.push(
+                                b"Simple merge did not work, trying automatic merge.".to_vec(),
+                            );
+                        }
+                        merged.messages.extend(
+                            next.messages
+                                .into_iter()
+                                .filter(|m| !m.starts_with(b"CONFLICT ")),
+                        );
+                        merged.tree = next.tree;
+                        merged.rename_limit_needed =
+                            merged.rename_limit_needed.max(next.rename_limit_needed);
+                        merged.conflicts = next.conflicts;
+                        if !merged.conflicts.is_empty() && i + 1 < run.octopus.len() {
+                            return Ok(MergeReport {
+                                status: MergeStatus::OctopusFailed,
+                                conflicts: merged.conflicts,
+                                messages: merged.messages,
+                                rename_limit_needed: merged.rename_limit_needed,
+                            });
+                        }
+                    }
+                }
+                parents.push(tip);
+            }
+            if options.fast_forward != FastForward::Never {
+                parents = walk::independent(self.history(), &parents)?;
             }
         } else {
-            self.merge_histories(&bases, &ours_tree, &theirs_tree, options)?
-        };
+            let bases = walk::merge_bases(self.history(), &ours, theirs)?;
+            if bases.is_empty() && !options.allow_unrelated {
+                return Ok(report(MergeStatus::Unrelated));
+            }
+            if !options.ours {
+                merged = self.merge_histories(&bases, &ours_tree, &theirs_tree, options)?;
+            }
+            parents.push(*theirs);
+        }
 
         let clean = merged.conflicts.is_empty();
         // Checked before conflicts are reported, as git does: resolving them
@@ -426,7 +523,7 @@ impl Repository {
         if clean && options.commit && options.squash.is_none() {
             let commit = crate::object::Commit {
                 tree: merged.tree,
-                parents: alloc::vec![ours, *theirs],
+                parents,
                 author: run.author,
                 committer: run.committer,
                 extra_headers: Vec::new(),
@@ -440,6 +537,8 @@ impl Repository {
             }
             let what = action(if options.ours {
                 "Merge made by the 'ours' strategy."
+            } else if multi {
+                "Merge made by the 'octopus' strategy."
             } else {
                 "Merge made by the 'ort' strategy."
             });
@@ -486,9 +585,13 @@ impl Repository {
         } else {
             self.write_state_file("MERGE_MSG", &message)?;
             self.write_state_file("MERGE_MODE", mode)?;
-            self.write_state_file("MERGE_HEAD", alloc::format!("{theirs}\n").as_bytes())?;
+            let mut heads = alloc::format!("{theirs}\n");
+            for (tip, _) in run.octopus.iter().skip(1) {
+                heads.push_str(&alloc::format!("{tip}\n"));
+            }
+            self.write_state_file("MERGE_HEAD", heads.as_bytes())?;
         }
-        if !options.ours {
+        if !options.ours && !multi {
             let tree = alloc::format!("{}\n", merged.tree);
             self.write_state_file("AUTO_MERGE", tree.as_bytes())?;
         }
@@ -796,6 +899,7 @@ fn integer(v: &str) -> Option<i64> {
 /// The parts of a merge that are not a matter of settings.
 struct MergeRun<'a> {
     theirs: &'a ObjectId,
+    octopus: &'a [(ObjectId, &'a [u8])],
     author: Signature,
     committer: Signature,
     message: &'a [u8],

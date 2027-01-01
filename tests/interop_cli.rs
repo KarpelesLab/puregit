@@ -542,6 +542,24 @@ fn merge_base() {
     let ctx = ctx!("merge-base");
     let (g, p) = ctx.pair("mb");
     ctx.same(&g, &p, &["merge-base", "main", "feature"]);
+    ctx.same(&g, &p, &["merge-base", "-a", "main", "feature", "HEAD~1"]);
+    ctx.same(
+        &g,
+        &p,
+        &["merge-base", "--octopus", "main", "feature", "HEAD~1"],
+    );
+    ctx.same(
+        &g,
+        &p,
+        &[
+            "merge-base",
+            "--independent",
+            "main",
+            "HEAD~1",
+            "feature",
+            "main",
+        ],
+    );
     ctx.same(&g, &p, &["merge-base", "HEAD~1", "feature"]);
     ctx.same(&g, &p, &["merge-base", "v1", "v2"]);
     ctx.same(&g, &p, &["merge-base", "--is-ancestor", "v1", "HEAD"]);

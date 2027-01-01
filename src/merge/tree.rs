@@ -494,24 +494,7 @@ fn ancestor_tree_at<D: ObjectDatabase>(
     let mut merged = alloc::vec![first];
     for (_, next, next_tree) in dated {
         // The ancestors of what has been merged so far and the next one.
-        let mut common: Vec<ObjectId> = Vec::new();
-        for m in &merged {
-            for b in walk::merge_bases(odb, m, &next)? {
-                if !common.contains(&b) {
-                    common.push(b);
-                }
-            }
-        }
-        let mut best = Vec::new();
-        for (i, b) in common.iter().enumerate() {
-            let mut redundant = false;
-            for (j, other) in common.iter().enumerate() {
-                redundant |= i != j && walk::is_ancestor(odb, b, other)?;
-            }
-            if !redundant {
-                best.push(*b);
-            }
-        }
+        let best = walk::merge_bases_many(odb, &next, &merged)?;
         let base = ancestor_tree_at(odb, &best, options, depth + 1)?;
         let label = ancestor_label(&best);
         let mut inner = *options;

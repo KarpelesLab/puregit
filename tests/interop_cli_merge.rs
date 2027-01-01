@@ -1230,3 +1230,72 @@ fn strategy_preserves_nonconflicting_hunks_and_binary_files() {
         &[Run(&["merge", "-Xtheirs", "side"])],
     );
 }
+
+#[test]
+fn octopus() {
+    let ctx = ctx!("merge-many");
+    let d = repo(
+        &ctx,
+        &[],
+        &[W("ours", "a\n"), W("f1", TEN_A)],
+        &[W("their", "t\n")],
+    );
+    for (branch, path, contents) in [
+        ("third", "extra", "3\n"),
+        ("fourth", "more", "4\n"),
+        ("trouble", "f1", TEN_B),
+    ] {
+        ctx.git_ok(&d, &["switch", "-qc", branch, "start^"]);
+        write(&d, path, contents);
+        ctx.git_ok(&d, &["add", path]);
+        ctx.git_ok(&d, &["commit", "-qm", branch]);
+    }
+    ctx.git_ok(&d, &["switch", "-q", "main"]);
+    for args in [
+        &["merge", "side", "third"][..],
+        &["merge", "--no-commit", "side", "third"],
+        &["merge", "--squash", "side", "third"],
+        &["merge", "-q", "side", "third", "fourth"],
+        &["merge", "-s", "ours", "side", "third"],
+        &["merge", "-s", "octopus", "side", "third"],
+        &["merge", "side", "third", "side", "start~1"],
+        &["merge", "side", "side", "start~1"],
+    ] {
+        assert_eq!(case(&ctx, &d, "several tips", &[Run(args)]), 0);
+    }
+    for args in [
+        &["merge", "side", "third"][..],
+        &["merge", "--no-ff", "side", "third"],
+    ] {
+        assert_eq!(
+            case(
+                &ctx,
+                &d,
+                "drop redundant first parent",
+                &[Git(&["reset", "--hard", "start^"]), Run(args)]
+            ),
+            0
+        );
+    }
+    assert_eq!(
+        case(
+            &ctx,
+            &d,
+            "early conflict",
+            &[Run(&["merge", "trouble", "side"])]
+        ),
+        2
+    );
+    assert_eq!(
+        case(
+            &ctx,
+            &d,
+            "resume",
+            &[
+                Run(&["merge", "--no-commit", "side", "third"]),
+                Run(&["merge", "--continue"])
+            ]
+        ),
+        0
+    );
+}

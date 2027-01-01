@@ -432,8 +432,8 @@ commands:
                                 check out a branch or commit in another directory
     worktree list|remove|prune|lock|unlock
                                 manage linked worktrees
-    merge-base <a> <b>          print the best common ancestor of two commits
-    merge <branch>              merge a branch into the current branch
+    merge-base <a> <b>...       find the best common ancestors of commits
+    merge <branch>...           merge branches into the current branch
     lfs track <pattern>         track a path pattern with Git LFS
     lfs ls-files                list LFS-pointer files in the index
     lfs pull                    download LFS objects for the current checkout

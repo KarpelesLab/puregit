@@ -8,6 +8,7 @@ struct MergeArgs {
     messages: Vec<String>,
     signoff: bool,
     ours: bool,
+    strategy: Option<String>,
     squash: bool,
     favor: Option<puregit::diff::Favor>,
     file: Option<String>,
@@ -31,6 +32,7 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
     let mut m = MergeArgs {
         signoff: false,
         ours: false,
+        strategy: None,
         squash: false,
         favor: None,
         messages: Vec::new(),
@@ -80,12 +82,13 @@ fn parse_merge(args: &[String]) -> Result<MergeArgs, Fail> {
             ("-s" | "--strategy", v) => {
                 let strategy = value(v)?;
                 m.ours = strategy == "ours";
-                if !["ort", "recursive", "ours"].contains(&&strategy[..]) {
+                m.strategy = Some(strategy.clone());
+                if !["ort", "recursive", "ours", "octopus"].contains(&&strategy[..]) {
                     return Err(Fail::Code(
                         1,
                         format!(
                             "Could not find merge strategy '{strategy}'.\n\
-                             Available strategies are: ort."
+                             Available strategies are: octopus ort ours recursive."
                         ),
                     ));
                 }
@@ -259,14 +262,39 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
             not_mergeable(found.unwrap_or_default())
         })?);
     }
-    let [their] = ids[..] else {
-        return Err(
-            "merging more than one commit at a time (an octopus merge) is not \
-                    supported by puregit"
-                .into(),
-        );
-    };
-    let name = &opts.commits[0];
+    if ids.len() > 1
+        && let Some(head) = head
+    {
+        let mut tips = ids.clone();
+        tips.push(head);
+        let mut keep: std::collections::BTreeSet<_> =
+            puregit::walk::independent(repo.history(), &tips)?
+                .into_iter()
+                .collect();
+        keep.remove(&head);
+        let mut selected: Vec<_> = ids
+            .iter()
+            .copied()
+            .zip(opts.commits)
+            .filter(|(id, _)| keep.remove(id))
+            .collect();
+        if selected.is_empty() {
+            selected.push((head, "HEAD".to_owned()));
+        }
+        (ids, opts.commits) = selected.into_iter().unzip();
+    }
+    let their = ids[0];
+    let multi = ids.len() > 1;
+    if multi && matches!(opts.strategy.as_deref(), Some("ort" | "recursive")) {
+        return Err(Fail::Code(
+            2,
+            format!(
+                "error: Not handling anything other than two heads merge.\nMerge with strategy {} failed.",
+                opts.strategy.as_deref().unwrap()
+            ),
+        ));
+    }
+    let name = opts.commits.join(" ");
 
     let given = match &opts.file {
         Some(file) => {
@@ -286,7 +314,7 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
                 (_, Some(b)) => b.strip_prefix("refs/heads/").unwrap_or(b).to_string(),
                 _ => "HEAD".to_string(),
             };
-            merge_message(&repo, name, &dest)?
+            merge_message(&repo, &opts.commits, &dest)?
         }
     };
     let log = opts
@@ -298,7 +326,9 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
     if log > 0
         && let Some(head) = &head
     {
-        message.extend_from_slice(&merge_log(&repo, name, head, &their, log)?);
+        for (name, tip) in opts.commits.iter().zip(&ids) {
+            message.extend_from_slice(&merge_log(&repo, name, head, tip, log)?);
+        }
     }
 
     // Only needed where conflicts show the ancestor.
@@ -346,7 +376,16 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
     if opts.signoff {
         commit::signoff(&mut message, &committer);
     }
-    let report = repo.start_merge(&their, author, committer, &message, &options);
+    let report = if multi {
+        let tips: Vec<_> = ids
+            .iter()
+            .zip(&opts.commits)
+            .map(|(&id, n)| (id, n.as_bytes()))
+            .collect();
+        repo.start_octopus(&tips, author, committer, &message, &options)
+    } else {
+        repo.start_merge(&their, author, committer, &message, &options)
+    };
     let report = match report {
         Err(puregit::Error::WouldOverwrite(o)) => {
             return Err(merge_refused(&repo, &their, &o, opts.quiet)?);
@@ -368,6 +407,22 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
     for line in &report.messages {
         out.extend_from_slice(line);
         out.push(b'\n');
+    }
+    if multi && !report.conflicts.is_empty() {
+        for conflict in &report.conflicts {
+            eprintln!(
+                "ERROR: content conflict in {}",
+                String::from_utf8_lossy(&conflict.path)
+            );
+        }
+        eprintln!("fatal: merge program failed");
+        if report.status == MergeStatus::OctopusFailed {
+            out.extend_from_slice(
+                b"Automated merge did not work.\nShould not be doing an octopus.\n",
+            );
+            emit(&out);
+            return Err(Fail::Code(2, "Merge with strategy octopus failed.".into()));
+        }
     }
     const SQUASH: &[u8] = b"Squash commit -- not updating HEAD\n";
     if opts.squash
@@ -440,6 +495,8 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
             if !opts.quiet {
                 out.extend_from_slice(if opts.ours {
                     b"Merge made by the 'ours' strategy.\n"
+                } else if multi {
+                    b"Merge made by the 'octopus' strategy.\n"
                 } else {
                     b"Merge made by the 'ort' strategy.\n"
                 });
@@ -512,30 +569,49 @@ fn merge_source<'a>(repo: &Repository, name: &'a str) -> MergeSource<'a> {
     }
 }
 
-/// The message git writes for merging `name` into the branch `dest`.
-fn merge_message(repo: &Repository, name: &str, dest: &str) -> Result<Vec<u8>, Fail> {
-    let mut tag_message = None;
-    let mut message = match merge_source(repo, name) {
-        MergeSource::Branch(name, false) => format!("Merge branch '{name}'"),
-        MergeSource::Branch(name, true) => format!("Merge branch '{name}' (early part)"),
-        MergeSource::Remote => format!("Merge remote-tracking branch '{name}'"),
-        MergeSource::Commit => format!("Merge commit '{name}'"),
-        MergeSource::Tag => {
-            // An annotated tag's own message is worth keeping.
-            if let Some((_, id)) = dwim_ref(repo, name)
-                && let Object::Tag(tag) = repo.read_object(&id)?
-            {
-                tag_message = Some(clean_prepared(&tag.message, false));
+/// Group like sources in the order used by fmt-merge-msg.
+fn merge_message(repo: &Repository, names: &[String], dest: &str) -> Result<Vec<u8>, Fail> {
+    let mut tag_messages = Vec::new();
+    let mut groups: [Vec<String>; 4] = Default::default();
+    for name in names {
+        match merge_source(repo, name) {
+            MergeSource::Branch(name, false) => groups[0].push(format!("'{name}'")),
+            MergeSource::Branch(name, true) => groups[0].push(format!("'{name}' (early part)")),
+            MergeSource::Remote => groups[1].push(format!("'{name}'")),
+            MergeSource::Commit => groups[3].push(format!("'{name}'")),
+            MergeSource::Tag => {
+                if let Some((_, id)) = dwim_ref(repo, name)
+                    && let Object::Tag(tag) = repo.read_object(&id)?
+                {
+                    tag_messages.push(clean_prepared(&tag.message, false));
+                }
+                groups[2].push(format!("'{name}'"));
             }
-            format!("Merge tag '{name}'")
         }
-    };
+    }
+    let labels = [
+        ("branch", "branches"),
+        ("remote-tracking branch", "remote-tracking branches"),
+        ("tag", "tags"),
+        ("commit", "commits"),
+    ];
+    let mut parts = Vec::new();
+    for (group, (one, many)) in groups.iter().zip(labels) {
+        if let Some((last, rest)) = group.split_last() {
+            if rest.is_empty() {
+                parts.push(format!("{one} {last}"));
+            } else {
+                parts.push(format!("{many} {} and {last}", rest.join(", ")));
+            }
+        }
+    }
+    let mut message = format!("Merge {}", parts.join(", "));
     if !merges_silently_into(repo, dest)? {
         message.push_str(&format!(" into {dest}"));
     }
     message.push('\n');
     let mut message = message.into_bytes();
-    if let Some(text) = tag_message.filter(|t| !t.is_empty()) {
+    for text in tag_messages.into_iter().filter(|t| !t.is_empty()) {
         message.push(b'\n');
         message.extend_from_slice(&text);
     }
