@@ -9,11 +9,8 @@
 //! SHA-256 repositories, and every result is verified with `git fsck --strict`
 //! and exact ref/object-id comparisons against the serving repository.
 //!
-//! puregit has no `git://` or file-transport client of its own; the
-//! `StreamTransport` below frames those byte streams (connect, request line /
-//! process spawn, read-to-EOF) and delegates everything else — advertisement
-//! parsing, negotiation, pack ingest, ref updates, push commands and
-//! report-status — to puregit.
+//! The native git transport drives the daemon cases. The file tests use
+//! a small adapter to run Git's own pack programs on local directories.
 //!
 //! SSH is not exercised: puregit's SSH client needs an SSH server, and neither
 //! a hermetic one (puressh's server is not a dependency) nor a local `sshd`
@@ -30,7 +27,6 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
@@ -43,74 +39,34 @@ use puregit::{ObjectId, Repository, client};
 use support::*;
 
 // ---------------------------------------------------------------------------
-// a git:// / spawned-process byte-stream transport for puregit's client
+// Spawned-process transport for the file protocol
 // ---------------------------------------------------------------------------
 
-/// Where a [`StreamTransport`] connects.
-#[derive(Clone)]
-enum Endpoint {
-    /// `git daemon` on 127.0.0.1:`port`, repository `/<name>`.
-    Daemon { port: u16, name: String },
-    /// `git upload-pack` / `git receive-pack` spawned on a local directory.
-    Spawn { dir: PathBuf },
+struct Conn {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
 }
-
-/// An open connection.
-enum Conn {
-    Tcp(TcpStream),
-    Child {
-        child: Child,
-        stdin: Option<ChildStdin>,
-        stdout: ChildStdout,
-    },
-}
-
 impl Conn {
-    fn reader(&mut self) -> &mut dyn Read {
-        match self {
-            Conn::Tcp(s) => s,
-            Conn::Child { stdout, .. } => stdout,
-        }
-    }
-
     fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        match self {
-            Conn::Tcp(s) => s.write_all(bytes),
-            Conn::Child { stdin, .. } => stdin
-                .as_mut()
-                .ok_or_else(|| std::io::Error::other("stdin closed"))?
-                .write_all(bytes),
-        }
-    }
-
-    /// Signals end-of-request to a spawned process (closes its stdin). A TCP
-    /// connection is left open: the pack protocols are self-delimiting and the
-    /// server closes once it has answered, so no half-close is needed.
-    fn finish_writing(&mut self) {
-        match self {
-            Conn::Tcp(_) => {}
-            Conn::Child { stdin, .. } => drop(stdin.take()),
-        }
+        self.stdin
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("stdin closed"))?
+            .write_all(bytes)
     }
 }
-
 impl Drop for Conn {
     fn drop(&mut self) {
-        if let Conn::Child { child, stdin, .. } = self {
-            drop(stdin.take());
-            if wait_with_deadline(child, Duration::from_secs(10)).is_none() {
-                eprintln!("note: killed a lingering git pack process");
-            }
+        self.stdin.take();
+        if wait_with_deadline(&mut self.child, Duration::from_secs(10)).is_none() {
+            eprintln!("note: killed a lingering git pack process");
         }
     }
 }
 
-/// A smart-protocol (v0/v1) transport over a raw byte stream, for puregit's
-/// client: `git://` (`git daemon`) or a spawned `git upload-pack` /
-/// `git receive-pack` (the file transport).
 struct StreamTransport<'a> {
     env: &'a GitEnv,
-    endpoint: Endpoint,
+    dir: PathBuf,
     /// Wire protocol version requested (0 or 1).
     version: u8,
     algo: HashAlgo,
@@ -120,10 +76,10 @@ struct StreamTransport<'a> {
 }
 
 impl<'a> StreamTransport<'a> {
-    fn new(env: &'a GitEnv, endpoint: Endpoint, version: u8) -> Self {
+    fn new(env: &'a GitEnv, dir: PathBuf, version: u8) -> Self {
         StreamTransport {
             env,
-            endpoint,
+            dir,
             version,
             algo: HashAlgo::Sha1,
             conn: None,
@@ -137,51 +93,32 @@ impl<'a> StreamTransport<'a> {
                 // Tell an upload-pack we want nothing (a lone flush).
                 let _ = conn.write_all(b"0000");
             }
-            conn.finish_writing();
-            if let Conn::Child { .. } = conn {
-                let mut sink = Vec::new();
-                let _ = conn.reader().read_to_end(&mut sink);
-            }
+            conn.stdin.take();
+            let _ = std::io::copy(&mut conn.stdout, &mut std::io::sink());
         }
         self.pending = false;
     }
 
     fn connect(&self, service: Service) -> puregit::Result<Conn> {
         let io = |e: std::io::Error| puregit::Error::Io(e.to_string());
-        match &self.endpoint {
-            Endpoint::Daemon { port, name } => {
-                let s = TcpStream::connect(("127.0.0.1", *port)).map_err(io)?;
-                s.set_read_timeout(Some(IO_TIMEOUT)).map_err(io)?;
-                s.set_write_timeout(Some(IO_TIMEOUT)).map_err(io)?;
-                let mut line = format!("{} /{name}\0host=127.0.0.1\0", service.name()).into_bytes();
-                if self.version > 0 {
-                    line.extend_from_slice(format!("\0version={}\0", self.version).as_bytes());
-                }
-                let mut conn = Conn::Tcp(s);
-                conn.write_all(&pkt(&line)).map_err(io)?;
-                Ok(conn)
-            }
-            Endpoint::Spawn { dir } => {
-                let mut cmd = Command::new("git");
-                self.env.apply(&mut cmd);
-                cmd.arg(service.name().trim_start_matches("git-"))
-                    .arg(dir)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit());
-                if self.version > 0 {
-                    cmd.env("GIT_PROTOCOL", format!("version={}", self.version));
-                }
-                let mut child = cmd.spawn().map_err(io)?;
-                let stdin = child.stdin.take();
-                let stdout = child.stdout.take().unwrap();
-                Ok(Conn::Child {
-                    child,
-                    stdin,
-                    stdout,
-                })
-            }
+        let mut cmd = Command::new("git");
+        self.env.apply(&mut cmd);
+        cmd.arg(service.name().trim_start_matches("git-"))
+            .arg(&self.dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if self.version > 0 {
+            cmd.env("GIT_PROTOCOL", format!("version={}", self.version));
         }
+        let mut child = cmd.spawn().map_err(io)?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        Ok(Conn {
+            child,
+            stdin,
+            stdout,
+        })
     }
 }
 
@@ -195,7 +132,8 @@ impl Transport for StreamTransport<'_> {
     fn discover(&mut self, service: Service) -> puregit::Result<RefAdvertisement> {
         self.close();
         let mut conn = self.connect(service)?;
-        let raw = read_until_flush(conn.reader()).map_err(|e| puregit::Error::Io(e.to_string()))?;
+        let raw =
+            read_until_flush(&mut conn.stdout).map_err(|e| puregit::Error::Io(e.to_string()))?;
         let packets = pktline::decode_all(&raw)?;
         let advert = RefAdvertisement::parse(self.algo, &packets)?;
         self.algo = advert.object_format;
@@ -212,9 +150,9 @@ impl Transport for StreamTransport<'_> {
             .ok_or_else(|| puregit::Error::Protocol("exchange before discover".into()))?;
         self.pending = false;
         conn.write_all(request).map_err(io)?;
-        conn.finish_writing();
+        conn.stdin.take();
         let mut response = Vec::new();
-        conn.reader().read_to_end(&mut response).map_err(io)?;
+        conn.stdout.read_to_end(&mut response).map_err(io)?;
         Ok(response)
     }
 }
@@ -285,21 +223,12 @@ impl Server {
             )),
             #[cfg(not(feature = "http"))]
             Server::Http(_) => unreachable!("http tests need the `http` feature"),
-            Server::Daemon(d) => Box::new(StreamTransport::new(
-                env,
-                Endpoint::Daemon {
-                    port: d.port,
-                    name: name.to_string(),
-                },
-                version,
-            )),
-            Server::File => Box::new(StreamTransport::new(
-                env,
-                Endpoint::Spawn {
-                    dir: env.path(name),
-                },
-                version,
-            )),
+            Server::Daemon(d) => Box::new(
+                puregit::transport::git::GitTransport::from_url(&d.url(name), HashAlgo::Sha1)
+                    .unwrap()
+                    .with_version_1(version == 1),
+            ),
+            Server::File => Box::new(StreamTransport::new(env, env.path(name), version)),
         }
     }
 }

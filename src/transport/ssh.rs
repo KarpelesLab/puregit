@@ -21,7 +21,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use puressh::client::{Client, Config};
@@ -29,26 +29,12 @@ use puressh::key::PrivateKey;
 use puressh::known_hosts::KnownHosts;
 use puressh::shared::{OwnedChannelStream, SharedClient};
 
+use super::stream;
 use crate::error::{Error, Result};
 use crate::oid::HashAlgo;
 use crate::protocol::RefAdvertisement;
-use crate::protocol::pktline::{self, Packet};
 
 use super::{Service, Transport};
-
-/// The maximum number of bytes we will buffer while reading the ref
-/// advertisement (up to the first flush). The advertisement is sent by an
-/// *untrusted* server; without a cap a peer that never sends a flush but keeps
-/// streaming data would grow this buffer without bound (a memory DoS) and never
-/// return. 128 MiB is far larger than any real advertisement.
-const MAX_ADVERTISEMENT_BYTES: usize = 128 * 1024 * 1024;
-
-/// The maximum number of bytes we will buffer for a full `exchange` response
-/// (the pack plus any sideband/ack framing). Bounds the memory a malicious
-/// server can make us allocate; 2 GiB comfortably exceeds any pack we would
-/// realistically clone over a single channel while still refusing to grow
-/// without limit.
-const MAX_EXCHANGE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// An SSH transport: connection coordinates plus the repository's hash algorithm.
 pub struct SshTransport {
@@ -248,9 +234,8 @@ impl SshTransport {
         Ok(None)
     }
 
-    /// Opens the exec channel for `service` and returns the advertisement bytes
-    /// read up to the first flush.
-    fn open_service(&mut self, service: Service) -> Result<Vec<u8>> {
+    /// Read the greeting once, keeping the channel open for negotiation.
+    fn open_service(&mut self, service: Service) -> Result<RefAdvertisement> {
         self.ensure_connected()?;
         let cmd = self.exec_command(service);
         let shared = self.shared.as_ref().expect("connected");
@@ -258,15 +243,13 @@ impl SshTransport {
         self.stream = Some(stream);
         self.service = Some(service);
         // The server writes the advertisement immediately; read up to its flush.
-        read_until_flush(self.stream.as_mut().unwrap())
+        stream::advertisement(self.stream.as_mut().unwrap(), self.algo)
     }
 }
 
 impl Transport for SshTransport {
     fn discover(&mut self, service: Service) -> Result<RefAdvertisement> {
-        let advert = self.open_service(service)?;
-        let packets = pktline::decode_all_bounded(&advert, pktline::MAX_PACKETS)?;
-        RefAdvertisement::parse(self.algo, &packets)
+        self.open_service(service)
     }
 
     fn exchange(&mut self, service: Service, request: &[u8]) -> Result<Vec<u8>> {
@@ -274,9 +257,9 @@ impl Transport for SshTransport {
         if self.service != Some(service) || self.stream.is_none() {
             self.open_service(service)?;
         }
-        let stream = self
+        let mut stream = self
             .stream
-            .as_mut()
+            .take()
             .ok_or_else(|| Error::Protocol("ssh: no open channel".into()))?;
         stream
             .write_all(request)
@@ -286,83 +269,7 @@ impl Transport for SshTransport {
         // Read the whole response (the server closes the channel after the pack
         // / report-status), enforcing a running cap so a server that keeps
         // streaming without ever closing the channel cannot exhaust memory.
-        read_capped(stream, MAX_EXCHANGE_BYTES)
-    }
-}
-
-/// `Read::read`, retried while it fails with [`std::io::ErrorKind::Interrupted`]
-/// (`EINTR`), which `std::io::Read` leaves to the caller.
-fn read_retrying(stream: &mut OwnedChannelStream, buf: &mut [u8]) -> Result<usize> {
-    loop {
-        match stream.read(buf) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            other => return other.map_err(|e| Error::Io(e.to_string())),
-        }
-    }
-}
-
-/// Reads from `stream` to EOF in bounded chunks, returning [`Error::Protocol`]
-/// as soon as the accumulated length would exceed `max`. This replaces
-/// `read_to_end`, whose only bound is available memory, for reads of untrusted
-/// server responses.
-fn read_capped(stream: &mut OwnedChannelStream, max: usize) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut scratch = [0u8; 8192];
-    loop {
-        let n = read_retrying(stream, &mut scratch)?;
-        if n == 0 {
-            return Ok(buf);
-        }
-        if buf.len() + n > max {
-            return Err(Error::Protocol("ssh: response exceeded size limit".into()));
-        }
-        buf.extend_from_slice(&scratch[..n]);
-    }
-}
-
-/// Reads pkt-lines from `stream` until (and including) the first flush packet,
-/// returning the bytes read. Used to bound the ref advertisement read.
-///
-/// The accumulated buffer is capped at [`MAX_ADVERTISEMENT_BYTES`]: a malicious
-/// server that never emits a flush but keeps streaming data would otherwise
-/// grow this buffer without bound (and never return). Exceeding the cap yields
-/// [`Error::Protocol`].
-fn read_until_flush(stream: &mut OwnedChannelStream) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut scratch = [0u8; 8192];
-    loop {
-        // Try to find a flush in what we already have.
-        if let Some(end) = scan_for_flush(&buf)? {
-            // Keep reading is unnecessary; return through the flush.
-            return Ok(buf[..end].to_vec());
-        }
-        let n = read_retrying(stream, &mut scratch)?;
-        if n == 0 {
-            // EOF before a flush — return what we have (parser will validate).
-            return Ok(buf);
-        }
-        if buf.len() + n > MAX_ADVERTISEMENT_BYTES {
-            return Err(Error::Protocol(
-                "ssh: advertisement exceeded size limit (no flush)".into(),
-            ));
-        }
-        buf.extend_from_slice(&scratch[..n]);
-    }
-}
-
-/// Returns the byte offset just past the first flush pkt-line in `buf`, or
-/// `None` if no complete flush has been seen yet.
-fn scan_for_flush(buf: &[u8]) -> Result<Option<usize>> {
-    let mut off = 0;
-    loop {
-        match pktline::decode(&buf[off..])? {
-            Some((Packet::Flush, n)) => return Ok(Some(off + n)),
-            Some((_, n)) => off += n,
-            None => return Ok(None),
-        }
-        if off >= buf.len() {
-            return Ok(None);
-        }
+        stream::response(stream)
     }
 }
 

@@ -19,6 +19,12 @@ pub(super) fn connect<T>(
         );
     }
     let _ = algo;
+    if url.starts_with("git://") {
+        return run(
+            &mut puregit::transport::git::GitTransport::from_url(url, algo)?,
+            None,
+        );
+    }
     if url.starts_with("https://") || url.starts_with("http://") {
         #[cfg(feature = "http")]
         return run(

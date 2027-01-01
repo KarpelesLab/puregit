@@ -11,13 +11,10 @@
 //!   advertisement, sends its ref-update commands and a pack, and reads the
 //!   report-status.
 //!
-//! Two implementations ship behind features:
+//! - `git` (features `client` + `std`) — native git protocol over TCP.
 //! - `http` (feature `http`) — smart HTTP(S) over `rsurl`.
 //! - `ssh` (feature `ssh`) — runs the pack programs on a remote over
 //!   `puressh`.
-//!
-//! Both are being built out; the trait and the connection plumbing are defined
-//! here so the client porcelain can be written against the interface.
 
 use alloc::vec::Vec;
 
@@ -67,3 +64,8 @@ pub mod http;
 pub mod ssh;
 #[cfg(feature = "ssh")]
 pub mod ssh_config;
+
+#[cfg(all(feature = "client", feature = "std"))]
+pub mod git;
+#[cfg(all(feature = "std", any(feature = "client", feature = "ssh")))]
+mod stream;

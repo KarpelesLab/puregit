@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Native `git://` client over TCP with protocol v0/v1, IPv6 and explicit
+  ports. Read advertisements once on SSH and native connections, avoiding
+  repeated decoding and a second copy of the advertisement.
+
 - Pack service commands, a smart HTTP CGI backend with bounded gzip
   decoding and a concurrent `git://` daemon under the server feature.
   The daemon serves pushes only when enabled explicitly. `Daemon::serve`

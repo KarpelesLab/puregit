@@ -134,7 +134,7 @@ matches git's HEAD, history, and checkout exactly).
   `add --renormalize`.
 - **Linked worktrees, submodules' work trees and separate git directories** — opened
   as git does; `worktree add`/`list`/`remove`/`prune`/`lock`.
-- **Networking** — smart-HTTP(S) over `rsurl` (clones GitHub) and SSH over
+- **Networking** — native `git://` over TCP, smart HTTP(S) over `rsurl` and SSH over
   `puressh` (password + public-key auth); client `fetch`/`clone`/`push`;
   server `upload-pack`/`receive-pack` plus a framework-agnostic smart-HTTP
   handler and a `git://` daemon.
@@ -155,7 +155,7 @@ matches git's HEAD, history, and checkout exactly).
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
   `rev-list`, `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),
   `check-ref-format`, `symbolic-ref`, `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
-  `checkout`/`switch`, `checkout-index`, `restore`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, HTTP(S), SSH). Output, exit codes
+  `checkout`/`switch`, `checkout-index`, `restore`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, git://, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
   (`tests/interop_cli*.rs`). `commit` supports amending, selected paths,
   author and date overrides, signoffs, files, stdin and a configurable editor.

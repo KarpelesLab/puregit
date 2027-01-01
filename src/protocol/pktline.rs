@@ -152,7 +152,7 @@ fn write_len_prefix(out: &mut Vec<u8>, len: u16) {
     out.push(HEX[(len & 0xf) as usize]);
 }
 
-fn parse_len_prefix(b: &[u8]) -> Result<u16> {
+pub(crate) fn parse_len_prefix(b: &[u8]) -> Result<u16> {
     let mut v = 0u16;
     for &c in &b[..4] {
         let d = match c {

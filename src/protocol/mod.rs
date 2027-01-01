@@ -82,6 +82,22 @@ impl RefAdvertisement {
     /// to drive an unbounded allocation. The transport separately bounds the
     /// total byte count and packet count of the advertisement it hands us.
     pub fn parse(algo: HashAlgo, packets: &[Packet]) -> Result<Self> {
+        Self::parse_lines(
+            algo,
+            packets
+                .iter()
+                .take_while(|p| !matches!(p, Packet::Flush))
+                .filter_map(|p| match p {
+                    Packet::Data(data) => Some(Ok(data)),
+                    _ => None,
+                }),
+        )
+    }
+
+    pub(crate) fn parse_lines<B: AsRef<[u8]>>(
+        algo: HashAlgo,
+        lines: impl IntoIterator<Item = Result<B>>,
+    ) -> Result<Self> {
         let mut refs = Vec::new();
         let mut peeled = BTreeMap::new();
         let mut capabilities = Capabilities::new();
@@ -91,14 +107,14 @@ impl RefAdvertisement {
         // sends 64-hex ids that would not parse as SHA-1).
         let mut effective_algo = algo;
 
-        for packet in packets {
-            let line = match packet {
-                Packet::Data(d) => d,
-                Packet::Flush => break,
-                _ => continue,
-            };
-            let line = trim_trailing_newline(line);
-
+        for line in lines {
+            let line = line?;
+            let line = trim_trailing_newline(line.as_ref());
+            if let Some(reason) = line.strip_prefix(b"ERR ") {
+                return Err(Error::Protocol(
+                    String::from_utf8_lossy(reason).into_owned(),
+                ));
+            }
             // A protocol-v1 server announces itself before the refs.
             if first && line == b"version 1" {
                 continue;

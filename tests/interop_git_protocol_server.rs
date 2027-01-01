@@ -1058,6 +1058,20 @@ fn cli_daemon_concurrent_and_opt_in_push() {
             std::thread::sleep(Duration::from_millis(15));
         };
         let url = format!("git://127.0.0.1:{port}/public.git");
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_puregit"));
+        env.apply(&mut cmd);
+        cmd.current_dir(env.root())
+            .args(["ls-remote", "--symref", &url]);
+        let advertised = run_with_timeout(cmd, Duration::from_secs(10), "native transport");
+        assert!(
+            advertised.status.success(),
+            "{}",
+            String::from_utf8_lossy(&advertised.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(advertised.stdout).unwrap().trim(),
+            env.git(env.root(), &["ls-remote", "--symref", &url]).trim()
+        );
         let d = env.path(&format!("client-{port}"));
         env.git(env.root(), &["clone", "-q", &url, d.to_str().unwrap()]);
         assert_eq!(env.rev_parse(&d, "HEAD"), env.rev_parse(&fx.bare, "main"));
