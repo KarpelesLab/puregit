@@ -163,3 +163,12 @@ required). `--features full` turns on everything.
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+### Performance comparisons
+
+Run `cargo build --release` followed by `python3 benchmarks/compare.py`.
+The weekly comparison creates a temporary packed repository with 35,000
+files, measures local clone, status, log, diff and a two-parent merge, and
+checks the merged files, parents and work tree after each run. Pass
+`--files`, `--commits` and `--samples` to change the workload. Times are
+wall-clock medians on the same filesystem and are sensitive to cache state.

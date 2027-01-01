@@ -177,8 +177,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 8. Quality
 
-- [ ] Benchmarks against git, run regularly: clone, `status`, `log`, `diff` and merge on
-      a large repository. One merge with 35,000 files took 1.9 s, and git 0.4 s.
 - [ ] Fuzzing of everything that parses untrusted bytes: packs, pkt-lines, the index,
       trees, patterns, configuration and signatures.
 - [ ] Interop tests against several versions of git in CI, as messages and defaults

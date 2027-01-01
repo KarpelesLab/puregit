@@ -1,0 +1,22 @@
+name: Compare with Git
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Time a packed repository with 35,000 files
+        run: |
+          git --version | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 benchmarks/compare.py | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
