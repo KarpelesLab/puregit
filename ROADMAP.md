@@ -74,7 +74,6 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 - [ ] Reftable **[new]**.
 - [ ] Untracked cache and file system monitor **[new]**.
-- [ ] Encodings other than UTF-8 and UTF-16 for `working-tree-encoding` **[new]**.
 
 ## 5. Network and server
 

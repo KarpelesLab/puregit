@@ -168,12 +168,9 @@ fn quoted(mut data: &[u8], word: bool) -> Result<Vec<u8>, Fail> {
 }
 
 fn text(bytes: &[u8], charset: &str) -> Result<String, Fail> {
-    if charset.eq_ignore_ascii_case("iso-8859-1") || charset.eq_ignore_ascii_case("latin1") {
-        return Ok(bytes.iter().map(|&b| char::from(b)).collect());
-    }
-    Ok(std::str::from_utf8(bytes)
-        .map_err(|_| "invalid UTF-8 in mail header")?
-        .to_owned())
+    puregit::convert::decode_text(charset.as_bytes(), bytes)
+        .map(std::borrow::Cow::into_owned)
+        .ok_or_else(|| format!("could not convert mail header from {charset} to UTF-8").into())
 }
 
 fn decode(mut input: &str) -> Result<String, Fail> {

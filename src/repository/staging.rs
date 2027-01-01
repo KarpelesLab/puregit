@@ -186,6 +186,7 @@ impl Repository {
                 }
                 let how = Clean {
                     write: true,
+                    renormalize,
                     safe_crlf: if renormalize {
                         crate::convert::SafeCrlf::Off
                     } else {

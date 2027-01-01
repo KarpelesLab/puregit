@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Support additional working-tree encodings and `core.checkRoundtripEncoding`.
+  Decode non-UTF-8 commit metadata and mail headers. Preserve the original
+  buffer for unchanged ASCII and avoid duplicate diagnostics during staging.
+
 - Run client hooks from the CLI, including `hook run`, `core.hooksPath`,
   `--no-verify` and post-rewrite notifications. Let pre-commit inspect
   and change a proposed index, and keep rejected merges resumable.

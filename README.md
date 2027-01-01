@@ -17,6 +17,7 @@ sibling crates:
   object names (and, later, commit/tag signing).
 - **[`compcol`](https://crates.io/crates/compcol)** — zlib for loose objects and
   packfiles.
+- **[`charcode`](https://crates.io/crates/charcode)** — character set conversion.
 - **[`puressh`](../puressh)** — the SSH transport.
 - **[`rsurl`](../rsurl)** — the HTTP(S) transport.
 
@@ -255,9 +256,11 @@ matches git's HEAD, history, and checkout exactly).
   system, user and repository files with includes. Inspect attribute values
   with `check-attr` in the work tree, the index or a chosen tree.
 - **Line endings and encodings** — `core.autocrlf`, `core.eol`, `core.safecrlf` and
-  the `text`, `eol`, `ident` and `working-tree-encoding` (UTF-16 in its variants)
-  attributes, wherever a file meets a blob; `merge.renormalize` and
-  `add --renormalize`.
+  the `text`, `eol`, `ident` and `working-tree-encoding` attributes. Convert
+  UTF-16 and UTF-32, ISO-8859 families, Windows code pages, Shift-JIS,
+  EUC-JP, GB18030, Big5 and other charsets supported by `charcode`.
+  Use `core.checkRoundtripEncoding` to reject lossy conversions on add.
+  Also supports `merge.renormalize` and `add --renormalize`.
 - **Linked worktrees, submodules' work trees and separate git directories** — opened
   as git does. `init --separate-git-dir` also moves existing main repositories
   on the same filesystem and reconnects linked checkouts and
@@ -370,9 +373,6 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
 - **Hooks and external programs** — server hooks, clean/smudge filters other than
   LFS, textconv and external merge or diff drivers are not run. A filter that the
   configuration says is required (`filter.<driver>.required`) is an error.
-- **Encodings other than UTF-8 and UTF-16** — a file with such a
-  `working-tree-encoding` cannot be staged, and is checked out as UTF-8 with an error
-  message, as git does for encodings it does not know.
 
 ## Usage
 

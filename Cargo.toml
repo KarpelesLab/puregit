@@ -87,6 +87,9 @@ ffi = ["std"]
 full = ["std", "client", "server", "http", "ssh", "ffi", "signing"]
 
 [dependencies]
+# Exact charset labels for Git attributes and mail. Keep the core no_std,
+# use strict conversions and avoid the web's replacement encodings.
+charcode = { version = "0.1.5", default-features = false, features = ["alloc", "whatwg", "extras", "iso-2022-jp-2", "iso-2022-kr", "iso-2022-cn"] }
 # All cryptographic primitives come from purecrypto — SHA-1 and SHA-256 for the
 # object name (git's content-addressing), with no foreign code in the
 # dependency tree. `default-features = false` + `alloc` keeps the core

@@ -42,7 +42,16 @@ pub(super) fn cmd_add(args: &[Vec<u8>]) -> CmdResult {
         return Err("options '-u/--update' and '-A/--all' cannot be used together".into());
     }
     let update = update || renormalize;
-    let repo = open_here()?;
+    let mut repo = open_here()?;
+    // Status is only a candidate scan. Report conversion failures once,
+    // when staging the paths the user actually selected.
+    if !dry_run {
+        repo.set_notice_handler(Some(std::sync::Arc::new(|notice| {
+            if matches!(notice, ConversionNotice::LineEndings { .. }) {
+                eprintln!("warning: {notice}");
+            }
+        })));
+    }
     let cwd = Cwd::in_work_tree(&repo)?;
     let spec = cwd.pathspec(&paths)?;
     if paths.is_empty() && !all && !update {

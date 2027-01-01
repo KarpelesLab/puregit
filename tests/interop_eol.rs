@@ -679,3 +679,105 @@ fn notices_from_the_library() {
     let out = repo.convert_to_repository(b"g", b"a\r\n", false).unwrap();
     assert_eq!(out, b"a\n");
 }
+
+#[test]
+fn legacy_charsets_and_wide_characters() {
+    let Some(ctx) = Ctx::new("legacy-encodings") else {
+        return;
+    };
+    let pair = Pair::new(&ctx, "charsets", &[]);
+    let cases: &[(&str, &[u8])] = &[
+        ("ISO-8859-1", b"caf\xe9\r\n"),
+        ("WINDOWS-1252", b"\x80\x93\x94\r\n"),
+        ("KOI8-R", b"\xf0\xd2\xc9\xd7\xc5\xd4\r\n"),
+        ("SHIFT-JIS", b"\x93\xfa\x96\x7b\r\n"),
+        ("EUC-JP", b"\xc6\xfc\xcb\xdc\r\n"),
+        ("GB18030", b"\xd6\xd0\xce\xc4\r\n"),
+        ("BIG5", b"\xa4\xa4\xa4\xe5\r\n"),
+        ("UTF-32LE", b"A\0\0\0\x00\xf6\x01\0"),
+        ("UTF-32BE", b"\0\0\0A\0\x01\xf6\x00"),
+    ];
+    let attrs: String = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (enc, _))| format!("f{i} text eol=crlf working-tree-encoding={enc}\n"))
+        .collect();
+    pair.write(".gitattributes", attrs.as_bytes());
+    for (i, (_, bytes)) in cases.iter().enumerate() {
+        pair.write(&format!("f{i}"), bytes);
+    }
+    assert!(pair.same(&["add", "."]).ok());
+    pair.same(&["ls-files", "-s"]);
+    pair.run(&["commit", "-qm", "encoded"]);
+    for i in 0..cases.len() {
+        pair.remove(&format!("f{i}"));
+    }
+    pair.run(&["reset", "--hard", "-q"]);
+    for i in 0..cases.len() {
+        pair.content(&format!("f{i}"));
+    }
+    pair.write("f3", b"\x93");
+    assert!(!pair.same(&["add", "f3"]).ok());
+    pair.same(&["ls-files", "-s"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn byte_order_and_roundtrip_checks() {
+    let Some(ctx) = Ctx::new("roundtrip") else {
+        return;
+    };
+    let mut pair = Pair::new(&ctx, "check", &[]);
+    for (enc, bytes, success) in [
+        ("SHIFT-JIS", &b"\\~\n"[..], true),
+        ("utf-32", b"A\0\0\0", false),
+        ("utf-32", b"\0\0\xfe\xff\0\0\0A", true),
+        ("utf-32LE", b"\xff\xfe\0\0B\0\0\0C\0\0\0", false),
+        ("ISO-8859-1", b"\xff\xfe\x80", true),
+        ("WINDOWS-1252", b"\x81", false),
+        ("CP932", b"\x87\x90", true),
+    ] {
+        pair.write(
+            ".gitattributes",
+            format!("f working-tree-encoding={enc}\n").as_bytes(),
+        );
+        pair.write("f", bytes);
+        assert_eq!(pair.same(&["add", "f"]).ok(), success, "{enc}");
+        pair.same(&["ls-files", "-s"]);
+    }
+    pair.set("core.checkRoundtripEncoding", "shift-jis, cp932");
+    pair.write("f", b"\x87\x90 more");
+    assert!(!pair.same(&["add", "f"]).ok());
+    assert!(pair.same(&["add", "--renormalize", "f"]).ok());
+    pair.same(&["ls-files", "-s"]);
+    pair.set("core.checkRoundtripEncoding", "");
+    pair.write("f", b"\x87\x90");
+    assert!(pair.same(&["add", "f"]).ok());
+}
+
+#[test]
+fn log_decodes_declared_commit_charset() {
+    let Some(ctx) = Ctx::new("encoded-log") else {
+        return;
+    };
+    let pair = Pair::new(&ctx, "log", &[]);
+    for dir in [&pair.git, &pair.pure] {
+        let out = ctx.run_full(
+            Tool::Git,
+            dir,
+            &[
+                "-c",
+                "i18n.commitEncoding=SHIFT-JIS",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-F",
+                "-",
+            ],
+            Some(b"\x93\xfa\x96\x7b\n"),
+            &[],
+        );
+        assert!(out.ok(), "{}", out.err());
+    }
+    assert_eq!(pair.same(&["log", "--format=%s"]).out(), "日本\n");
+}

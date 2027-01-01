@@ -333,6 +333,8 @@ pub enum EncodingProblemKind {
     ToUtf8,
     /// The blob's content is not UTF-8, or the encoding is not known.
     FromUtf8,
+    /// Re-encoding the decoded text would change the bytes on disk.
+    Roundtrip,
 }
 
 impl EncodingProblem {
@@ -340,13 +342,18 @@ impl EncodingProblem {
     /// [`ConversionError::hint`].
     pub fn hint(&self) -> Option<String> {
         let path = String::from_utf8_lossy(&self.path);
+        let utf = if is_utf32(&self.encoding) {
+            "UTF-32"
+        } else {
+            "UTF-16"
+        };
         match self.kind {
             EncodingProblemKind::MissingBom => Some(alloc::format!(
-                "The file '{path}' is missing a byte order mark (BOM). Please use UTF-16BE or \
-                 UTF-16LE (depending on the byte order) as working-tree-encoding."
+                "The file '{path}' is missing a byte order mark (BOM). Please use {utf}BE or \
+                 {utf}LE (depending on the byte order) as working-tree-encoding."
             )),
             EncodingProblemKind::ProhibitedBom => Some(alloc::format!(
-                "The file '{path}' contains a byte order mark (BOM). Please use UTF-16 as \
+                "The file '{path}' contains a byte order mark (BOM). Please use {utf} as \
                  working-tree-encoding."
             )),
             _ => None,
@@ -367,6 +374,12 @@ impl core::fmt::Display for EncodingProblem {
             }
             EncodingProblemKind::ToUtf8 => {
                 write!(f, "failed to encode '{path}' from {name} to UTF-8")
+            }
+            EncodingProblemKind::Roundtrip => {
+                write!(
+                    f,
+                    "encoding '{path}' from {name} to UTF-8 and back is not the same"
+                )
             }
             EncodingProblemKind::FromUtf8 => {
                 write!(f, "failed to encode '{path}' from UTF-8 to {name}")
@@ -423,6 +436,9 @@ pub struct Storing<'a> {
     /// is text (see [`has_crlf_lines`]). Only asked if that matters. `None`
     /// treats the file as a new one, as `git add --renormalize` does.
     pub crlf_in_index: Option<&'a dyn Fn() -> Result<bool>>,
+    /// Comma or space separated names in `core.checkRoundtripEncoding`.
+    /// The default is `SHIFT-JIS`. Only applied when writing.
+    pub check_roundtrip_encoding: Option<&'a str>,
     /// Receives what the user should know.
     pub notice: &'a dyn Fn(ConversionNotice),
 }
@@ -436,6 +452,7 @@ impl<'a> Storing<'a> {
             write: false,
             safe_crlf: SafeCrlf::Off,
             crlf_in_index: None,
+            check_roundtrip_encoding: None,
             notice: &|_| {},
         }
     }
@@ -509,8 +526,22 @@ impl Conversion {
             return Ok(content);
         }
         if let Some(name) = &self.encoding {
-            match decode(name, &content) {
-                Ok(text) => content = Cow::Owned(text),
+            let decoded = decode(name, &content).and_then(|text| {
+                if how.write
+                    && how
+                        .check_roundtrip_encoding
+                        .unwrap_or("SHIFT-JIS")
+                        .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+                        .any(|label| name.eq_ignore_ascii_case(label.as_bytes()))
+                    && encode(name, &text).as_deref() != Some(content.as_ref())
+                {
+                    return Err(EncodingProblemKind::Roundtrip);
+                }
+                Ok(text)
+            });
+            match decoded {
+                Ok(Cow::Borrowed(_)) => (),
+                Ok(Cow::Owned(text)) => content = Cow::Owned(text),
                 Err(kind) => {
                     let problem = EncodingProblem {
                         path: how.path.to_vec(),
@@ -630,7 +661,8 @@ impl Conversion {
         }
         if let Some(name) = &self.encoding {
             match encode(name, &content) {
-                Some(encoded) => content = Cow::Owned(encoded),
+                Some(Cow::Borrowed(_)) => (),
+                Some(Cow::Owned(encoded)) => content = Cow::Owned(encoded),
                 None => notice(ConversionNotice::Encoding(EncodingProblem {
                     path: path.to_vec(),
                     encoding: name.clone(),
@@ -840,9 +872,83 @@ impl Encoding {
     }
 }
 
-/// Converts `content` from the encoding `name` to UTF-8.
-fn decode(name: &[u8], content: &[u8]) -> core::result::Result<Vec<u8>, EncodingProblemKind> {
-    let encoding = Encoding::by_name(name).ok_or(EncodingProblemKind::ToUtf8)?;
+fn is_utf32(name: &[u8]) -> bool {
+    name.get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"UTF-32"))
+        || name
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"UTF32"))
+}
+
+fn utf32_bom(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"UTF-32") || name.eq_ignore_ascii_case(b"UTF32")
+}
+
+/// Look up an exact label. Browser aliases such as Latin-1 for Windows-1252
+/// would silently change data. Keep the UTF-16 encoder above because the
+/// web's output encoding for UTF-16 is UTF-8.
+fn charset(name: &[u8]) -> Option<&'static charcode::Encoding> {
+    let enc = if name.eq_ignore_ascii_case(b"latin-1") {
+        charcode::ISO_8859_1
+    } else {
+        charcode::Encoding::for_label_no_replacement(name).or_else(|| {
+            let digits = [b"cp".as_slice(), b"windows-"].iter().find_map(|prefix| {
+                let (head, tail) = name.split_at_checked(prefix.len())?;
+                head.eq_ignore_ascii_case(prefix).then_some(tail)
+            })?;
+            let page = core::str::from_utf8(digits).ok()?.parse().ok()?;
+            charcode::Encoding::for_windows_code_page_no_replacement(page)
+        })?
+    };
+    (enc == enc.output_encoding()).then_some(enc)
+}
+
+// The web maps unused C1 positions in Windows code pages to control
+// characters. Git's iconv rejects those positions in either direction.
+fn valid_controls(enc: &charcode::Encoding, text: &str) -> bool {
+    !enc.is_single_byte()
+        || !enc.name().starts_with("windows-")
+        || !text.chars().any(|c| ('\u{80}'..='\u{9f}').contains(&c))
+}
+
+/// Decode an explicitly named charset without replacing malformed input.
+/// A borrowed result always denotes the complete original buffer.
+pub fn decode_text<'a>(name: &[u8], content: &'a [u8]) -> Option<Cow<'a, str>> {
+    use charcode::{Bom, DecodeOptions, Malformed};
+    let enc = charset(name)?;
+    let options = DecodeOptions::new()
+        .bom(Bom::Ignore)
+        .malformed(Malformed::Fail);
+    let (text, _, _) = enc.try_decode(content, options).ok()?;
+    valid_controls(enc, &text).then_some(text)
+}
+
+fn decode<'a>(
+    name: &[u8],
+    content: &'a [u8],
+) -> core::result::Result<Cow<'a, [u8]>, EncodingProblemKind> {
+    use EncodingProblemKind::*;
+    let Some(encoding) = Encoding::by_name(name) else {
+        let (name, bytes) = if is_utf32(name) {
+            let marked = match content {
+                [0xff, 0xfe, 0, 0, ..] => Some(&b"UTF-32LE"[..]),
+                [0, 0, 0xfe, 0xff, ..] => Some(&b"UTF-32BE"[..]),
+                _ => None,
+            };
+            match (utf32_bom(name), marked) {
+                (true, None) => return Err(MissingBom),
+                (true, Some(label)) => (label, &content[4..]),
+                (false, Some(_)) => return Err(ProhibitedBom),
+                _ => (name, content),
+            }
+        } else {
+            (name, content)
+        };
+        return match decode_text(name, bytes).ok_or(ToUtf8)? {
+            Cow::Borrowed(_) if bytes.len() == content.len() => Ok(Cow::Borrowed(content)),
+            text => Ok(Cow::Owned(text.into_owned().into_bytes())),
+        };
+    };
     let mark = match content {
         [0xff, 0xfe, ..] => Some(true),
         [0xfe, 0xff, ..] => Some(false),
@@ -868,15 +974,30 @@ fn decode(name: &[u8], content: &[u8]) -> core::result::Result<Vec<u8>, Encoding
     });
     char::decode_utf16(units)
         .collect::<core::result::Result<String, _>>()
-        .map(String::into_bytes)
+        .map(|s| Cow::Owned(s.into_bytes()))
         .map_err(|_| EncodingProblemKind::ToUtf8)
 }
 
 /// Converts `content` from UTF-8 to the encoding `name`. `None` if that is not
 /// possible.
-fn encode(name: &[u8], content: &[u8]) -> Option<Vec<u8>> {
-    let encoding = Encoding::by_name(name)?;
+fn encode<'a>(name: &[u8], content: &'a [u8]) -> Option<Cow<'a, [u8]>> {
     let text = core::str::from_utf8(content).ok()?;
+    let Some(encoding) = Encoding::by_name(name) else {
+        if utf32_bom(name) {
+            let mut out = Vec::with_capacity(4 + 4 * text.len());
+            out.extend_from_slice(&0xfeff_u32.to_ne_bytes());
+            for ch in text.chars() {
+                out.extend_from_slice(&(ch as u32).to_ne_bytes());
+            }
+            return Some(Cow::Owned(out));
+        }
+        let enc = charset(name)?;
+        if !valid_controls(enc, text) {
+            return None;
+        }
+        let (bytes, _, _) = enc.encode(text).ok()?;
+        return Some(bytes);
+    };
     let mut out = Vec::with_capacity(2 * content.len() + 2);
     let little = match encoding {
         // git leaves the choice to `iconv`, which in the GNU C library takes the
@@ -893,7 +1014,7 @@ fn encode(name: &[u8], content: &[u8]) -> Option<Vec<u8>> {
             false => unit.to_be_bytes(),
         });
     }
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
 #[cfg(test)]
@@ -1115,7 +1236,7 @@ mod tests {
             ("UTF-16LE", b"\xff\xfea\0", ProhibitedBom),
             ("UTF-16", b"\xff\xfea", ToUtf8),
             ("UTF-16BE", b"\xd8\0\0a", ToUtf8),
-            ("KOI8-R", b"a", ToUtf8),
+            ("UNKNOWN-CHARSET", b"a", ToUtf8),
         ] {
             let c = conversion("", Eol::Lf, &alloc::format!("working-tree-encoding={name}"));
             assert_eq!(stored(&c, content), content);

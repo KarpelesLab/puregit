@@ -2015,30 +2015,33 @@ fn expand_format(
     out
 }
 
-/// A commit with its texts in UTF-8. git records in an `encoding` header what
-/// else they are written in; of those, only Latin-1 is known here. Any other
-/// text is shown as the bytes it is.
+/// Use the commit's declared charset for display. As with Git, retain raw
+/// bytes if any field is malformed or the encoding is unknown.
 fn commit_in_utf8(mut c: Commit) -> Commit {
-    let encoding = (c.extra_headers.split(|&b| b == b'\n'))
+    let Some(name) = c
+        .extra_headers
+        .split(|&b| b == b'\n')
         .find_map(|l| l.strip_prefix(b"encoding "))
-        .map(|e| String::from_utf8_lossy(e).to_ascii_lowercase());
-    if matches!(
-        encoding.as_deref(),
-        Some("iso-8859-1" | "iso8859-1" | "latin1" | "latin-1")
-    ) {
-        for text in [
-            &mut c.message,
-            &mut c.author.name,
-            &mut c.author.email,
-            &mut c.committer.name,
-            &mut c.committer.email,
-        ] {
-            *text = text
-                .iter()
-                .map(|&b| char::from(b))
-                .collect::<String>()
-                .into();
+    else {
+        return c;
+    };
+    let fields = [
+        &mut c.message,
+        &mut c.author.name,
+        &mut c.author.email,
+        &mut c.committer.name,
+        &mut c.committer.email,
+    ];
+    let mut changes = Vec::new();
+    for (i, text) in fields.iter().enumerate() {
+        match puregit::convert::decode_text(name, text) {
+            None => return c,
+            Some(std::borrow::Cow::Borrowed(_)) => (),
+            Some(std::borrow::Cow::Owned(s)) => changes.push((i, s.into_bytes())),
         }
+    }
+    for (i, bytes) in changes {
+        *fields[i] = bytes;
     }
     c
 }

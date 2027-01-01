@@ -138,6 +138,8 @@ pub(crate) struct Clean<'a> {
     pub(crate) safe_crlf: SafeCrlf,
     /// The blob in the index at this path, if there is one that matters.
     pub(crate) index: Option<&'a ObjectId>,
+    /// Reapplying the clean rules skips the roundtrip and safecrlf checks.
+    pub(crate) renormalize: bool,
     /// Do not report a wrong encoding.
     pub(crate) quiet: bool,
 }
@@ -150,6 +152,7 @@ impl<'a> Clean<'a> {
             safe_crlf: SafeCrlf::Off,
             index,
             quiet: false,
+            renormalize: false,
         }
     }
 }
@@ -252,6 +255,11 @@ impl<'r> Converter<'r> {
         };
         let how = Storing {
             write: how.write,
+            check_roundtrip_encoding: if how.renormalize {
+                Some("")
+            } else {
+                self.config.get("core", None, "checkRoundtripEncoding")
+            },
             safe_crlf: how.safe_crlf,
             crlf_in_index: Some(&crlf_in_index),
             notice: &notice,
