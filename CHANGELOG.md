@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Avoid allocating keys for configuration reads. List unique subsections
+  in insertion order with a set to avoid quadratic comparisons. Include
+  configuration and reftable lookups in the weekly benchmarks.
+
 - Apply Git LFS extensions in priority order and verify each intermediate
   digest on checkout. Add local `lfs checkout`, streaming `lfs pointer`
   creation and strict pointer checks. Skip large materialized files during

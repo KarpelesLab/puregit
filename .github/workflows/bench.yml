@@ -20,3 +20,6 @@ jobs:
           git --version | tee -a "$GITHUB_STEP_SUMMARY"
           python3 benchmarks/compare.py | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
+      - name: Measure configuration and reftable lookups
+        run: cargo bench --bench lookups | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

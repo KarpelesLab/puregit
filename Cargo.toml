@@ -141,6 +141,12 @@ name = "puregit"
 path = "src/bin/git.rs"
 required-features = ["std", "client"]
 
+[[bench]]
+name = "lookups"
+path = "benchmarks/lookups.rs"
+required-features = ["std"]
+harness = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

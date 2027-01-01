@@ -54,6 +54,16 @@ struct Key {
 }
 
 impl Key {
+    fn matches(&self, section: &str, subsection: Option<&str>, name: &str) -> bool {
+        // Most lookups can reject a different key by length alone.
+        // Keep subsection comparison case sensitive, as on insertion.
+        self.name.len() == name.len()
+            && self.section.len() == section.len()
+            && self.subsection.as_deref() == subsection
+            && self.name.eq_ignore_ascii_case(name)
+            && self.section.eq_ignore_ascii_case(section)
+    }
+
     fn new(section: &str, subsection: Option<&str>, name: &str) -> Self {
         Key {
             section: section.to_ascii_lowercase(),
@@ -168,20 +178,18 @@ impl Config {
     /// Returns the last value for a key (git's "last one wins" semantics for
     /// single-valued reads), or `None`.
     pub fn get(&self, section: &str, subsection: Option<&str>, name: &str) -> Option<&str> {
-        let key = Key::new(section, subsection, name);
         self.entries
             .iter()
             .rev()
-            .find(|(k, _)| *k == key)
+            .find(|(k, _)| k.matches(section, subsection, name))
             .map(|(_, v)| v.as_str())
     }
 
     /// Returns every value for a key, in order (for multi-valued keys).
     pub fn get_all(&self, section: &str, subsection: Option<&str>, name: &str) -> Vec<&str> {
-        let key = Key::new(section, subsection, name);
         self.entries
             .iter()
-            .filter(|(k, _)| *k == key)
+            .filter(|(k, _)| k.matches(section, subsection, name))
             .map(|(_, v)| v.as_str())
             .collect()
     }
@@ -291,10 +299,11 @@ impl Config {
     /// The subsections of `section` there are, in order and each once.
     pub fn subsections(&self, section: &str) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
+        let mut seen = alloc::collections::BTreeSet::new();
         for (key, _) in &self.entries {
             if key.section.eq_ignore_ascii_case(section)
                 && let Some(sub) = &key.subsection
-                && !out.contains(&&sub[..])
+                && seen.insert(sub.as_str())
             {
                 out.push(sub);
             }
@@ -610,6 +619,24 @@ mod tests {
     url = https://example.com/repo.git
     fetch = +refs/heads/*:refs/remotes/origin/*
 "#;
+
+    #[test]
+    fn subsection_order_and_lookups_preserve_case_and_duplicates() {
+        let mut cfg = Config::new();
+        for (name, value) in [
+            ("z", "first"),
+            ("Z", "second"),
+            ("a", "third"),
+            ("z", "fourth"),
+        ] {
+            cfg.add("Remote", Some(name), "URL", value);
+        }
+        assert_eq!(cfg.subsections("REMOTE"), ["z", "Z", "a"]);
+        assert_eq!(cfg.get("remote", Some("z"), "UrL"), Some("fourth"));
+        assert_eq!(cfg.get_all("REMOTE", Some("z"), "url"), ["first", "fourth"]);
+        assert_eq!(cfg.get("remote", Some("Z"), "url"), Some("second"));
+        assert!(cfg.get("remote", None, "url").is_none());
+    }
 
     #[test]
     fn reads_values() {
