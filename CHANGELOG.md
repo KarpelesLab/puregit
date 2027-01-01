@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Verify Git SSH signatures from RSA and NIST ECDSA keys natively, including
+  in no_std builds. Add OpenSSH allowed signer checks for plain keys with
+  principal patterns, namespaces and validity dates.
+
 - Support client certificates, SHA-256 public key pins, cipher selection
   and minimum TLS versions on smart HTTP requests. Configure HTTPS proxy
   certificates separately. Keep origin-specific settings on their host.

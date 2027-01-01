@@ -72,8 +72,9 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 5. Signing, library and C interface
 
-- [ ] Native SSH signatures with keys other than Ed25519 and native
-      allowed signers checks **[partial]**. The CLI uses OpenSSH for both.
+- [ ] Native SSH signing with RSA and ECDSA **[partial]**. The native
+      verifier supports these keys. Support SSH certificates and revocation
+      lists in native allowed signer checks. The CLI uses OpenSSH.
 
 ## 6. Quality
 

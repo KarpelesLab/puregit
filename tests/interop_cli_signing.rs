@@ -206,3 +206,68 @@ fn openpgp_with_a_disposable_home() {
         .args(["--kill", "gpg-agent"])
         .status();
 }
+
+#[cfg(all(unix, feature = "signing"))]
+#[test]
+fn native_ssh_checks_git_commits() {
+    use puregit::{HashAlgo, object::Commit, signing::verify_ssh};
+    use std::{fs, process::Command};
+    let Some(c) = Ctx::new("native-ssh") else {
+        return;
+    };
+    let d = c.copy("repo");
+    c.git_ok(&d, &["config", "gpg.format", "ssh"]);
+    let allowed = c.root().join("signers");
+    c.git_ok(
+        &d,
+        &[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            allowed.to_str().unwrap(),
+        ],
+    );
+    for (kind, bits) in [
+        ("ed25519", "256"),
+        ("rsa", "2048"),
+        ("ecdsa", "256"),
+        ("ecdsa", "384"),
+        ("ecdsa", "521"),
+    ] {
+        let key = c.root().join(format!("{kind}-{bits}"));
+        let Ok(status) = Command::new("ssh-keygen")
+            .args(["-q", "-t", kind, "-b", bits, "-N", "", "-f"])
+            .arg(&key)
+            .status()
+        else {
+            return;
+        };
+        assert!(status.success());
+        let public = fs::read_to_string(key.with_extension("pub")).unwrap();
+        fs::write(
+            &allowed,
+            format!("test@example.org namespaces=\"git\" {public}"),
+        )
+        .unwrap();
+        c.git_ok(&d, &["config", "user.signingKey", key.to_str().unwrap()]);
+        c.git_ok(&d, &["commit", "--allow-empty", "-qS", "-m", "signed"]);
+        c.git_ok(&d, &["verify-commit", "HEAD"]);
+        let raw = c.git(&d, &["cat-file", "commit", "HEAD"]).stdout;
+        let commit = Commit::parse(HashAlgo::Sha1, &raw).unwrap();
+        let armor = commit.signature().unwrap();
+        let mut bytes = commit.signed_payload();
+        let signer = verify_ssh(&bytes, &armor).unwrap();
+        let rules = fs::read_to_string(&allowed).unwrap();
+        assert!(signer.is_allowed(&rules, "test@example.org", commit.committer.time));
+        assert!(!signer.is_allowed(&rules, "other@example.org", commit.committer.time));
+        assert_eq!(
+            signer.openssh_line(),
+            public
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        bytes.push(b'!');
+        assert!(verify_ssh(&bytes, &armor).is_err());
+    }
+}

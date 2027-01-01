@@ -5,13 +5,13 @@
 //! resulting `SSHSIG` armor in the commit's `gpgsig` header (or at the end of a
 //! tag). This module both **verifies** such a signature ([`verify_ssh`]) — parsing
 //! the `SSHSIG` structure, reconstructing the exact blob that was signed, and
-//! checking it with [`purecrypto`]'s Ed25519 — and **produces** one
+//! checking it with [`purecrypto`] — and **produces** one
 //! ([`sign_ssh_ed25519`] / [`sign_commit_ssh`]), so a caller can confirm *or*
 //! create a signature.
 //!
-//! Ed25519 keys are supported (the overwhelmingly common SSH signing key today).
-//! Other SSH key types (`rsa-sha2-*`, ECDSA) parse but return
-//! [`Error::Unsupported`]. OpenPGP **EdDSA**, **RSA**, and **ECDSA** (NIST
+//! SSH verification supports Ed25519, RSA with SHA-2, and ECDSA on the
+//! NIST P-256, P-384 and P-521 curves.
+//! OpenPGP **EdDSA**, **RSA**, and **ECDSA** (NIST
 //! P-256/384/521) signatures are also verified ([`verify_pgp`]) — covering the
 //! common GnuPG-signed commit whatever the key type — and an OpenPGP EdDSA
 //! signature can be **produced** ([`sign_pgp_ed25519`] / [`sign_commit_pgp_ed25519`]),
@@ -20,6 +20,10 @@
 //! The signed message for a commit is its bytes with the `gpgsig` header removed
 //! ([`Commit::signed_payload`](crate::object::Commit::signed_payload)); for a tag
 //! it is the bytes preceding the signature block.
+
+#[cfg(feature = "std")]
+mod allowed;
+mod ssh;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -37,7 +41,8 @@ const GIT_NAMESPACE: &str = "git";
 pub struct SshSigner {
     /// The SSH key type, e.g. `"ssh-ed25519"`.
     pub key_type: String,
-    /// The raw public key blob (for Ed25519, the 32-byte key).
+    /// The 32-byte Ed25519 key, or the SSH wire fields following the
+    /// algorithm name for RSA and ECDSA keys.
     pub public_key: Vec<u8>,
 }
 
@@ -50,7 +55,11 @@ impl SshSigner {
         // we rebuild from the parsed parts.
         let mut blob = Vec::new();
         write_ssh_string(&mut blob, self.key_type.as_bytes());
-        write_ssh_string(&mut blob, &self.public_key);
+        if self.key_type == "ssh-ed25519" {
+            write_ssh_string(&mut blob, &self.public_key);
+        } else {
+            blob.extend_from_slice(&self.public_key);
+        }
         alloc::format!("{} {}", self.key_type, base64_encode(&blob))
     }
 }
@@ -83,7 +92,7 @@ pub fn scheme_of(armor: &[u8]) -> SignatureScheme {
 ///
 /// This performs the full `SSHSIG` check: it hashes `signed_message` with the
 /// signature's declared hash, rebuilds the `SSHSIG` signed blob, and verifies the
-/// Ed25519 signature against the embedded public key. It does **not** decide
+/// signature against the embedded public key. It does **not** decide
 /// whether that key is *trusted* — the caller compares [`SshSigner`] against its
 /// allowed-signers set.
 pub fn verify_ssh(signed_message: &[u8], armor: &[u8]) -> Result<SshSigner> {
@@ -110,29 +119,11 @@ pub fn verify_ssh(signed_message: &[u8], armor: &[u8]) -> Result<SshSigner> {
     let mut to_verify = Vec::new();
     to_verify.extend_from_slice(b"SSHSIG");
     write_ssh_string(&mut to_verify, sig.namespace.as_bytes());
-    write_ssh_string(&mut to_verify, b""); // reserved
+    write_ssh_string(&mut to_verify, &sig.reserved);
     write_ssh_string(&mut to_verify, sig.hash_algorithm.as_bytes());
     write_ssh_string(&mut to_verify, &message_hash);
 
-    if sig.key_type != "ssh-ed25519" {
-        return Err(Error::Unsupported(alloc::format!(
-            "ssh signature: unsupported key type {:?} (only ssh-ed25519)",
-            sig.key_type
-        )));
-    }
-    let key: [u8; 32] = sig
-        .public_key
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::Protocol("ssh signature: ed25519 key is not 32 bytes".into()))?;
-    let signature: [u8; 64] =
-        sig.signature.as_slice().try_into().map_err(|_| {
-            Error::Protocol("ssh signature: ed25519 signature is not 64 bytes".into())
-        })?;
-
-    Ed25519PublicKey::from_bytes(key)
-        .verify(&to_verify, &Ed25519Signature::from_bytes(signature))
-        .map_err(|_| Error::Protocol("ssh signature: verification failed".into()))?;
+    sig.verify(&to_verify)?;
 
     Ok(SshSigner {
         key_type: sig.key_type,
@@ -752,6 +743,8 @@ struct SshSig {
     key_type: String,
     public_key: Vec<u8>,
     namespace: String,
+    reserved: Vec<u8>,
+    signature_type: Vec<u8>,
     hash_algorithm: String,
     signature: Vec<u8>,
 }
@@ -772,24 +765,34 @@ impl SshSig {
         }
         let publickey = r.string()?;
         let namespace = r.string()?;
-        let _reserved = r.string()?;
+        let reserved = r.string()?.to_vec();
         let hash_algorithm = r.string()?;
         let signature = r.string()?;
+        r.finish()?;
 
         // The public-key blob is itself `string keytype, <key material>`; for
         // Ed25519 the material is one `string` holding the 32-byte key.
         let mut pk = SshReader::new(publickey);
         let key_type = String::from_utf8_lossy(pk.string()?).to_string();
-        let public_key = pk.string()?.to_vec();
+        let public_key = if key_type == "ssh-ed25519" {
+            let bytes = pk.string()?.to_vec();
+            pk.finish()?;
+            bytes
+        } else {
+            publickey[pk.pos..].to_vec()
+        };
 
         // The signature blob is `string sigtype, string signature`.
         let mut sg = SshReader::new(signature);
-        let _sig_type = sg.string()?;
+        let signature_type = sg.string()?.to_vec();
         let signature = sg.string()?.to_vec();
+        sg.finish()?;
 
         Ok(SshSig {
             key_type,
             public_key,
+            reserved,
+            signature_type,
             namespace: String::from_utf8_lossy(namespace).to_string(),
             hash_algorithm: String::from_utf8_lossy(hash_algorithm).to_string(),
             signature,

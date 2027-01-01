@@ -134,6 +134,8 @@ pub mod merge;
 pub mod notes;
 #[cfg(feature = "std")]
 pub mod repository;
+#[cfg(any(feature = "ssh", all(feature = "std", feature = "signing")))]
+mod ssh_patterns;
 #[cfg(feature = "std")]
 pub mod status;
 #[cfg(feature = "std")]

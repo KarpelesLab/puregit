@@ -371,7 +371,11 @@ matches git's HEAD, history, and checkout exactly).
   timestamp and optional `gpg.ssh.revocationFile`. The Rust library can
   use an explicit signer via `Repository::commit_snapshot_with_signer`.
   The optional `signing` feature supplies native Ed25519 SSH and OpenPGP
-  signing and verification with caller-supplied keys.
+  signing. Both verifiers also support RSA with SHA-2 and ECDSA on NIST
+  P-256, P-384 and P-521. With `std`, check a verified SSH key against
+  an OpenSSH allowed signers file using `SshSigner::is_allowed` with
+  the principal and signature time. It supports plain keys, pattern
+  lists, namespaces and validity windows. Callers handle revocation.
 - **Windows checkouts** record file times in the index. Set
   `core.symlinks=true` to create native links with Developer Mode or
   the appropriate privilege. With `core.symlinks=false`, edits to link
