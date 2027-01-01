@@ -444,6 +444,17 @@ fn scenario_clone_fetch(kind: Kind) {
     }
 }
 
+// Git for Windows can deadlock while reading the sideband and writing a
+// pack to the same git:// socket. Its documented setting applies only to
+// that client and transport. Keep sideband coverage over HTTP and pipes.
+fn git_push_command(kind: Kind) -> &'static [&'static str] {
+    if cfg!(windows) && kind == Kind::Daemon {
+        &["-c", "sendpack.sideband=false", "push"]
+    } else {
+        &["push"]
+    }
+}
+
 /// Push: create/update/delete branches, push tags, and non-fast-forward
 /// rejection; `--atomic` all-or-nothing.
 fn scenario_push(kind: Kind) {
@@ -463,13 +474,8 @@ fn scenario_push(kind: Kind) {
         let push = |args: &[&str]| -> std::process::Output {
             let pvs = pv(v);
             let mut full = vec!["-c", pvs.as_str()];
-            // Git for Windows can hang when it pushes over git:// with a side
-            // band. This setting, which only that version of git has, is what
-            // its manual gives as the way around it.
-            if cfg!(windows) && kind == Kind::Daemon {
-                full.extend(["-c", "sendpack.sideband=false"]);
-            }
-            full.extend(["push", "--porcelain", "origin"]);
+            full.extend_from_slice(git_push_command(kind));
+            full.extend(["--porcelain", "origin"]);
             full.extend_from_slice(args);
             env.try_git(&clone, &full)
         };
@@ -1094,7 +1100,9 @@ fn cli_daemon_concurrent_and_opt_in_push() {
         assert_eq!(env.rev_parse(&d, "HEAD"), env.rev_parse(&fx.bare, "main"));
         env.write_and_add(&d, "another", "from git\n");
         env.commit_at(&d, "new change", 30);
-        let out = env.try_git(&d, &["push", "-q", "origin", "main"]);
+        let mut push = git_push_command(Kind::Daemon).to_vec();
+        push.extend(["-q", "origin", "main"]);
+        let out = env.try_git(&d, &push);
         assert_eq!(
             out.status.success(),
             writable,
