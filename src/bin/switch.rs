@@ -33,6 +33,8 @@ pub(super) fn cmd_switch(args: &[String]) -> CmdResult {
     let repo = open_here()?;
     // Unlike `checkout`, this never abandons an operation in progress.
     for (file, doing, command) in [
+        ("rebase-merge", "rebasing", "rebase"),
+        ("rebase-apply", "rebasing", "rebase"),
         ("MERGE_HEAD", "merging", "merge"),
         ("CHERRY_PICK_HEAD", "cherry-picking", "cherry-pick"),
         ("REVERT_HEAD", "reverting", "revert"),

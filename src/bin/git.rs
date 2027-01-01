@@ -44,6 +44,7 @@ mod network;
 mod packs;
 mod push;
 mod read_tree;
+mod rebase;
 mod ref_commands;
 mod reflog;
 mod remote;
@@ -310,6 +311,7 @@ fn main() -> ExitCode {
         "merge-tree" => merge_tree::run(rest),
         "merge-file" => merge_file::run(rest),
         "merge-base" => cmd_merge_base(rest),
+        "rebase" => rebase::run(rest),
         "cherry-pick" => replay::run(rest, puregit::merge::ReplayKind::Pick),
         "revert" => replay::run(rest, puregit::merge::ReplayKind::Revert),
         "stash" => stash::run(rest),
@@ -453,6 +455,7 @@ commands:
     merge-file <ours> <base> <theirs>
                                 perform a three-way file merge
     merge-base <a> <b>...       find the best common ancestors of commits
+    rebase [<upstream>]         replay a branch on a new base
     cherry-pick <commit>...     apply changes from existing commits
     revert <commit>...          reverse changes made by existing commits
     merge <branch>...           merge branches into the current branch
@@ -488,6 +491,7 @@ const SUBCOMMANDS: &[&str] = &[
     "mv",
     "write-tree",
     "read-tree",
+    "rebase",
     "mktree",
     "commit-tree",
     "commit",

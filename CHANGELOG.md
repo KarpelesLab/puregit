@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Rebase with `--onto`, autostash, signoffs, empty commit handling and
+  conflict preferences. Continue, skip, abort or quit across Git and puregit
+  invocations. Show rebase progress, upcoming commands and hints in `status`.
+
 - `merge --autostash` and `merge.autoStash` with recovery on abort, quit
   and conflicts. Protect paused sequences and their original staged trees
   during garbage collection, even with `--prune=now`.

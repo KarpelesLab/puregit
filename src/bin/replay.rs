@@ -33,7 +33,7 @@ fn parse_parent(s: &str) -> Result<usize, Fail> {
     })
 }
 
-fn parse_favor(s: &str) -> Result<Favor, Fail> {
+pub(super) fn parse_favor(s: &str) -> Result<Favor, Fail> {
     match s {
         "ours" => Ok(Favor::Ours),
         "theirs" => Ok(Favor::Theirs),

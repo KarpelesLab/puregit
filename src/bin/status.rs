@@ -441,6 +441,14 @@ impl StatusView {
                 let name = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
                 say(&format!("On branch {name}"));
             }
+            (None, Some(_))
+                if repo.git_dir().join("rebase-merge").is_dir()
+                    || repo.git_dir().join("rebase-apply/rebasing").exists() =>
+            {
+                for line in self.rebase_status(repo, !report.unmerged.is_empty())? {
+                    say(&line);
+                }
+            }
             (None, Some(id)) => {
                 let label = detached_label(repo, id);
                 say(label.as_deref().unwrap_or("Not currently on any branch."));
@@ -695,11 +703,118 @@ impl StatusView {
         Ok(lines)
     }
 
-    /// The operation that is under way, if any, each followed by an empty
-    /// line. `conflicts` says whether unmerged paths are left.
-    ///
-    /// A merge, cherry-pick, revert and bisection are recognized; `rebase` and
-    /// `am`, which puregit does not have, are not described.
+    /// Show progress and the next action for either Git rebase backend.
+    fn rebase_status(&self, repo: &Repository, conflicts: bool) -> Result<Vec<String>, Fail> {
+        let dir = WorkDir::open(repo.git_dir())?;
+        let prefix = if dir.kind(b"rebase-merge")? == Some(FileType::Directory) {
+            "rebase-merge"
+        } else {
+            "rebase-apply"
+        };
+        let read = |name: &str| -> Result<Option<String>, Fail> {
+            Ok(dir
+                .read_file(format!("{prefix}/{name}").as_bytes())?
+                .map(|s| lossy(&s).trim().to_owned()))
+        };
+        let short = |s: &str| {
+            ObjectId::from_hex(repo.algo(), s)
+                .map_or_else(|_| s.to_string(), |id| abbrev(repo, &id))
+        };
+        let onto = short(&read("onto")?.unwrap_or_default());
+        let branch = read("head-name")?.unwrap_or_default();
+        let branch = branch.strip_prefix("refs/heads/");
+        let interactive = read("interactive")?.is_some();
+        let mut lines = Vec::new();
+        let kind = if interactive { "interactive " } else { "" };
+        lines.push(format!("{kind}rebase in progress; onto {onto}"));
+        if interactive {
+            for (file, done) in [("done", true), ("git-rebase-todo", false)] {
+                let text = read(file)?.unwrap_or_default();
+                let steps: Vec<_> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                    .collect();
+                let n = steps.len();
+                if n == 0 {
+                    lines.push(
+                        if done {
+                            "No commands done."
+                        } else {
+                            "No commands remaining."
+                        }
+                        .into(),
+                    );
+                    continue;
+                }
+                let plural = if n == 1 { "" } else { "s" };
+                if done {
+                    lines.push(format!(
+                        "Last command{plural} done ({n} command{plural} done):"
+                    ));
+                    if n > 2 && self.hints {
+                        lines.push(format!("  (see more in file .git/{prefix}/done)"));
+                    }
+                } else {
+                    lines.push(format!(
+                        "Next command{plural} to do ({n} remaining command{plural}):"
+                    ));
+                }
+                let skip = if done { n.saturating_sub(2) } else { 0 };
+                for line in steps.into_iter().skip(skip).take(2) {
+                    let mut fields = line.split_ascii_whitespace();
+                    let mut text = String::new();
+                    if let Some(cmd) = fields.next() {
+                        text.push_str(cmd);
+                        for field in fields {
+                            text.push(' ');
+                            if ObjectId::from_hex(repo.algo(), field).is_ok() {
+                                text.push_str(&short(field));
+                                text.push_str(line.split_once(field).unwrap().1);
+                                break;
+                            }
+                            text.push_str(field);
+                        }
+                    }
+                    lines.push(format!("   {text}"));
+                }
+                if !done && self.hints {
+                    lines.push(r#"  (use "git rebase --edit-todo" to view and edit)"#.into());
+                }
+            }
+        }
+        let editing = !conflicts && interactive && dir.kind(b"MERGE_MSG")?.is_none();
+        lines.push(match (branch, editing) {
+            (Some(name), false) => {
+                format!("You are currently rebasing branch '{name}' on '{onto}'.")
+            }
+            (None, false) => "You are currently rebasing.".into(),
+            (Some(name), true) => format!(
+                "You are currently editing a commit while rebasing branch '{name}' on '{onto}'."
+            ),
+            (None, true) => "You are currently editing a commit during a rebase.".into(),
+        });
+        if self.hints {
+            let hints: &[&str] = if editing {
+                &[
+                    r#"use "git commit --amend" to amend the current commit"#,
+                    r#"use "git rebase --continue" once you are satisfied with your changes"#,
+                ]
+            } else if conflicts {
+                &[
+                    r#"fix conflicts and then run "git rebase --continue""#,
+                    r#"use "git rebase --skip" to skip this patch"#,
+                    r#"use "git rebase --abort" to check out the original branch"#,
+                ]
+            } else {
+                &[r#"all conflicts fixed: run "git rebase --continue""#]
+            };
+            lines.extend(hints.iter().map(|hint| format!("  ({hint})")));
+        }
+        lines.push(String::new());
+        Ok(lines)
+    }
+
     fn in_progress(&self, repo: &Repository, conflicts: bool) -> Vec<String> {
         let read = |name: &str| std::fs::read_to_string(repo.git_dir().join(name)).ok();
         let has = |name: &str| repo.git_dir().join(name).exists();

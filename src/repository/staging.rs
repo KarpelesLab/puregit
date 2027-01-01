@@ -42,6 +42,12 @@ impl Drop for IndexLock<'_> {
 }
 
 impl IndexLock<'_> {
+    /// Apply a checkout planned while holding this lock. Keep the index
+    /// locked through planning, work tree writes and publication.
+    pub fn apply_switch(self, plan: crate::checkout::SwitchPlan) -> Result<()> {
+        plan.apply_locked(self.repo, self)
+    }
+
     /// Write the proposed contents, leaving the installed index alone.
     pub fn prepare(&mut self, index: &Index) -> Result<()> {
         let checked = self.repo.smudge_racy_entries(index)?;

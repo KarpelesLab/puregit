@@ -178,6 +178,16 @@ fn git_dir_state(d: &Path) -> String {
         "SQUASH_MSG",
         "CHERRY_PICK_HEAD",
         "REVERT_HEAD",
+        "REBASE_HEAD",
+        "rebase-merge/head-name",
+        "rebase-merge/orig-head",
+        "rebase-merge/onto",
+        "rebase-merge/git-rebase-todo",
+        "rebase-merge/done",
+        "rebase-merge/stopped-sha",
+        "rebase-merge/message",
+        "rebase-merge/author-script",
+        "rebase-merge/autostash",
         "sequencer/head",
         "sequencer/todo",
         "sequencer/abort-safety",
@@ -1790,4 +1800,163 @@ fn gc_keeps_pending_autostash() {
     assert_eq!(std::fs::read(d.join("keep")).unwrap(), b"local work\n");
     assert!(!d.join(".git/MERGE_AUTOSTASH").exists());
     ctx.git_ok(&d, &["fsck", "--strict"]);
+}
+
+#[test]
+fn rebase_branches() {
+    let ctx = ctx!("rebase");
+    let d = replay_fixture(&ctx);
+    for steps in [
+        &[Run(&["rebase", "first"]), Run(&["rebase", "first"])][..],
+        &[Run(&["rebase", "--onto", "first", "start^"])],
+        &[Run(&["rebase", "--quiet", "first"])],
+        &[Run(&["rebase", "--signoff", "first"])],
+        &[Run(&["rebase", "-Xtheirs", "side"])],
+        &[Run(&["rebase", "-Xours", "side"])],
+        &[Run(&["rebase", "start^"])],
+        &[Run(&["rebase", "-f", "start^"])],
+        &[
+            Git(&["checkout", "-q", "--detach"]),
+            Run(&["rebase", "first"]),
+        ],
+        &[
+            Git(&["reset", "--hard", "start^"]),
+            Run(&["rebase", "side"]),
+        ],
+        &[
+            W("keep", "local\n"),
+            Run(&["rebase", "--autostash", "first"]),
+        ],
+        &[
+            W("keep", "local\n"),
+            Git(&["add", "keep"]),
+            Git(&["config", "rebase.autoStash", "true"]),
+            Run(&["rebase", "first"]),
+        ],
+    ] {
+        assert_eq!(case(&ctx, &d, "rebase", steps), 0);
+    }
+}
+
+#[test]
+fn rebase_conflicts() {
+    let ctx = ctx!("rebase-conflict");
+    let d = replay_fixture(&ctx);
+    let begin = Run(&["rebase", "main", "side"]);
+    for steps in [
+        &[begin, Run(&["rebase", "--abort"])][..],
+        &[begin, Run(&["rebase", "--skip"])],
+        &[begin, Run(&["rebase", "--quit"])],
+        &[
+            begin,
+            Run(&["rebase", "--continue"]),
+            W("f1", "resolved\n"),
+            Run(&["add", "f1"]),
+            Run(&["rebase", "--continue"]),
+        ],
+        &[
+            W("keep", "local\n"),
+            Run(&["rebase", "--autostash", "side"]),
+            Run(&["rebase", "--abort"]),
+        ],
+    ] {
+        assert_eq!(case(&ctx, &d, "rebase conflict", steps), 0);
+    }
+}
+
+#[test]
+fn rebase_refusals() {
+    let ctx = ctx!("rebase-refuse");
+    let d = replay_fixture(&ctx);
+    for steps in [
+        &[Run(&["rebase", "--abort"])][..],
+        &[Run(&["rebase", "--continue"])],
+        &[Run(&["rebase", "unknown"])],
+        &[Run(&["rebase", "--onto", "unknown", "side"])],
+        &[Run(&["rebase"])],
+        &[W("keep", "local\n"), Run(&["rebase", "first"])],
+        &[
+            W("keep", "local\n"),
+            Git(&["add", "keep"]),
+            Run(&["rebase", "first"]),
+        ],
+        &[
+            W("keep", "local\n"),
+            Git(&["add", "keep"]),
+            A("keep", "extra\n"),
+            Run(&["rebase", "first"]),
+        ],
+        &[Run(&["rebase", "side"]), Run(&["rebase", "first"])],
+    ] {
+        assert_ne!(case(&ctx, &d, "rebase refusal", steps), 0);
+    }
+}
+
+#[test]
+fn rebase_status_and_cross_tool() {
+    let ctx = ctx!("rebase-handoff");
+    let base = replay_fixture(&ctx);
+    let args = ["rebase", "main", "side"];
+    for advice in ["1", "0"] {
+        case_with(
+            &ctx,
+            &base,
+            "status in rebase",
+            &[
+                Run(&["rebase", "main", "side"]),
+                Run(&["status"]),
+                Run(&["status", "-sb"]),
+                W("f1", "resolved\n"),
+                Run(&["add", "f1"]),
+                Run(&["status"]),
+            ],
+            advice,
+        );
+    }
+    let [a, b] = ["a", "b"].map(|name| {
+        let d = ctx.dir(name);
+        copy_dir(&base, &d);
+        ctx.git_ok(&d, &["reset", "--hard"]);
+        d
+    });
+    let (git, pure) = ctx.same(&a, &b, &args);
+    assert_eq!((git.code, pure.code), (1, 1));
+    for d in [&a, &b] {
+        write(d, "f1", "fixed\n");
+        ctx.git_ok(d, &["add", "f1"]);
+    }
+    let args = ["rebase", "--continue"];
+    let env = [("GIT_EDITOR", ":")];
+    let git = ctx.run_full(Tool::Git, &b, &args, None, &env);
+    let pure = ctx.run_full(Tool::Pure, &a, &args, None, &env);
+    support::assert_same(&args, &git, &pure);
+    assert!(pure.ok(), "{}", pure.err());
+    assert_eq!(ctx.state(&a), ctx.state(&b));
+    assert_eq!(git_dir_state(&a), git_dir_state(&b));
+    for d in [&a, &b] {
+        assert!(!d.join(".git/rebase-merge").exists());
+        ctx.git_ok(d, &["fsck", "--strict"]);
+    }
+}
+
+#[test]
+fn rebase_keeps_recovery_state_and_checks_branch_tip() {
+    let ctx = ctx!("rebase-guard");
+    let d = replay_fixture(&ctx);
+    write(&d, "keep", "local work\n");
+    assert_eq!(ctx.pure(&d, &["rebase", "--autostash", "side"]).code, 1);
+    assert!(ctx.pure(&d, &["gc", "--prune=now"]).ok());
+    assert!(ctx.pure(&d, &["rebase", "--abort"]).ok());
+    assert_eq!(std::fs::read(d.join("keep")).unwrap(), b"local work\n");
+    assert_eq!(ctx.pure(&d, &["rebase", "--autostash", "side"]).code, 1);
+    ctx.git_ok(&d, &["update-ref", "refs/heads/main", "first"]);
+    assert!(!ctx.pure(&d, &["rebase", "--skip"]).ok());
+    assert_eq!(
+        ctx.git_ok(&d, &["rev-parse", "main"]),
+        ctx.git_ok(&d, &["rev-parse", "first"])
+    );
+    assert!(d.join(".git/rebase-merge/autostash").exists());
+    ctx.git_ok(&d, &["update-ref", "refs/heads/main", "start"]);
+    assert!(ctx.pure(&d, &["rebase", "--abort"]).ok());
+    assert_eq!(std::fs::read(d.join("keep")).unwrap(), b"local work\n");
 }

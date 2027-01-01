@@ -41,6 +41,9 @@ pub struct ReplayOptions<'a> {
     pub mainline: Option<usize>,
     /// Use the index as the starting tree, including already staged changes.
     pub no_commit: bool,
+    /// Leave the sequencer responsible for the in-progress marker.
+    /// Still require a clean starting index unless `no_commit` is set.
+    pub sequenced: bool,
     /// Reuse the original commit when starting from its parent.
     pub fast_forward: bool,
     /// Preferred side of conflicting regions.
@@ -58,6 +61,7 @@ impl<'a> ReplayOptions<'a> {
             mainline: None,
             no_commit: false,
             fast_forward: false,
+            sequenced: false,
             favor: None,
         }
     }
@@ -190,7 +194,7 @@ impl Repository {
             alloc::format!("{}\n", merged.tree).as_bytes(),
             0o666,
         )?;
-        if !opts.no_commit || opts.kind == ReplayKind::Revert {
+        if !opts.sequenced && (!opts.no_commit || opts.kind == ReplayKind::Revert) {
             dir.write_atomic(
                 opts.kind.marker().as_bytes(),
                 alloc::format!("{id}\n").as_bytes(),

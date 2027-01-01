@@ -108,6 +108,9 @@ matches git's HEAD, history, and checkout exactly).
   `reset --merge` unwinds a merge while keeping unrelated local edits.
   `cherry-pick` and `revert` accept individual commits or ranges, a mainline
   parent for merges, signoffs, conflict preferences and `--no-commit`.
+  Rebase a branch with `rebase [--onto <newbase>] [<upstream> [<branch>]]`.
+  Use `--autostash` to preserve local changes. Inspect remaining steps and
+  conflicts with `status` and resume in either Git or puregit.
   Resume a sequence with `--continue`, `--skip`, `--abort` or `--quit`.
 - **Work tree safety** — every path is looked up beneath the open work tree with
   symbolic links refused (`toctou`), so a hostile tree or a directory swapped for
@@ -166,8 +169,7 @@ The main limits; the [roadmap](ROADMAP.md) has the complete list.
 - **OpenPGP keyring management** — a deliberate non-goal: puregit verifies and
   creates signatures with a key the caller supplies, and keeps no keyring.
 - **Commands not there yet** —
-  `rebase`, `bisect`,
-  and the `submodule` command.
+  `bisect` and the `submodule` command.
 - **Formats** — a split index (`core.splitIndex`) is refused with an error.
 - **Hooks and external programs** — on-disk hooks, clean/smudge filters other than
   LFS, textconv and external merge or diff drivers are not run. A filter that the

@@ -762,3 +762,18 @@ pub(super) fn replay_order(
     }
     Ok(result)
 }
+
+/// Oldest first, including parents before children even with clock skew.
+pub(super) fn range_commits(
+    repo: &Repository,
+    head: ObjectId,
+    exclude: &[ObjectId],
+) -> Result<Vec<(ObjectId, Commit)>, Fail> {
+    let mut walk = LogWalk::new(repo, &[head], &Pathspec::default())?;
+    let excluded = ancestors(repo, exclude)?;
+    walk.seen.extend(&excluded);
+    walk.pending.retain(|id, _| !excluded.contains(id));
+    let mut commits = graph::ordered(&mut walk, Some(Order::Topo), &mut graph::Children::new())?;
+    commits.reverse();
+    Ok(commits)
+}

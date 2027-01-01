@@ -38,7 +38,7 @@ Each item is marked with what there is to build on:
 
 ### Rewriting and moving work
 
-- [ ] `rebase` **[new]**: with `--onto`, autostash, then `--interactive` and autosquash.
+- [ ] `rebase` **[partial]**: `--interactive`, autosquash and skipping equivalent patches.
 - [ ] `apply`, `am` and `format-patch` **[new]**.
 
 ### History and search
@@ -65,7 +65,6 @@ Each item is marked with what there is to build on:
 
 - [ ] `diff` **[partial]**: word diff, whitespace options,
       language-specific hunk headings (`diff=rust`).
-- [ ] `status` **[partial]**: the state of a `rebase`.
 - [ ] `add -p` and the other interactive modes **[new]**.
 
 ### Plumbing for scripts
