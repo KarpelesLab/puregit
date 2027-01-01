@@ -49,7 +49,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
       client key prompts and remaining TLS and proxy options.
 - [ ] Signed pushes **[new]**.
 - [ ] Streaming **[partial]**: the largest individual object still has to fit in memory.
-- [ ] LFS **[partial]**: lockable file permissions, `prune`, `migrate` and transfers other than `basic`.
+- [ ] LFS **[partial]**: lockable file permissions on Windows, shared
+      lock state with Git LFS, `prune`, `migrate` and transfers other than `basic`.
 
 ## 4. Quality
 

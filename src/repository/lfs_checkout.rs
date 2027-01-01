@@ -271,3 +271,52 @@ impl Candidate<'_> {
         Ok(crate::hash::hash_object(converter.repo().algo(), ObjectType::Blob, &cleaned) == *id)
     }
 }
+
+impl Repository {
+    fn lfs_lock_marker(&self, path: &[u8]) -> alloc::string::String {
+        let id = crate::hash::hash_object(crate::HashAlgo::Sha256, ObjectType::Blob, path);
+        alloc::format!("lfs/puregit-locks/{id}")
+    }
+
+    /// A local hint about locks taken through this repository. Only the
+    /// remote can authorize changes, so push always checks the server.
+    pub(super) fn lfs_lock_held(&self, path: &[u8]) -> bool {
+        WorkDir::open(self.common_dir())
+            .and_then(|wd| wd.read_file(self.lfs_lock_marker(path).as_bytes()))
+            .is_ok_and(|file| file.as_deref() == Some(path))
+    }
+
+    /// Update the local lock hint after a successful LFS lock or unlock.
+    /// On Unix, update write access on a tracked lockable regular file
+    /// unless disabled by `lfs.setlockablereadonly`.
+    pub fn set_lfs_lock_held(&self, path: &[u8], held: bool) -> Result<()> {
+        if !crate::index::is_safe_index_path(path) {
+            return Err(Error::Unsupported("invalid lock path".into()));
+        }
+        let common = WorkDir::open(self.common_dir())?;
+        let marker = self.lfs_lock_marker(path);
+        if held {
+            common.create_dir_all(b"lfs/puregit-locks")?;
+            common.write_atomic(marker.as_bytes(), path, 0o600)?;
+        } else {
+            common.remove_file(marker.as_bytes())?;
+        }
+        #[cfg(unix)]
+        if self.work_tree().is_some()
+            && self
+                .effective_config()?
+                .get_bool("lfs", None, "setlockablereadonly")
+                != Some(false)
+            && self
+                .index()?
+                .get(path)
+                .is_some_and(|e| matches!(e.mode, 0o100644 | 0o100755))
+            && self.attributes_for([path])?.get(path, "lockable")
+                == crate::lfs::attributes::AttributeValue::Set
+        {
+            self.work_dir("no worktree")?
+                .set_owner_writable(path, held)?;
+        }
+        Ok(())
+    }
+}

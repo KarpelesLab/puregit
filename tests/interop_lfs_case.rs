@@ -811,3 +811,90 @@ fn large_file_comparisons_preserve_same_size_edits() {
         c.same(&d, &d, &["diff"]);
     }
 }
+
+#[test]
+fn track_updates_lockability_without_duplicate_rules() {
+    let Some(c) = Ctx::new("lfs-track-lockable") else {
+        return;
+    };
+    let (g, p) = c.pair("lockable");
+    let have = c.git(&g, &["lfs", "version"]).ok();
+    for args in [
+        &["lfs", "track", "--lockable", "*.psd", "*.bin"][..],
+        &["lfs", "track", "--lockable", "*.bin"],
+        &["lfs", "track", "*.bin"],
+        &["lfs", "track", "--not-lockable", "*.bin"],
+        &["lfs", "track", "--lockable", "*.bin"],
+    ] {
+        let result = c.pure_ok(&p, args);
+        if have {
+            assert_eq!(result, c.git_ok(&g, args));
+            let text = |dir: &Path| {
+                std::fs::read_to_string(dir.join(".gitattributes"))
+                    .unwrap()
+                    .replace("\r\n", "\n")
+            };
+            assert_eq!(text(&p), text(&g));
+        }
+    }
+    let text = std::fs::read_to_string(p.join(".gitattributes")).unwrap();
+    assert_eq!(text.lines().filter(|l| l.ends_with(" lockable")).count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn lockable_checkout_and_access_follow_the_local_lock() {
+    use puregit::Repository;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let Some(c) = Ctx::new("lfs-lock-permissions") else {
+        return;
+    };
+    let (d, have) = lfs_repo(&c, "permissions");
+    write(&d, ".gitattributes", "*.bin filter=lfs -text lockable\n");
+    let file = d.join("asset.bin");
+    write(&d, "asset.bin", b"contents");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    c.pure_ok(&d, &["add", "."]);
+    c.pure_ok(&d, &["commit", "-qm", "lockable"]);
+    let checkout = ["checkout", "--", "asset.bin"];
+    let mode = || fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    if have {
+        fs::remove_file(&file).unwrap();
+        c.git_ok(&d, &checkout);
+        assert_eq!(mode() & 0o222, 0);
+        // Git LFS can install a post-checkout hook during smudge. It
+        // reapplies permissions from its own independent lock database.
+        c.git_ok(&d, &["config", "core.hooksPath", ".git/empty-hooks"]);
+    }
+    fs::remove_file(&file).unwrap();
+    c.pure_ok(&d, &checkout);
+    assert_eq!(mode() & 0o222, 0);
+    assert_ne!(mode() & 0o100, 0);
+    let repo = Repository::open(&d).unwrap();
+    repo.set_lfs_lock_held(b"asset.bin", true).unwrap();
+    assert_ne!(mode() & 0o200, 0);
+    fs::remove_file(&file).unwrap();
+    c.pure_ok(&d, &checkout);
+    assert_ne!(mode() & 0o200, 0);
+    repo.set_lfs_lock_held(b"asset.bin", false).unwrap();
+    assert_eq!(mode() & 0o222, 0);
+    assert_ne!(mode() & 0o100, 0);
+    let link = c.root().join("other");
+    fs::hard_link(&file, &link).unwrap();
+    assert!(repo.set_lfs_lock_held(b"asset.bin", true).is_err());
+    assert_eq!(mode() & 0o222, 0);
+    fs::remove_file(&file).unwrap();
+    repo.set_lfs_lock_held(b"asset.bin", false).unwrap();
+    c.pure_ok(
+        &d,
+        &[
+            "-c",
+            "lfs.setlockablereadonly=false",
+            "restore",
+            "asset.bin",
+        ],
+    );
+    assert_ne!(mode() & 0o200, 0);
+    assert_eq!(fs::read(&file).unwrap(), b"contents");
+    assert_eq!(fs::metadata(&link).unwrap().permissions().mode() & 0o222, 0);
+}

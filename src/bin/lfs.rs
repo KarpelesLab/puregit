@@ -31,9 +31,28 @@ pub(super) fn cmd_lfs(args: &[String]) -> CmdResult {
     let repo = open_here()?;
     match sub {
         "track" => {
-            let pattern = args.get(1).ok_or("lfs track: missing <pattern>")?;
-            repo.lfs_track(pattern)?;
-            println!("Tracking \"{pattern}\"");
+            let mut lockable = None;
+            let mut patterns = Vec::new();
+            let mut options = true;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--" if options => options = false,
+                    "--lockable" | "-l" if options => lockable = Some(true),
+                    "--not-lockable" if options => lockable = Some(false),
+                    s if options && s.starts_with('-') => return Err(usage("lfs track", "[--lockable | --not-lockable] <pattern>...")),
+                    s => patterns.push(s),
+                }
+            }
+            if patterns.is_empty() {
+                return Err("lfs track: missing <pattern>".into());
+            }
+            for pattern in patterns {
+                if repo.lfs_track_with_lockable(pattern, lockable)? {
+                    println!("Tracking \"{pattern}\"");
+                } else {
+                    println!("\"{pattern}\" already supported");
+                }
+            }
             Ok(())
         }
         "ls-files" => {

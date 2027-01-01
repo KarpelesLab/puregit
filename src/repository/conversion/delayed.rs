@@ -69,6 +69,10 @@ impl<'a, 'r> SmudgeQueue<'a, 'r> {
         }
     }
 
+    pub(crate) fn converter(&self) -> &Converter<'r> {
+        self.converter
+    }
+
     pub(crate) fn submit(
         &mut self,
         path: &[u8],

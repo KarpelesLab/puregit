@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Track lockable LFS files and update generated rules in place. Apply
+  read-only checkout modes on Unix, remember locally acquired locks and
+  update access on lock or unlock without following links.
+
 - Verify LFS locks across outgoing commits before pushing. Check all
   pages, skip unchanged subtrees, and honor per-endpoint and global
   `locksverify` settings. Avoid an ancestry walk for a single new commit.

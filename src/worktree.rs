@@ -134,7 +134,7 @@ fn materialize(
         Ok(true)
     })?;
     queue.finish(|path, mode, id, bytes| {
-        let file = wd.write_open(&path, &bytes, mode == FileMode::Executable)?;
+        let file = converter.write_regular(&wd, &path, &bytes, mode)?;
         if let Some(index) = index.as_mut() {
             let pos = index
                 .entries
@@ -186,7 +186,9 @@ fn write_entry(
             let Some(content) = queue.submit(rel, mode, id, blob)? else {
                 return Ok(None);
             };
-            wd.write_open(rel, &content, mode == FileMode::Executable)
+            queue
+                .converter()
+                .write_regular(wd, rel, &content, mode)
                 .map(Some)
         }
         FileMode::Symlink => {

@@ -202,7 +202,7 @@ impl Repository {
                 if mode == FileMode::Symlink {
                     wd.write_symlink(path, &bytes)?;
                 } else {
-                    wd.write_file(path, &bytes, mode == FileMode::Executable)?;
+                    converter.write_regular(&wd, path, &bytes, mode)?;
                 }
             }
         }

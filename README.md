@@ -475,6 +475,13 @@ matches git's HEAD, history, and checkout exactly).
   The allocating `LfsClient::download` convenience method has a 2 GiB
   limit. Extension commands and ordinary Git checkout filters still work
   on complete files in memory.
+  Use `lfs track --lockable <pattern>...` or `--not-lockable` to
+  update lockability. On Unix, regular checkout and restore make
+  lockable files read-only unless locked locally through puregit.
+  Lock and unlock update write access through a file handle, preserving
+  executable bits and refusing shared inodes. Disable this with
+  `lfs.setlockablereadonly=false`. Git LFS hooks use their own lock cache
+  and can change permissions after checkout.
   Use `lfs lock <path>`, `lfs locks`
   and `lfs unlock <path>` with an HTTP(S) endpoint. Listings support
   pagination, `--verify`, `--limit`, `--json` and path or ID filters.

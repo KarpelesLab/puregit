@@ -138,6 +138,7 @@ pub(crate) struct Converter<'r> {
     /// Most repositories have neither, so files need not be asked about.
     converts: bool,
     filters: bool,
+    lockable: bool,
     symlinks: bool,
 }
 
@@ -206,6 +207,9 @@ impl<'r> Converter<'r> {
             repo,
             converts: settings.may_convert(&attributes),
             filters: !attributes.is_empty(),
+            lockable: cfg!(unix)
+                && config.get_bool("lfs", None, "setlockablereadonly") != Some(false)
+                && attributes.mentions(&["lockable"]),
             symlinks: config
                 .get_bool("core", None, "symlinks")
                 .unwrap_or(cfg!(unix)),
@@ -237,6 +241,25 @@ impl<'r> Converter<'r> {
         let config = repo.effective_config()?;
         let attributes = attribute_files::for_checkout_with(repo, &config, tree, dest)?;
         Self::new(repo, config, attributes)
+    }
+
+    /// Apply the checkout mode before making a regular file available.
+    pub(crate) fn write_regular(
+        &self,
+        wd: &WorkDir,
+        path: &[u8],
+        content: &[u8],
+        mode: crate::object::FileMode,
+    ) -> Result<std::fs::File> {
+        let exec = mode == crate::object::FileMode::Executable;
+        if self.lockable
+            && self.attributes.get(path, "lockable") == AttributeValue::Set
+            && !self.repo.lfs_lock_held(path)
+        {
+            wd.write_readonly(path, content, exec)
+        } else {
+            wd.write_open(path, content, exec)
+        }
     }
 
     pub(crate) fn symlinks(&self) -> bool {

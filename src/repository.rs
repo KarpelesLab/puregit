@@ -1214,25 +1214,46 @@ impl Repository {
     /// The pattern is escaped as `git lfs track` does: a space is written
     /// `[[:space:]]`, and `#` and `\` are taken literally. Globs stay active.
     pub fn lfs_track(&self, pattern: &str) -> Result<()> {
+        self.lfs_track_with_lockable(pattern, None).map(drop)
+    }
+
+    /// Track a pattern, optionally setting or clearing the `lockable`
+    /// attribute. Leave existing lockability alone for `None`. Return
+    /// whether a generated rule was added or changed.
+    pub fn lfs_track_with_lockable(&self, pattern: &str, lockable: Option<bool>) -> Result<bool> {
         let wd = self.work_dir("lfs track: bare repository has no work tree")?;
-        // Handled as bytes, so that what is there is kept whatever its
-        // encoding. A missing `.gitattributes` starts empty; so does a link,
-        // which is not followed.
         let mut out = wd.read_file(b".gitattributes")?.unwrap_or_default();
-        let mut line = crate::lfs::attributes::escape_tracked_pattern(pattern.as_bytes());
-        line.extend_from_slice(b" filter=lfs diff=lfs merge=lfs -text");
-        if out.split(|&b| b == b'\n').any(|l| l.trim_ascii() == line) {
-            return Ok(());
+        let mut plain = crate::lfs::attributes::escape_tracked_pattern(pattern.as_bytes());
+        plain.extend_from_slice(b" filter=lfs diff=lfs merge=lfs -text");
+        let locked = [&plain[..], b" lockable"].concat();
+        let desired = if lockable == Some(true) {
+            &locked
+        } else {
+            &plain
+        };
+        // Only rewrite our own generated form. Preserve unknown attributes,
+        // comments, unrelated bytes and the original line ending.
+        let mut end = out.len();
+        for line in out.split_inclusive(|&b| b == b'\n').rev() {
+            let start = end - line.len();
+            let rule = line.trim_ascii_end();
+            if rule == plain || rule == locked {
+                if lockable.is_none() || rule == desired {
+                    return Ok(false);
+                }
+                out.splice(start..start + rule.len(), desired.iter().copied());
+                wd.write_file(b".gitattributes", &out, false)?;
+                return Ok(true);
+            }
+            end = start;
         }
         if !out.is_empty() && !out.ends_with(b"\n") {
             out.push(b'\n');
         }
-        out.extend_from_slice(&line);
+        out.extend_from_slice(desired);
         out.push(b'\n');
-        // Written beneath the root: whatever was at `.gitattributes` (a link
-        // included) is replaced by a regular file, never written through.
         wd.write_file(b".gitattributes", &out, false)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Removes a path from the index and the working tree (`git rm`). It is not

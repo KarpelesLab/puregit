@@ -171,6 +171,7 @@ pub(super) fn run(repo: &Repository, command: &str, args: &[String]) -> CmdResul
         "locks" => print_locks(collect(&client, query, verify)?, verify, as_json),
         "lock" => {
             let lock = client.lock(path.ok_or_else(usage)?, reference)?;
+            update_access(repo, &lock.path, true);
             if as_json {
                 println!("{}", json(&[lock]));
             } else {
@@ -186,6 +187,7 @@ pub(super) fn run(repo: &Repository, command: &str, args: &[String]) -> CmdResul
                 return Err("lfs unlock: expected exactly one matching lock".into());
             };
             client.unlock(&lock.id, reference, force)?;
+            update_access(repo, &lock.path, false);
             if as_json {
                 let (key, value) = if id.is_some() {
                     ("id", &lock.id)
@@ -202,4 +204,11 @@ pub(super) fn run(repo: &Repository, command: &str, args: &[String]) -> CmdResul
         _ => unreachable!(),
     }
     Ok(())
+}
+
+fn update_access(repo: &Repository, path: &str, held: bool) {
+    if let Err(error) = repo.set_lfs_lock_held(path.as_bytes(), held) {
+        // The remote operation has already completed.
+        eprintln!("warning: cannot update local LFS permissions for '{path}': {error}");
+    }
 }

@@ -223,6 +223,29 @@ impl WorkDir {
             .ok_or_else(|| Error::Io("not a regular file".into()))
     }
 
+    /// Change write access to a single regular file on its open handle.
+    /// Never change a shared inode or follow links out of the checkout.
+    #[cfg(unix)]
+    pub(crate) fn set_owner_writable(&self, rel: &[u8], writable: bool) -> Result<()> {
+        use toctou::oscall::fs::{Permissions, handle_metadata, set_handle_permissions};
+        let handle = match self.root.open_file(check_rel(rel)?) {
+            Ok(handle) => handle,
+            Err(e) if absent(&e) => return Ok(()),
+            Err(e) => return Err(fs_err(e)),
+        };
+        let io = |e| Error::Io(alloc::format!("{e}"));
+        let meta = handle_metadata(&handle).map_err(io)?;
+        if !meta.is_file() || meta.links() != 1 {
+            return Err(Error::Io("expected a regular file with one link".into()));
+        }
+        let old = meta.permissions().mode();
+        let mode = if writable { old | 0o200 } else { old & !0o222 };
+        if mode != old {
+            set_handle_permissions(&handle, Permissions::from_mode(mode)).map_err(io)?;
+        }
+        Ok(())
+    }
+
     /// Stat a regular file through an open handle without following links.
     pub fn file_metadata(&self, rel: &[u8]) -> Result<Option<std::fs::Metadata>> {
         Ok(self.open_regular(check_rel(rel)?)?.map(|(_, meta)| meta))
@@ -389,8 +412,21 @@ impl WorkDir {
     /// Create a regular file without replacing an existing entry. Parent
     /// directories must already exist. No component may be a symlink.
     pub fn create_new(&self, rel: &[u8], content: &[u8], exec: bool) -> Result<std::fs::File> {
+        self.create_mode(check_rel(rel)?, content, if exec { 0o777 } else { 0o666 })
+    }
+
+    pub(crate) fn write_readonly(
+        &self,
+        rel: &[u8],
+        content: &[u8],
+        exec: bool,
+    ) -> Result<std::fs::File> {
         let rel = check_rel(rel)?;
-        let mode = if exec { 0o777 } else { 0o666 };
+        self.prepare_leaf(rel)?;
+        self.create_mode(rel, content, if exec { 0o555 } else { 0o444 })
+    }
+
+    fn create_mode(&self, rel: &[u8], content: &[u8], mode: u32) -> Result<std::fs::File> {
         let handle = self
             .root
             .open_with(

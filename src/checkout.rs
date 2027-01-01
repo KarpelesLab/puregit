@@ -228,7 +228,7 @@ impl SwitchPlan {
             crate::worktree::write_path(repo, &wd, &mut queue, *mode, id, path)?;
         }
         queue.finish(|path, mode, _, bytes| {
-            wd.write_file(&path, &bytes, mode == FileMode::Executable)
+            converter.write_regular(&wd, &path, &bytes, mode).map(drop)
         })?;
         lock.publish()
     }
