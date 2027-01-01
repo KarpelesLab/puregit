@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `merge-file` with explicit labels, conflict styles, union and side choices,
+  object ids and atomic file replacement through `WorkDir`.
+
 - Patience and histogram diff for patches and line counts, with a shared
   algorithm setting for three-way file merges.
 

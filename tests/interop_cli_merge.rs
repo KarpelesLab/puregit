@@ -1299,3 +1299,73 @@ fn octopus() {
         0
     );
 }
+
+#[test]
+fn file_plumbing() {
+    let ctx = ctx!("merge-file");
+    let d = repo(&ctx, &[], &[W("f1", TEN_A)], &[W("f1", TEN_B)]);
+    for (p, text) in [
+        ("current", "1\nO\n3\n4\n5\n6\n7\nA\n9\n"),
+        ("original", "1\n2\n3\n4\n5\n6\n7\n8\n9\n"),
+        ("other", "1\nT\n3\n4\n5\n6\n7\nB\n9\n"),
+        ("binary", "\0binary"),
+    ] {
+        write(&d, p, text);
+    }
+    let before = ctx.state(&d);
+    for flags in [
+        &[][..],
+        &["--diff3", "-L", "one", "-L", "two", "-L", "three"],
+        &["--ours"],
+        &["--theirs"],
+        &["--union"],
+        &["--marker-size=5", "-L", "custom"],
+        &["--zdiff3"],
+    ] {
+        let args = [
+            &["merge-file", "-p"][..],
+            flags,
+            &["current", "original", "other"],
+        ]
+        .concat();
+        if ctx.git(&d, &args).code != 129 {
+            let (out, _) = ctx.same_err(&d, &d, &args);
+            if flags.is_empty() {
+                assert_eq!(out.code, 2);
+            }
+        }
+    }
+    for p in ["binary", "missing"] {
+        ctx.same_err(&d, &d, &["merge-file", "-p", "current", "original", p]);
+    }
+    for flags in [&["-p"][..], &[]] {
+        let args = [
+            &["merge-file", "--object-id"][..],
+            flags,
+            &["main:f1", "main^:f1", "side:f1"],
+        ]
+        .concat();
+        if ctx.git(&d, &args).code != 129 {
+            ctx.same_err(&d, &d, &args);
+        }
+    }
+    assert_eq!(before, ctx.state(&d));
+    let original = std::fs::read(d.join("current")).unwrap();
+    write(&d, "current.lock", "occupied");
+    assert!(
+        !ctx.pure(&d, &["merge-file", "current", "original", "other"])
+            .ok()
+    );
+    assert_eq!(std::fs::read(d.join("current")).unwrap(), original);
+    assert_eq!(std::fs::read(d.join("current.lock")).unwrap(), b"occupied");
+    std::fs::remove_file(d.join("current.lock")).unwrap();
+    assert_eq!(
+        case(
+            &ctx,
+            &d,
+            "in place",
+            &[Run(&["merge-file", "current", "original", "other"])]
+        ),
+        2
+    );
+}

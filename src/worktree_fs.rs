@@ -243,6 +243,28 @@ impl WorkDir {
         self.write_open(rel, content, exec).map(drop)
     }
 
+    /// Write a sibling lock file exclusively, then rename it into place.
+    /// An existing lock is left alone. The old file remains intact if the
+    /// write fails. Parent directories must already exist.
+    pub fn write_atomic(&self, rel: &[u8], content: &[u8], mode: u32) -> Result<()> {
+        let rel = check_rel(rel)?;
+        let lock = [rel, b".lock"].concat();
+        let options = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode & 0o777);
+        let mut file = to_std_file(self.root.open_with(&lock[..], &options).map_err(fs_err)?);
+        let result = std::io::Write::write_all(&mut file, content);
+        drop(file);
+        let result = result
+            .map_err(Error::from)
+            .and_then(|_| self.root.rename(&lock[..], &self.root, rel).map_err(fs_err));
+        if result.is_err() {
+            let _ = self.root.remove_file(&lock[..]);
+        }
+        result
+    }
+
     /// Keep the new file open so checkout can collect its stat data without
     /// resolving the path again.
     pub(crate) fn write_open(

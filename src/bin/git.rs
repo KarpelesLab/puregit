@@ -33,6 +33,7 @@ mod ls_tree;
 mod maintenance;
 mod merge;
 mod merge_base;
+mod merge_file;
 mod mktree;
 mod multi_pack_index;
 mod mv;
@@ -299,6 +300,7 @@ fn main() -> ExitCode {
         "commit-graph" => cmd_commit_graph(rest),
         "multi-pack-index" => cmd_multi_pack_index(rest),
         "worktree" => cmd_worktree(rest),
+        "merge-file" => merge_file::run(rest),
         "merge-base" => cmd_merge_base(rest),
         "merge" => cmd_merge(rest),
         "lfs" => cmd_lfs(rest),
@@ -432,6 +434,8 @@ commands:
                                 check out a branch or commit in another directory
     worktree list|remove|prune|lock|unlock
                                 manage linked worktrees
+    merge-file <ours> <base> <theirs>
+                                perform a three-way file merge
     merge-base <a> <b>...       find the best common ancestors of commits
     merge <branch>...           merge branches into the current branch
     lfs track <pattern>         track a path pattern with Git LFS
@@ -500,6 +504,7 @@ const SUBCOMMANDS: &[&str] = &[
     "fsck",
     "prune",
     "worktree",
+    "merge-file",
     "merge-base",
     "merge",
     "lfs",
