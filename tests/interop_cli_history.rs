@@ -288,3 +288,95 @@ fn names_from_descendant_refs() {
     let (g, r) = c.both_stdin(p, p, &args, input.as_bytes());
     support::assert_same(&args, &g, &r);
 }
+
+#[test]
+fn mapped_identities() {
+    let Some(c) = Ctx::new("mailmap") else { return };
+    let p = &c.copy("mapped");
+    let map = b"# an alias\nCanon <mapped@example.org> <author@example.com>\nOther <other@e> Someone <author@example.com>\n<correct@e> <a@e>\nReal name <b@e>\n";
+    std::fs::write(p.join(".mailmap"), map).unwrap();
+    for args in [
+        &[
+            "check-mailmap",
+            "A U Thor <author@example.com>",
+            "someone <AUTHOR@EXAMPLE.COM>",
+            "Other <b@e>",
+            "Name <a@e>",
+            "unknown",
+        ][..],
+        &["log", "-2"],
+        &["log", "--author=Canon", "--oneline"],
+        &["log", "--committer=A U", "--oneline"],
+        &["log", "--no-use-mailmap", "--committer=A U", "--oneline"],
+        &["log", "--pretty=fuller", "--no-mailmap", "-1"],
+        &[
+            "log",
+            "--format=%an %aN %ae %aE %al %aL %cn %cN %ce %cE %cl %cL",
+            "--no-mailmap",
+        ],
+        &["show", "--pretty=fuller", "HEAD"],
+        &["rev-list", "--author=A U", "HEAD"],
+    ] {
+        c.same(p, p, args);
+    }
+    let args = &["check-mailmap", "--stdin"];
+    let (a, b) = c.both_stdin(p, p, args, b"Someone <author@example.com>\n<a@e>\n<b@e>\n");
+    support::assert_same(args, &a, &b);
+    c.git_ok(p, &["add", ".mailmap"]);
+    c.git_ok(p, &["commit", "-m", "aliases"]);
+    std::fs::rename(p.join(".mailmap"), p.join("more")).unwrap();
+    c.git_ok(p, &["config", "mailmap.blob", "HEAD:.mailmap"]);
+    c.same(p, p, &["log", "--format=%aN <%aE>"]);
+    std::fs::write(p.join("more"), b"Override <author@example.com>\n").unwrap();
+    c.git_ok(p, &["config", "mailmap.file", "more"]);
+    c.same(p, p, &["log", "--format=%aN <%aE>"]);
+    c.git_ok(p, &["config", "log.mailmap", "false"]);
+    c.same(p, p, &["log", "-1"]);
+    c.same(p, p, &["log", "-1", "--use-mailmap"]);
+}
+
+#[test]
+fn contributor_summaries() {
+    let Some(c) = Ctx::new("shortlog") else {
+        return;
+    };
+    let p = &c.copy("contributors");
+    std::fs::write(
+        p.join(".mailmap"),
+        b"Canon <new@example.org> <author@example.com>\n",
+    )
+    .unwrap();
+    c.git_ok(p,&["commit","--allow-empty","--author=Other <o@e>","-m","[PATCH 1/2] extra work here","-m","Reviewed-by: A U Thor <author@example.com>\nReviewed-by: A U Thor <author@example.com>\nReviewed-by: Other <o@e>\nTested-by: team"]);
+    for args in [
+        &["shortlog", "HEAD"][..],
+        &["shortlog", "-sne", "--all"],
+        &["shortlog", "-ce", "v1..main"],
+        &["shortlog", "--no-merges", "HEAD"],
+        &["shortlog", "-w14,2,4", "HEAD"],
+        &["shortlog", "--format=%h %s", "HEAD"],
+        &["shortlog", "--group=format:%as", "-s", "HEAD"],
+        &[
+            "shortlog",
+            "--group=trailer:Reviewed-by",
+            "--group=author",
+            "-e",
+            "HEAD",
+        ],
+        &["shortlog", "--group=trailer:tested-by", "-se", "HEAD"],
+        &[
+            "shortlog",
+            "-s",
+            "--group=author",
+            "--group=committer",
+            "HEAD",
+        ],
+        &["shortlog", "main", "--", "dir"],
+    ] {
+        c.same(p, p, args);
+    }
+    let input = c.git(p, &["log", "--pretty=short"]);
+    for args in [&["shortlog"][..], &["shortlog", "-sne"]] {
+        let (a, b) = c.both_stdin(p, p, args, &input.stdout);
+        support::assert_same(args, &a, &b);
+    }
+}

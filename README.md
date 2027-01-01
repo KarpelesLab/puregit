@@ -160,13 +160,16 @@ matches git's HEAD, history, and checkout exactly).
   pointers it writes are byte-compatible with `git lfs`.
 - **`puregit` CLI** (a git-compatible front end) — `init`, `hash-object`, `cat-file`, `rev-parse`
   (full revision syntax), `add`, `rm`, `mv`, `ls-files`, `ls-tree`, `write-tree`, `commit`, `log`,
-  `rev-list`, `describe`, `name-rev`, `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),
+  `rev-list`, `shortlog`, `check-mailmap`, `describe`, `name-rev`, `for-each-ref`, `show-ref`, `update-ref` (including transactions on stdin),
   `check-ref-format`, `symbolic-ref`, `show`, `replace`, `status`, `check-ignore`, `diff`, `diff-tree`, `merge`, `merge-base`, `branch`, `tag`,
   `checkout`/`switch`, `checkout-index`, `restore`, `reset`, `worktree`, `config`, `index-pack`, `pack-objects`, `unpack-objects`, `fsck`, `clone` (local, git://, HTTP(S), SSH). Output, exit codes
   and common error messages are checked side by side against real git
   (`tests/interop_cli*.rs`). `commit` supports amending, selected paths,
   author and date overrides, signoffs, files, stdin and a configurable editor.
   Editor commands accept quoted arguments without shell expansion.
+  `log`, `show` and `shortlog` resolve identities through `.mailmap`,
+  `mailmap.blob` and `mailmap.file`. Use `shortlog -sne HEAD` for counts
+  by contributor or `--group=trailer:Reviewed-by` to count reviewers.
   `merge-file` merges three files or blob ids and returns the number of
   unresolved regions, capped at 127.
   `merge-tree` previews a merge without touching files or the index. It

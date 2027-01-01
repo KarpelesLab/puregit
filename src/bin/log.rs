@@ -7,11 +7,11 @@ use regex::bytes::Regex;
 use search::Syntax;
 
 pub(super) fn cmd_log(args: &[String]) -> CmdResult {
-    run(args, false)
+    run(args, false, None)
 }
 
 pub(super) fn rev_list(args: &[String]) -> CmdResult {
-    run(args, true)
+    run(args, true, None)
 }
 
 #[derive(Default)]
@@ -138,7 +138,7 @@ struct Filter {
 }
 
 impl Filter {
-    fn matches(&self, c: &Commit) -> bool {
+    fn matches(&self, c: &Commit, identities: &mailmap::Identities) -> bool {
         if c.parents.len() < self.min_parents
             || self.max_parents.is_some_and(|n| c.parents.len() > n)
             || self.since.is_some_and(|n| c.committer.time < n)
@@ -150,7 +150,7 @@ impl Filter {
             if patterns.is_empty() {
                 return true;
             }
-            let text = person(id);
+            let text = identities.person(id);
             patterns.iter().any(|r| r.is_match(&text))
         };
         if !matches(&self.authors, &c.author) || !matches(&self.committers, &c.committer) {
@@ -222,9 +222,14 @@ struct Listing {
     quiet: bool,
 }
 
-fn run(args: &[String], plumbing: bool) -> CmdResult {
+pub(super) fn run(
+    args: &[String],
+    plumbing: bool,
+    mut short: Option<shortlog::Shortlog>,
+) -> CmdResult {
     let repo = open_here()?;
     let mut opts = DiffOpts::porcelain(&repo)?;
+    let mut identities = mailmap::Identities::new(&repo, plumbing)?;
     let mut pretty = Pretty::Medium;
     let mut merges = MergeDiff::Omit;
     let mut revisions = Revisions::default();
@@ -323,6 +328,7 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
                 max = number(&s[1..])?
             }
             s if s.starts_with("-n") && s.len() > 2 => max = number(&s[2..])?,
+            _ if identities.take(a) => (),
             _ if a.starts_with('-') => {
                 if !CommitPrinter::take(a, &mut opts, &mut pretty, &mut merges)? {
                     return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
@@ -400,7 +406,15 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
         search,
         all,
     });
-    let mut printer = CommitPrinter::new(&repo, opts, pretty, merges, default, spec.clone())?;
+    let mut printer = CommitPrinter::new(
+        &repo,
+        opts,
+        pretty,
+        merges,
+        default,
+        spec.clone(),
+        &identities,
+    )?;
     listing.abbrev = show_short
         .unwrap_or(matches!(printer.pretty, Pretty::Oneline))
         .then_some(abbrev);
@@ -437,7 +451,7 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
         .filter(|_| graph)
         .into_iter()
         .flat_map(|commits| commits.as_slice())
-        .filter(|(_, c)| filter.matches(c))
+        .filter(|(_, c)| filter.matches(c, &identities))
         .map(|(id, _)| *id)
         .collect();
     let mut drawing = graph::Graph::default();
@@ -446,6 +460,10 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
     let (mut count, mut left_count) = (0, 0);
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut output = |id: ObjectId, c: Commit, selected: Option<Vec<Change>>| -> CmdResult {
+        if let Some(log) = &mut short {
+            log.add(&printer, &id, c);
+            return Ok(());
+        }
         let is_left = left.contains(&id);
         count += 1;
         left_count += usize::from(is_left);
@@ -534,7 +552,7 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
         } else {
             None
         };
-        if !filter.matches(&c)
+        if !filter.matches(&c, &identities)
             || (listing.left_only && !left.contains(&id))
             || (listing.right_only && left.contains(&id))
         {
@@ -561,6 +579,9 @@ fn run(args: &[String], plumbing: bool) -> CmdResult {
             selected = Some(changes);
         }
         output(id, c, selected)?;
+    }
+    if let Some(log) = short {
+        log.finish(&mut out)?;
     }
     if listing.objects && !listing.quiet {
         count += list_objects(&repo, &revisions, &trees, &spec, &listing, &mut out)?;

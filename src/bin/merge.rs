@@ -796,6 +796,7 @@ fn squash_message(repo: &Repository, head: &ObjectId, tips: &[ObjectId]) -> Resu
     let exclude = log::ancestors(repo, &[*head])?;
     walk.seen.extend(&exclude);
     walk.pending.retain(|id, _| !exclude.contains(id));
+    let identities = mailmap::Identities::new(repo, true)?;
     let mut printer = CommitPrinter::new(
         repo,
         DiffOpts::porcelain(repo)?,
@@ -803,6 +804,7 @@ fn squash_message(repo: &Repository, head: &ObjectId, tips: &[ObjectId]) -> Resu
         MergeDiff::Omit,
         Formats::NONE,
         spec,
+        &identities,
     )?;
     let mut out = b"Squashed commit of the following:\n\n".to_vec();
     while let Some((id, c)) = walk.next()? {

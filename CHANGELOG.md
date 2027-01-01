@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Summarize contributor activity with `shortlog`, including trailer and
+  format groups, and resolve canonical identities with `check-mailmap`.
+  Support mailmap rules and pretty placeholders in `log` and `show`.
+
 - Name commits with `describe` and `name-rev`, including annotated and
   lightweight tags, pattern selection, merge-parent paths, dirty markers
   and annotation of object ids on stdin.

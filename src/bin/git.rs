@@ -32,6 +32,7 @@ mod lfs;
 mod log;
 mod ls_files;
 mod ls_tree;
+mod mailmap;
 mod maintenance;
 mod merge;
 mod merge_base;
@@ -58,6 +59,7 @@ mod rm;
 mod search;
 #[cfg(feature = "server")]
 mod serve;
+mod shortlog;
 mod show;
 mod stash;
 mod status;
@@ -292,6 +294,8 @@ fn main() -> ExitCode {
         "commit-tree" => cmd_commit_tree(rest),
         "log" => cmd_log(rest),
         "describe" => names::describe(rest),
+        "shortlog" => shortlog::command(rest),
+        "check-mailmap" => mailmap::check(rest),
         "name-rev" => names::name_rev(rest),
         "rev-list" => log::rev_list(rest),
         "reflog" => cmd_reflog(rest),
@@ -416,6 +420,8 @@ commands:
                                 commit the index or selected paths
     grep [-inw] [--cached] <pattern> [<tree>...] [-- <path>...]
     describe [--tags] [<rev>]    describe a commit using a reachable tag
+    shortlog [-sne] [<range>]    summarize commits by contributor
+    check-mailmap <contact>...   resolve canonical identities
     name-rev [--tags] <rev>...   name commits relative to refs
     rev-list [--count] [--parents] [--objects] <rev>... [-- <path>...]
     log [<rev>] [-n <n>] [--oneline] [--format=<fmt>] [-p|--cc|-c] [--] [<path>...]
@@ -514,6 +520,8 @@ const SUBCOMMANDS: &[&str] = &[
     "commit",
     "log",
     "describe",
+    "shortlog",
+    "check-mailmap",
     "name-rev",
     "grep",
     "rev-list",
@@ -1794,6 +1802,7 @@ fn expand_format(
     c: &Commit,
     template: &str,
     decor: &Decorations,
+    map: &puregit::mailmap::Mailmap,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     let ids = |ids: &[ObjectId], show: &dyn Fn(&ObjectId) -> String| {
@@ -1817,6 +1826,17 @@ fn expand_format(
         };
         let letter = rest.as_bytes().get(usize::from(who.is_some()));
         let value: Option<Vec<u8>> = match (who, letter) {
+            (Some(who), Some(field @ (b'N' | b'E' | b'L'))) => {
+                let (name, email) = map.resolve(&who.name, &who.email);
+                Some(
+                    match field {
+                        b'N' => name,
+                        b'E' => email,
+                        _ => email.split(|&b| b == b'@').next().unwrap_or_default(),
+                    }
+                    .to_vec(),
+                )
+            }
             (Some(who), Some(b'n')) => Some(who.name.clone()),
             (Some(who), Some(b'e')) => Some(who.email.clone()),
             (Some(who), Some(b't')) => Some(who.time.to_string().into()),
@@ -2070,6 +2090,7 @@ struct CommitPrinter<'r> {
     /// The paths whose changes to print.
     spec: Pathspec,
     decor: Decorations,
+    identities: &'r mailmap::Identities,
     parent_ids: bool,
     abbreviation: Option<usize>,
     first_parent: bool,
@@ -2109,8 +2130,10 @@ impl<'r> CommitPrinter<'r> {
         merges: MergeDiff,
         default: Formats,
         spec: Pathspec,
+        identities: &'r mailmap::Identities,
     ) -> Result<Self, Fail> {
         Ok(CommitPrinter {
+            identities,
             formats: opts.formats(default)?,
             differ: Differ::new(repo, opts),
             parent_ids: false,
@@ -2137,7 +2160,7 @@ impl<'r> CommitPrinter<'r> {
     fn header(&self, id: &ObjectId, c: &Commit) -> Vec<u8> {
         let repo = self.differ.repo;
         if let Pretty::Format { template, .. } = &self.pretty {
-            return expand_format(repo, id, c, template, &self.decor);
+            return expand_format(repo, id, c, template, &self.decor, &self.identities.map);
         }
         let mut title = self
             .abbreviation
@@ -2171,7 +2194,7 @@ impl<'r> CommitPrinter<'r> {
                 }
                 let fuller = matches!(self.pretty, Pretty::Fuller);
                 s.extend_from_slice(if fuller { b"Author:     " } else { b"Author: " });
-                s.extend(person(&c.author));
+                s.extend(self.identities.person(&c.author));
                 if fuller {
                     s.extend(format!("\nAuthorDate: {}", fmt_date(&c.author)).bytes());
                 } else if matches!(self.pretty, Pretty::Medium) {
@@ -2183,7 +2206,7 @@ impl<'r> CommitPrinter<'r> {
                     } else {
                         b"\nCommit: "
                     });
-                    s.extend(person(&c.committer));
+                    s.extend(self.identities.person(&c.committer));
                     if fuller {
                         s.extend(format!("\nCommitDate: {}", fmt_date(&c.committer)).bytes());
                     }

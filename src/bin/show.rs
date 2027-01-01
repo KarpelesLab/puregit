@@ -8,6 +8,7 @@ use super::*;
 pub(super) fn cmd_show(args: &[String]) -> CmdResult {
     let repo = open_here()?;
     let mut opts = DiffOpts::porcelain(&repo)?;
+    let mut identities = mailmap::Identities::new(&repo, false)?;
     let mut pretty = Pretty::Medium;
     let mut merges = MergeDiff::Dense;
     let mut before = Vec::new();
@@ -15,7 +16,9 @@ pub(super) fn cmd_show(args: &[String]) -> CmdResult {
     for a in &args[..dashes.unwrap_or(args.len())] {
         if !a.starts_with('-') {
             before.push(a.clone());
-        } else if !CommitPrinter::take(a, &mut opts, &mut pretty, &mut merges)? {
+        } else if !identities.take(a)
+            && !CommitPrinter::take(a, &mut opts, &mut pretty, &mut merges)?
+        {
             return Err(Fail::Fatal(format!("unrecognized argument: {a}")));
         }
     }
@@ -29,7 +32,15 @@ pub(super) fn cmd_show(args: &[String]) -> CmdResult {
         .iter()
         .map(|spec| resolve_rev(&repo, spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut printer = CommitPrinter::new(&repo, opts, pretty, merges, Formats::PATCH, paths)?;
+    let mut printer = CommitPrinter::new(
+        &repo,
+        opts,
+        pretty,
+        merges,
+        Formats::PATCH,
+        paths,
+        &identities,
+    )?;
     for (spec, id) in specs.iter().zip(&ids) {
         let mut out = Vec::new();
         printer.object(spec, id, &mut out)?;
