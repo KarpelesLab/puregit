@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Migrate between files and reftable storage with checked staging and
+  rollback. Keep annotated tag targets, symbolic refs, root refs and
+  reflogs. Add dry runs, optional reflog omission and the refs list,
+  exists and optimize commands.
+
 - Create and compact linked-worktree reftables, access qualified refs
   and reflogs, and check transactions across private and shared stacks.
 

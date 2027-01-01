@@ -555,3 +555,53 @@ fn merge_tables(
     }
     Ok((table, raw.refs.len()))
 }
+
+/// Encode a migration in one pass. Sharing an update index across
+/// different logs is fine, but entries within each log must be ordered.
+#[cfg(feature = "std")]
+pub(in crate::refs) fn snapshot(
+    algo: HashAlgo,
+    values: &BTreeMap<String, Reference>,
+    history: &BTreeMap<String, Vec<u8>>,
+    peeled: &BTreeMap<ObjectId, Option<ObjectId>>,
+) -> Result<Vec<u8>> {
+    let mut refs = Section::default();
+    let mut logs = Section::default();
+    let mut value = Vec::new();
+    let mut max = 1;
+    for (name, reference) in values {
+        value.clear();
+        number(&mut value, 0);
+        let kind = match reference {
+            Reference::Direct(id) => {
+                value.extend_from_slice(id.as_bytes());
+                if let Some(Some(target)) = peeled.get(id) {
+                    value.extend_from_slice(target.as_bytes());
+                    2
+                } else {
+                    1
+                }
+            }
+            Reference::Symbolic(target) => {
+                string(&mut value, target.as_bytes());
+                3
+            }
+        };
+        refs.add(name.as_bytes(), kind, &value, header(algo), false)?;
+    }
+    for (name, data) in history {
+        let mut end = data.len();
+        let mut index = data.iter().filter(|&&b| b == b'\n').count() as u64;
+        max = max.max(index);
+        while end != 0 {
+            let start = data[..end - 1]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            logs.log_entry(algo, name, index, Some(&data[start..end]), 0)?;
+            end = start;
+            index = index.checked_sub(1).ok_or_else(invalid)?;
+        }
+    }
+    encode(algo, 1, max, refs, logs)
+}

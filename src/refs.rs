@@ -34,6 +34,8 @@ use alloc::vec::Vec;
 use crate::error::{Error, ObjectKindHint, Result};
 use crate::oid::{HashAlgo, ObjectId};
 use crate::vfs::Vfs;
+#[cfg(feature = "std")]
+mod migrate;
 mod reftable;
 
 /// The value of a reference: a direct object id or a pointer to another ref.
@@ -196,6 +198,22 @@ pub fn parse_packed_refs(algo: HashAlgo, contents: &[u8]) -> Result<Vec<PackedRe
         });
     }
     Ok(out)
+}
+
+/// Follow annotated tags to the object stored alongside the direct ID.
+fn peel_ref(odb: &impl crate::odb::ObjectDatabase, id: ObjectId) -> Result<Option<ObjectId>> {
+    let mut target = id;
+    let mut seen = alloc::collections::BTreeSet::new();
+    loop {
+        let (kind, bytes) = odb.read(&target)?;
+        if kind != crate::object::ObjectType::Tag {
+            return Ok((target != id).then_some(target));
+        }
+        if !seen.insert(target) {
+            return Err(Error::Reference("tag cycle".into()));
+        }
+        target = crate::object::Tag::parse(odb.algo(), &bytes)?.object;
+    }
 }
 
 /// The directories of refs that each worktree has for itself.
@@ -904,19 +922,7 @@ impl<V: Vfs> RefStore<V> {
                 if self.lookup(&name)? != Reference::Direct(id) {
                     continue;
                 }
-                let mut target = id;
-                let mut seen = alloc::collections::BTreeSet::new();
-                loop {
-                    if !seen.insert(target) {
-                        return Err(Error::Reference("tag cycle".into()));
-                    }
-                    let (kind, bytes) = odb.read(&target)?;
-                    if kind != crate::object::ObjectType::Tag {
-                        break;
-                    }
-                    target = crate::object::Tag::parse(self.algo, &bytes)?.object;
-                }
-                refs.insert(name.clone(), (id, (target != id).then_some(target)));
+                refs.insert(name.clone(), (id, peel_ref(odb, id)?));
                 included.push((name, id));
             }
             if !included.is_empty() {

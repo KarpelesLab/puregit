@@ -907,3 +907,70 @@ pub(super) fn each(args: &[String]) -> CmdResult {
     emit(&out);
     Ok(())
 }
+
+pub(super) fn refs(args: &[String]) -> CmdResult {
+    let bad = || {
+        usage(
+            "refs",
+            "migrate --ref-format=<files|reftable> [--no-reflog] [--dry-run]\n       puregit refs exists <ref>\n       puregit refs list [<options>]\n       puregit refs optimize [--all] [--no-prune]",
+        )
+    };
+    let Some((verb, rest)) = args.split_first() else {
+        return Err(bad());
+    };
+    match verb.as_str() {
+        "list" => return each(rest),
+        "optimize" => return maintenance::pack_refs(rest),
+        "exists" => {
+            let [name] = rest else {
+                return Err(bad());
+            };
+            let repo = open_here()?;
+            let missing = || Fail::Code(2, "error: reference does not exist".into());
+            if !is_valid_ref_name(name) {
+                return Err(missing());
+            }
+            return match repo.refs().lookup(name) {
+                Ok(_) => Ok(()),
+                Err(puregit::Error::NotFound(_)) => Err(missing()),
+                Err(e) => Err(Fail::Code(1, format!("error: {e}"))),
+            };
+        }
+        "migrate" => (),
+        _ => return Err(bad()),
+    }
+    let (mut dry, mut logs, mut tables) = (false, true, None);
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--dry-run" => dry = true,
+            "--no-dry-run" => dry = false,
+            "--no-reflog" => logs = false,
+            "--reflog" => logs = true,
+            item => {
+                let format = if item == "--ref-format" {
+                    it.next().ok_or_else(bad)?.as_str()
+                } else {
+                    item.strip_prefix("--ref-format=").ok_or_else(bad)?
+                };
+                tables = Some(match format {
+                    "files" => false,
+                    "reftable" => true,
+                    _ => return Err(bad()),
+                });
+            }
+        }
+    }
+    let repo = open_here()?;
+    if let Some(path) = repo
+        .migrate_refs(tables.ok_or_else(bad)?, logs, dry)
+        .map_err(|e| Fail::Code(255, format!("error: {e}")))?
+    {
+        let cwd = std::env::current_dir()?;
+        println!(
+            "Finished dry-run migration of refs, the result can be found at '{}'",
+            path.strip_prefix(cwd).unwrap_or(&path).display()
+        );
+    }
+    Ok(())
+}

@@ -402,3 +402,5 @@ mod worktree;
 use worktree::Root;
 mod write;
 pub(super) use write::Update;
+#[cfg(feature = "std")]
+pub(super) use write::snapshot;

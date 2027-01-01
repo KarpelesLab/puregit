@@ -100,6 +100,13 @@ matches git's HEAD, history, and checkout exactly).
   Updates lock and validate every affected stack before publishing.
   Each stack changes atomically. A failure during publication can leave
   some of the new lists visible.
+  Use `refs migrate --ref-format=reftable` or `--ref-format=files` with
+  exclusive access to a repository without linked worktrees. Migration
+  verifies a staged copy before replacing the old store. Use `--dry-run`
+  to inspect the copy or `--no-reflog` to discard reflog history. Each
+  rename is atomic, but the whole migration is not crash-atomic. During
+  publication, the original store is held in the staging directory under
+  `previous/`. Keep a backup before migrating.
   See [remaining storage work](ROADMAP.md#2-formats-and-storage).
 - **Clone** a branch, tag, mirror, shallow history or filtered object set.
   Use `clone --bundle-uri=<uri>` to seed a clone from a local or HTTP(S)

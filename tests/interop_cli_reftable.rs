@@ -491,3 +491,188 @@ fn linked_worktrees_use_private_stacks_and_stage_shared_edits_together() {
         c.git_ok(&d, &["fsck", "--strict"]);
     }
 }
+
+#[test]
+fn migrate_refs_round_trip_preserves_names_and_logs() {
+    let Some(c) = context("migrate") else { return };
+    for format in ["sha1", "sha256"] {
+        let d = c.dir(format);
+        c.git_ok(
+            &d,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--ref-format=files",
+                &format!("--object-format={format}"),
+            ],
+        );
+        c.git_ok(&d, &["commit", "--allow-empty", "-qm", "first"]);
+        c.git_ok(&d, &["tag", "-am", "v1", "v1"]);
+        c.git_ok(&d, &["pack-refs", "--all"]);
+        c.git_ok(&d, &["commit", "--allow-empty", "-qm", "second"]);
+        c.git_ok(
+            &d,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/heads/main",
+            ],
+        );
+        c.git_ok(&d, &["update-ref", "ORIG_HEAD", "HEAD^"]);
+        c.git_ok(&d, &["checkout", "--detach", "-q"]);
+        let gd = d.join(".git");
+        let fetch = b"unrelated fetch data\n";
+        std::fs::write(gd.join("FETCH_HEAD"), fetch).unwrap();
+        let cfg = gd.join("config");
+        let mut config = std::fs::read(&cfg).unwrap();
+        config.extend_from_slice(b"\n# retain my comment\n[custom]\n\toption = value\n");
+        std::fs::write(&cfg, &config).unwrap();
+        let before = c.git_ok(&d, &["show-ref", "--head", "-d"]);
+        let log = |key| c.git_ok(&d, &["reflog", "show", "--format=%H %gs", key]);
+        let history = [log("HEAD"), log("main")];
+        let old = c.git_ok(&d, &["rev-parse", "ORIG_HEAD"]);
+        let dry = c.pure_ok(
+            &d,
+            &["refs", "migrate", "--dry-run", "--ref-format=reftable"],
+        );
+        let stage = dry.split('\'').nth(1).unwrap();
+        assert!(
+            d.join(stage).join("reftable/tables.list").is_file(),
+            "{dry}"
+        );
+        assert_eq!(std::fs::read(&cfg).unwrap(), config);
+        for target in ["reftable", "files"] {
+            c.pure_ok(&d, &["refs", "migrate", "--ref-format", target]);
+            assert_eq!(
+                c.git_ok(&d, &["rev-parse", "--show-ref-format"]).trim(),
+                target
+            );
+            assert_eq!(c.git_ok(&d, &["show-ref", "--head", "-d"]), before);
+            assert_eq!([log("HEAD"), log("main")], history);
+            assert_eq!(c.git_ok(&d, &["rev-parse", "ORIG_HEAD"]), old);
+            assert_eq!(
+                c.git_ok(&d, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                "refs/heads/main\n"
+            );
+            assert_eq!(std::fs::read(gd.join("FETCH_HEAD")).unwrap(), fetch);
+            assert!(
+                std::fs::read_to_string(&cfg)
+                    .unwrap()
+                    .contains("# retain my comment")
+            );
+            c.git_ok(&d, &["fsck", "--strict"]);
+            c.same(&d, &d, &["show-ref"]);
+            assert!(!gd.join("config.lock").exists());
+            assert!(!gd.join("HEAD.lock").exists());
+        }
+        c.pure_ok(
+            &d,
+            &["refs", "migrate", "--ref-format=reftable", "--no-reflog"],
+        );
+        assert_eq!(log("HEAD"), "");
+        c.git_ok(&d, &["commit", "--allow-empty", "-qm", "after migration"]);
+        c.same(&d, &d, &["reflog"]);
+    }
+}
+
+#[test]
+fn migration_rejects_busy_or_unexpected_storage() {
+    let Some(c) = context("migrate-busy") else {
+        return;
+    };
+    let d = c.dir("migrate");
+    c.git_ok(&d, &["init", "-q", "-b", "main", "--ref-format=files"]);
+    let gd = d.join(".git");
+    let config = std::fs::read(gd.join("config")).unwrap();
+    let migrate = ["refs", "migrate", "--ref-format=reftable"];
+    for path in [
+        "HEAD.lock",
+        "packed-refs.lock",
+        "refs/heads/in-progress.lock",
+        "config.lock",
+        "refs/foreign",
+    ] {
+        let file = gd.join(path);
+        std::fs::write(&file, b"do not replace").unwrap();
+        assert!(!c.pure(&d, &migrate).ok(), "{path}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"do not replace");
+        assert_eq!(std::fs::read(gd.join("config")).unwrap(), config);
+        assert!(!gd.join("reftable").exists());
+        std::fs::remove_file(file).unwrap();
+    }
+    c.pure_ok(&d, &migrate);
+    assert_eq!(c.git_ok(&d, &["symbolic-ref", "HEAD"]), "refs/heads/main\n");
+    c.git_ok(&d, &["commit", "--allow-empty", "-qm", "unborn migration"]);
+    let extra = gd.join("reftable/other");
+    std::fs::write(&extra, b"private").unwrap();
+    assert!(!c.pure(&d, &["refs", "migrate", "--ref-format=files"]).ok());
+    assert_eq!(std::fs::read(&extra).unwrap(), b"private");
+    std::fs::remove_file(extra).unwrap();
+    let linked = c.root().join("linked");
+    c.git_ok(
+        &d,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    assert!(!c.pure(&d, &["refs", "migrate", "--ref-format=files"]).ok());
+    c.same(&d, &d, &["rev-parse", "HEAD"]);
+}
+
+#[test]
+fn migrate_git_written_tables_with_many_logs_and_an_older_branch_tip() {
+    let Some(c) = context("table-migration") else {
+        return;
+    };
+    let d = c.dir("table");
+    c.git_ok(&d, &["init", "-q", "-b", "main", "--ref-format=reftable"]);
+    c.git_ok(&d, &["commit", "-qm", "create", "--allow-empty"]);
+    let commands: String = (0..250)
+        .map(|n| format!("create refs/heads/b{n} HEAD\n"))
+        .collect();
+    let out = c.run_full(
+        Tool::Git,
+        &d,
+        &["update-ref", "--stdin", "-m", "add branches"],
+        Some(commands.as_bytes()),
+        &[],
+    );
+    assert!(out.ok(), "{}", out.err());
+    c.git_ok(&d, &["commit", "-qm", "advance", "--allow-empty"]);
+    c.git_ok(&d, &["pack-refs", "--all"]);
+    let before = c.git_ok(&d, &["show-ref", "--head"]);
+    let logs = puregit::Repository::open(&d)
+        .unwrap()
+        .refs()
+        .table_logs()
+        .unwrap();
+    assert!(logs.len() >= 250);
+    for target in ["files", "reftable"] {
+        c.pure_ok(&d, &["refs", "migrate", "--ref-format", target]);
+        c.pure_ok(&d, &["refs", "exists", "HEAD"]);
+        assert_eq!(
+            c.pure(&d, &["refs", "exists", "refs/heads/missing"]).code,
+            2
+        );
+        assert_eq!(c.git_ok(&d, &["show-ref", "--head"]), before);
+        c.git_ok(&d, &["fsck", "--strict"]);
+        c.same(&d, &d, &["reflog"]);
+        if target == "files" {
+            for (name, data) in &logs {
+                assert_eq!(
+                    &std::fs::read(d.join(".git/logs").join(name)).unwrap(),
+                    data
+                );
+            }
+        } else {
+            assert_eq!(
+                puregit::Repository::open(&d)
+                    .unwrap()
+                    .refs()
+                    .table_logs()
+                    .unwrap(),
+                logs
+            );
+        }
+    }
+}

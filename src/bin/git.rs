@@ -397,6 +397,7 @@ fn main() -> ExitCode {
         "config" => cmd_config(rest),
         "gc" => maintenance::gc(rest),
         "repack" => maintenance::repack(rest),
+        "refs" => ref_commands::refs(rest),
         "pack-refs" => maintenance::pack_refs(rest),
         "fsck" => cmd_fsck(rest),
         "prune" => maintenance::prune(rest),
@@ -569,6 +570,7 @@ commands:
                                 list the files in the index
     gc [--auto] [--prune=<date>]   collect loose objects and consolidate packs
     repack [-ad]                write a new pack
+    refs migrate --ref-format=<files|reftable>   change reference storage
     pack-refs [--all]           consolidate loose refs
     fsck                        verify object connectivity and integrity
     prune                       delete unreachable loose objects
@@ -696,6 +698,7 @@ const SUBCOMMANDS: &[&str] = &[
     "gc",
     "commit-graph",
     "multi-pack-index",
+    "refs",
     "pack-refs",
     "repack",
     "fsck",
