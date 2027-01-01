@@ -78,8 +78,15 @@ pub(super) fn run(args: &[String]) -> CmdResult {
 }
 
 pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResult {
-    let repo = open_here()?;
-    work_tree(&repo, "rebase")?;
+    rebase_in(&open_here()?, args, reflog_action)
+}
+
+pub(super) fn rebase_in(
+    repo: &Repository,
+    args: &[String],
+    reflog_action: Option<String>,
+) -> CmdResult {
+    work_tree(repo, "rebase")?;
     let dir = WorkDir::open(repo.git_dir())?;
     let config = repo.effective_config()?;
     let mut opts = Options {
@@ -114,7 +121,7 @@ pub(super) fn rebase(args: &[String], reflog_action: Option<String>) -> CmdResul
             | "--edit-todo"
                 if args.len() == 1 =>
             {
-                return Rebase::resume(&repo, dir, arg);
+                return Rebase::resume(repo, dir, arg);
             }
             "--onto" => onto = Some(rest.next().ok_or_else(usage)?),
             s if s.starts_with("--onto=") => onto = Some(&s[7..]),
@@ -204,16 +211,16 @@ valuable there.\n"
         } else {
             (
                 DETACHED.to_string(),
-                resolve_commit(&repo, target)
+                resolve_commit(repo, target)
                     .map_err(|_| format!("no such branch/commit '{target}'"))?,
             )
         }
     } else {
-        (head_branch(&repo).unwrap_or_else(|| DETACHED.into()), head)
+        (head_branch(repo).unwrap_or_else(|| DETACHED.into()), head)
     };
     let upstream = match names.first() {
         Some(name) => name.to_string(),
-        None => upstream_ref(&repo, &branch).ok_or_else(|| {
+        None => upstream_ref(repo, &branch).ok_or_else(|| {
             let name = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
             println!(
                 "There is no tracking information for the current branch.
@@ -230,11 +237,11 @@ If you wish to set tracking information for this branch you can do so with:
         })?,
     };
     let base =
-        resolve_commit(&repo, &upstream).map_err(|_| format!("invalid upstream '{upstream}'"))?;
+        resolve_commit(repo, &upstream).map_err(|_| format!("invalid upstream '{upstream}'"))?;
     let name = onto.unwrap_or(&upstream);
-    let onto = resolve_commit(&repo, name)
+    let onto = resolve_commit(repo, name)
         .map_err(|_| format!("Does not point to a valid commit '{name}'"))?;
-    let commits = log::range_commits(&repo, original, &[base])?;
+    let commits = log::range_commits(repo, original, &[base])?;
     let linear = commits.iter().all(|(_, c)| c.parents.len() <= 1);
     let autosquash = opts.autosquash.unwrap_or_else(|| {
         opts.interactive && config.get_bool("rebase", None, "autosquash") == Some(true)
@@ -251,7 +258,7 @@ If you wish to set tracking information for this branch you can do so with:
     let skipped = if reapply || current {
         BTreeSet::new()
     } else {
-        cherry::upstream_matches(&repo, base, original, &commits)?
+        cherry::upstream_matches(repo, base, original, &commits)?
     };
     let trees: BTreeMap<_, _> = commits.iter().map(|(id, c)| (*id, c.tree)).collect();
     let mut warned = false;
@@ -271,7 +278,7 @@ If you wish to set tracking information for this branch you can do so with:
         let empty = if let Some(p) = c.parents.first() {
             let parent = match trees.get(p) {
                 Some(tree) => *tree,
-                None => read_commit(&repo, p)?.tree,
+                None => read_commit(repo, p)?.tree,
             };
             parent == c.tree
         } else {
@@ -286,7 +293,7 @@ If you wish to set tracking information for this branch you can do so with:
             if !opts.quiet {
                 eprintln!(
                     "warning: skipped previously applied commit {}",
-                    abbrev(&repo, &id)
+                    abbrev(repo, &id)
                 );
             }
             continue;
@@ -298,24 +305,24 @@ If you wish to set tracking information for this branch you can do so with:
             subject: subject_of(&c.message),
         });
     }
-    if warned && advice(&repo, "skippedCherryPicks")? {
+    if warned && advice(repo, "skippedCherryPicks")? {
         eprintln!("hint: use --reapply-cherry-picks to include skipped commits");
         eprintln!(
             "hint: Disable this message with \"git config set advice.skippedCherryPicks false\""
         );
     }
     if let Some(mode) = preserve {
-        merges::layout(&repo, &mut todo, &commits, base, original, mode)?;
+        merges::layout(repo, &mut todo, &commits, base, original, mode)?;
     }
     if autosquash {
         todo::autosquash(&mut todo);
     }
     exec::insert(&mut todo, commands, ObjectId::zero(repo.algo()))?;
     if update_refs {
-        refs::insert(&repo, &branch, &mut todo)?;
+        refs::insert(repo, &branch, &mut todo)?;
     }
     let rb = Rebase {
-        repo: &repo,
+        repo,
         dir,
         original,
         branch,
@@ -323,7 +330,7 @@ If you wish to set tracking information for this branch you can do so with:
         opts,
     };
     if !rb.opts.autostash {
-        require_clean(&repo, false)?;
+        require_clean(repo, false)?;
     }
     rb.dir
         .root()

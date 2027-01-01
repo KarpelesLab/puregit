@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Integrate local submodule work with `update --merge` or `--rebase`.
+  Support `--remote`, named and inherited branches and local overrides.
+
 - Report related paths and machine-readable types for rename and
   directory conflicts in `merge-tree -z` and `TreeMerge::message_details`.
 

@@ -1,5 +1,6 @@
 //! Read submodules from gitlinks and .gitmodules. Paths and URLs supplied
 //! by a project must be checked before they can be used for checkout.
+mod update;
 use super::*;
 use puregit::config::Config;
 use puregit::repository::Stage;
@@ -15,6 +16,8 @@ struct Options {
     force: bool,
     cached: bool,
     no_fetch: bool,
+    strategy: Option<String>,
+    remote: bool,
     branch: Option<String>,
     name: Option<String>,
     command: Vec<String>,
@@ -26,6 +29,7 @@ struct Module {
     url: String,
     id: ObjectId,
     update: Option<String>,
+    branch: Option<String>,
     conflict: bool,
 }
 
@@ -194,6 +198,9 @@ fn list(repo: &Repository, wd: &WorkDir, paths: &[String]) -> Result<Vec<Module>
             url: url.into(),
             id: entry.id,
             update,
+            branch: config
+                .get("submodule", Some(name), "branch")
+                .map(str::to_owned),
             conflict: entry.stage != 0,
         });
     }
@@ -253,7 +260,11 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             "--init" => opts.init = true,
             "-f" | "--force" => opts.force = true,
             "--no-fetch" | "-N" => opts.no_fetch = true,
-            "--checkout" if action == "update" => (),
+            "--checkout" | "--merge" | "--rebase" if action == "update" => {
+                opts.strategy = Some(arg[2..].to_owned())
+            }
+            "--remote" if action == "update" => opts.remote = true,
+            "--no-remote" if action == "update" => opts.remote = false,
             "--name" if action == "add" => {
                 opts.name = Some(args.next().ok_or_else(|| usage("submodule", SYN))?.clone())
             }
@@ -437,63 +448,17 @@ fn visit(
                 if cfg.get_bool("submodule", section, "active") == Some(false) {
                     continue;
                 }
-                match cfg.get("submodule", section, "update") {
-                    Some("none") => {
-                        if !opts.quiet {
-                            eprintln!("Skipping submodule '{display}'");
-                        }
-                        continue;
+                if update::strategy(&cfg, m, opts)? == "none" {
+                    if !opts.quiet {
+                        eprintln!("Skipping submodule '{display}'");
                     }
-                    Some("checkout") | None => (),
-                    _ => return Err("only checkout updates are supported".into()),
+                    continue;
                 }
                 let fresh = sub.is_none();
                 if fresh {
                     sub = Some(clone_module(repo, m, url, &wd, opts)?);
                 }
-                let child = sub.as_mut().unwrap();
-                let old = child.head_id().ok();
-                if fresh || old != Some(m.id) || opts.force || !child.git_path("index").is_file() {
-                    if !opts.no_fetch && !child.objects().contains(&m.id) {
-                        let settings = child.effective_config()?;
-                        let remote = network::default_remote(child, &settings);
-                        let url = network::url(&settings, &remote, false);
-                        transport_allowed(&url, &settings)?;
-                        network::connect(
-                            &url,
-                            child.algo(),
-                            &settings,
-                            &remote,
-                            |transport, _| {
-                                puregit::client::fetch_update(child, transport, &remote, false)?;
-                                Ok(())
-                            },
-                        )?;
-                        if !child.objects().contains(&m.id) {
-                            network::connect(
-                                &url,
-                                child.algo(),
-                                &settings,
-                                &remote,
-                                |transport, _| {
-                                    puregit::client::fetch_objects(child, transport, &[m.id])?;
-                                    Ok(())
-                                },
-                            )?;
-                        }
-                    }
-                    let mode = if opts.force {
-                        CheckoutMode::Force
-                    } else {
-                        CheckoutMode::Safe
-                    };
-                    let lock = child.lock_index()?;
-                    lock.apply_switch(child.plan_switch(old.as_ref(), &m.id, mode)?)?;
-                    child.refs().update("HEAD", &Reference::Direct(m.id))?;
-                    if !opts.quiet {
-                        println!("Submodule path '{display}': checked out '{}'", m.id);
-                    }
-                }
+                update::apply(repo, sub.as_mut().unwrap(), m, &cfg, opts, &display, fresh)?;
             }
             _ => unreachable!(),
         }
@@ -612,6 +577,7 @@ fn add(repo: &Repository, cwd: &Cwd, args: &[String], opts: &Options) -> CmdResu
         url: url.clone(),
         id: ObjectId::zero(repo.algo()),
         update: None,
+        branch: opts.branch.clone(),
         conflict: false,
     };
     let sub = match open(repo, &wd, &m)? {

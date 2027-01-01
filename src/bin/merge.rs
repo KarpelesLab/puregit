@@ -192,7 +192,6 @@ pub(super) fn cmd_merge(args: &[String]) -> CmdResult {
 }
 
 pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
-    use puregit::merge::{FastForward, MergeOptions, MergeStatus};
     if let Some(action) = args
         .iter()
         .find(|a| ["--abort", "--quit", "--continue"].contains(&&a[..]))
@@ -204,17 +203,25 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
         }
         return merge_in_progress(action);
     }
+    merge_in(&open_here()?, args, pull)
+}
+
+pub(super) fn merge_in(
+    repo: &Repository,
+    args: &[String],
+    pull: Option<(&str, &str)>,
+) -> CmdResult {
+    use puregit::merge::{FastForward, MergeOptions, MergeStatus};
     let mut opts = parse_merge(args)?;
-    let repo = open_here()?;
     if repo.work_tree().is_none() {
         return Err("this operation must be run in a work tree".into());
     }
     if repo.index()?.entries.iter().any(|e| e.stage != 0) {
-        return Err(unresolved(&repo, "Merging")?);
+        return Err(unresolved(repo, "Merging")?);
     }
     for (file, what) in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick")] {
         if repo.git_dir().join(file).exists() {
-            let hint = match advice(&repo, "resolveConflict")? {
+            let hint = match advice(repo, "resolveConflict")? {
                 true => "\nPlease, commit your changes before you merge.",
                 false => "",
             };
@@ -233,12 +240,12 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
             _ => FastForward::Allowed,
         });
     let head = repo.head_id().ok();
-    let branch = head_branch(&repo);
+    let branch = head_branch(repo);
 
     if opts.commits.is_empty() {
         // Whatever the branch follows.
         let branch = branch.as_deref().ok_or("No current branch.")?;
-        let upstream = upstream_ref(&repo, branch).ok_or("No remote for the current branch.")?;
+        let upstream = upstream_ref(repo, branch).ok_or("No remote for the current branch.")?;
         opts.commits.push(upstream);
     }
     if head.is_none() {
@@ -260,11 +267,11 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
                 format!("{before}merge: {name} - not something we can merge"),
             )
         };
-        let id = resolve(&repo, name).map_err(|_| not_mergeable(String::new()))?;
-        ids.push(peel_to(&repo, id, ObjectType::Commit).map_err(|_| {
-            let found = peel_tags(&repo, id)
+        let id = resolve(repo, name).map_err(|_| not_mergeable(String::new()))?;
+        ids.push(peel_to(repo, id, ObjectType::Commit).map_err(|_| {
+            let found = peel_tags(repo, id)
                 .ok()
-                .and_then(|id| read_raw(&repo, &id).ok())
+                .and_then(|id| read_raw(repo, &id).ok())
                 .map(|(t, _)| {
                     format!(
                         "error: {name}: expected commit type, but the object dereferences to \
@@ -328,13 +335,13 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
             };
             if let Some((_, description)) = pull {
                 let mut subject = format!("Merge {description}");
-                if !merges_silently_into(&repo, &dest)? {
+                if !merges_silently_into(repo, &dest)? {
                     subject.push_str(&format!(" into {dest}"));
                 }
                 subject.push('\n');
                 subject.into_bytes()
             } else {
-                merge_message(&repo, &opts.commits, &dest)?
+                merge_message(repo, &opts.commits, &dest)?
             }
         }
     };
@@ -348,19 +355,19 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
         && let Some(head) = &head
     {
         for (name, tip) in opts.commits.iter().zip(&ids) {
-            message.extend_from_slice(&merge_log(&repo, name, head, tip, log)?);
+            message.extend_from_slice(&merge_log(repo, name, head, tip, log)?);
         }
     }
 
     // Only needed where conflicts show the ancestor.
     let ancestor = match (&head, config.get("merge", None, "conflictstyle")) {
         (Some(head), Some(style)) if style != "merge" => {
-            puregit::walk::merge_base(repo.history(), head, &their)?.map(|id| abbrev(&repo, &id))
+            puregit::walk::merge_base(repo.history(), head, &their)?.map(|id| abbrev(repo, &id))
         }
         _ => None,
     };
     let squash = if opts.squash {
-        Some(squash_message(&repo, &head.unwrap(), &ids)?)
+        Some(squash_message(repo, &head.unwrap(), &ids)?)
     } else {
         None
     };
@@ -371,7 +378,7 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
         .with_explicit_message(have_message)
         .with_ancestor_name(ancestor.as_deref().map(str::as_bytes));
     options.reflog_action = pull.map(|(action, _)| action);
-    let (author, committer) = match (ident(&repo, "COMMITTER"), ident(&repo, "AUTHOR")) {
+    let (author, committer) = match (ident(repo, "COMMITTER"), ident(repo, "AUTHOR")) {
         (Ok(committer), Ok(author)) => (author, committer),
         (Err(e), _) | (_, Err(e)) => {
             // That is no obstacle as long as no commit is to be made.
@@ -405,7 +412,7 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
         && let Some(head) = head
         && (multi || !puregit::walk::is_ancestor(repo.history(), &their, &head)?)
     {
-        stash::begin_auto(&repo, head, false)?
+        stash::begin_auto(repo, head, false)?
     } else {
         None
     };
@@ -426,20 +433,20 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
         ) && !opts.quiet
             && let Some(h) = head
         {
-            println!("Updating {}..{}", abbrev(&repo, &h), abbrev(&repo, &their));
+            println!("Updating {}..{}", abbrev(repo, &h), abbrev(repo, &their));
         }
-        println!("Created autostash: {}", abbrev(&repo, &id));
+        println!("Created autostash: {}", abbrev(repo, &id));
         if !matches!(
             report.as_ref().map(|r| r.status),
             Ok(MergeStatus::Conflicted | MergeStatus::Uncommitted)
         ) && repo.merge_state()?.is_none()
         {
-            stash::finish_auto(&repo, true, false)?;
+            stash::finish_auto(repo, true, false)?;
         }
     }
     let report = match report {
         Err(puregit::Error::WouldOverwrite(o)) => {
-            return Err(merge_refused(&repo, &their, &o, opts.quiet)?);
+            return Err(merge_refused(repo, &their, &o, opts.quiet)?);
         }
         other => other?,
     };
@@ -500,7 +507,7 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
             }
             return Ok(());
         }
-        MergeStatus::NotFastForward => return not_fast_forward(&repo),
+        MergeStatus::NotFastForward => return not_fast_forward(repo),
         MergeStatus::Unrelated => return Err("refusing to merge unrelated histories".into()),
         MergeStatus::Uncommitted => {
             pending(&mut out);
@@ -521,7 +528,7 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
             if let Some(head) = head.as_ref().filter(|_| !opts.quiet) {
                 if saved.is_none() {
                     out.extend_from_slice(
-                        format!("Updating {}..{}\n", abbrev(&repo, head), abbrev(&repo, &id))
+                        format!("Updating {}..{}\n", abbrev(repo, head), abbrev(repo, &id))
                             .as_bytes(),
                     );
                 }
@@ -567,15 +574,15 @@ pub(super) fn merge(args: &[String], pull: Option<(&str, &str)>) -> CmdResult {
     });
     if stat {
         let trees = [
-            read_commit(&repo, &head)?.tree,
-            read_commit(&repo, &new)?.tree,
+            read_commit(repo, &head)?.tree,
+            read_commit(repo, &new)?.tree,
         ];
         let formats = Formats {
             stat: true,
             summary: true,
             ..Formats::NONE
         };
-        out.extend(tree_stat(&repo, Some(&trees[0]), &trees[1], formats)?);
+        out.extend(tree_stat(repo, Some(&trees[0]), &trees[1], formats)?);
     }
     emit(&out);
     Ok(())

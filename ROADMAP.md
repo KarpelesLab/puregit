@@ -42,8 +42,7 @@ Each item is marked with what there is to build on:
 
 ### Clone, submodules and worktrees
 
-- [ ] `submodule` **[partial]**: support merge, rebase and remote-tracking
-      updates, reusing deinitialized checkouts, and parallel clones.
+- [ ] `submodule` **[partial]**: reuse deinitialized checkouts and clone in parallel.
 
 ### Plumbing for scripts
 
