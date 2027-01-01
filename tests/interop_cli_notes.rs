@@ -234,3 +234,121 @@ fn notes_on_fixups_follow_final_commit() {
     ctx.same(&g, &p, &["notes", "show"]);
     ctx.same(&g, &p, &["show-ref"]);
 }
+
+fn diverge(ctx: &Ctx, name: &str) -> PathBuf {
+    let d = fixture(ctx, name);
+    for args in [
+        &["notes", "add", "-m", "base"][..],
+        &["notes", "--ref=other", "merge", "commits"],
+        &["notes", "append", "-m", "local"],
+        &["notes", "--ref=other", "append", "-m", "remote"],
+        &["notes", "--ref=other", "add", "-m", "added", "HEAD^"],
+    ] {
+        ctx.git_ok(&d, args);
+    }
+    d
+}
+
+#[test]
+fn merge_strategies_and_fast_forwards() {
+    let Some(ctx) = Ctx::new("notes-merge") else {
+        return;
+    };
+    let g = diverge(&ctx, "git");
+    let p = diverge(&ctx, "pure");
+    for strategy in ["ours", "theirs", "union", "cat_sort_uniq"] {
+        ctx.same(
+            &g,
+            &p,
+            &["notes", &format!("--ref={strategy}"), "merge", "commits"],
+        );
+        let cmd = [
+            "notes",
+            &format!("--ref={strategy}"),
+            "merge",
+            "-s",
+            strategy,
+            "other",
+        ];
+        let (_, out) = ctx.same(&g, &p, &cmd);
+        assert!(out.ok(), "{}", out.err());
+        ctx.same(&g, &p, &["show-ref"]);
+        ctx.same(&g, &p, &["notes", &format!("--ref={strategy}"), "show"]);
+    }
+    for cmd in [
+        &["notes", "merge", "ours"][..],
+        &["notes", "merge", "other"],
+        &["notes", "merge", "nonexistent"],
+        &["notes", "--ref=missing", "merge", "nonexistent"],
+    ] {
+        ctx.same_err(&g, &p, cmd);
+        ctx.same(&g, &p, &["show-ref"]);
+    }
+    assert_eq!(std::fs::read(p.join("file")).unwrap(), b"uncommitted");
+}
+
+#[test]
+fn cross_tool_notes_conflicts() {
+    let Some(ctx) = Ctx::new("notes-cross") else {
+        return;
+    };
+    for action in ["--commit", "--abort"] {
+        let g = diverge(&ctx, "git");
+        let p = diverge(&ctx, "pure");
+        let index = std::fs::read(p.join(".git/index")).unwrap();
+        let head = ctx.git_ok(&p, &["rev-parse", "HEAD"]);
+        let path = format!(".git/NOTES_MERGE_WORKTREE/{}", head.trim());
+        let (_, out) = ctx.same_err(&g, &p, &["notes", "merge", "other"]);
+        assert_eq!(out.code, 1);
+        for file in [
+            &path[..],
+            ".git/NOTES_MERGE_PARTIAL",
+            ".git/NOTES_MERGE_REF",
+        ] {
+            assert_eq!(
+                std::fs::read(g.join(file)).unwrap(),
+                std::fs::read(p.join(file)).unwrap(),
+                "{file}"
+            );
+        }
+        if action == "--commit" {
+            for d in [&g, &p] {
+                write(d, &path, "resolved\n");
+            }
+        }
+        ctx.git_ok(&p, &["notes", "merge", action]);
+        ctx.pure_ok(&g, &["notes", "merge", action]);
+        ctx.same(&g, &p, &["show-ref"]);
+        ctx.same(&g, &p, &["notes", "list"]);
+        assert_eq!(index, std::fs::read(p.join(".git/index")).unwrap());
+        for d in [&g, &p] {
+            assert!(!d.join(&path).exists());
+            assert!(!d.join(".git/NOTES_MERGE_REF").exists());
+            assert!(!d.join(".git/NOTES_MERGE_PARTIAL").exists());
+            ctx.git_ok(d, &["fsck", "--no-dangling"]);
+        }
+    }
+}
+
+#[test]
+fn preserve_concurrent_notes_and_resolution() {
+    let Some(ctx) = Ctx::new("notes-race") else {
+        return;
+    };
+    let p = diverge(&ctx, "pure");
+    let head = ctx.git_ok(&p, &["rev-parse", "HEAD"]);
+    let path = format!(".git/NOTES_MERGE_WORKTREE/{}", head.trim());
+    assert_eq!(ctx.pure(&p, &["notes", "merge", "other"]).code, 1);
+    write(&p, &path, "resolved\n");
+    ctx.git_ok(&p, &["notes", "append", "-m", "changed"]);
+    let before = ctx.git_ok(&p, &["show-ref"]);
+    assert!(!ctx.pure(&p, &["notes", "merge", "--commit"]).ok());
+    assert_eq!(before, ctx.git_ok(&p, &["show-ref"]));
+    assert_eq!(std::fs::read(p.join(&path)).unwrap(), b"resolved\n");
+    write(&p, ".git/NOTES_MERGE_WORKTREE/unrelated", "keep");
+    ctx.pure_ok(&p, &["notes", "merge", "--abort"]);
+    assert_eq!(
+        std::fs::read(p.join(".git/NOTES_MERGE_WORKTREE/unrelated")).unwrap(),
+        b"keep"
+    );
+}

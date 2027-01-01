@@ -118,7 +118,8 @@ impl NewWorktree {
 
 /// The files in a git directory, other than refs with a reflog, that name
 /// objects an operation in progress or a user may want back.
-const FILES_WITH_IDS: [&str; 19] = [
+const FILES_WITH_IDS: [&str; 20] = [
+    "NOTES_MERGE_PARTIAL",
     "ORIG_HEAD",
     "FETCH_HEAD",
     "MERGE_HEAD",

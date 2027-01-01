@@ -45,7 +45,6 @@ Each item is marked with what there is to build on:
 
 - [ ] `blame` **[partial]**: reverse attribution, ignored revisions and
       copy and movement detection within and across files.
-- [ ] `notes merge` **[new]**.
 - [ ] `range-diff` and `rerere` **[new]**.
 
 ### Clone, submodules and worktrees

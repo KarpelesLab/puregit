@@ -155,7 +155,9 @@ matches git's HEAD, history, and checkout exactly).
   The `%N` format placeholder prints the note text. Select notes for
   `commit --amend`, `rebase` and `notes copy --for-rewrite` with
   `notes.rewriteRef`. Choose overwrite, ignore, concatenate or
-  `cat_sort_uniq` with `notes.rewriteMode`.
+  `cat_sort_uniq` with `notes.rewriteMode`. Merge histories with
+  `notes merge`. Resolve conflicting notes in `NOTES_MERGE_WORKTREE`
+  and finish with `notes merge --commit` or cancel with `--abort`.
 - **Archives** use `archive` to produce tar, tar.gz, tgz and ZIP files.
   Pathspecs, prefixes, additional files, timestamps, `export-ignore`
   and `export-subst` are supported. `get-tar-commit-id` reads the commit

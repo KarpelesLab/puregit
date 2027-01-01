@@ -1,13 +1,13 @@
 //! The notes porcelain, and cached presentation for log and show.
 use super::*;
+mod merge;
 mod rewrite;
 use puregit::notes::Notes;
 use puregit::vfs::{StdFs, Vfs};
 pub(super) use rewrite::after_rewrite;
 use std::io::{BufRead, Read};
 
-const SYN: &str =
-    "[--ref=<ref>] [list|show|add|append|edit|copy|remove|prune|get-ref] [<options>] [<object>]";
+const SYN: &str = "[--ref=<ref>] [list|show|add|append|edit|copy|remove|prune|merge|get-ref] [<options>] [<object>]";
 const DEFAULT: &str = "refs/notes/commits";
 
 fn full(name: &str) -> String {
@@ -62,6 +62,9 @@ pub(super) fn run(args: &[String]) -> CmdResult {
         }
     }
     let action = args.next().unwrap_or("list");
+    if action == "merge" {
+        return merge::run(&repo, &name, args);
+    }
     if action == "get-ref" {
         println!("{name}");
         return Ok(());

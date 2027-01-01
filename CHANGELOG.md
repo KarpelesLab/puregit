@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Merge notes by annotated object, including fast-forwards, manual
+  three-way resolution, ours, theirs, union and sorted unique lines.
+  Git and puregit can complete each other's stopped notes merges.
+
 - Rewrite selected notes after amend and rebase, including autosquash
   and conflict continuation. Reuse existing blobs for copies and prepare
   notes reference updates together before publishing.
