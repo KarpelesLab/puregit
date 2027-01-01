@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Move registered submodules and their parent directories with `mv`.
+  Reconnect submodules when their parent repository moves. Acquire the
+  index lock before moving files and check submodule links and config
+  locks before renaming directories.
+
 - Move an existing repository with `init --separate-git-dir`, including
   repeated moves and linked worktrees. Check the destination and lock
   the gitfiles before relocating the repository.

@@ -83,6 +83,20 @@ impl WorkDir {
         })
     }
 
+    /// Hold a directory beneath this worktree open with the same restrictions.
+    /// The lookup rejects symlinks in every component.
+    pub fn subdir(&self, rel: &[u8]) -> Result<Self> {
+        let rel = check_rel(rel)?;
+        Ok(Self {
+            root: self
+                .root
+                .open_dir(rel)
+                .map_err(fs_err)?
+                .with_resolve(POLICY),
+            root_path: self.root_path.join(crate::discovery::path_from_bytes(rel)),
+        })
+    }
+
     /// The root directory handle (lookups under the work-tree policy), for
     /// callers that walk the tree themselves.
     pub fn root(&self) -> &Dir {

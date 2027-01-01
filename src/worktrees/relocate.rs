@@ -1,8 +1,10 @@
 //! The working directory's .git file names its private git directory.
 //! That directory has a gitdir file pointing back at .git.
 use super::*;
+mod modules;
 use crate::discovery::path_from_bytes;
 use crate::worktree_fs::{fs_err, to_std_file};
+pub(crate) use modules::ModuleChanges;
 use std::io::Write;
 
 fn relative(from: &Path, to: &Path) -> PathBuf {
@@ -57,7 +59,7 @@ fn gitfile(work: &WorkDir, root: &Path) -> Result<Option<PathBuf>> {
 
 // Stage both links before moving a directory. Failure to acquire a lock
 // leaves the other link untouched, including an existing user's lock.
-struct Update<'a> {
+pub(crate) struct Update<'a> {
     dir: &'a WorkDir,
     file: &'static [u8],
     lock: Vec<u8>,
@@ -192,15 +194,8 @@ impl Repository {
         if src == dst {
             return Ok(());
         }
-        let check_modules = |dir: &WorkDir| -> Result<()> {
-            if dir.kind(b"modules")?.is_some() {
-                return Err(Error::Io(
-                    "cannot relocate a repository containing submodule git directories".into(),
-                ));
-            }
-            Ok(())
-        };
-        check_modules(&WorkDir::open(&src)?)?;
+        let mut modules = ModuleChanges::default();
+        modules.relocate(&work, &path, &src, &dst, self.algo())?;
         let source = WorkDir::open(src.parent().ok_or_else(invalid)?)?;
         let parent = WorkDir::open(dst.parent().ok_or_else(invalid)?)?;
         let from = path_to_bytes(Path::new(src.file_name().ok_or_else(invalid)?));
@@ -220,11 +215,12 @@ impl Repository {
             let admin = real_path(admin)?;
             let root = linked_work_tree(&admin).ok_or_else(invalid)?;
             let links = Links::open(&self, &root, &admin)?;
-            check_modules(&links.admin)?;
+
             if !gitfile(&links.work, &root)?.is_some_and(|p| same_path(&p, &admin)) {
                 return Err(Error::Io("worktree links do not agree".into()));
             }
             let new_admin = dst.join(admin.strip_prefix(&src).map_err(|_| invalid())?);
+            modules.relocate(&links.work, &root, &admin, &new_admin, self.algo())?;
             let relative = links
                 .admin
                 .read_file(b"gitdir")?
@@ -234,7 +230,7 @@ impl Repository {
         // Acquire all locks before moving any user's directory. The handles
         // to administrative files remain valid across the directory rename.
         let main = Update::stage(&work, b".git", &contents(&path, &dst, b"gitdir: ", false)?)?;
-        let mut staged = Vec::new();
+        let mut staged = modules.stage()?;
         for (links, root, admin, relative) in &linked {
             let (front, back) = links.prepare_at(root, admin, *relative)?;
             for update in [front, back].into_iter().flatten() {

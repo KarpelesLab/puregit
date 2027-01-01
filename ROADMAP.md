@@ -56,9 +56,6 @@ Each item is marked with what there is to build on:
       comes from strangers: its names, paths and URLs need git's checks.
 - [ ] `sparse-checkout` **[new]**: skip-worktree entries are respected, but patterns are
       neither read nor applied.
-- [ ] `mv` of a submodule listed in `.gitmodules` **[new]**.
-- [ ] Relocate repositories that contain submodule git directories with
-      `init --separate-git-dir` **[partial]**.
 
 ### Merge, diff and status
 

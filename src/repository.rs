@@ -1335,7 +1335,8 @@ impl Repository {
     ///
     /// All pairs are checked against the index before anything is moved. If
     /// moving one fails nevertheless, the index still records the pairs moved
-    /// up to then, so that it agrees with the work tree.
+    /// up to then, so that it agrees with the work tree. Moves that also
+    /// edit submodule metadata instead try to roll back the batch on failure.
     pub fn mv_all<S, D>(&self, moves: &[(S, D)], overwrite: bool) -> Result<()>
     where
         S: AsRef<[u8]>,
@@ -1348,6 +1349,7 @@ impl Repository {
         }
         let wd = self.work_dir("cannot mv: bare repository has no work tree")?;
 
+        let lock = self.lock_index()?;
         let mut index = self.index()?;
         for (src, dst) in moves {
             let (src, dst) = (src.as_ref(), dst.as_ref());
@@ -1380,6 +1382,10 @@ impl Repository {
             }
         }
 
+        let modules = crate::worktrees::ModuleChanges::moving(self, &index, moves)?;
+        let staged = modules.stage()?;
+        let reconnect = !staged.is_empty();
+        let mut done = 0;
         let mut result = Ok(());
         for (src, dst) in moves {
             let (src, dst) = (src.as_ref(), dst.as_ref());
@@ -1394,6 +1400,7 @@ impl Repository {
             if result.is_err() {
                 break;
             }
+            done += 1;
             // What was tracked at the destination is gone. So is what was in a
             // directory of that name, or a file in the place of a directory
             // leading there: the index cannot hold both.
@@ -1406,7 +1413,18 @@ impl Repository {
                 }
             }
         }
-        self.write_index(&index)?;
+        if (result.is_ok() || !reconnect)
+            && let Err(e) = modules.publish(staged, self, &mut index, lock)
+        {
+            result = Err(e);
+        }
+        if result.is_err() && reconnect {
+            for (from, to) in moves[..done].iter().rev() {
+                if wd.kind(from.as_ref())?.is_none() {
+                    wd.rename(to.as_ref(), from.as_ref())?;
+                }
+            }
+        }
         result
     }
 

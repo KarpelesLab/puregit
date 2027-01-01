@@ -136,14 +136,6 @@ pub(super) fn cmd_mv(args: &[Vec<u8>]) -> CmdResult {
             emit(&out);
             return Err(format!("invalid path '{}'", text(&to)).into());
         }
-        if !can_move_repositories(&wd, &index, &src) {
-            emit(&out);
-            return Err(format!(
-                "cannot move '{}': moving a submodule set up in .gitmodules is not supported",
-                text(&src)
-            )
-            .into());
-        }
         if overwrites && verbose {
             warnings.push(format!("warning: overwriting '{}'", text(&to)));
         }
@@ -222,6 +214,10 @@ pub(super) fn cmd_mv(args: &[Vec<u8>]) -> CmdResult {
         emit(&out);
         return Err(why.into());
     }
+    if dry_run && let Err(e) = repo.check_submodule_moves(&index, &doable) {
+        emit(&out);
+        return Err(plain(e));
+    }
     if verbose || dry_run {
         for (src, to) in doable.iter().chain(&inside) {
             out.extend_from_slice(&[b"Renaming ", &src[..], b" to ", to, b"\n"].concat());
@@ -232,21 +228,7 @@ pub(super) fn cmd_mv(args: &[Vec<u8>]) -> CmdResult {
         // The source's directory stays, even when this empties it (as in git).
         // Whatever is at a destination was judged above; an index entry left there
         // by a file that is gone is no obstacle.
-        repo.mv_all(&doable, true)?;
+        repo.mv_all(&doable, true).map_err(plain)?;
     }
     Ok(())
-}
-
-/// Whether the repositories tracked at or beneath `path` can simply be moved.
-/// Not so if `.gitmodules` may record where they are, or if a `.git` file in
-/// one points at its repository, which in turn points back.
-fn can_move_repositories(wd: &WorkDir, index: &puregit::index::Index, path: &[u8]) -> bool {
-    let mut modules = (index.entries.iter())
-        .filter(|e| e.mode & 0o170000 == 0o160000 && under(&e.path, path))
-        .peekable();
-    if modules.peek().is_none() {
-        return true;
-    }
-    spec_kind(wd, b".gitmodules").is_none()
-        && modules.all(|e| spec_kind(wd, [&e.path[..], b"/.git"].concat()) != Some(FileType::File))
 }

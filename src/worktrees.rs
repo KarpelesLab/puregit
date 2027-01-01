@@ -17,6 +17,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 mod relocate;
+pub(crate) use relocate::ModuleChanges;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 

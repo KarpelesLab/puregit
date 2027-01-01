@@ -1199,3 +1199,93 @@ fn separating_with_a_busy_link_preserves_every_checkout() {
     );
     pair.agree(&["main", "wt"]);
 }
+
+fn with_named_submodule(ctx: &Ctx) -> Pair<'_> {
+    let pair = Pair::new(ctx);
+    for root in pair.roots() {
+        let sup = root.join("sup");
+        std::fs::create_dir(&sup).unwrap();
+        ctx.git_init(&sup, &[]);
+        ctx.git_ok(
+            &sup,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                "--name",
+                "example.lib",
+                "../main",
+                "sm",
+            ],
+        );
+        ctx.git_ok(&sup, &["commit", "-qm", "module"]);
+        std::fs::create_dir(sup.join("dir")).unwrap();
+    }
+    pair.write("sup/sm/a", "dirty\n")
+        .write("sup/sm/file", "untracked\n");
+    pair
+}
+
+#[test]
+fn moving_registered_submodules() {
+    let ctx = ctx!("wt-mv-module");
+    let pair = with_named_submodule(&ctx);
+    pair.same("sup", &["mv", "-n", "sm", "dir"])
+        .step("sup", &["mv", "-v", "sm", "dir"], &["sup", "sup/dir/sm"])
+        .step(
+            "sup",
+            &["mv", "-v", "dir", "renamed"],
+            &["sup", "sup/renamed/sm"],
+        )
+        .step(
+            "sup",
+            &["mv", "renamed/sm", "new name"],
+            &["sup", "sup/new name"],
+        )
+        .same("sup", &["diff", "--cached"])
+        .same("sup/new name", &["rev-parse", "--show-toplevel"]);
+    pair.setup(
+        "sup",
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.example.lib.branch",
+            "main",
+        ],
+    )
+    .refused("sup", &["mv", "new name", "moved"], "stage your changes")
+    .agree(&["sup", "sup/new name"])
+    .setup("sup", &["add", ".gitmodules"])
+    .step("sup", &["mv", "new name", "moved"], &["sup", "sup/moved"]);
+}
+
+#[test]
+fn relocating_a_superproject_and_refusing_busy_module_config() {
+    let ctx = ctx!("wt-init-module");
+    let pair = with_named_submodule(&ctx);
+    let sup = pair.pure.join("sup");
+    let lock = sup.join(".git/modules/example.lib/config.lock");
+    std::fs::write(&lock, b"busy").unwrap();
+    assert_ne!(ctx.pure(&sup, &["mv", "sm", "dir"]).code, 0);
+    assert_eq!(std::fs::read(&lock).unwrap(), b"busy");
+    std::fs::remove_file(lock).unwrap();
+    pair.agree(&["sup", "sup/sm"]);
+    let status = ctx.git_ok(&sup, &["status", "--porcelain"]);
+    for dest in ["../separate", "../again"] {
+        ctx.pure_ok(&sup, &["init", "--separate-git-dir", dest]);
+        assert_eq!(ctx.git_ok(&sup, &["status", "--porcelain"]), status);
+        assert_eq!(
+            ctx.git_ok(&sup.join("sm"), &["status", "--porcelain"]),
+            " M a\n?? file\n"
+        );
+        assert_eq!(
+            ctx.git_ok(&sup.join("sm"), &["rev-parse", "--show-toplevel"])
+                .trim()
+                .replace('\\', "/"),
+            slashed(&sup.join("sm"))
+        );
+    }
+}
