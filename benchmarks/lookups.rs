@@ -64,6 +64,26 @@ fn main() {
             assert_eq!(black_box(refs.resolve(name)).unwrap(), id);
         }
     });
+    for edit in &edits {
+        repo.write_reflog_only(
+            &edit.name,
+            &puregit::oid::ObjectId::zero(repo.algo()),
+            &id,
+            "created",
+        );
+    }
+    refs.pack_refs(repo.objects(), true, true).unwrap();
+    measure("Reading 100 reflogs in a table with 1,501 logs", || {
+        for i in 0..100 {
+            let name = &edits[(i * 37) % edits.len()].name;
+            assert!(
+                black_box(refs.table_log(name))
+                    .unwrap()
+                    .unwrap()
+                    .ends_with(b"created\n")
+            );
+        }
+    });
     drop(repo);
     std::fs::remove_dir_all(root).unwrap();
 }

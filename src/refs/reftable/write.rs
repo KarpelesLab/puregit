@@ -371,8 +371,7 @@ impl<'a, V: Vfs> Update<'a, V> {
             return Err(invalid());
         }
         let mut tx = Self::acquire(Root::Here(fs))?;
-        let index = Stack::load(fs, algo, false)?
-            .max
+        let index = lookup::max_index(fs, algo)?
             .checked_add(1)
             .ok_or_else(invalid)?;
         let mut block = Section::default();

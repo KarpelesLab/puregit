@@ -206,6 +206,7 @@ impl Stack {
                 body.get(offset + 4..end).ok_or_else(invalid)?,
                 offset + 4 - start,
                 Some((min, max)),
+                None,
             )?;
             offset = if block > len && body.get(end) == Some(&0) {
                 start + block
@@ -242,7 +243,7 @@ impl Stack {
             if data.len() != size || used == 0 {
                 return Err(invalid());
             }
-            self.records(algo, &data, 4 + prefix, None)?;
+            self.records(algo, &data, 4 + prefix, None, None)?;
             take(&mut input, used)?;
             prefix = 0;
         }
@@ -258,7 +259,8 @@ impl Stack {
         data: &[u8],
         prefix: usize,
         range: Option<(u64, u64)>,
-    ) -> Result<()> {
+        only_log: Option<&str>,
+    ) -> Result<bool> {
         let n = data.len().checked_sub(2).ok_or_else(invalid)?;
         let count = int(&data[n..]) as usize;
         let end = n.checked_sub(count * 3).ok_or_else(invalid)?;
@@ -316,6 +318,9 @@ impl Stack {
                 if key[at] != 0 {
                     return Err(invalid());
                 }
+                if only_log.is_some_and(|target| &key[..at] > target.as_bytes()) {
+                    return Ok(true);
+                }
                 let binary_key = &key;
                 let key = (name(&key[..at])?, !int(&key[at + 1..]));
                 match kind {
@@ -338,6 +343,9 @@ impl Stack {
                         let time = var(&mut input)?;
                         let tz = int(take(&mut input, 2)?) as i16;
                         let msg = bytes(&mut input)?;
+                        if only_log.is_some_and(|target| key.0 != target) {
+                            continue;
+                        }
                         if let Some(raw) = &mut self.raw {
                             raw.logs.insert(
                                 binary_key.clone(),
@@ -368,7 +376,7 @@ impl Stack {
         if restarts.next().is_some() {
             return Err(invalid());
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn resolved(&self) -> BTreeMap<String, ObjectId> {
@@ -397,7 +405,7 @@ impl Stack {
 }
 
 mod lookup;
-pub(super) use lookup::lookup;
+pub(super) use lookup::{log, lookup};
 mod worktree;
 use worktree::Root;
 mod write;

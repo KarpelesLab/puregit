@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Seek individual reflogs through reftable indexes. Avoid walking every
+  ref for log-only updates. Benchmark indexed log reads each week.
+
 - Migrate between files and reftable storage with checked staging and
   rollback. Keep annotated tag targets, symbolic refs, root refs and
   reflogs. Add dry runs, optional reflog omission and the refs list,

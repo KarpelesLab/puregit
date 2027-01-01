@@ -664,14 +664,7 @@ impl<V: Vfs> RefStore<V> {
         if !fs.exists("reftable/tables.list") {
             return Ok(None);
         }
-        let mut result = None;
-        let stack = reftable::Stack::load(&*fs, self.algo, true)?;
-        for ((key, _), line) in stack.logs {
-            if key == path {
-                result.get_or_insert_with(Vec::new).extend(line);
-            }
-        }
-        Ok(result)
+        reftable::log(&*fs, self.algo, path)
     }
 
     /// Reconstruct file-format reflog data from the table stack, oldest first.

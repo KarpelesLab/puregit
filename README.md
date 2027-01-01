@@ -94,7 +94,10 @@ matches git's HEAD, history, and checkout exactly).
   before publication. Large transactions use multiple blocks, with
   separate indexes for refs and compressed logs. Individual ref lookups
   seek through the index from newest to oldest and binary search the
-  restart points in each candidate block. Writes automatically combine
+  restart points in each candidate block. A single reflog read follows
+  the log index and inflates only the blocks covering that name. Appending
+  a log uses table headers and footers to find the next transaction number.
+  Writes automatically combine
   similarly sized recent tables and leave a large base table in place.
   Linked worktrees keep private refs and reflogs in their own stacks.
   Updates lock and validate every affected stack before publishing.

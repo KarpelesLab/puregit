@@ -24,6 +24,47 @@ pub(in crate::refs) fn lookup(
     })
 }
 
+/// Decode only the log blocks intersecting the key range for one name.
+/// Process stacks oldest first so later tombstones cancel older lines.
+pub(in crate::refs) fn log(fs: &impl Vfs, algo: HashAlgo, name: &str) -> Result<Option<Vec<u8>>> {
+    with_list(fs, |list| {
+        let mut stack = Stack::default();
+        for file in core::str::from_utf8(list).map_err(|_| invalid())?.lines() {
+            let mut source = Source::open(fs, &table_path(file)?)?;
+            source.read_log(algo, name, &mut stack)?;
+        }
+        if stack.logs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(stack.logs.into_values().flatten().collect()))
+    })
+}
+
+/// For a log-only append the validated tables' high water marks are
+/// enough. Avoid materializing every live reference under the writer lock.
+#[cfg(feature = "std")]
+pub(super) fn max_index(fs: &impl Vfs, algo: HashAlgo) -> Result<u64> {
+    with_list(fs, |list| {
+        let mut max = 0;
+        for file in core::str::from_utf8(list).map_err(|_| invalid())?.lines() {
+            let mut source = Source::open(fs, &table_path(file)?)?;
+            max = max.max(source.layout(algo)?.max);
+        }
+        Ok(max)
+    })
+}
+
+struct Layout {
+    header: usize,
+    limit: u64,
+    alignment: u64,
+    min: u64,
+    max: u64,
+    ref_index: u64,
+    log_start: u64,
+    log_index: u64,
+}
+
 enum Source {
     Memory(Vec<u8>),
     #[cfg(feature = "std")]
@@ -79,7 +120,7 @@ impl Source {
         }
     }
 
-    fn find(&mut self, algo: HashAlgo, needle: &[u8]) -> Result<Hit> {
+    fn layout(&mut self, algo: HashAlgo) -> Result<Layout> {
         let first = self.read(0, 28)?;
         let header = header_len(&first, algo)?;
         let mut head = [0; 28];
@@ -92,9 +133,110 @@ impl Source {
             .ok_or_else(invalid)?;
         let footer = self.read(limit, footer_len)?;
         validate_footer(&head[..header], &footer)?;
-        let alignment = int(&head[5..8]);
-        let delta = int(&head[16..24]) - int(&head[8..16]);
-        let mut pos = int(&footer[header..header + 8]);
+        Ok(Layout {
+            header,
+            limit,
+            alignment: int(&head[5..8]),
+            min: int(&head[8..16]),
+            max: int(&head[16..24]),
+            ref_index: int(&footer[header..header + 8]),
+            log_start: int(&footer[header + 24..header + 32]),
+            log_index: int(&footer[header + 32..header + 40]),
+        })
+    }
+
+    fn inflate_log(&mut self, at: u64, limit: u64, size: usize) -> Result<(Vec<u8>, usize)> {
+        if at >= limit {
+            return Err(invalid());
+        }
+        match self {
+            Self::Memory(data) => {
+                crate::compress::inflate_counted(&data[at as usize..limit as usize], size)
+            }
+            #[cfg(feature = "std")]
+            Self::File(file, _) => {
+                use std::io::{BufReader, Read, Seek, SeekFrom};
+                file.seek(SeekFrom::Start(at))?;
+                crate::compress::inflate_reader(&mut BufReader::new(file.take(limit - at)), size)
+            }
+        }
+    }
+
+    fn read_log(&mut self, algo: HashAlgo, name: &str, stack: &mut Stack) -> Result<()> {
+        let Layout {
+            header,
+            limit,
+            log_start,
+            log_index,
+            ..
+        } = self.layout(algo)?;
+        let mut pos = if log_index == 0 { log_start } else { log_index };
+        let mut searching = log_index != 0;
+        let mut depth = 0;
+        // Each key is name, NUL, then the inverted update index. The
+        // shortest key sorting before all entries for this name is enough.
+        let mut needle = name.as_bytes().to_vec();
+        needle.push(0);
+        loop {
+            let prefix = if pos == 0 { header } else { 0 };
+            let offset = pos.checked_add(prefix as u64).ok_or_else(invalid)?;
+            if offset == limit && !searching {
+                return Ok(());
+            }
+            if pos < log_start || offset > limit || limit - offset < 4 {
+                return Err(invalid());
+            }
+            let info = self.read(offset, 4)?;
+            let kind = info[0];
+            let length = int(&info[1..]) as usize;
+            if kind == b'i' && searching {
+                if pos == 0 || length < 4 || length as u64 > limit - pos || depth >= 64 {
+                    return Err(invalid());
+                }
+                let data = self.read(offset + 4, length - 4)?;
+                match search(&data, 4, b'i', algo, 0, &needle)? {
+                    Hit::Index(child) if child < pos => {
+                        pos = child;
+                        depth += 1;
+                        continue;
+                    }
+                    Hit::Next => return Ok(()),
+                    _ => return Err(invalid()),
+                }
+            }
+            if !searching && (kind == b'i' || (pos == 0 && kind == b'r')) {
+                return Ok(());
+            }
+            if kind != b'g' || (searching && depth == 0) {
+                return Err(invalid());
+            }
+            searching = false;
+            // Log lengths are uncompressed. Advance by the exact number
+            // of input bytes consumed by the zlib stream, with no padding.
+            let size = length.checked_sub(prefix + 4).ok_or_else(invalid)?;
+            let (data, used) = self.inflate_log(offset + 4, limit, size)?;
+            if data.len() != size || used == 0 {
+                return Err(invalid());
+            }
+            if stack.records(algo, &data, prefix + 4, None, Some(name))? {
+                return Ok(());
+            }
+            pos = offset + 4 + used as u64;
+        }
+    }
+
+    fn find(&mut self, algo: HashAlgo, needle: &[u8]) -> Result<Hit> {
+        let Layout {
+            header,
+            limit,
+            alignment,
+            min,
+            max,
+            ref_index,
+            ..
+        } = self.layout(algo)?;
+        let delta = max - min;
+        let mut pos = ref_index;
         let indexed = pos != 0;
         let mut depth = 0;
         loop {

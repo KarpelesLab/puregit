@@ -85,13 +85,23 @@ fn read_compacted_git_tables_and_log_blocks() {
             }
         }
         assert!(repo.refs().resolve("refs/heads/branch55").is_err());
-        assert_eq!(
-            repo.refs().table_logs().unwrap()["HEAD"]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count(),
-            1
-        );
+        let logs = repo.refs().table_logs().unwrap();
+        assert_eq!(logs["HEAD"].iter().filter(|&&b| b == b'\n').count(), 1);
+        for name in [
+            "HEAD",
+            "refs/heads/branch0",
+            "refs/heads/branch1499",
+            "refs/heads/branch999",
+            "refs/heads/branch55",
+            "refs/heads/main",
+            "refs/zzzz",
+        ] {
+            assert_eq!(
+                repo.refs().table_log(name).unwrap().as_ref(),
+                logs.get(name),
+                "{name}"
+            );
+        }
     }
 }
 
@@ -675,4 +685,36 @@ fn migrate_git_written_tables_with_many_logs_and_an_older_branch_tip() {
             );
         }
     }
+}
+
+#[test]
+fn reflog_index_spans_compressed_blocks_and_honors_tombstones() {
+    let Some(c) = context("log-index") else {
+        return;
+    };
+    let d = c.dir("log-index");
+    c.git_ok(&d, &["init", "-q", "-b", "main", "--ref-format=files"]);
+    c.git_ok(&d, &["commit", "-qm", "start", "--allow-empty"]);
+    let log = d.join(".git/logs/refs/heads/main");
+    let line = std::fs::read(&log).unwrap();
+    let long = line.repeat(700);
+    std::fs::write(&log, &long).unwrap();
+    c.pure_ok(&d, &["refs", "migrate", "--ref-format=reftable"]);
+    let repo = puregit::Repository::open(&d).unwrap();
+    let key = "refs/heads/main";
+    assert_eq!(repo.refs().table_log(key).unwrap().unwrap(), long);
+    assert!(repo.refs().table_log("refs/heads/mai").unwrap().is_none());
+    assert!(repo.refs().table_log("refs/heads/main2").unwrap().is_none());
+    assert_eq!(repo.reflog_expire(key, i64::MAX).unwrap(), 700);
+    assert!(repo.refs().table_log(key).unwrap().is_none());
+    let id = repo.head_id().unwrap();
+    repo.write_reflog_only(key, &id, &id, "new record");
+    let only = repo.refs().table_log(key).unwrap().unwrap();
+    assert!(only.ends_with(b"\tnew record\n"));
+    assert_eq!(only, repo.refs().table_logs().unwrap()[key]);
+    c.git_ok(&d, &["fsck", "--strict"]);
+    assert_eq!(
+        c.git_ok(&d, &["reflog", "show", "--format=%gs", "main"]),
+        "new record\n"
+    );
 }
