@@ -7,6 +7,8 @@ use puregit::transport::{Service, Transport};
 pub(super) fn connect<T>(
     url: &str,
     algo: HashAlgo,
+    cfg: &Config,
+    remote: &str,
     run: impl FnOnce(&mut dyn Transport, Option<&Repository>) -> Result<T, Fail>,
 ) -> Result<T, Fail> {
     if let Some(path) = clone::local_clone_source(url) {
@@ -18,7 +20,7 @@ pub(super) fn connect<T>(
             Some(&source),
         );
     }
-    let _ = algo;
+    let _ = (algo, cfg, remote);
     if url.starts_with("git://") {
         return run(
             &mut puregit::transport::git::GitTransport::from_url(url, algo)?,
@@ -28,7 +30,8 @@ pub(super) fn connect<T>(
     if url.starts_with("https://") || url.starts_with("http://") {
         #[cfg(feature = "http")]
         return run(
-            &mut puregit::transport::http::HttpTransport::new(url.to_owned(), algo),
+            &mut puregit::transport::http::HttpTransport::new(url.to_owned(), algo)
+                .with_config(cfg, Some(remote))?,
             None,
         );
         #[cfg(not(feature = "http"))]
@@ -51,8 +54,13 @@ pub(super) fn connect<T>(
     Err(format!("'{url}' does not appear to be a git repository").into())
 }
 
-pub(super) fn advertisement(url: &str, algo: HashAlgo) -> Result<RefAdvertisement, Fail> {
-    connect(url, algo, |transport, _| {
+pub(super) fn advertisement(
+    url: &str,
+    algo: HashAlgo,
+    cfg: &Config,
+    remote: &str,
+) -> Result<RefAdvertisement, Fail> {
+    connect(url, algo, cfg, remote, |transport, _| {
         Ok(transport.discover(Service::UploadPack)?)
     })
 }
@@ -147,6 +155,8 @@ pub(super) fn ls_remote(args: &[String]) -> CmdResult {
     connect(
         &url,
         repo.as_ref().map_or(HashAlgo::Sha1, Repository::algo),
+        &cfg,
+        &name,
         |transport, local| {
             let advert = transport.discover(Service::UploadPack)?;
             let mut found = false;
@@ -205,6 +215,8 @@ pub(super) fn follow_tags(
     repo: &mut Repository,
     url: &str,
     mut tags: TagCandidates,
+    cfg: &Config,
+    remote: &str,
 ) -> Result<Vec<puregit::protocol::AdvertisedRef>, Fail> {
     tags.retain(|name, (_, target)| {
         puregit::refs::is_valid_ref_name(name) && repo.objects().contains(target)
@@ -215,7 +227,7 @@ pub(super) fn follow_tags(
         .map(|(name, (id, _))| (name.as_str(), *id))
         .collect::<BTreeMap<_, _>>();
     if !missing.is_empty() {
-        connect(url, repo.algo(), |transport, _| {
+        connect(url, repo.algo(), cfg, remote, |transport, _| {
             let mut ad = transport.discover(Service::UploadPack)?;
             ad.refs
                 .retain(|r| missing.get(r.name.as_str()) == Some(&r.id));

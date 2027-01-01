@@ -200,7 +200,7 @@ fn fetch_one(
     if !opts.dry && !opts.no_write && !append {
         StdFs::new(repo.git_dir()).write("FETCH_HEAD", b"")?;
     }
-    network::connect(&url, repo.algo(), |transport, local| {
+    network::connect(&url, repo.algo(), cfg, name, |transport, local| {
         let mut ad = transport.discover(Service::UploadPack)?;
         let names: BTreeSet<_> = ad.refs.iter().map(|r| r.name.as_str()).collect();
         let mut negative = Vec::new();
@@ -393,7 +393,7 @@ fn fetch_one(
     if opts.dry {
         return Ok(Vec::new());
     }
-    for source in network::follow_tags(repo, &url, follow)? {
+    for source in network::follow_tags(repo, &url, follow, cfg, name)? {
         if updates.contains_key(&source.name) {
             continue;
         }

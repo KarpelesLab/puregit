@@ -125,8 +125,8 @@ names are not converted between Unicode forms (`core.precomposeUnicode`).
 
 ## 6. Network and server
 
-- [ ] `http.proxy`, `http.extraHeader` and the other `http.*`
-      settings **[new]**.
+- [ ] `http.*` **[partial]**: cookie files, low-speed limits, client
+      certificates and remaining TLS and proxy options.
 - [ ] `~/.ssh/config` **[partial]**: `Include`, `Match`, token expansion, `ProxyJump`.
 - [ ] Push options, signed pushes and `receive.shallowUpdate` **[new]**.
 - [ ] Streaming **[partial]**: smart HTTP still buffers client push bodies, gzip

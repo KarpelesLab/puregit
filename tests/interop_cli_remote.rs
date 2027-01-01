@@ -394,3 +394,68 @@ fn rebase_pull_after_upstream_rewrite() {
     );
     c.fsck_clean(&p);
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn http_settings_reach_proxy() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+    let Some(c) = Ctx::new("http-options") else {
+        return;
+    };
+    let p = &c.copy("via-proxy");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    for (key, value) in [
+        ("remote.origin.url", "http://repo.invalid/team/project"),
+        ("http.proxy", "http://127.0.0.1:1"),
+        ("remote.origin.proxy", &proxy),
+        ("http.userAgent", "test-client/1"),
+        ("http.version", "HTTP/1.1"),
+        ("http.http://repo.invalid/team.extraHeader", "X-Team: blue"),
+        (
+            "http.http://repo.invalid/other.extraHeader",
+            "X-Other: unrelated",
+        ),
+    ] {
+        c.git_ok(p, &["config", key, value]);
+    }
+    let worker = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut head = String::new();
+            let mut reader = BufReader::new(&socket);
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+            }
+            let mut reply =
+                puregit::protocol::pktline::encode_data(b"# service=git-upload-pack\n").unwrap();
+            reply.extend_from_slice(b"0000");
+            reply.extend(
+                puregit::protocol::pktline::encode_data(
+                    b"1111111111111111111111111111111111111111 refs/heads/main\0ofs-delta\n",
+                )
+                .unwrap(),
+            );
+            reply.extend_from_slice(b"0000");
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",reply.len()).unwrap();
+            socket.write_all(&reply).unwrap();
+            let head = head.to_ascii_lowercase();
+            assert!(head.starts_with("get http://repo.invalid/team/project/info/refs?service=git-upload-pack http/1.1"),"{head}");
+            assert!(head.contains("user-agent: test-client/1"), "{head}");
+            assert!(head.contains("x-team: blue"), "{head}");
+            assert!(!head.contains("x-other:"), "{head}");
+        }
+    });
+    let args = &["ls-remote", "origin"];
+    let run = |tool| c.run_full(tool, p, args, None, &[("NO_PROXY", ""), ("no_proxy", "")]);
+    let a = run(support::Tool::Git);
+    assert!(a.ok(), "{}", a.err());
+    let b = run(support::Tool::Pure);
+    support::assert_same(args, &a, &b);
+    worker.join().unwrap();
+}

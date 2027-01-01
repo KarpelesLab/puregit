@@ -300,7 +300,7 @@ pub(super) fn run(args: &[String]) -> CmdResult {
         urls.push(network::url(&cfg, &remote, true));
     }
     for url in urls {
-        network::connect(&url, repo.algo(), |transport, _| {
+        network::connect(&url, repo.algo(), &cfg, &remote, |transport, _| {
             let ad = transport.discover(Service::ReceivePack)?;
             let refs = ad.refs.iter().map(|r| (r.name.clone(), r.id)).collect();
             let mut updates = Vec::new();

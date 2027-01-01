@@ -37,6 +37,7 @@ const MAX_LOOSE_OBJECT: usize = 512 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct DumbConfig {
     pub base_url: String,
+    pub settings: super::http::config::Settings,
     pub algo: HashAlgo,
     pub auth: Option<String>,
     pub follow_redirects: bool,
@@ -50,10 +51,10 @@ impl DumbConfig {
     fn get(&self, url: &str) -> Result<Option<Vec<u8>>> {
         let mut req = rsurl::Request::new("GET", url)
             .map_err(|e| Error::Io(e.to_string()))?
-            .header("User-Agent", concat!("puregit/", env!("CARGO_PKG_VERSION")))
-            .follow_redirects(self.follow_redirects)
             .max_redirs(self.max_redirects);
-        if let Some(auth) = &self.auth {
+        let origin = super::http::config::same_origin(&self.base_url, url);
+        req = self.settings.apply(req, origin, self.follow_redirects)?;
+        if origin && let Some(auth) = &self.auth {
             req = req.header("Authorization", auth);
         }
         let response = req.send().map_err(|e| Error::Io(e.to_string()))?;

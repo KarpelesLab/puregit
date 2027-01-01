@@ -153,6 +153,11 @@ matches git's HEAD, history, and checkout exactly).
   handler and a `git://` daemon. Smart HTTP fetches stream a single
   pack to disk, including shallow and filtered protocol v2 responses.
   The multi-pack `packfile-uris` path still buffers the response.
+  The CLI and `HttpTransport::with_config` read URL-specific `http.proxy`,
+  `http.extraHeader`, `http.userAgent`, `http.followRedirects`, `http.version`,
+  `http.sslCAInfo` and `http.sslCAPath`. A remote's proxy overrides the
+  HTTP default. Custom headers stay on the original origin. With these
+  headers set, discovery only follows redirects within that origin.
   CGI and stateless RPC commands stream outgoing packs and stage incoming
   uncompressed pushes on disk. Embedded servers can use `upload_pack_to`,
   `serve_v2_upload_pack_to` and `receive_pack_from` for streaming I/O.

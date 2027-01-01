@@ -328,7 +328,7 @@ pub(super) fn upstream(args: &[String]) -> CmdResult {
 fn show(repo: &Repository, cfg: &Config, name: &str, offline: bool) -> CmdResult {
     let url = network::url(cfg, name, false);
     let advert = (!offline)
-        .then(|| network::advertisement(&url, repo.algo()))
+        .then(|| network::advertisement(&url, repo.algo(), cfg, name))
         .transpose()?;
     println!("* remote {name}\n  Fetch URL: {url}");
     for push in network::urls(cfg, name, true) {

@@ -13,6 +13,7 @@
 //! shaping and response parsing are sans-IO ([`crate::protocol`]); this type
 //! owns only the HTTP round-trips and the smart-HTTP envelope.
 
+pub(crate) mod config;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -49,6 +50,7 @@ type CredentialFn = Arc<dyn Fn(&AuthChallenge) -> Option<(String, String)>>;
 #[derive(Clone)]
 pub struct HttpTransport {
     base_url: String,
+    settings: config::Settings,
     algo: HashAlgo,
     /// A pre-built `Authorization` header value (e.g. `Basic <base64>`), sent on
     /// every request when set. `None` for anonymous access. Populated preemptively
@@ -105,6 +107,7 @@ impl HttpTransport {
     pub fn new(base_url: impl Into<String>, algo: HashAlgo) -> Self {
         HttpTransport {
             base_url: base_url.into(),
+            settings: config::Settings::default(),
             algo,
             auth: None,
             credential: None,
@@ -200,13 +203,17 @@ impl HttpTransport {
         loop {
             let mut req = rsurl::Request::new(method, url)
                 .map_err(map_rsurl_err)?
-                .header("User-Agent", USER_AGENT)
-                .follow_redirects(self.follow_redirects)
                 .max_redirs(self.max_redirects);
+            let origin = config::same_origin(&self.base_url, url);
+            req = self.settings.apply(
+                req,
+                origin,
+                self.follow_redirects && (!self.settings.initial_only || method == "GET"),
+            )?;
             for (name, value) in headers {
                 req = req.header(name, value);
             }
-            if let Some(auth) = &self.auth {
+            if origin && let Some(auth) = &self.auth {
                 req = req.header("Authorization", auth);
             }
             if let Some(body) = body {
@@ -238,14 +245,57 @@ impl HttpTransport {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<rsurl::Response> {
-        let response = self.send_once(method, url, headers, body, rsurl::Request::send)?;
-        if response.status == 401 && self.authenticate(url, &response.headers) {
-            return self.send_once(method, url, headers, body, rsurl::Request::send);
+        let mut target = url.to_string();
+        let mut retried = false;
+        let mut hops = 0;
+        loop {
+            let mut response =
+                self.send_once(method, &target, headers, body, rsurl::Request::send)?;
+            if response.status == 401 && !retried && self.authenticate(&target, &response.headers) {
+                retried = true;
+                continue;
+            }
+            if self.settings.custom_headers()
+                && self.follow_redirects
+                && method == "GET"
+                && matches!(response.status, 301 | 302 | 303 | 307 | 308)
+                && let Some(location) = response.header("Location")
+            {
+                if hops >= self.max_redirects {
+                    return Err(Error::Protocol("too many HTTP redirects".into()));
+                }
+                let next = if location.starts_with('/') && !location.starts_with("//") {
+                    let (scheme, rest) = target
+                        .split_once("://")
+                        .ok_or_else(|| Error::Protocol("invalid redirect".into()))?;
+                    format!(
+                        "{scheme}://{}{location}",
+                        rest.split('/').next().unwrap_or_default()
+                    )
+                } else {
+                    location.to_string()
+                };
+                validate_base_url(&next)?;
+                if !config::same_origin(&self.base_url, &next) {
+                    return Err(Error::Protocol(
+                        "refusing cross-origin redirect with extra headers".into(),
+                    ));
+                }
+                target = next;
+                hops += 1;
+                continue;
+            }
+            if hops > 0 {
+                response.final_url = target;
+            }
+            return Ok(response);
         }
-        Ok(response)
     }
 
     fn authenticate(&mut self, url: &str, headers: &[(String, String)]) -> bool {
+        if !config::same_origin(&self.base_url, url) {
+            return false;
+        }
         let Some(callback) = self.credential.as_ref() else {
             return false;
         };
@@ -511,6 +561,7 @@ impl HttpTransport {
         DumbConfig {
             base_url: self.active_base().trim_end_matches('/').to_string(),
             algo: self.algo,
+            settings: self.settings.clone(),
             auth: self.auth.clone(),
             follow_redirects: self.follow_redirects,
             max_redirects: self.max_redirects,

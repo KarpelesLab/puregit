@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Apply HTTP configuration by URL and remote. Support proxy overrides,
+  repeated extra headers and resets, user agent, protocol version, initial
+  redirects and custom CA paths for smart and dumb HTTP.
+
 - Stream stateless fetch results and incoming pushes in `http-backend`,
   `upload-pack` and `receive-pack`. Check HTTP body lengths before
   updating any reference, including deletion-only pushes.

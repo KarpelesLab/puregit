@@ -123,7 +123,8 @@ fn alternate(path: &Path, algo: HashAlgo) -> Result<String, Fail> {
 pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
     let opts = parse(args)?;
     let original = &opts.positional[0];
-    let url = puregit::remote::rewrite_url(&Config::of_user()?, original, false);
+    let config = Config::of_user()?;
+    let url = puregit::remote::rewrite_url(&config, original, false);
     let dir = opts.positional.get(1).cloned().unwrap_or_else(|| {
         let name = dir_from_url(original);
         if opts.bare {
@@ -149,7 +150,8 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
     let origin = &opts.origin;
     let plain = !url.starts_with("file://") && !opts.no_local;
     let single = opts.single.unwrap_or(opts.depth.is_some());
-    network::connect(&url, HashAlgo::Sha1, |transport, local| {
+    let algo = HashAlgo::Sha1;
+    network::connect(&url, algo, &config, origin, |transport, local| {
         let mut ad = transport.discover(Service::UploadPack)?;
         let algo = ad.object_format;
         let mut remote_head = ad
@@ -384,7 +386,9 @@ pub(super) fn cmd_clone(args: &[String]) -> CmdResult {
             )?
             .refs
         };
-        refs.extend(network::follow_tags(&mut repo, &url, follow)?);
+        refs.extend(network::follow_tags(
+            &mut repo, &url, follow, &config, origin,
+        )?);
         for r in refs {
             if r.name == "HEAD" {
                 continue;
