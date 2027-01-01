@@ -1,5 +1,7 @@
 //! Read submodules from gitlinks and .gitmodules. Paths and URLs supplied
 //! by a project must be checked before they can be used for checkout.
+mod parallel;
+mod reconnect;
 mod update;
 use super::*;
 use puregit::config::Config;
@@ -11,6 +13,7 @@ const SYN: &str = "[--quiet] [status|init|update|sync|add|foreach] [<options>] [
 #[derive(Default)]
 struct Options {
     quiet: bool,
+    jobs: Option<usize>,
     recursive: bool,
     init: bool,
     force: bool,
@@ -263,6 +266,18 @@ pub(super) fn run(args: &[String]) -> CmdResult {
             "--checkout" | "--merge" | "--rebase" if action == "update" => {
                 opts.strategy = Some(arg[2..].to_owned())
             }
+            "-j" | "--jobs" if action == "update" => {
+                opts.jobs = Some(
+                    args.next()
+                        .ok_or_else(|| usage("submodule", SYN))?
+                        .parse()
+                        .map_err(|_| usage("submodule", SYN))?,
+                );
+            }
+            s if action == "update" && (s.starts_with("--jobs=") || s.starts_with("-j")) => {
+                let n = s.strip_prefix("--jobs=").unwrap_or(&s[2..]);
+                opts.jobs = Some(n.parse().map_err(|_| usage("submodule", SYN))?);
+            }
             "--remote" if action == "update" => opts.remote = true,
             "--no-remote" if action == "update" => opts.remote = false,
             "--name" if action == "add" => {
@@ -309,9 +324,17 @@ pub(super) fn run(args: &[String]) -> CmdResult {
     visit(&repo, action, &paths, &opts, "", 0)
 }
 
-pub(super) fn recurse_clone(repo: &Repository, paths: &[String], quiet: bool) -> CmdResult {
+pub(super) fn recurse_clone(
+    repo: &Repository,
+    paths: &[String],
+    quiet: bool,
+    jobs: Option<usize>,
+    remote: bool,
+) -> CmdResult {
     let opts = Options {
         quiet,
+        jobs,
+        remote,
         init: true,
         recursive: true,
         ..Default::default()
@@ -380,6 +403,11 @@ fn visit(
     if action == "init" {
         return Ok(());
     }
+    let cloned = if action == "update" {
+        parallel::prepare(repo, &wd, &modules, &cfg, opts)?
+    } else {
+        BTreeSet::new()
+    };
     for m in &modules {
         let display = format!("{prefix}{}", m.path);
         let section = Some(m.name.as_str());
@@ -454,11 +482,21 @@ fn visit(
                     }
                     continue;
                 }
-                let fresh = sub.is_none();
-                if fresh {
+                let state = if cloned.contains(&m.name) {
+                    if sub.is_none() {
+                        return Err("submodule removed during clone".into());
+                    }
+                    update::State::Cloned
+                } else if sub.is_some() {
+                    update::State::Existing
+                } else if let Some(stored) = reconnect::existing(repo, &wd, m)? {
+                    sub = Some(stored);
+                    update::State::Reused
+                } else {
                     sub = Some(clone_module(repo, m, url, &wd, opts)?);
-                }
-                update::apply(repo, sub.as_mut().unwrap(), m, &cfg, opts, &display, fresh)?;
+                    update::State::Cloned
+                };
+                update::apply(repo, sub.as_mut().unwrap(), m, &cfg, opts, &display, state)?;
             }
             _ => unreachable!(),
         }
@@ -478,11 +516,30 @@ fn clone_module(
     wd: &WorkDir,
     opts: &Options,
 ) -> Result<Repository, Fail> {
+    clone_into(
+        repo.git_dir(),
+        &work_tree(repo, "submodule")?,
+        m,
+        url,
+        wd,
+        opts,
+    )?;
+    open(repo, wd, m)?.ok_or_else(|| "cannot open cloned submodule".into())
+}
+
+fn clone_into(
+    git_dir: &Path,
+    root: &Path,
+    m: &Module,
+    url: &str,
+    wd: &WorkDir,
+    opts: &Options,
+) -> CmdResult {
     valid_path(&m.path)?;
     valid_path(&m.name)?;
     let cfg = Config::of_user()?;
     transport_allowed(&puregit::remote::rewrite_url(&cfg, url, false), &cfg)?;
-    let admin = WorkDir::open(repo.git_dir())?;
+    let admin = WorkDir::open(git_dir)?;
     let rel = format!("modules/{}", m.name);
     for parent in parents(rel.as_bytes()) {
         if admin.kind(&[parent, b"/HEAD"].concat())?.is_some() {
@@ -502,16 +559,18 @@ fn clone_module(
         )
         .into());
     }
-    admin.create_dir_all(rel.as_bytes())?;
-    let git = discovery::real_path(repo.git_dir())?.join(&rel);
-    let dest = discovery::real_path(work_tree(repo, "submodule")?)?.join(&m.path);
+    let parent = rel.rsplit_once('/').unwrap().0;
+    admin.create_dir_all(parent.as_bytes())?;
+    admin.create_dir(rel.as_bytes())?;
+    let git = discovery::real_path(git_dir)?.join(&rel);
+    let dest = discovery::real_path(root)?.join(&m.path);
     clone::module(url, &dest, &git, opts.branch.clone(), opts.quiet)?;
     if !work.list_root()?.is_empty() {
         return Err("submodule directory changed during clone".into());
     }
     let link = format!("gitdir: {}\n", relative(&dest, &git)?);
-    work.write_atomic(b".git", link.as_bytes(), 0o666)?;
-    open(repo, wd, m)?.ok_or_else(|| "cannot open cloned submodule".into())
+    work.create_new(b".git", link.as_bytes(), false)?;
+    Ok(())
 }
 
 fn add(repo: &Repository, cwd: &Cwd, args: &[String], opts: &Options) -> CmdResult {

@@ -3,6 +3,13 @@
 use super::*;
 use puregit::refs::{RefChange, RefEdit};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    Existing,
+    Cloned,
+    Reused,
+}
+
 pub(super) fn strategy<'a>(
     cfg: &'a Config,
     m: &Module,
@@ -25,14 +32,14 @@ fn target(
     m: &Module,
     cfg: &Config,
     opts: &Options,
-    fresh: bool,
+    state: State,
 ) -> Result<ObjectId, Fail> {
     if !opts.remote && child.objects().contains(&m.id) {
         return Ok(m.id);
     }
     let settings = child.effective_config()?;
     let remote = network::default_remote(child, &settings);
-    if !opts.no_fetch && (!fresh || !opts.remote) {
+    if !opts.no_fetch && (state != State::Cloned || !opts.remote) {
         let url = network::url(&settings, &remote, false);
         transport_allowed(&url, &settings)?;
         network::connect(&url, child.algo(), &settings, &remote, |transport, _| {
@@ -76,10 +83,11 @@ pub(super) fn apply(
     cfg: &Config,
     opts: &Options,
     display: &str,
-    fresh: bool,
+    state: State,
 ) -> CmdResult {
     let old = child.head_id().ok();
-    let id = target(parent, child, m, cfg, opts, fresh)?;
+    let id = target(parent, child, m, cfg, opts, state)?;
+    let fresh = state != State::Existing;
     if !fresh && old == Some(id) && !opts.force && child.git_path("index").is_file() {
         return Ok(());
     }
@@ -104,7 +112,13 @@ pub(super) fn apply(
             }
         }
         "checkout" => {
-            let mode = if opts.force {
+            let mode = if state == State::Reused {
+                let work = WorkDir::open(&work_tree(child, "submodule")?)?;
+                if work.list_root()?.iter().any(|(path, _)| path != b".git") {
+                    return Err("submodule directory changed during update".into());
+                }
+                CheckoutMode::DiscardChanges
+            } else if opts.force {
                 CheckoutMode::Force
             } else {
                 CheckoutMode::Safe

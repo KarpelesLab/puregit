@@ -244,7 +244,7 @@ pub(super) fn module_description(repo: &Repository, id: ObjectId) -> Option<Stri
             return Some(name);
         }
     }
-    None
+    Some(abbrev(repo, &id))
 }
 
 impl Describe {

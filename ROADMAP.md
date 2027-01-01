@@ -40,10 +40,6 @@ Each item is marked with what there is to build on:
 
 - [ ] `range-diff` and `rerere` **[new]**.
 
-### Clone, submodules and worktrees
-
-- [ ] `submodule` **[partial]**: reuse deinitialized checkouts and clone in parallel.
-
 ### Plumbing for scripts
 
 - [ ] `fast-export` and `fast-import` **[new]**.

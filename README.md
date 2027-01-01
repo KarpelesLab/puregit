@@ -258,7 +258,9 @@ matches git's HEAD, history, and checkout exactly).
   `foreach` with a shell on PATH. Choose `--checkout`, `--merge` or
   `--rebase` during updates. Use `--remote` to follow a remote-tracking
   branch and `--no-fetch` to use the existing local ref. Use `clone --recurse-submodules`
-  or `submodule update --init --recursive` for nested projects. Checkout
+  or `submodule update --init --recursive` for nested projects. Use `-j`
+  or `submodule.fetchJobs` to clone independent modules in parallel.
+  Updates can reconnect stored repositories after deinitialization. Checkout
   checks local edits before switching commits. Local transfers require
   explicit permission, for example `-c protocol.file.allow=always` for a
   trusted project.

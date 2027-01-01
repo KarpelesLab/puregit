@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Reuse deinitialized submodule repositories without downloading objects
+  again. Clone independent modules in parallel with `-j` and support
+  `clone --remote-submodules`. Use the available CPU count for `-j0`.
+
 - Integrate local submodule work with `update --merge` or `--rebase`.
   Support `--remote`, named and inherited branches and local overrides.
 

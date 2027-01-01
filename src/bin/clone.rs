@@ -10,6 +10,8 @@ struct Options {
     mirror: bool,
     no_checkout: bool,
     recurse: bool,
+    jobs: Option<usize>,
+    remote_submodules: bool,
     paths: Vec<String>,
     single: Option<bool>,
     tags: Option<bool>,
@@ -54,6 +56,12 @@ fn parse(args: &[String]) -> Result<Options, Fail> {
                 }
             }
             "--no-recurse-submodules" => opts.recurse = false,
+            "--remote-submodules" => opts.remote_submodules = true,
+            "--no-remote-submodules" => opts.remote_submodules = false,
+            "--jobs" | "-j" => opts.jobs = Some(value()?.parse().map_err(|_| usage("clone", SYN))?),
+            key if key.starts_with("-j") => {
+                opts.jobs = Some(key[2..].parse().map_err(|_| usage("clone", SYN))?)
+            }
             "-s" | "--shared" => opts.shared = true,
             "--reference" => opts.references.push(value()?),
             "--no-local" => opts.no_local = true,
@@ -486,7 +494,13 @@ fn run(opts: Options, admin: Option<&Path>) -> CmdResult {
             }
             puregit::worktree::checkout_and_index(&repo, &tree)?;
             if opts.recurse {
-                submodule::recurse_clone(&repo, &opts.paths, opts.quiet)?;
+                submodule::recurse_clone(
+                    &repo,
+                    &opts.paths,
+                    opts.quiet,
+                    opts.jobs,
+                    opts.remote_submodules,
+                )?;
             }
             #[cfg(feature = "http")]
             if (url.starts_with("http://") || url.starts_with("https://"))
