@@ -1281,12 +1281,8 @@ fn relocating_a_superproject_and_refusing_busy_module_config() {
             ctx.git_ok(&sup.join("sm"), &["status", "--porcelain"]),
             " M a\n?? file\n"
         );
-        assert_eq!(
-            ctx.git_ok(&sup.join("sm"), &["rev-parse", "--show-toplevel"])
-                .trim()
-                .replace('\\', "/"),
-            slashed(&sup.join("sm"))
-        );
+        let top = ctx.git_ok(&sup.join("sm"), &["rev-parse", "--show-toplevel"]);
+        assert_eq!(anonymous(&pair.pure, &top), "ROOT/sup/sm\n");
     }
 }
 
