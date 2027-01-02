@@ -6,6 +6,223 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/KarpelesLab/puregit/compare/v0.0.4...v0.0.5) - 2027-01-02
+
+### Added
+
+- *(status)* emit branch headers, raw NUL paths and porcelain v2 records
+- *(grep)* search worktree, staged and historical files with byte patterns
+- *(history)* draw commit graphs and order walks by topology and date
+- *(log)* trace renamed files and search changes by occurrence or line
+- *(history)* add rev-list, revision ranges, log filters and pretty formats
+- *(refs)* query and transact on refs, filter branches and tags, and rename branches
+- *(gc)* apply per-ref retention and expire selected reflogs without walking trees
+- *(clone)* select branches and tags, share objects and support shallow and partial transfers
+- *(client)* fetch selected refs, pull through merge and push atomically with leases
+- *(remote)* manage remotes, upstream branches and local or network ref discovery
+- *(config)* support scopes, source attribution, URL conditions and safe edits
+- *(commit)* amend and select paths, edit messages and override author metadata
+- *(checkout)* restore selected paths from trees and index stages without moving HEAD
+- *(gc)* consolidate packs, preserve protected objects and expire reflogs across worktrees
+- *(receive)* keep large pushes packed and isolate update hooks from permanent storage
+- *(pack)* index and retain fetched packs, complete thin deltas and verify trailers
+- *(pack)* support v1 indexes, narrow lookups and avoid redundant inflates and payload copies
+- *(history)* respect replacements and grafts without changing the physical graph
+- *(cli)* git's warnings and errors about converted files
+- convert line endings wherever a file meets a blob
+- *(convert)* line endings, ident and encodings as pure functions
+
+### Fixed
+
+- *(odb)* follow nested and environment alternates and reuse indexes for abbreviations
+
+### Other
+
+- Normalize Windows short and long temp paths when checking the relocated submodule
+- Keep same-size edits visible to Git after refreshing the index
+- Use the Git for Windows sideband workaround for both daemon push tests
+- Match Git for Windows clone URLs, patch paths and fast-import destinations
+- Preserve indexed executable modes when core.filemode is disabled
+- Handle Git for Windows read-only packs and derived object metadata
+- Release Windows directory handles before worktree and git-dir moves
+- Match Git 2.56 blame columns, terminal color checks and portable path output
+- Compare staging, object reads and pack memory across Git and puregit builds
+- Account for Git LFS writing disjoint patterns in either order
+- Stage large files in bounded memory and publish only complete Git and LFS objects
+- Stream large pack members through compression, hashing and indexing
+- Stream verified Git objects and answer cat-file metadata queries from the headers
+- Upload outgoing Git LFS history in verified batches and support server verification
+- Monitor Git and LFS upload speed and restart timing for each HTTP attempt
+- Hash the staged tree in order and skip the HEAD walk when status can prove a match
+- Reuse Git fsmonitor v2 tokens and dirty bitmaps for reporting status
+- Cache untracked names by index and directory identity and recheck ignore rules
+- Skip incremental artifacts and debug symbols on fresh CI runners
+- Distinguish stash lookup failures from conflicts as in Git 2.56
+- Quote config origins and resolve Windows paths consistently across worktrees and submodules
+- Verify signed pushes before publishing refs and pass certificates to receive hooks
+- Limit simultaneous CI runners while retaining all platform and Git version checks
+- Sign Git pushes and bind the advertised nonce, ref updates and push options
+- Seek individual compressed reflogs and avoid scanning refs for log-only updates
+- Migrate between files and reftables with checked staging, dry runs and rollback
+- Prepare shared and private reftable updates across linked worktrees
+- Enforce configured low-speed windows across streamed and buffered HTTP responses
+- Share scoped HTTP cookie files across Git and LFS requests with checked atomic saves
+- Synchronize the standalone libgit2 harness with the current puregit manifest
+- Track lockable LFS files and honor local lock ownership on Unix checkout
+- Verify Git LFS locks across outgoing history before publishing pushes
+- Integrate Git credential helpers with the CLI and HTTP Basic challenges
+- Run configured diff and merge shell commands with separate path arguments
+- Verify SSH user certificates and apply OpenSSH revocation lists
+- Cancel superseded CI matrices per branch or pull request
+- Resolve canonical SSH domains and select matching agent identities
+- Stream large worktree comparisons and unfiltered blob hashes
+- Stream LFS worktree materialization and batch missing downloads during pull
+- Sign Git SSH payloads, commits and tags natively with RSA and NIST ECDSA
+- Resolve previous checkout names in revisions and support dash in switch, checkout and merge
+- Queue delayed smudge filters across checkout, clone, switch and restore
+- Resolve delete, symlink and submodule conflicts interactively in mergetool
+- Share Git textconv notes caches and convert each side of combined diffs
+- Check empty directory comparisons independently of Git 2.47.3
+- Compare changed paths in private directory snapshots with difftool -d
+- Fetch LFS objects in batches and stream verified downloads into the shared store
+- Manage Git LFS locks with paginated HTTP requests, ownership checks and JSON output
+- Stream cat-file batch replies and support command mode, filtering and physical enumeration
+- Batch selected blob reads for archive, grep, history searches and blame copy detection
+- Distinguish promised objects from missing local dependencies in offline maintenance
+- Re-evaluate SSH rules on the final pass and try configured identity files in order
+- Verify RSA and NIST ECDSA SSH signatures and evaluate OpenSSH allowed signer rules
+- Configure client TLS identities, proxy trust and origin-specific public key pins
+- Check bundle tips against the fixture on older Git versions with legacy namespaces
+- Avoid key allocations and quadratic scans in configuration queries and benchmark lookups weekly
+- Transform and verify LFS extension chains, check pointers and expand local files
+- Render the remote tracking namespace literally in C API documentation
+- Reuse creation tokens across fetches from incremental bundle lists
+- Discover and advertise bundle lists over Git protocol v2
+- Resolve nested bundle lists and verify filtered promisor packs during clone
+- Compact similarly sized reftables during updates while retaining deletion records
+- Seek individual refs through reftable indexes and binary search restart keys
+- Write multi-level reftable indexes for large reference and reflog sections
+- Resolve SSH config includes, conditional settings and ProxyJump chains
+- Edit reftable stash stacks atomically and expire reflogs using shared retention rules
+- Compact reftables after verifying exact reflog and reference records
+- Read and write Git reftable stacks, compressed logs and atomic ref transactions
+- Keep promisor configuration queries available in the alloc-only core
+- Seed clones from explicit bundle URIs and incremental bundle lists
+- Fetch missing history from promisor remotes on demand and batch selected blob reads
+- Walk tree changes in order, skipping shared subtrees and per-entry allocations
+- Expose C tree, index, changes, writing and local transfer APIs with a public header
+- Check storage and CLI interoperability on Git 2.39 and 2.47 in CI
+- Run configured merge drivers and stage confirmed mergetool resolutions
+- Use textconv and external diff drivers and launch two-file difftools
+- Record Windows index times and honor core.symlinks across worktree operations
+- Run opt-in clean, smudge and persistent Git filter processes
+- Sign and verify commits and tags through configured Git signing programs
+- Apply decoration palette during log output
+- Color status, branch listings, grep matches and decorated history
+- Expand Git aliases and support configurable terminal pagers
+- Push from shallow histories and accept new boundaries by explicit policy
+- Stream local pushes to disk and skip blob reads during reachability walks
+- Run receive hooks with quarantined objects and negotiate push options
+- Report transfer results and handle mixed rejections and atomic fetches
+- Stage offloaded protocol v2 packs and verify all hashes before publication
+- Stream and verify gzip request bodies before publishing CGI pushes
+- Bound smart HTTP push memory and replay uploads without rebuilding packs
+- Convert legacy and UTF-32 working trees and check encoding round trips
+- Run client hooks with staged index snapshots and resumable merge vetoes
+- Export branches, tags and incremental history as fast-import streams
+- Import Git object streams with marks, queries and transactional ref updates
+- Edit stored trees incrementally while reusing untouched subtrees
+- Record, inspect and reuse conflict resolutions in Git's rr-cache
+- Save and restore conflict stages with Git resolve-undo records
+- Compare patch series, reorderings and merge resolutions with range-diff
+- Reconnect stored submodules and clone independent modules in parallel
+- Merge, rebase and follow remote branches in submodule update
+- Report all related merge-tree paths and structured message types
+- Recreate merge histories in rebase and pull with Git-compatible recovery
+- Add worktree rebase labels, reset and deferred branch updates
+- Run and reschedule interactive rebase exec commands
+- Detect moved and copied lines with blame -M and -C
+- Recover line history across ignored blame revisions
+- Trace surviving lines forward with blame --reverse
+- Merge notes histories and share manual conflict resolution with Git
+- Rewrite configured notes after amend, rebase and autosquash
+- Configure fsck diagnostics and check references, connectivity and recovery
+- Build trees directly from sorted paths and support write-tree prefixes
+- Read, edit and publish Git split indexes with bounded EWAH decoding
+- Read and write sparse indexes and skip unchanged subtrees in status
+- Apply worktree-local sparse checkout rules and protect modified files
+- Stage and review files through the interactive add menu
+- Stash selected hunks and restore from explicit trees to index and worktree
+- Merge divergent content and record conflict stages in apply -3 and am -3
+- Apply matching hunks and save rejected text edits in new .rej files
+- Import patch mailboxes with resumable am state and protected index snapshots
+- Split mbox streams, extract MIME patches and parse RFC 2822 dates
+- Export patch series as Git-compatible mailbox streams and numbered files
+- Apply Git and unified patches with preflight checks and reversible file updates
+- Emit and decode reversible Git binary patches with literals and deltas
+- Select and edit unified hunks interactively for staging, commits and restores
+- Bisect history interactively or with a test command, and rank rev-list candidates
+- Trace line history through renames and merges with blame and annotate
+- Render word diffs with custom tokenization, porcelain and color output
+- Compare whitespace-aware edits and render path-specific diff headings
+- Read, edit and display notes histories with concurrent update protection
+- Export tree snapshots to tar, gzip and ZIP with Git attributes and commit metadata
+- Stream full and incremental Git bundles through create, unbundle, clone and fetch
+- Parse and edit message trailers and support commit --trailer
+- Report logical variables and local storage with var and count-objects
+- Implement update-index with transactional batch edits, refresh and conflict stages
+- Add diff-index and diff-files, handle NUL output and skip reading unchanged files
+- Add checked submodule operations and recursive clones with transport restrictions
+- Honor global directory and configuration options before dispatching CLI commands
+- Keep registered submodules connected when moving files or repository metadata
+- Relocate existing main repositories and reconnect linked checkouts during init
+- Move and repair linked worktrees with staged metadata and relative link support
+- Create orphan and tracking worktrees and support config regex queries
+- Apply URL-scoped HTTP settings and remote proxies across CLI network commands
+- Stream stateless pack services and validate push body lengths before ref updates
+- Stream single-pack smart HTTP responses into the on-disk indexer
+- Build Git changed-path Bloom filters and skip unaffected trees in history walks
+- Build corrected commit dates in one traversal and read and write split commit graphs
+- Compare patch equivalence across branches and skip cherry picks during rebase
+- Resolve mailmap identities in history and summarize contributors with shortlog
+- Name revisions with describe and name-rev across tags and merge histories
+- Write and verify incremental multi-pack indexes and maintain them through GC
+- Preserve per-object ages in Git cruft packs and expire unreachable histories safely
+- Stream outgoing packs with bounded delta windows across protocols and maintenance
+- Stage streamed pushes on disk and accept fragmented zlib members in one pass
+- Stream upload-pack responses to disk on native and SSH fetches
+- Index packs on disk and publish streamed input only after validation
+- Read large packs on demand and stream zlib members from buffered files
+- Bound expanded delta bases when indexing, verifying and quarantining packs
+- Support native Git transport and stream ref advertisements over TCP and SSH
+- Serve Git clients over pack commands, CGI and a concurrent daemon
+- Follow tags during network transfers and retain peeled advertisement metadata
+- Respect pull integration policy, rebase local commits and handle upstream rewrites
+- Edit rebase sequences, pause for amendments and autosquash fixups
+- Replay branches onto a new base and resume paused Git rebases
+- Save local work during merges and keep recovery trees through GC
+- Save and restore staged, working and untracked files with Git stashes
+- Clean untracked paths with ignore handling and nested repository protection
+- Apply and revert commits with resumable Git-compatible sequences
+- Lock the index before checkout writes and support reset --merge
+- Inspect attributes in the work tree, index or an explicit tree
+- Preview tree merges with explicit bases, conflict stages and batch input
+- Merge files and blobs with conflict counts and atomic output
+- Add patience and histogram algorithms to patch output and diff statistics
+- Merge multiple branches and compute shared bases across tips
+- Support squash merges, signoffs and whole-tree or per-conflict strategy choices
+- *(status)* avoid content reads for unchanged regular files with matching index metadata
+- *(ignore)* keep the public glob matcher documentation self-contained
+- *(checkout)* populate the index while writing files and detect cyclic replacement trees
+- *(index)* batch staging and publish under an exclusive Git index lock
+- skip unchanged subtrees in independent merges and seek object prefixes directly
+- *(cli)* split commands into modules and add zsh and fish completions
+- *(bench)* compare five common commands with Git weekly on 35000 files
+- *(roadmap)* put wrong results and large repositories first
+- roadmap of what is missing
+- *(interop)* no reserved names, shared ports or stray git daemons
+- line endings and encodings; ci: ignore the machine's git settings
+
 ### Added
 
 - Stream large plain and Git LFS files during staging. Hash and
